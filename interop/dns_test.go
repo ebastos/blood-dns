@@ -559,7 +559,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(25) {
+		switch r.Intn(27) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -613,6 +613,17 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 				Certificate: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(100))))}
 		case 23:
 			return &dns.LOC{Hdr: hdr(dns.TypeLOC), Size: 0x12, HorizPre: 0x16, VertPre: 0x13, Latitude: r.Uint32(), Longitude: r.Uint32(), Altitude: r.Uint32()}
+		case 24, 25:
+			// The target is never compressed, but later names may point
+			// into it.
+			v := []dns.SVCBKeyValue{&dns.SVCBAlpn{Alpn: []string{"h2", text(1 + r.Intn(20))}}, &dns.SVCBPort{Port: 443},
+				&dns.SVCBLocal{KeyCode: 9, Data: []byte(text(r.Intn(30)))}}
+			s := dns.SVCB{Hdr: hdr(dns.TypeSVCB), Priority: 1, Target: pick(), Value: v[:r.Intn(4)]}
+			if r.Intn(2) == 0 {
+				return &s
+			}
+			s.Hdr.Rrtype = dns.TypeHTTPS
+			return &dns.HTTPS{SVCB: s}
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -807,7 +818,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(29) {
+		switch r.Intn(31) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -843,7 +854,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			codes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeNS, dns.TypeCNAME, dns.TypePTR, dns.TypeDNAME,
 				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250)),
 				dns.TypeNULL, dns.TypeHINFO, dns.TypeRP, dns.TypeAFSDB, dns.TypeSSHFP, dns.TypeTLSA,
-				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC}
+				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC,
+				dns.TypeSVCB, dns.TypeHTTPS}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -920,6 +932,10 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			}
 			return &dns.LOC{Hdr: hdr(dns.TypeLOC), Version: uint8(r.Intn(256)), Size: uint8(r.Intn(256)), HorizPre: uint8(r.Intn(256)),
 				VertPre: uint8(r.Intn(256)), Latitude: coord(), Longitude: coord(), Altitude: alt}
+		case 27:
+			return &dns.SVCB{Hdr: hdr(dns.TypeSVCB), Priority: uint16(r.Intn(3)), Target: name(), Value: svcbParams(r, v6, randBytes)}
+		case 28:
+			return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr(dns.TypeHTTPS), Priority: uint16(r.Intn(65536)), Target: name(), Value: svcbParams(r, v6, randBytes)}}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1052,7 +1068,7 @@ var emptyForm = map[uint16]bool{
 	dns.TypeDNAME: true, dns.TypeMX: true, dns.TypeSOA: true, dns.TypeSRV: true, dns.TypeCAA: true,
 	dns.TypeANY: true, dns.TypeHINFO: true, dns.TypeRP: true, dns.TypeAFSDB: true, dns.TypeSSHFP: true,
 	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true, dns.TypeNAPTR: true, dns.TypeCERT: true,
-	dns.TypeLOC: true,
+	dns.TypeLOC: true, dns.TypeSVCB: true, dns.TypeHTTPS: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
@@ -1215,4 +1231,163 @@ func TestPresentationFormat(t *testing.T) {
 	if skipped != 0 || compared < 300 || localText == 0 || emptyRecords < 100 || deletes < 20 || nullBinary == 0 {
 		t.Fatalf("corpus too weak: %d compared, %d empty RDATA, %d deletes, %d non-UTF-8 text, %d non-UTF-8 NULL, %d refused", compared, emptyRecords, deletes, localText, nullBinary, skipped)
 	}
+}
+
+// svcbParams picks distinct SvcParam keys in random order, with values that
+// miekg's unpack accepts: non-empty ALPN IDs and hint lists, and no
+// IPv4-mapped IPv6 hints. ALPN IDs, the DoH path and local values carry the
+// bytes miekg escapes: comma, backslash, quote, semicolon, space and
+// nonprintables.
+func svcbParams(r *rand.Rand, v6 func() net.IP, randBytes func(int, string) []byte) []dns.SVCBKeyValue {
+	special := "ab,\\\"; \x00\x7f\xff0"
+	var out []dns.SVCBKeyValue
+	used := map[uint16]bool{}
+	for n := r.Intn(6); n > 0; n-- {
+		k := uint16(r.Intn(9))
+		if k == 8 {
+			k = uint16(8 + r.Intn(65527))
+		}
+		if used[k] {
+			continue
+		}
+		used[k] = true
+		switch k {
+		case 0:
+			var codes []dns.SVCBKey
+			for m := r.Intn(4); m > 0; m-- {
+				// 65535 prints as "", and miekg packs and unpacks it here.
+				codes = append(codes, []dns.SVCBKey{dns.SVCBKey(r.Intn(12)), 65535}[r.Intn(2)])
+			}
+			out = append(out, &dns.SVCBMandatory{Code: codes})
+		case 1:
+			var ids []string
+			for m := r.Intn(4); m > 0; m-- {
+				ids = append(ids, string(randBytes(1+r.Intn(8), special)))
+			}
+			out = append(out, &dns.SVCBAlpn{Alpn: ids})
+		case 2:
+			out = append(out, &dns.SVCBNoDefaultAlpn{})
+		case 3:
+			out = append(out, &dns.SVCBPort{Port: uint16(r.Intn(65536))})
+		case 4:
+			var hints []net.IP
+			for m := 1 + r.Intn(3); m > 0; m-- {
+				hints = append(hints, net.IP(randBytes(4, "")))
+			}
+			out = append(out, &dns.SVCBIPv4Hint{Hint: hints})
+		case 5:
+			out = append(out, &dns.SVCBECHConfig{ECH: randBytes(r.Intn(20), "")})
+		case 6:
+			var hints []net.IP
+			for len(hints) < 1+r.Intn(3) {
+				if ip := v6(); ip.To4() == nil {
+					hints = append(hints, ip)
+				}
+			}
+			out = append(out, &dns.SVCBIPv6Hint{Hint: hints})
+		case 7:
+			out = append(out, &dns.SVCBDoHPath{Template: string(randBytes(r.Intn(16), special+"/{?}"))})
+		default:
+			out = append(out, &dns.SVCBLocal{KeyCode: dns.SVCBKey(k), Data: randBytes(r.Intn(12), special)})
+		}
+	}
+	return out
+}
+
+// TestSVCBRejectionParity feeds raw SVCB and HTTPS RDATA (packed through
+// dns.RFC3597, so miekg does not validate it) to both sides: Blood must
+// reject exactly the frames miekg's Unpack rejects, and print and repack
+// the rest as miekg does. The RDATA is priority 1 or 0, target "." and
+// these pairs, mostly the cases in wire_tests.blood. RDATA cut off before the
+// pairs is left out: miekg accepts it, Blood does not (see README).
+func TestSVCBRejectionParity(t *testing.T) {
+	pairs := []string{
+		// Rejected by miekg.
+		"00030002000100010000",     // keys out of order
+		"00030002000100030002000a", // key repeated
+		"ffff0000",                 // reserved key
+		"0001000268320000ffff0000", // reserved key after a lower one
+		"000000030001ff",           // odd mandatory length
+		"0002000100",               // no-default-alpn with a value
+		"000300010a",               // port of 1 octet
+		"0003000300000a",           // port of 3 octets
+		"00040000",                 // empty ipv4hint
+		"00040005c000020101",       // ipv4hint of 5 octets
+		"00060000",                 // empty ipv6hint
+		"0006001000000000000000000000ffffc0000201",   // IPv4-mapped hint
+		"0006001100000000000000000000000000000001ff", // ipv6hint of 17 octets
+		"00010003036832", // alpn id overflows its value
+		"000100",         // pair header cut off
+		"0001000568",     // pair value overflows the RDATA
+		// Accepted by miekg, though RFC 9460 calls some of them malformed.
+		"",
+		"0000000000010003000000",         // empty mandatory, empty alpn ids
+		"000000060005ffff00050005000000", // mandatory unsorted, repeated, 65535, absent keys
+		"000100000002000000050000",       // empty alpn, no-default-alpn, empty ech
+		"0007000300ff2f",                 // dohpath not UTF-8, no {?dns}
+		"0008000000090001ff",             // local keys, empty and binary
+		"0003000201bb0004000cc0000201c0000202c0000203",
+		"0006002020010db800000000000000000000000100000000000000000000000000000001",
+	}
+	var frames [][]byte
+	for i, p := range pairs {
+		// Priority 0 (AliasMode) with params is accepted too.
+		for j, rt := range []uint16{dns.TypeSVCB, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeHTTPS} {
+			rdata, err := hex.DecodeString([]string{"0001", "0000"}[j/2] + "00" + p)
+			if err != nil {
+				t.Fatalf("pairs %d: %v", i, err)
+			}
+			m := new(dns.Msg)
+			m.Answer = []dns.RR{&dns.RFC3597{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: rt, Class: dns.ClassINET, Ttl: 300},
+				Rdata: hex.EncodeToString(rdata)}}
+			wire, err := m.Pack()
+			if err != nil {
+				t.Fatalf("pairs %d: %v", i, err)
+			}
+			frames = append(frames, wire)
+		}
+	}
+	var in bytes.Buffer
+	for _, f := range frames {
+		in.Write([]byte{byte(len(f) >> 8), byte(len(f))})
+		in.Write(f)
+	}
+	cmd := oracle(t, "present")
+	cmd.Stdin = &in
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("present: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(frames) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
+	}
+	rejected, accepted := 0, 0
+	for i, f := range frames {
+		var m dns.Msg
+		miekgErr := m.Unpack(f)
+		bloodErr := strings.HasPrefix(rows[i], "err")
+		if (miekgErr != nil) != bloodErr {
+			t.Errorf("pairs %q: miekg %v, Blood %q", pairs[i/4], miekgErr, rows[i])
+			continue
+		}
+		if bloodErr {
+			rejected++
+			continue
+		}
+		accepted++
+		fields := strings.Split(rows[i], "\t")
+		// Empty ALPN IDs unpack but do not pack, on both sides.
+		if want, err := m.Pack(); err != nil {
+			if !strings.HasPrefix(fields[0], "packerr") {
+				t.Errorf("pairs %q: miekg repack: %v, Blood %s", pairs[i/4], err, fields[0])
+			}
+		} else if fields[0] != hex.EncodeToString(want) {
+			t.Errorf("pairs %q repack\n want %x\n  got %s", pairs[i/4], want, fields[0])
+		}
+		if got, _ := hex.DecodeString(fields[2]); string(got) != m.Answer[0].String() {
+			t.Errorf("pairs %q\n want %q\n  got %q", pairs[i/4], m.Answer[0].String(), got)
+		}
+	}
+	t.Logf("%d frames: %d rejected by both, %d accepted by both", len(frames), rejected, accepted)
 }

@@ -74,6 +74,9 @@ pub enum Data {
     Naptr { value: Naptr },
     Cert { cert_type: u16, key_tag: u16, algorithm: u8, certificate: Vec<u8> },
     Loc { value: Loc },
+    /// SVCB and HTTPS share their RDATA layout (see svcb.blood).
+    Svcb { value: Svcb },
+    Https { value: Svcb },
     Unknown { code: u16, bytes: Vec<u8> },
     /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
     /// deletes send and miekg accepts for every type. Only for codes
@@ -102,6 +105,8 @@ pub fn RR.rtype(rr: RR) -> u16 {
         .Rp { .. } => RP
         .Afsdb { .. } => AFSDB
         .Naptr(_) => NAPTR
+        .Svcb(_) => SVCB
+        .Https(_) => HTTPS
         .Unknown { code, .. } | .Empty { code } => code
     }
 }
@@ -148,7 +153,7 @@ pub fn has_typed_variant(code: u16) -> bool {
     match code {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | TXT | SRV | CAA | OPT => true
         NULL | HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF => true
-        NAPTR | CERT | LOC => true
+        NAPTR | CERT | LOC | SVCB | HTTPS => true
         _ => false
     }
 }
@@ -159,7 +164,7 @@ pub fn has_typed_variant(code: u16) -> bool {
 pub fn has_empty_form(code: u16) -> bool {
     match code {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | SRV | CAA | ANY => true
-        HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI | NAPTR | CERT | LOC => true
+        HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI | NAPTR | CERT | LOC | SVCB | HTTPS => true
         _ => false
     }
 }

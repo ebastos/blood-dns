@@ -115,19 +115,36 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 - `msg.question`, `answer`, `authority` and `additional` are ordered vectors.
   Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types: A,
   AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA, OPT, NULL, HINFO, RP,
-  AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT and LOC (in
+  AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC (in
   wire units: `dns.Loc` keeps the encoded size, precision, coordinate and
-  altitude values). As in miekg, RP and AFSDB names and the NAPTR replacement
-  are packed uncompressed but later names may point into them, and a URI
-  target is raw octets like a CAA value. Known divergence: miekg's repack
-  reads escapes in a CAA value or URI target (so `\065` becomes `A`); Blood
-  repacks the octets as received. Unknown RDATA is opaque; only re-emit it if
-  it contains no packet-relative pointers. A record with RDLENGTH 0, which
-  miekg accepts for every type (RFC 2136 deletes send them), decodes as
-  `.Empty { code }` for A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, CAA,
-  HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC and ANY, packs
-  back with no RDATA, and prints as miekg prints its zero-valued struct
-  (`MX\t0 `, `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's
+  altitude values), SVCB and HTTPS. As in miekg, RP and AFSDB names, the
+  NAPTR replacement and the SVCB target are packed uncompressed but later
+  names may point into them, and a URI target is raw octets like a CAA
+  value. SVCB params are typed `dns.SvcParam` values for keys 0-7
+  (mandatory, alpn, no-default-alpn, port, ipv4hint, ech, ipv6hint,
+  dohpath) and `Local { key, value }` for the rest; they print in stored
+  order, as miekg's `String` does. Unpack enforces miekg's rules (keys
+  strictly increasing, key 65535 refused, per-key value lengths, no
+  IPv4-mapped ipv6hint). Like miekg, it accepts some RDATA that RFC 9460
+  calls malformed: a mandatory list that is unsorted, repeats a key, or
+  names key 0, key 65535 or a key not present; an empty alpn value or empty
+  ALPN IDs (which then do not repack, on either side); no-default-alpn
+  without alpn; an empty ech; a dohpath that is not UTF-8 or lacks
+  `{?dns}`; and params on a priority 0 (AliasMode) record. Pack sorts
+  copies of the params and of the mandatory list and refuses repeated keys
+  and empty or overlong ALPN IDs, as miekg does. It is stricter in also
+  refusing empty ipv4hint and ipv6hint lists, a `Local` key of 0-7, and key
+  65535 wherever it sorts (miekg refuses 65535 only when no lower key
+  precedes it). miekg packs all of these, and its own unpack then rejects
+  the empty lists and 65535. Known divergence: miekg's repack reads escapes
+  in a CAA value or URI target (so `\065` becomes `A`); Blood repacks the
+  octets as received. Unknown RDATA is opaque; only re-emit it if it contains
+  no packet-relative pointers. A record with RDLENGTH 0, which miekg accepts
+  for every type (RFC 2136 deletes send them), decodes as `.Empty { code }`
+  for A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, CAA, HINFO, RP, AFSDB,
+  SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC, SVCB, HTTPS and ANY, packs back
+  with no RDATA, and prints as miekg prints its zero-valued struct (`MX\t0 `,
+  `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's
   ANY struct ("delete all RRsets" records), and RDATA on it is an error. An
   RRset delete is `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`.
   Empty TXT, SPF, OPT, NULL, OPENPGPKEY and unknown types stay `Txt([])`,
@@ -139,9 +156,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   only the flag byte decodes with an empty tag and value and, like miekg,
   repacks as 2 octets (flag, 0). Known divergence: RDATA that ends between
   two fields of MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI,
-  NAPTR, CERT or LOC (say an AFSDB with only its subtype, or an RP with only
-  the mailbox) is an error, where miekg keeps the fields read so far and
-  zeroes the rest.
+  NAPTR, CERT, LOC, SVCB or HTTPS (say an AFSDB with only its subtype, an RP
+  with only the mailbox, or an SVCB with only its priority) is an error,
+  where miekg keeps the fields read so far and zeroes the rest.
 - `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
   `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
   OPT and adding one (`set_edns()` defaults) for extended rcodes such as

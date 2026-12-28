@@ -168,6 +168,7 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,hostname,.Forbidden)?
         }
         .Naptr(n) => put_naptr(mut e,n)?
+        .Svcb(s) | .Https(s) => put_svcb(mut e,s)?
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => put_blob(mut e.buf,data)?
         .Cert { .. } | .Loc(_) => put_blob(mut e.buf,data)?
         // No RDATA. Other codes have one canonical empty form already.

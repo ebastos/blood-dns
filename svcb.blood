@@ -1,0 +1,266 @@
+namespace dns
+
+// SVCB and HTTPS (RFC 9460), following miekg svcb.go: the keys it types
+// (0-7), keyNNNNN for the rest, and its unpack, pack and String rules.
+
+pub const SVC_MANDATORY: u16 = 0
+pub const SVC_ALPN: u16 = 1
+pub const SVC_NO_DEFAULT_ALPN: u16 = 2
+pub const SVC_PORT: u16 = 3
+pub const SVC_IPV4HINT: u16 = 4
+pub const SVC_ECH: u16 = 5
+pub const SVC_IPV6HINT: u16 = 6
+pub const SVC_DOHPATH: u16 = 7
+/// Reserved: never valid on the wire.
+pub const SVC_RESERVED: u16 = 65535
+
+/// One SvcParam. ALPN IDs, the DoH path template and `Local` values are
+/// binary. `Local` is any key miekg does not type (8-65534).
+@derive(Eq)
+pub enum SvcParam {
+    Mandatory { keys: Vec<u16> },
+    Alpn { ids: Vec<Vec<u8>> },
+    NoDefaultAlpn,
+    Port { port: u16 },
+    Ipv4Hint { hints: Vec<std.sys.Ipv4Addr> },
+    Ech { config: Vec<u8> },
+    Ipv6Hint { hints: Vec<std.sys.Ipv6Addr> },
+    DohPath { template: Vec<u8> },
+    Local { key: u16, value: Vec<u8> },
+}
+
+/// SVCB and HTTPS RDATA. `params` are printed in this order; packing sorts
+/// them by key, as miekg does.
+@derive(Eq)
+pub struct Svcb { pub priority: u16, pub target: str, pub params: Vec<SvcParam> }
+
+pub fn SvcParam.key(p: SvcParam) -> u16 {
+    match p {
+        .Mandatory(_) => SVC_MANDATORY
+        .Alpn(_) => SVC_ALPN
+        .NoDefaultAlpn => SVC_NO_DEFAULT_ALPN
+        .Port(_) => SVC_PORT
+        .Ipv4Hint(_) => SVC_IPV4HINT
+        .Ech(_) => SVC_ECH
+        .Ipv6Hint(_) => SVC_IPV6HINT
+        .DohPath(_) => SVC_DOHPATH
+        .Local { key, .. } => key
+    }
+}
+
+/// miekg `SVCBKey.String`: the mnemonic, "" for 65535, else "keyNNNNN".
+pub fn svc_key_to_string(key: u16) -> str {
+    match key {
+        SVC_MANDATORY => "mandatory"
+        SVC_ALPN => "alpn"
+        SVC_NO_DEFAULT_ALPN => "no-default-alpn"
+        SVC_PORT => "port"
+        SVC_IPV4HINT => "ipv4hint"
+        SVC_ECH => "ech"
+        SVC_IPV6HINT => "ipv6hint"
+        SVC_DOHPATH => "dohpath"
+        SVC_RESERVED => ""
+        _ => "key$key"
+    }
+}
+
+// --- decode ---
+
+priv fn svc_mandatory(v: [u8]) -> SvcParam fails { Error } {
+    if v.len() % 2 != 0 { fail .InvalidRecord }
+    let keys: Vec<u16> = []
+    // miekg keeps the listed order and does not check it.
+    for i in 0..v.len() / 2 { keys.push(std.bytes.load_u16_be(v,2*i)) }
+    .Mandatory(keys)
+}
+
+priv fn svc_alpn(v: [u8]) -> SvcParam fails { Error } {
+    let ids: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < v.len() {
+        let n = v[i].to_u64()
+        i += 1
+        if i+n > v.len() { fail .InvalidRecord }
+        ids.push(v[i..i+n].to_vec())
+        i += n
+    }
+    .Alpn(ids)
+}
+
+priv fn svc_ipv4(v: [u8]) -> SvcParam fails { Error } {
+    if v.len() == 0 || v.len() % 4 != 0 { fail .InvalidRecord }
+    let hints: Vec<std.sys.Ipv4Addr> = []
+    for i in 0..v.len() / 4 { hints.push(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(v,4*i))) }
+    .Ipv4Hint(hints)
+}
+
+priv fn svc_ipv6(v: [u8]) -> SvcParam fails { Error } {
+    if v.len() == 0 || v.len() % 16 != 0 { fail .InvalidRecord }
+    let hints: Vec<std.sys.Ipv6Addr> = []
+    for i in 0..v.len() / 16 {
+        let o: [u8; 16] = [0; 16]
+        for j in 0..16 { o[j] = v[16*i+j] }
+        // miekg: an IPv4-mapped address is IPv4, not a valid hint.
+        if is_v4_mapped(o) { fail .InvalidRecord }
+        hints.push(std.sys.Ipv6Addr.from_octets(o))
+    }
+    .Ipv6Hint(hints)
+}
+
+// miekg makeSVCBKeyValue and each pair's unpack.
+priv fn svc_param(key: u16, v: [u8]) -> SvcParam fails { Error } {
+    match key {
+        SVC_MANDATORY => svc_mandatory(v)?
+        SVC_ALPN => svc_alpn(v)?
+        SVC_NO_DEFAULT_ALPN => if v.len() == 0 { .NoDefaultAlpn } else { fail .InvalidRecord }
+        SVC_PORT => if v.len() == 2 { .Port(std.bytes.load_u16_be(v,0)) } else { fail .InvalidRecord }
+        SVC_IPV4HINT => svc_ipv4(v)?
+        SVC_ECH => .Ech(v.to_vec())
+        SVC_IPV6HINT => svc_ipv6(v)?
+        SVC_DOHPATH => .DohPath(v.to_vec())
+        SVC_RESERVED => fail .InvalidRecord
+        _ => .Local { key, value: v.to_vec() }
+    }
+}
+
+// --- encode ---
+
+priv fn svc_value(mut b: std.bytes.Bytes, p: SvcParam) fails { Error } {
+    match p {
+        .Mandatory(keys) => {
+            // miekg packs the list sorted.
+            let sorted = keys.clone()
+            sort_u16(mut sorted)
+            for k in sorted { b.push_u16_be(k) }
+        }
+        .Alpn(ids) => for id in ids {
+            if id.len() == 0 || id.len() > 255 { fail .InvalidRecord }
+            b.push_byte(id.len().to_u8())
+            b.push_bytes(id.view_of())
+        }
+        .NoDefaultAlpn => ()
+        .Port(port) => b.push_u16_be(port)
+        // miekg packs an empty hint list that its unpack then rejects.
+        .Ipv4Hint(hints) => {
+            if hints.len() == 0 { fail .InvalidRecord }
+            for ip in hints { b.push_u32_be(ip.bits()) }
+        }
+        .Ech(config) => b.push_bytes(config.view_of())
+        .Ipv6Hint(hints) => {
+            if hints.len() == 0 { fail .InvalidRecord }
+            for ip in hints {
+                if is_v4_mapped(ip.octets()) { fail .InvalidRecord }
+                b.push_bytes(ip.octets())
+            }
+        }
+        .DohPath(template) => b.push_bytes(template.view_of())
+        .Local { key, value } => {
+            // A typed variant exists for 0-7, and 65535 is reserved.
+            if key <= SVC_DOHPATH || key == SVC_RESERVED { fail .InvalidRecord }
+            b.push_bytes(value.view_of())
+        }
+    }
+}
+
+priv fn sort_u16(mut v: Vec<u16>) {
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && v[j-1] > v[j] {
+            let t = v[j]
+            v[j] = v[j-1]
+            v[j-1] = t
+            j -= 1
+        }
+    }
+}
+
+// miekg packDataSVCB: pairs sorted by key, a repeated key is an error.
+priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
+    let keys: Vec<u16> = []
+    for p in s.params { keys.push(p.key()) }
+    sort_u16(mut keys)
+    for i in 1..keys.len() { if keys[i] == keys[i-1] { fail .InvalidRecord } }
+    e.buf.push_u16_be(s.priority)
+    // miekg packs the target uncompressed.
+    write_name(mut e,s.target,.Forbidden)?
+    for i in 0..keys.len() {
+        for p in s.params {
+            if p.key() != keys[i] { continue }
+            let v = std.bytes.Bytes.new()
+            svc_value(mut v,p)?
+            e.buf.push_u16_be(keys[i])
+            e.buf.push_u16_be(checked16(v.len())?)
+            e.buf.push_bytes(v.view_of())
+        }
+    }
+}
+
+// --- present ---
+
+// miekg svcbParamToStr.
+priv fn push_svc_str(mut out: std.bytes.Bytes, v: [u8]) {
+    for b in v {
+        if b < ' ' || b > '~' {
+            push_ddd(mut out,b)
+        } else {
+            if b == '"' || b == ';' || b == ' ' || b == '\\' { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+    }
+}
+
+// miekg SVCBAlpn.String: a comma and backslash inside an ID are escaped
+// twice, so a parser can split the list on commas.
+priv fn push_alpn(mut out: std.bytes.Bytes, ids: Vec<Vec<u8>>) {
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        for b in ids[i] {
+            if b < ' ' || b > '~' {
+                push_ddd(mut out,b)
+            } else if b == ',' {
+                out.push_str("\\\\\\044")
+            } else if b == '\\' {
+                out.push_str("\\\\\\092")
+            } else {
+                if b == '"' || b == ';' || b == ' ' { out.push_byte('\\') }
+                out.push_byte(b)
+            }
+        }
+    }
+}
+
+priv fn push_svc_value(mut out: std.bytes.Bytes, p: SvcParam) {
+    match p {
+        .Mandatory(keys) => for i in 0..keys.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(svc_key_to_string(keys[i]))
+        }
+        .Alpn(ids) => push_alpn(mut out,ids)
+        .NoDefaultAlpn => ()
+        .Port(port) => out.push_str("$port")
+        .Ipv4Hint(hints) => for i in 0..hints.len() {
+            if i > 0 { out.push_byte(',') }
+            push_ipv4(mut out,hints[i].bits())
+        }
+        .Ech(config) => out.push_str(std.enc.base64_str(config.view_of(),.Standard))
+        .Ipv6Hint(hints) => {
+            // miekg prints "<nil>" for the whole list if any is IPv4-mapped.
+            for ip in hints { if is_v4_mapped(ip.octets()) { return out.push_str("<nil>") } }
+            for i in 0..hints.len() {
+                if i > 0 { out.push_byte(',') }
+                push_ipv6(mut out,hints[i].octets())
+            }
+        }
+        .DohPath(v) | .Local { value: v, .. } => push_svc_str(mut out,v.view_of())
+    }
+}
+
+// miekg SVCB.String.
+priv fn push_svcb(mut out: std.bytes.Bytes, s: Svcb) {
+    out.push_str("${s.priority} ${sprint_name(s.target)}")
+    for p in s.params {
+        out.push_str(" ${svc_key_to_string(p.key())}=\"")
+        push_svc_value(mut out,p)
+        out.push_byte('"')
+    }
+}

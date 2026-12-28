@@ -503,11 +503,13 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             URI => "0 0 \"\"",
             NAPTR => "0 0 \"\" \"\" \"\" ",
             CERT => "0 0 0 ",
+            SVCB | HTTPS => "0 ",
             _ => "",
         })
         .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
         .Afsdb { subtype, hostname } => out.push_str("$subtype ${sprint_name(hostname)}")
         .Naptr(n) => push_naptr(mut out,n)
+        .Svcb(s) | .Https(s) => push_svcb(mut out,s)
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
         .Cert { .. } | .Loc(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.

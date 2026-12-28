@@ -185,6 +185,23 @@ priv fn parse_blob(mut r: Reader, code: u16) -> Data fails { Error } {
     }
 }
 
+// miekg unpackDataSVCB: keys strictly increasing, no reserved key.
+priv fn parse_svcb(mut r: Reader) -> Svcb fails { Error } {
+    let priority = r.u16()?
+    let target = r.name()?
+    let params: Vec<SvcParam> = []
+    let prev: Option<u16> = .None
+    while !r.done() {
+        let key = r.u16()?
+        let n = r.u16()?.to_u64()
+        let v = r.take(n)?
+        params.push(svc_param(key,v.view_of())?)
+        if prev is .Some(p) && key <= p { fail .InvalidRecord }
+        prev = .Some(key)
+    }
+    Svcb { priority, target, params }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype`, `put_data` and `has_typed_variant`.
 priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
@@ -194,6 +211,8 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         SRV => parse_srv(mut r)?
         SOA => parse_soa(mut r)?
         RP | AFSDB | NAPTR => parse_named(mut r,code)?
+        SVCB => .Svcb(parse_svcb(mut r)?)
+        HTTPS => .Https(parse_svcb(mut r)?)
         NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord

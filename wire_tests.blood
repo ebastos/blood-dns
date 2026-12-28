@@ -740,7 +740,7 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
@@ -836,6 +836,7 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (SMIMEA, ".\t0\tIN\tSMIMEA\t0 0 0 "), (OPENPGPKEY, ".\t0\tIN\tOPENPGPKEY\t"),
         (URI, ".\t0\tIN\tURI\t0 0 \"\""), (SPF, ".\t0\tIN\tSPF\t"),
         (NAPTR, ".\t0\tIN\tNAPTR\t0 0 \"\" \"\" \"\" "), (CERT, ".\t0\tIN\tCERT\t0 0 0 "),
+        (SVCB, ".\t0\tIN\tSVCB\t0 "), (HTTPS, ".\t0\tIN\tHTTPS\t0 "),
         (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
@@ -857,6 +858,7 @@ test "RDATA ending between fields is rejected" {
         (AFSDB, [0, 1]), (SSHFP, [1]), (TLSA, [3]), (TLSA, [3, 1]), (SMIMEA, [3]),
         (SMIMEA, [3, 1]), (URI, [0, 1]), (NAPTR, [0, 1]), (NAPTR, [0, 1, 0, 2, 1, 65]),
         (CERT, [0, 1]), (CERT, [0, 1, 0, 2]), (LOC, [0]), (LOC, [0, 1, 2, 3, 0, 0, 0, 0]),
+        (SVCB, [0]), (SVCB, [0, 1]), (HTTPS, [0, 1]), (HTTPS, [0, 1, 1]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
@@ -926,4 +928,118 @@ test "a NAPTR replacement given as a pointer decodes, and repacks uncompressed" 
     // miekg's compressed Pack of the same message.
     let want = std.enc.hex_decode_vec("000180000000000100000000076578616d706c6503636f6d00002300010000000000150001000201750000076578616d706c6503636f6d00")?
     assert m.pack()? == want
+}
+
+priv fn ip6(s: str) -> std.sys.Ipv6Addr { std.sys.Ipv6Addr.parse(s) ?? std.sys.Ipv6Addr.UNSPECIFIED }
+
+test "SVCB and HTTPS pack, unpack and print as miekg does" {
+    let local: Vec<u8> = [0x61, 0x22, 0x62, 0x3b, 0x20, 0x5c, 0x01, 0xff, 0x2c]
+    let h3: Vec<u8> = [0x68, 0x33, 0x2c, 0x78, 0x5c, 0x79, 0x20, 0x22, 0x7a, 0x3b, 0x00]
+    let params: Vec<SvcParam> = [
+        .Local { key: 65400, value: local.clone() },
+        .Alpn([str_bytes("h2"),h3.clone()]),
+        .Mandatory([65400,1,9]),
+        .NoDefaultAlpn,
+        .Port(8443),
+        .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0xc0000201),std.sys.Ipv4Addr.from_bits(0xc6336407)]),
+        .Ech([1, 2, 3, 255]),
+        .Ipv6Hint([ip6("2001:db8::1"),ip6("::c000:201")]),
+        .DohPath(str_bytes("/q{?dns}")),
+    ]
+    let m = Msg { id: 0, answer: [
+        ex_rr(.Https(Svcb { priority: 1, target: ".", params: params.clone() })),
+        ex_rr(.Svcb(Svcb { priority: 0, target: "svc.example.com.", params: [] })),
+        ex_rr(.Svcb(Svcb { priority: 2, target: "example.com.", params: [.Alpn([]),.Local { key: 9, value: [] }] })),
+    ] }
+    let wire = std.enc.hex_decode_vec("000000000000000300000000076578616d706c6503636f6d00004100010000012c007b0001000000000600010009ff780001000f0268320b68332c785c7920227a3b00000200000003000220fb00040008c0000201c633640700050004010203ff0006002020010db8000000000000000000000001000000000000000000000000c0000201000700082f717b3f646e737dff7800096122623b205c01ff2cc00c004000010000012c0013000003737663076578616d706c6503636f6d00c00c004000010000012c00170002076578616d706c6503636f6d000001000000090000")?
+    assert m.pack()? == wire
+    assert m.len()? == wire.len()
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tHTTPS\t1 . mandatory=\"alpn,key9,key65400\" alpn=\"h2,h3\\\\\\044x\\\\\\092y\\ \\\"z\\;\\000\" no-default-alpn=\"\" port=\"8443\" ipv4hint=\"192.0.2.1,198.51.100.7\" ech=\"AQID/w==\" ipv6hint=\"2001:db8::1,::c000:201\" dohpath=\"/q{?dns}\" key65400=\"a\\\"b\\;\\ \\\\\\001\\255,\"",
+        "example.com.\t300\tIN\tSVCB\t0 svc.example.com.",
+        "example.com.\t300\tIN\tSVCB\t2 example.com. alpn=\"\" key9=\"\"",
+    ]
+    // Pack sorts copies, as miekg does: `params` still prints in its order.
+    assert m.answer[0].to_string() == "example.com.\t300\tIN\tHTTPS\t1 . key65400=\"a\\\"b\\;\\ \\\\\\001\\255,\" alpn=\"h2,h3\\\\\\044x\\\\\\092y\\ \\\"z\\;\\000\" mandatory=\"key65400,alpn,key9\" no-default-alpn=\"\" port=\"8443\" ipv4hint=\"192.0.2.1,198.51.100.7\" ech=\"AQID/w==\" ipv6hint=\"2001:db8::1,::c000:201\" dohpath=\"/q{?dns}\""
+    // Unpack gives the pairs in key order, and the mandatory list sorted.
+    let sorted: Vec<SvcParam> = [
+        .Mandatory([1,9,65400]), .Alpn([str_bytes("h2"),h3]), .NoDefaultAlpn, .Port(8443),
+        .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0xc0000201),std.sys.Ipv4Addr.from_bits(0xc6336407)]),
+        .Ech([1, 2, 3, 255]), .Ipv6Hint([ip6("2001:db8::1"),ip6("::c000:201")]),
+        .DohPath(str_bytes("/q{?dns}")), .Local { key: 65400, value: local },
+    ]
+    let back = unpack(wire.view_of())?
+    assert back.answer[0].data == .Https(Svcb { priority: 1, target: ".", params: sorted })
+    assert back.answer[1].data == m.answer[1].data && back.answer[2].data == m.answer[2].data
+    assert back.pack()? == wire
+    for i in 0..want.len() { assert back.answer[i].to_string() == want[i] }
+}
+
+priv fn svcb_rdata(pairs: str) -> Vec<u8> {
+    // Priority 1, target ".", then `pairs` in hex.
+    std.enc.hex_decode_vec("000100$pairs") ?? []
+}
+
+test "SVCB pairs that miekg's unpack refuses are rejected" {
+    let bad: Vec<str> = [
+        "00030002000100010000",  // keys out of order
+        "00030002000100030002000a",  // key repeated
+        "ffff0000",  // reserved key
+        "0001000268320000ffff0000",  // reserved key after a lower one
+        "000000030001ff",  // odd mandatory length
+        "0002000100",  // no-default-alpn with a value
+        "000300010a",  // port of 1 octet
+        "0003000300000a",  // port of 3 octets
+        "00040000",  // empty ipv4hint
+        "00040005c000020101",  // ipv4hint of 5 octets
+        "00060000",  // empty ipv6hint
+        "0006001000000000000000000000ffffc0000201",  // IPv4-mapped hint
+        "00010003036832",  // alpn id overflows its value
+        "000100",  // pair header cut off
+        "0001000568",  // pair value overflows the RDATA
+    ]
+    for pairs in bad {
+        assert (try unpack(one_answer(SVCB,svcb_rdata(pairs).view_of()).view_of())).is_err()
+    }
+    // The same checks hold for HTTPS; an empty alpn value and empty ids are fine.
+    assert (try unpack(one_answer(HTTPS,svcb_rdata("ffff0000").view_of()).view_of())).is_err()
+    let ok = unpack(one_answer(HTTPS,svcb_rdata("0000000000010003000000").view_of()).view_of())?
+    assert ok.answer[0].data == .Https(Svcb { priority: 1, target: ".", params: [.Mandatory([]),.Alpn([[],[],[]])] })
+    assert ok.answer[0].to_string() == ".\t0\tIN\tHTTPS\t1 . mandatory=\"\" alpn=\",,\""
+}
+
+priv fn svcb_packs(params: Vec<SvcParam>) -> bool {
+    let m = Msg { id: 1, answer: [ex_rr(.Svcb(Svcb { priority: 1, target: ".", params: params.clone() }))] }
+    (try m.pack()) is .Ok(_)
+}
+
+test "SVCB pack refuses what miekg refuses, and some more" {
+    assert svcb_packs([.Port(1),.Ech([])])
+    assert !svcb_packs([.Port(1),.Port(2)])
+    assert !svcb_packs([.Local { key: 9, value: [] },.Local { key: 9, value: [1] }])
+    assert !svcb_packs([.Alpn([[]])])
+    let long: Vec<u8> = []
+    for _ in 0..256 { long.push(0x61) }
+    assert !svcb_packs([.Alpn([long])])
+    assert !svcb_packs([.Ipv6Hint([ip6("::ffff:192.0.2.1")])])
+    // Stricter than miekg: hints miekg's unpack would refuse, and Local keys
+    // that have a typed variant or are reserved.
+    assert !svcb_packs([.Ipv4Hint([])]) && !svcb_packs([.Ipv6Hint([])])
+    assert !svcb_packs([.Local { key: 1, value: [] }]) && !svcb_packs([.Local { key: 65535, value: [] }])
+    assert !svcb_packs([.Local { key: 7, value: [] }]) && svcb_packs([.Local { key: 8, value: [] }])
+}
+
+test "SVCB targets decode through pointers and repack uncompressed" {
+    // Owner example.com. at offset 12; the target is the pointer c00c.
+    let w2 = std.enc.hex_decode_vec("000180000000000100000000076578616d706c6503636f6d00004000010000000000040001c00c")?
+    let m = unpack(w2.view_of())?
+    assert m.answer[0].to_string() == "example.com.\t0\tIN\tSVCB\t1 example.com."
+    let want = std.enc.hex_decode_vec("000180000000000100000000076578616d706c6503636f6d000040000100000000000f0001076578616d706c6503636f6d00")?
+    assert m.pack()? == want
+}
+
+test "an IPv4-mapped ipv6hint prints as <nil>, as miekg's net.IP does" {
+    let r = ex_rr(.Https(Svcb { priority: 1, target: ".", params: [.Ipv6Hint([ip6("::1"),ip6("::ffff:192.0.2.1")])] }))
+    assert r.to_string() == "example.com.\t300\tIN\tHTTPS\t1 . ipv6hint=\"<nil>\""
+    assert svc_key_to_string(65535) == "" && svc_key_to_string(8) == "key8"
 }
