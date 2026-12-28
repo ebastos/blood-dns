@@ -66,10 +66,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   disable compression and `dns.unpack(packet.view_of())` to parse it.
   The codec checks bounds, RDLENGTH, pointer direction and expanded name
   length. It rejects trailing bytes. TCP length framing is handled separately.
-- `dns.fqdn(name)` validates a presentation name and returns its canonical
-  escaped absolute form without changing case. Use ASCII or preconverted
-  IDNA names for ordinary hostnames. `dns.reverse_addr(ip)` accepts a
-  `std.sys.IpAddr` and returns the corresponding PTR owner name.
+- `dns.normalize_name(name)` validates a presentation name and returns its
+  canonical escaped absolute form without changing case. Use ASCII or
+  preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
+  accepts a `std.sys.IpAddr` and returns the corresponding PTR owner name.
+- Name helpers follow miekg on presentation text: `is_fqdn`, `fqdn` (adds
+  a dot, no validation), `split_domain_name`, `count_label`,
+  `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
+  `is_domain_name`, which returns the label count or `.None`.
 - `msg.question`, `answer`, `authority` and `additional` are ordered vectors.
   Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types:
   A, AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA and OPT. Unknown

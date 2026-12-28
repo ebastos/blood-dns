@@ -163,3 +163,55 @@ func TestBloodServer(t *testing.T) {
 		})
 	}
 }
+
+func TestNameHelpers(t *testing.T) {
+	l63 := strings.Repeat("a", 63)
+	names := []string{
+		"", ".", "..", "miek.nl", "miek.nl.", "www.Miek.NL.", ".www.miek.nl.", "a..b", "a.b..",
+		`a\.`, `a\\.`, `a\\\.`, `a\.b.c\\.d`, `\000.\255.`, `\999.x`, `x\`, `a\0`, `\.\.`,
+		"xmiek.nl.", "x.miek.nl", `x\.miek.nl.`, "WWW.miek.nl.",
+		l63 + ".", l63 + "a.", l63[:62] + `\065.`, l63 + `\065.`,
+		l63 + "." + l63 + "." + l63 + "." + l63[:61] + ".",
+		l63 + "." + l63 + "." + l63 + "." + l63[:62] + ".",
+		l63 + "." + l63 + "." + l63 + "." + l63[:62],
+		"192.0.2.1", "2001:db8::ab", "::ffff:192.0.2.1", "::1", "::",
+		// 256 octets of labels, then an escape: hits IsDomainName's off+1 > 256 branch.
+		l63 + "." + l63 + "." + l63 + "." + l63 + `.\065.`,
+		`A\.B.nl`, `a\.b.NL`, `A\.b.Nl.`, `\`,
+	}
+	var in strings.Builder
+	var want strings.Builder
+	for _, a := range names {
+		for _, b := range []string{".", "", "miek.nl.", "MIEK.nl", "www.miek.nl", "www.miek.nl.", "nl.", `a\.b.NL`, a} {
+			fmt.Fprintf(&in, "%s\t%s\n", a, b)
+			valid := "-"
+			if n, ok := dns.IsDomainName(a); ok {
+				valid = strconv.Itoa(n)
+			}
+			ptr := "-"
+			if net.ParseIP(a) != nil {
+				ptr, _ = dns.ReverseAddr(a)
+			}
+			fmt.Fprintf(&want, "%t\t%s\t%s\t%d\t%d\t%t\t%s\t%s\n", dns.IsFqdn(a), dns.Fqdn(a),
+				strings.Join(dns.SplitDomainName(a), "|"), dns.CountLabel(a), dns.CompareDomainName(a, b),
+				dns.IsSubDomain(a, b), valid, ptr)
+		}
+	}
+	cmd := oracle(t, "names")
+	cmd.Stdin = strings.NewReader(in.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("names: %s: %v", out, err)
+	}
+	got := strings.Split(string(out), "\n")
+	exp := strings.Split(want.String(), "\n")
+	inputs := strings.Split(in.String(), "\n")
+	if len(got) != len(exp) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(exp), len(got), out)
+	}
+	for i := range exp {
+		if got[i] != exp[i] {
+			t.Errorf("%q\n want %q\n  got %q", inputs[i], exp[i], got[i])
+		}
+	}
+}

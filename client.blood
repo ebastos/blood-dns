@@ -101,7 +101,7 @@ priv fn matches(request: Msg, response: Msg) -> bool {
         let a = request.question[i]
         let b = response.question[i]
         if a.qclass != b.qclass || a.qtype != b.qtype { return false }
-        let name = fqdn(a.name) ?? return false
+        let name = normalize_name(a.name) ?? return false
         if !name.eq_ignore_ascii_case(b.name) { return false }
     }
     true
@@ -177,5 +177,5 @@ pub fn Client.lookup(client: Client, addr: std.sys.SocketAddr, name: str, qtype:
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error } {
     let random = std.sys.Random.bytes(2) ?? fail .RandomUnavailable
     let id = std.bytes.load_u16_be(random.view_of(),0)
-    client.exchange(addr,Msg.query(id,fqdn(name)?,qtype))?
+    client.exchange(addr,Msg.query(id,normalize_name(name)?,qtype))?
 }

@@ -45,12 +45,12 @@ test "name pointers cannot cycle or jump forward and reserved tags are not label
 }
 
 test "escaped labels retain octets and presentation dots are not label boundaries" {
-    assert fqdn("a\\.b.\\000\\255.example")? == "a\\.b.\\000\\255.example."
-    assert fqdn(".")? == "."
-    assert (try fqdn("bad..example")).is_err()
+    assert normalize_name("a\\.b.\\000\\255.example")? == "a\\.b.\\000\\255.example."
+    assert normalize_name(".")? == "."
+    assert (try normalize_name("bad..example")).is_err()
     let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    assert (try fqdn("${label}x.example")).is_err()
-    assert (try fqdn("$label.$label.$label.$label.")).is_err()
+    assert (try normalize_name("${label}x.example")).is_err()
+    assert (try normalize_name("$label.$label.$label.$label.")).is_err()
 }
 
 test "RDLENGTH cannot borrow a byte from the following record" {
@@ -186,4 +186,58 @@ test "every type constant maps to its miekg mnemonic and back" {
         assert type_to_string(e.0) == e.1
         assert string_to_type(e.1) == .Some(e.0)
     }
+}
+
+test "fqdn and is_fqdn treat a dot after an odd run of backslashes as escaped" {
+    assert is_fqdn("miek.nl.") && is_fqdn(".") && !is_fqdn("miek.nl") && !is_fqdn("")
+    assert !is_fqdn("a\\.") && is_fqdn("a\\\\.") && !is_fqdn("a\\\\\\.")
+    assert fqdn("miek.nl") == "miek.nl." && fqdn("miek.nl.") == "miek.nl." && fqdn("") == "."
+    assert fqdn("a\\.") == "a\\.." && fqdn("EXAMPLE.org") == "EXAMPLE.org."
+}
+
+test "split_domain_name and count_label keep escaped dots inside labels" {
+    let labels: Vec<str> = ["www", "miek", "nl"]
+    assert split_domain_name("www.miek.nl.") == labels && split_domain_name("www.miek.nl") == labels
+    let dotted: Vec<str> = ["", "www", "miek", "nl"]
+    assert split_domain_name(".www.miek.nl.") == dotted
+    let escaped: Vec<str> = ["a\\.b", "c\\\\", "d"]
+    assert split_domain_name("a\\.b.c\\\\.d") == escaped
+    assert split_domain_name(".").is_empty() && split_domain_name("").is_empty()
+    assert count_label("www.miek.nl.") == 3 && count_label("a\\.b.c") == 2
+    assert count_label(".") == 0 && count_label("nl") == 1 && count_label("") == 1
+}
+
+test "compare_domain_name and is_sub_domain ignore ASCII case and count from the right" {
+    assert compare_domain_name("www.miek.nl.","miek.nl.") == 2
+    assert compare_domain_name("www.miek.nl.","www.bla.nl.") == 1
+    assert compare_domain_name("WWW.Miek.NL.","www.miek.nl.") == 3
+    // miekg compares the last label with its trailing dot, so "nl" != "nl.".
+    assert compare_domain_name("miek.nl","miek.nl.") == 0
+    assert compare_domain_name(".","miek.nl.") == 0 && compare_domain_name("a.b.","c.d.") == 0
+    assert compare_domain_name("x\\.miek.nl.","x.miek.nl.") == 1
+    assert is_sub_domain("miek.nl.","www.MIEK.nl.") && is_sub_domain("miek.nl.","miek.nl.")
+    assert !is_sub_domain("www.miek.nl.","miek.nl.") && !is_sub_domain("miek.nl.","xmiek.nl.")
+    assert is_sub_domain(".","miek.nl.")
+}
+
+test "is_domain_name enforces miekg label and name limits and escape widths" {
+    assert is_domain_name("www.miek.nl.") == .Some(3u64) && is_domain_name("www.miek.nl") == .Some(3u64)
+    // miekg counts the root dot as a label here, unlike count_label.
+    assert is_domain_name(".") == .Some(1u64) && is_domain_name("").is_none()
+    assert is_domain_name("..").is_none() && is_domain_name(".a.").is_none() && is_domain_name("a..b").is_none()
+    assert is_domain_name("a\\.b.c") == .Some(2u64) && is_domain_name("\\000.\\255.") == .Some(2u64)
+    let l63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert is_domain_name("$l63.") == .Some(1u64) && is_domain_name("${l63}a.").is_none()
+    // \DDD and \X each occupy one octet of the 63-octet label budget.
+    assert is_domain_name("${l63[0..62]}\\065.") == .Some(1u64) && is_domain_name("$l63\\065.").is_none()
+    // miekg's bound is 256 octets before the root, one more than RFC 1035
+    // allows on the wire; normalize_name and pack enforce the 255 limit.
+    assert is_domain_name("$l63.$l63.$l63.$l63.") == .Some(4u64)
+    assert is_domain_name("$l63.$l63.$l63.$l63.a.").is_none()
+    assert (try normalize_name("$l63.$l63.$l63.$l63.")).is_err()
+}
+
+test "reverse_addr matches miekg for IPv4-mapped IPv6" {
+    assert reverse_addr(std.sys.IpAddr.parse("::ffff:192.0.2.1")?) == "1.2.0.192.in-addr.arpa."
+    assert reverse_addr(std.sys.IpAddr.parse("::1")?) == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa."
 }
