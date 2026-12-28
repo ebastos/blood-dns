@@ -561,7 +561,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(31) {
+		switch r.Intn(38) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -644,6 +644,20 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			return &dns.NSEC{Hdr: hdr(dns.TypeNSEC), NextDomain: pick(), TypeBitMap: []uint16{dns.TypeA, dns.TypeRRSIG, dns.TypeNSEC, uint16(1000 + r.Intn(64000))}}
 		case 30:
 			return &dns.NSEC3PARAM{Hdr: hdr(dns.TypeNSEC3PARAM), Hash: 1, Iterations: 0, SaltLength: 4, Salt: "aabbccdd"}
+		case 31:
+			return &dns.KEY{DNSKEY: dns.DNSKEY{Hdr: hdr(dns.TypeKEY), Flags: 512, Protocol: 3, Algorithm: 15,
+				PublicKey: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(30))))}}
+		case 32:
+			return &dns.SIG{RRSIG: dns.RRSIG{Hdr: hdr(dns.TypeSIG), Algorithm: 15, Expiration: r.Uint32(), Inception: r.Uint32(),
+				KeyTag: 1, SignerName: pick(), Signature: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(30))))}}
+		case 33:
+			return &dns.DLV{DS: dns.DS{Hdr: hdr(dns.TypeDLV), KeyTag: 1, Algorithm: 8, DigestType: 2, Digest: hex.EncodeToString([]byte(text(32)))}}
+		case 34:
+			return &dns.TA{Hdr: hdr(dns.TypeTA), KeyTag: 2, Algorithm: 13, DigestType: 2, Digest: hex.EncodeToString([]byte(text(r.Intn(48))))}
+		case 35:
+			return &dns.CSYNC{Hdr: hdr(dns.TypeCSYNC), Serial: r.Uint32(), Flags: 3, TypeBitMap: []uint16{dns.TypeA, dns.TypeNS, uint16(1000 + r.Intn(64000))}}
+		case 36:
+			return &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: 1, Hash: 1, Digest: hex.EncodeToString([]byte(text(48)))}
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -838,7 +852,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(39) {
+		switch r.Intn(45) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -876,7 +890,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				dns.TypeNULL, dns.TypeHINFO, dns.TypeRP, dns.TypeAFSDB, dns.TypeSSHFP, dns.TypeTLSA,
 				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC,
 				dns.TypeSVCB, dns.TypeHTTPS, dns.TypeDS, dns.TypeCDS, dns.TypeDNSKEY, dns.TypeCDNSKEY,
-				dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM}
+				dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeKEY, dns.TypeSIG,
+				dns.TypeDLV, dns.TypeTA, dns.TypeCSYNC, dns.TypeZONEMD}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -999,6 +1014,27 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			}
 			return &dns.NSEC3{Hdr: hdr(dns.TypeNSEC3), Hash: uint8(r.Intn(256)), Flags: uint8(r.Intn(256)), Iterations: uint16(r.Intn(65536)),
 				SaltLength: uint8(len(salt) / 2), Salt: salt, HashLength: uint8(len(next) * 5 / 8), NextDomain: next, TypeBitMap: typeBitmap(r)}
+		case 38:
+			return &dns.KEY{DNSKEY: dns.DNSKEY{Hdr: hdr(dns.TypeKEY), Flags: uint16(r.Intn(65536)), Protocol: uint8(r.Intn(256)),
+				Algorithm: uint8(r.Intn(256)), PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(70), ""))}}
+		case 39:
+			// SIG(0) has type covered 0 and times a few minutes apart.
+			inc := r.Uint32()
+			return &dns.SIG{RRSIG: dns.RRSIG{Hdr: hdr(dns.TypeSIG), TypeCovered: uint16(r.Intn(2) * r.Intn(65536)), Algorithm: uint8(r.Intn(256)),
+				Labels: uint8(r.Intn(256)), OrigTtl: r.Uint32(), Expiration: inc + uint32(r.Intn(600)), Inception: inc,
+				KeyTag: uint16(r.Intn(65536)), SignerName: name(), Signature: base64.StdEncoding.EncodeToString(randBytes(r.Intn(70), ""))}}
+		case 40:
+			ds := dns.DS{Hdr: hdr(dns.TypeDLV), KeyTag: uint16(r.Intn(65536)), Algorithm: uint8(r.Intn(256)),
+				DigestType: uint8(r.Intn(256)), Digest: hex.EncodeToString(randBytes(r.Intn(49), ""))}
+			if r.Intn(2) == 0 {
+				return &dns.DLV{DS: ds}
+			}
+			return &dns.TA{Hdr: hdr(dns.TypeTA), KeyTag: ds.KeyTag, Algorithm: ds.Algorithm, DigestType: ds.DigestType, Digest: ds.Digest}
+		case 41:
+			return &dns.CSYNC{Hdr: hdr(dns.TypeCSYNC), Serial: r.Uint32(), Flags: uint16(r.Intn(65536)), TypeBitMap: typeBitmap(r)}
+		case 42, 43:
+			return &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: uint8(r.Intn(256)), Hash: uint8(r.Intn(256)),
+				Digest: hex.EncodeToString(randBytes([]int{0, 1, 48, 64, 200}[r.Intn(5)], ""))}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1133,7 +1169,8 @@ var emptyForm = map[uint16]bool{
 	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true, dns.TypeNAPTR: true, dns.TypeCERT: true,
 	dns.TypeLOC: true, dns.TypeSVCB: true, dns.TypeHTTPS: true, dns.TypeDS: true, dns.TypeCDS: true,
 	dns.TypeDNSKEY: true, dns.TypeCDNSKEY: true, dns.TypeRRSIG: true, dns.TypeNSEC: true, dns.TypeNSEC3: true,
-	dns.TypeNSEC3PARAM: true,
+	dns.TypeNSEC3PARAM: true, dns.TypeKEY: true, dns.TypeSIG: true, dns.TypeDLV: true, dns.TypeTA: true,
+	dns.TypeCSYNC: true, dns.TypeZONEMD: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
@@ -1508,10 +1545,17 @@ func TestDNSSECRejectionParity(t *testing.T) {
 		{dns.TypeNSEC3PARAM, "0100000a04", true}, {dns.TypeNSEC3PARAM, "0100000a02aa", false},
 		{dns.TypeNSEC3PARAM, "0100000a00", false}, {dns.TypeNSEC3PARAM, "0100000a01aabb", false},
 		{dns.TypeNSEC, "", false}, {dns.TypeNSEC, "01", false},
+		{dns.TypeKEY, "0200", true}, {dns.TypeKEY, "020003", true}, {dns.TypeKEY, "0200030f", false},
+		{dns.TypeSIG, "0000", true}, {dns.TypeSIG, "00000f000000000000000001000000011092", true},
+		{dns.TypeSIG, "00000f00000000000000000100000001109200", false}, {dns.TypeDLV, "0001", true},
+		{dns.TypeDLV, "000108", true}, {dns.TypeTA, "000108", true}, {dns.TypeTA, "00010802ab", false},
+		{dns.TypeCSYNC, "00", false}, {dns.TypeCSYNC, "00000001", true}, {dns.TypeCSYNC, "0000000100", false},
+		{dns.TypeZONEMD, "000000", false}, {dns.TypeZONEMD, "00000001", true}, {dns.TypeZONEMD, "0000000101", true},
+		{dns.TypeZONEMD, "000000010101", false}, {dns.TypeZONEMD, "000000010101abcd", false},
 	}
 	for _, b := range bitmaps {
 		cases = append(cases, rcase{dns.TypeNSEC, "00" + b, false}, rcase{dns.TypeNSEC3, "010000000000" + b, false},
-			rcase{dns.TypeNSEC3, "0100000a02aabb02cafe" + b, false})
+			rcase{dns.TypeNSEC3, "0100000a02aabb02cafe" + b, false}, rcase{dns.TypeCSYNC, "000000010003" + b, false})
 	}
 	var frames [][]byte
 	for i, c := range cases {

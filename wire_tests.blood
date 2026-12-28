@@ -740,7 +740,7 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
@@ -841,6 +841,9 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (CDNSKEY, ".\t0\tIN\tCDNSKEY\t0 0 0 "), (NSEC, ".\t0\tIN\tNSEC\t"),
         (RRSIG, ".\t0\tIN\tRRSIG\tNone 0 0 0 19700101000000 19700101000000 0  "),
         (NSEC3, ".\t0\tIN\tNSEC3\t0 0 0 - "), (NSEC3PARAM, ".\t0\tIN\tNSEC3PARAM\t0 0 0 -"),
+        (KEY, ".\t0\tIN\tKEY\t0 0 0 "), (DLV, ".\t0\tIN\tDLV\t0 0 0 "), (TA, ".\t0\tIN\tTA\t0 0 0 "),
+        (SIG, ".\t0\tIN\tSIG\tNone 0 0 0 19700101000000 19700101000000 0  "),
+        (CSYNC, ".\t0\tIN\tCSYNC\t0 0"), (ZONEMD, ".\t0\tIN\tZONEMD\t0 0 0 "),
         (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
@@ -869,7 +872,9 @@ test "RDATA ending between fields is rejected" {
         (RRSIG, [0, 1, 13, 2, 0, 0, 1, 44, 0, 0, 0, 9, 0, 0, 0, 1, 0, 7]),
         (NSEC3, [1]), (NSEC3, [1, 0]), (NSEC3, [1, 0, 0, 10]), (NSEC3, [1, 0, 0, 10, 0]), (NSEC3, [1, 0, 0, 10, 2]),
         (NSEC3, [1, 0, 0, 10, 0, 5]), (NSEC3PARAM, [1]), (NSEC3PARAM, [1, 0]), (NSEC3PARAM, [1, 0, 0, 10]),
-        (NSEC3PARAM, [1, 0, 0, 10, 4]),
+        (NSEC3PARAM, [1, 0, 0, 10, 4]), (KEY, [2, 0]), (KEY, [2, 0, 3]), (SIG, [0, 0]),
+        (SIG, [0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 16, 146]), (DLV, [0, 1]), (TA, [0, 1, 8]),
+        (CSYNC, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1, 1]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
@@ -1115,6 +1120,44 @@ test "the DNSSEC types pack, unpack and print as miekg does" {
         "a.example.com.\t300\tIN\tNSEC\texample.com.",
     ]
     for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+}
+
+test "KEY, SIG, DLV, TA, CSYNC and ZONEMD pack, unpack and print as miekg does" {
+    let m = Msg { id: 0, answer: [
+        ex_rr(.Csync { serial: 0xffffffff, flags: 3, types: [1, 2, 28, 1234] }),
+        ex_rr(.Csync { serial: 7, flags: 0, types: [] }),
+        ex_rr(.Zonemd { serial: 2026122801, scheme: 1, hash: 241, digest: [0xde, 0xad, 0xbe, 0xef] }),
+        ex_rr(.Zonemd { serial: 0, scheme: 0, hash: 0, digest: [] }),
+        ex_rr(.Key(Dnskey { flags: 512, protocol: 3, algorithm: 15, public_key: [1, 2, 3, 255] })),
+        ex_rr(.Sig(Rrsig { type_covered: 0, algorithm: 15, labels: 0, orig_ttl: 0, expiration: 1798000000,
+            inception: 1797999000, key_tag: 4242, signer_name: "key.example.com.", signature: [1, 2, 3, 4] })),
+        ex_rr(.Dlv(Ds { key_tag: 1, algorithm: 8, digest_type: 2, digest: [0xab, 0xcd, 0xef] })),
+        ex_rr(.Ta(Ds { key_tag: 65535, algorithm: 13, digest_type: 4, digest: [0x00, 0xff] })),
+        RR { name: "key.example.com.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) },
+    ] }
+    // miekg's compressed Pack: the SIG signer is not compressed, but the
+    // last owner points into it.
+    let wire = std.enc.hex_decode_vec("000000000000000900000000076578616d706c6503636f6d00003e00010000012c0029ffffffff0003000460000008041b000000000000000000000000000000000000000000000000000020c00c003e00010000012c0006000000070000c00c003f00010000012c000a78c42e3101f1deadbeefc00c003f00010000012c0006000000000000c00c001900010000012c00080200030f010203ffc00c001800010000012c002700000f00000000006b2b4d806b2b49981092036b6579076578616d706c6503636f6d0001020304c00c800100010000012c000700010802abcdefc00c800000010000012c0006ffff0d0400ffc0b8000100010000012c000401020304")?
+    assert m.pack()? == wire
+    // miekg's Len says 264: 2 for the empty CSYNC bitmap, 4 for base64.
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tCSYNC\t4294967295 3 A NS AAAA TYPE1234",
+        "example.com.\t300\tIN\tCSYNC\t7 0",
+        "example.com.\t300\tIN\tZONEMD\t2026122801 1 241 deadbeef",
+        "example.com.\t300\tIN\tZONEMD\t0 0 0 ",
+        "example.com.\t300\tIN\tKEY\t512 3 15 AQID/w==",
+        "example.com.\t300\tIN\tSIG\tNone 15 0 0 20261223042640 20261223041000 4242 key.example.com. AQIDBA==",
+        "example.com.\t300\tIN\tDLV\t1 8 2 ABCDEF",
+        "example.com.\t300\tIN\tTA\t65535 13 4 00FF",
+        "key.example.com.\t300\tIN\tA\t1.2.3.4",
+    ]
+    for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+    // CSYNC shares the NSEC bitmap codec, in both directions.
+    assert (try unpack(one_answer(CSYNC,[0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]).view_of())).is_err()
+    assert (try unpack(one_answer(CSYNC,[0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 64u8, 0u8, 1u8, 64u8]).view_of())).is_err()
+    assert (try Msg { id: 0, answer: [ex_rr(.Csync { serial: 1, flags: 0, types: [8, 1] })] }.pack()).is_err()
 }
 
 test "RRSIG times print as UTC YYYYMMDDHHMMSS, as miekg TimeToString does" {

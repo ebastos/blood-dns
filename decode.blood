@@ -256,6 +256,21 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
             .Nsec3(Nsec3 { hash: p.hash, flags: p.flags, iterations: p.iterations, salt: move p.salt, next_hashed, types })
         }
         NSEC3PARAM => .Nsec3param(parse_nsec3param(mut r)?)
+        KEY => .Key(parse_dnskey(mut r)?)
+        SIG => .Sig(parse_rrsig(mut r)?)
+        DLV => .Dlv(parse_ds(mut r)?)
+        TA => .Ta(parse_ds(mut r)?)
+        CSYNC => {
+            let serial = r.u32()?
+            let flags = r.u16()?
+            .Csync { serial, flags, types: parse_type_bitmap(r.rest()?.view_of())? }
+        }
+        ZONEMD => {
+            let serial = r.u32()?
+            let scheme = r.u8()?
+            let hash = r.u8()?
+            .Zonemd { serial, scheme, hash, digest: r.rest()? }
+        }
         // Only `parse_data`'s DNSSEC arm calls this, with the codes above.
         _ => fail .InvalidRecord
     }
@@ -272,7 +287,7 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         RP | AFSDB | NAPTR => parse_named(mut r,code)?
         SVCB => .Svcb(parse_svcb(mut r)?)
         HTTPS => .Https(parse_svcb(mut r)?)
-        DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => parse_dnssec(mut r,code)?
+        DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM | KEY | SIG | DLV | TA | CSYNC | ZONEMD => parse_dnssec(mut r,code)?
         NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord

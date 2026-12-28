@@ -86,6 +86,16 @@ pub enum Data {
     Nsec { next: str, types: Vec<u16> },
     Nsec3 { value: Nsec3 },
     Nsec3param { value: Nsec3param },
+    /// KEY and SIG (RFC 2535, RFC 2931) share the DNSKEY and RRSIG layouts;
+    /// DLV (RFC 4431) and TA share the DS layout.
+    Key { value: Dnskey },
+    Sig { value: Rrsig },
+    Dlv { value: Ds },
+    Ta { value: Ds },
+    /// CSYNC (RFC 7477). `types` is its type bitmap.
+    Csync { serial: u32, flags: u16, types: Vec<u16> },
+    /// ZONEMD (RFC 8976). The digest prints in lower-case hex, as miekg's.
+    Zonemd { serial: u32, scheme: u8, hash: u8, digest: Vec<u8> },
     Unknown { code: u16, bytes: Vec<u8> },
     /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
     /// deletes send and miekg accepts for every type. Only for codes
@@ -116,7 +126,7 @@ pub fn RR.rtype(rr: RR) -> u16 {
         .Naptr(_) => NAPTR
         .Svcb(_) => SVCB
         .Https(_) => HTTPS
-        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) => dnssec_type(rr.data)
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => dnssec_type(rr.data)
         .Unknown { code, .. } | .Empty { code } => code
     }
 }
@@ -132,6 +142,12 @@ priv fn dnssec_type(data: Data) -> u16 {
         .Nsec { .. } => NSEC
         .Nsec3(_) => NSEC3
         .Nsec3param(_) => NSEC3PARAM
+        .Key(_) => KEY
+        .Sig(_) => SIG
+        .Dlv(_) => DLV
+        .Ta(_) => TA
+        .Csync { .. } => CSYNC
+        .Zonemd { .. } => ZONEMD
         // Only `RR.rtype`'s DNSSEC arm calls this, with the variants above.
         _ => 0
     }
@@ -181,6 +197,7 @@ pub fn has_typed_variant(code: u16) -> bool {
         NULL | HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF => true
         NAPTR | CERT | LOC | SVCB | HTTPS => true
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => true
+        KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
         _ => false
     }
 }
@@ -193,6 +210,7 @@ pub fn has_empty_form(code: u16) -> bool {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | SRV | CAA | ANY => true
         HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI | NAPTR | CERT | LOC | SVCB | HTTPS => true
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => true
+        KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
         _ => false
     }
 }

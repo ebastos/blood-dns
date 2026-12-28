@@ -169,7 +169,7 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
         }
         .Naptr(n) => put_naptr(mut e,n)?
         .Svcb(s) | .Https(s) => put_svcb(mut e,s)?
-        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) => put_dnssec(mut e,data)?
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => put_dnssec(mut e,data)?
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => put_blob(mut e.buf,data)?
         .Cert { .. } | .Loc(_) => put_blob(mut e.buf,data)?
         // No RDATA. Other codes have one canonical empty form already.

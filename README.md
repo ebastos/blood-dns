@@ -67,18 +67,18 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   miekg, names that may not be compressed (SRV and DNAME targets) can still
   be pointed to by later names. `msg.len(compress)` is the exact packed size,
   like miekg `Msg.Len`, and is not capped at 64 KiB. miekg's `Len` overcounts
-  an OPENPGPKEY or DNSKEY key, CERT certificate or RRSIG signature whose
-  length is not a multiple of 3 octets (it uses the base64 decoded-length
-  bound), an NSEC3 (it counts the base32 text of the next hashed owner and 2
-  octets more), an empty NSEC or NSEC3 type bitmap (counted as 2 octets), and
-  TXT, SPF, HINFO, NAPTR strings and CAA tags with escapes (it counts the
-  escaped text), so its `Truncate` can drop a record Blood keeps.
-  `msg.clone()` is a deep copy (miekg `Msg.Copy`). The codec checks bounds,
-  RDLENGTH and the 63-octet label and 255-octet name limits, and rejects
-  reserved label types. Bytes after the last record are ignored, as in
-  miekg's `Unpack`. A compression pointer must lead strictly backwards and
-  the name it reaches must end before it, with at most 126 pointers per name
-  (miekg's cap; miekg also follows forward pointers). Decoded names use
+  an OPENPGPKEY, DNSKEY or KEY key, CERT certificate or RRSIG or SIG
+  signature whose length is not a multiple of 3 octets (it uses the base64
+  decoded-length bound), an NSEC3 (it counts the base32 text of the next
+  hashed owner and 2 octets more), an empty NSEC, NSEC3 or CSYNC type bitmap
+  (counted as 2 octets), and TXT, SPF, HINFO, NAPTR strings and CAA tags with
+  escapes (it counts the escaped text), so its `Truncate` can drop a record
+  Blood keeps. `msg.clone()` is a deep copy (miekg `Msg.Copy`). The codec
+  checks bounds, RDLENGTH and the 63-octet label and 255-octet name limits,
+  and rejects reserved label types. Bytes after the last record are ignored,
+  as in miekg's `Unpack`. A compression pointer must lead strictly backwards
+  and the name it reaches must end before it, with at most 126 pointers per
+  name (miekg's cap; miekg also follows forward pointers). Decoded names use
   miekg's escapes: `\.`, `\ `, `\"`, `\\` and the other specials, `\DDD` for
   other bytes outside printable ASCII. Packing accepts `\X` and `\DDD` (at
   most 255). It is stricter than miekg here: a backslash followed by one or
@@ -119,62 +119,66 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA, OPT, NULL, HINFO, RP,
   AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC (in wire
   units: `dns.Loc` keeps the encoded size, precision, coordinate and altitude
-  values), SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3 and
-  NSEC3PARAM. As in miekg, RP and AFSDB names, the NAPTR replacement, the
-  SVCB target, the RRSIG signer and the NSEC next name are packed
-  uncompressed but later names may point into them, and a URI target is raw
-  octets like a CAA value. SVCB params are typed `dns.SvcParam` values for
-  keys 0-7 (mandatory, alpn, no-default-alpn, port, ipv4hint, ech, ipv6hint,
-  dohpath) and `Local { key, value }` for the rest; they print in stored
-  order, as miekg's `String` does. Unpack enforces miekg's rules (keys
-  strictly increasing, key 65535 refused, per-key value lengths, no
-  IPv4-mapped ipv6hint). Like miekg, it accepts some RDATA that RFC 9460
-  calls malformed: a mandatory list that is unsorted, repeats a key, or names
-  key 0, key 65535 or a key not present; an empty alpn value or empty ALPN
-  IDs (which then do not repack, on either side); no-default-alpn without
-  alpn; an empty ech; a dohpath that is not UTF-8 or lacks `{?dns}`; and
-  params on a priority 0 (AliasMode) record. Pack sorts copies of the params
-  and of the mandatory list and refuses repeated keys and empty or overlong
-  ALPN IDs, as miekg does. It is stricter in also refusing empty ipv4hint and
-  ipv6hint lists, a `Local` key of 0-7, and key 65535 wherever it sorts
-  (miekg refuses 65535 only when no lower key precedes it). miekg packs all
-  of these, and its own unpack then rejects the empty lists and 65535. NSEC
-  and NSEC3 `types` is a list of type codes. Pack follows miekg's
-  packDataNsec: types sharing an octet may come in any order or repeat, but a
-  type in an earlier octet or window than the one before it fails. Unpack
-  follows miekg: windows strictly increasing, each 1-32 octets; all-zero
-  blocks are accepted and dropped on repack. An NSEC3 or NSEC3PARAM salt and
-  an NSEC3 next hashed owner are each at most 255 octets. RRSIG times print
-  with `dns.time_to_string` as plain UTC `YYYYMMDDHHMMSS` (miekg's RFC 1982
-  adjustment is always zero for a 32-bit time), so `0xffffffff` prints as
-  `21060207062815`, not a 1970s date. Known divergence: miekg's repack reads
-  escapes in a CAA value or URI target (so `\065` becomes `A`); Blood repacks
-  the octets as received. Unknown RDATA is opaque; only re-emit it if it
-  contains no packet-relative pointers. A record with RDLENGTH 0, which miekg
-  accepts for every type (RFC 2136 deletes send them), decodes as `.Empty {
-  code }` for A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, CAA, HINFO, RP,
-  AFSDB, SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS,
-  DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM and ANY, packs back with no
-  RDATA, and prints as miekg prints its zero-valued struct (`MX\t0 `, `SOA\t
-  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's ANY struct ("delete
-  all RRsets" records), and RDATA on it is an error. An RRset delete is `RR {
-  name, class: dns.ANY, data: dns.empty_data(dns.A) }`. Empty TXT, SPF, OPT,
-  NULL, OPENPGPKEY and unknown types stay `Txt([])`, `Spf([])`, `Opt([])`,
-  `Null([])`, `Openpgpkey([])` and `Unknown` with no bytes, and packing
-  `Empty` for those codes fails. miekg itself repacks the other empty typed
-  records with zero-valued fields (MX as 2 octets, SOA as 20); Blood keeps
-  them empty. `dns.empty_data(code)` returns the canonical empty value for
-  any type, the one `unpack` gives for RDLENGTH 0. A CAA with only the flag
-  byte decodes with an empty tag and value and, like miekg, repacks as 2
-  octets (flag, 0). Known divergence: RDATA that ends between two fields of
-  MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC,
-  SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC3 or NSEC3PARAM (say an
-  AFSDB with only its subtype, an RP with only the mailbox, an SVCB with only
-  its priority, a DS or DNSKEY that stops after its first fields, an RRSIG
-  that stops between header fields, or an NSEC3 that stops after a header
-  field or its hash length, except right after the salt, which miekg rejects
-  too) is an error, where miekg keeps the fields read so far and zeroes the
-  rest.
+  values), SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3,
+  NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC and ZONEMD (KEY, SIG, DLV and TA share
+  the DNSKEY, RRSIG and DS layouts and Data structs). As in miekg, RP and
+  AFSDB names, the NAPTR replacement, the SVCB target, the RRSIG and SIG
+  signer and the NSEC next name are packed uncompressed but later names may
+  point into them, and a URI target is raw octets like a CAA value. SVCB
+  params are typed `dns.SvcParam` values for keys 0-7 (mandatory, alpn,
+  no-default-alpn, port, ipv4hint, ech, ipv6hint, dohpath) and `Local { key,
+  value }` for the rest; they print in stored order, as miekg's `String`
+  does. Unpack enforces miekg's rules (keys strictly increasing, key 65535
+  refused, per-key value lengths, no IPv4-mapped ipv6hint). Like miekg, it
+  accepts some RDATA that RFC 9460 calls malformed: a mandatory list that is
+  unsorted, repeats a key, or names key 0, key 65535 or a key not present; an
+  empty alpn value or empty ALPN IDs (which then do not repack, on either
+  side); no-default-alpn without alpn; an empty ech; a dohpath that is not
+  UTF-8 or lacks `{?dns}`; and params on a priority 0 (AliasMode) record.
+  Pack sorts copies of the params and of the mandatory list and refuses
+  repeated keys and empty or overlong ALPN IDs, as miekg does. It is stricter
+  in also refusing empty ipv4hint and ipv6hint lists, a `Local` key of 0-7,
+  and key 65535 wherever it sorts (miekg refuses 65535 only when no lower key
+  precedes it). miekg packs all of these, and its own unpack then rejects the
+  empty lists and 65535. NSEC, NSEC3 and CSYNC `types` is a list of type
+  codes. Pack follows miekg's packDataNsec: types sharing an octet may come
+  in any order or repeat, but a type in an earlier octet or window than the
+  one before it fails. Unpack follows miekg: windows strictly increasing,
+  each 1-32 octets; all-zero blocks are accepted and dropped on repack. An
+  NSEC3 or NSEC3PARAM salt and an NSEC3 next hashed owner are each at most
+  255 octets. RRSIG times print with `dns.time_to_string` as plain UTC
+  `YYYYMMDDHHMMSS` (miekg's RFC 1982 adjustment is always zero for a 32-bit
+  time), so `0xffffffff` prints as `21060207062815`, not a 1970s date. DS,
+  CDS, DLV and TA digests print in upper-case hex and ZONEMD digests in lower
+  case, as in miekg. Known divergence: miekg's repack reads escapes in a CAA
+  value or URI target (so `\065` becomes `A`); Blood repacks the octets as
+  received. Unknown RDATA is opaque; only re-emit it if it contains no
+  packet-relative pointers. A record with RDLENGTH 0, which miekg accepts for
+  every type (RFC 2136 deletes send them), decodes as `.Empty { code }` for
+  A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, CAA, HINFO, RP, AFSDB, SSHFP,
+  TLSA, SMIMEA, URI, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY,
+  RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD and ANY,
+  packs back with no RDATA, and prints as miekg prints its zero-valued struct
+  (`MX\t0 `, `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's
+  ANY struct ("delete all RRsets" records), and RDATA on it is an error. An
+  RRset delete is `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`.
+  Empty TXT, SPF, OPT, NULL, OPENPGPKEY and unknown types stay `Txt([])`,
+  `Spf([])`, `Opt([])`, `Null([])`, `Openpgpkey([])` and `Unknown` with no
+  bytes, and packing `Empty` for those codes fails. miekg itself repacks the
+  other empty typed records with zero-valued fields (MX as 2 octets, SOA as
+  20); Blood keeps them empty. `dns.empty_data(code)` returns the canonical
+  empty value for any type, the one `unpack` gives for RDLENGTH 0. A CAA with
+  only the flag byte decodes with an empty tag and value and, like miekg,
+  repacks as 2 octets (flag, 0). Known divergence: RDATA that ends between
+  two fields of MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI,
+  NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC3,
+  NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC or ZONEMD (say an AFSDB with only its
+  subtype, an RP with only the mailbox, an SVCB with only its priority, a DS,
+  DNSKEY, DLV, TA or KEY that stops after its first fields, an RRSIG or SIG
+  that stops between header fields, a CSYNC with only its serial, a ZONEMD
+  that stops before its hash, or an NSEC3 that stops after a header field or
+  its hash length, except right after the salt, which miekg rejects too) is
+  an error, where miekg keeps the fields read so far and zeroes the rest.
 - `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
   `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
   OPT and adding one (`set_edns()` defaults) for extended rcodes such as

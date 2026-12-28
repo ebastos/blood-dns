@@ -1,17 +1,19 @@
 namespace dns
 
-// DNSSEC record types (RFC 4034, RFC 5155, RFC 7344), wire and
-// presentation only, following miekg types.go and msg_helpers.go.
+// DNSSEC record types (RFC 4034, RFC 5155, RFC 7344) and their relatives
+// (KEY, SIG, DLV, TA, CSYNC, ZONEMD), wire and presentation only, following
+// miekg types.go and msg_helpers.go.
 
-/// DS and CDS RDATA (RFC 4034 section 5, RFC 7344).
+/// DS, CDS, DLV and TA RDATA (RFC 4034 section 5, RFC 7344, RFC 4431).
 @derive(Eq)
 pub struct Ds { pub key_tag: u16, pub algorithm: u8, pub digest_type: u8, pub digest: Vec<u8> }
 
-/// DNSKEY and CDNSKEY RDATA (RFC 4034 section 2, RFC 7344).
+/// DNSKEY, CDNSKEY and KEY RDATA (RFC 4034 section 2, RFC 7344, RFC 2535).
 @derive(Eq)
 pub struct Dnskey { pub flags: u16, pub protocol: u8, pub algorithm: u8, pub public_key: Vec<u8> }
 
-/// RRSIG RDATA (RFC 4034 section 3). Times are seconds since the epoch.
+/// RRSIG and SIG RDATA (RFC 4034 section 3, RFC 2535). Times are seconds
+/// since the epoch.
 @derive(Eq)
 pub struct Rrsig {
     pub type_covered: u16, pub algorithm: u8, pub labels: u8, pub orig_ttl: u32,
@@ -98,19 +100,19 @@ priv fn put_salt(mut b: std.bytes.Bytes, salt: Vec<u8>) fails { Error } {
 // Signer and next names are packed uncompressed, as miekg packs them.
 priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
     match data {
-        .Ds(d) | .Cds(d) => {
+        .Ds(d) | .Cds(d) | .Dlv(d) | .Ta(d) => {
             e.buf.push_u16_be(d.key_tag)
             e.buf.push_byte(d.algorithm)
             e.buf.push_byte(d.digest_type)
             e.buf.push_bytes(d.digest.view_of())
         }
-        .Dnskey(k) | .Cdnskey(k) => {
+        .Dnskey(k) | .Cdnskey(k) | .Key(k) => {
             e.buf.push_u16_be(k.flags)
             e.buf.push_byte(k.protocol)
             e.buf.push_byte(k.algorithm)
             e.buf.push_bytes(k.public_key.view_of())
         }
-        .Rrsig(s) => {
+        .Rrsig(s) | .Sig(s) => {
             e.buf.push_u16_be(s.type_covered)
             e.buf.push_byte(s.algorithm)
             e.buf.push_byte(s.labels)
@@ -138,6 +140,17 @@ priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
             e.buf.push_byte(p.flags)
             e.buf.push_u16_be(p.iterations)
             put_salt(mut e.buf,p.salt)?
+        }
+        .Csync { serial, flags, types } => {
+            e.buf.push_u32_be(serial)
+            e.buf.push_u16_be(flags)
+            put_type_bitmap(mut e.buf,types)?
+        }
+        .Zonemd { serial, scheme, hash, digest } => {
+            e.buf.push_u32_be(serial)
+            e.buf.push_byte(scheme)
+            e.buf.push_byte(hash)
+            e.buf.push_bytes(digest.view_of())
         }
         _ => fail .InvalidRecord
     }
@@ -175,15 +188,15 @@ priv fn push_salt(mut out: std.bytes.Bytes, salt: Vec<u8>) {
 
 priv fn push_dnssec(mut out: std.bytes.Bytes, data: Data) {
     match data {
-        .Ds(d) | .Cds(d) => {
+        .Ds(d) | .Cds(d) | .Dlv(d) | .Ta(d) => {
             out.push_str("${d.key_tag} ${d.algorithm} ${d.digest_type} ")
             for b in d.digest { out.push_hex(b.to_u64(),2,.Upper) }
         }
-        .Dnskey(k) | .Cdnskey(k) => {
+        .Dnskey(k) | .Cdnskey(k) | .Key(k) => {
             out.push_str("${k.flags} ${k.protocol} ${k.algorithm} ")
             out.push_str(std.enc.base64_str(k.public_key.view_of(),.Standard))
         }
-        .Rrsig(s) => {
+        .Rrsig(s) | .Sig(s) => {
             out.push_str("${type_to_string(s.type_covered)} ${s.algorithm} ${s.labels} ${s.orig_ttl} ")
             out.push_str("${time_to_string(s.expiration)} ${time_to_string(s.inception)} ${s.key_tag} ")
             out.push_str("${sprint_name(s.signer_name)} ${std.enc.base64_str(s.signature.view_of(),.Standard)}")
@@ -201,6 +214,14 @@ priv fn push_dnssec(mut out: std.bytes.Bytes, data: Data) {
         .Nsec3param(p) => {
             out.push_str("${p.hash} ${p.flags} ${p.iterations} ")
             push_salt(mut out,p.salt)
+        }
+        .Csync { serial, flags, types } => {
+            out.push_str("$serial $flags")
+            push_types(mut out,types)
+        }
+        .Zonemd { serial, scheme, hash, digest } => {
+            out.push_str("$serial $scheme $hash ")
+            for b in digest { out.push_hex(b.to_u64(),2,.Lower) }
         }
         _ => ()
     }
