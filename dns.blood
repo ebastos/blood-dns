@@ -14,9 +14,6 @@ pub struct Question {
 }
 
 @derive(Eq)
-pub struct EdnsOption { pub code: u16, pub data: Vec<u8> }
-
-@derive(Eq)
 pub struct Soa {
     pub ns: str, pub mbox: str, pub serial: u32, pub refresh: u32,
     pub retry: u32, pub expire: u32, pub minimum: u32,

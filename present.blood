@@ -197,122 +197,6 @@ priv fn push_algorithms(mut out: std.bytes.Bytes, table: [(u16, str)], data: [u8
     }
 }
 
-// miekg EDNS0_SUBNET: unpack rules, then String.
-priv fn push_subnet(mut out: std.bytes.Bytes, d: [u8]) -> bool {
-    if d.len() < 4 { return false }
-    let family = std.bytes.load_u16_be(d,0)
-    let (mask, scope) = (d[2], d[3])
-    let addr: [u8; 16] = [0u8; 16]
-    let width: u64 = if family == 2 { 16 } else { 4 }
-    if family == 0 && mask != 0 { return false }
-    if family == 1 && (mask > 32 || scope > 32) { return false }
-    if family == 2 && (mask > 128 || scope > 128) { return false }
-    if family > 2 { return false }
-    if family != 0 {
-        let i: u64 = 0
-        while i < width && 4+i < d.len() {
-            addr[i] = d[4+i]
-            i += 1
-        }
-    }
-    out.push_str("\n; SUBNET: ")
-    if family == 2 {
-        let mapped = is_v4_mapped(addr)
-        if !mapped { out.push_byte('[') }
-        push_ipv6(mut out,addr)
-        if !mapped { out.push_byte(']') }
-    } else {
-        push_ipv4(mut out,std.bytes.load_u32_be(addr,0))
-    }
-    out.push_str("/$mask/$scope")
-    true
-}
-
-// One option in miekg's OPT pseudo-section form. False when miekg's option
-// unpack would reject the data (a bad length: miekg then rejects the whole
-// message) or, for ESU and EDE, when the text is not UTF-8: miekg prints
-// those raw bytes, which a Blood `str` cannot hold.
-priv fn push_option(mut out: std.bytes.Bytes, opt: EdnsOption) -> bool {
-    let d = opt.data.view_of()
-    match opt.code {
-        1 => {
-            if d.len() < 18 { return false }
-            out.push_str("\n; LONG LIVED QUERIES: ${std.bytes.load_u16_be(d,0)} ${std.bytes.load_u16_be(d,2)}")
-            out.push_str(" ${std.bytes.load_u16_be(d,4)} ${std.bytes.load_u64_be(d,6)} ${std.bytes.load_u32_be(d,14)}")
-        }
-        2 => {
-            if d.len() != 4 && d.len() != 8 { return false }
-            let key: u32 = if d.len() == 8 { std.bytes.load_u32_be(d,4) } else { 0 }
-            out.push_str("\n; UPDATE LEASE: ${std.bytes.load_u32_be(d,0)} $key")
-        }
-        3 => {
-            out.push_str("\n; NSID: ")
-            push_lower_hex(mut out,d)
-            out.push_str("  ")
-            // Go's string(byte) is the code point, so 0x80-0xff take two octets.
-            for b in d {
-                out.push_byte('(')
-                if b < 128 {
-                    out.push_byte(b)
-                } else {
-                    out.push_byte(0xc0 | (b >> 6))
-                    out.push_byte(0x80 | (b & 63))
-                }
-                out.push_byte(')')
-            }
-        }
-        4 => {
-            let text = std.text.from_utf8(opt.data) ?? { return false }
-            out.push_str("\n; ESU: ")
-            out.push_str(text)
-        }
-        5 | 6 | 7 => {
-            out.push_str(match opt.code {
-                5 => "\n; DNSSEC ALGORITHM UNDERSTOOD: ",
-                6 => "\n; DS HASH UNDERSTOOD: ",
-                _ => "\n; NSEC3 HASH UNDERSTOOD: ",
-            })
-            if opt.code == 5 { push_algorithms(mut out,ALGORITHM_NAMES,d) } else { push_algorithms(mut out,HASH_NAMES,d) }
-        }
-        8 => return push_subnet(mut out,d)
-        9 => {
-            if d.len() > 0 && d.len() < 4 { return false }
-            out.push_str("\n; EXPIRE: ")
-            if d.len() > 0 { out.push_str("${std.bytes.load_u32_be(d,0)}") }
-        }
-        10 => {
-            out.push_str("\n; COOKIE: ")
-            push_lower_hex(mut out,d)
-        }
-        11 => {
-            if d.len() != 0 && d.len() != 2 { return false }
-            let t: u64 = if d.len() == 2 { std.bytes.load_u16_be(d,0).to_u64() } else { 0 }
-            out.push_str("\n; KEEPALIVE: use tcp keep-alive")
-            // miekg multiplies in uint16, so large timeouts wrap.
-            if t == 0 { out.push_str(", timeout omitted") } else { out.push_str(", timeout ${(t*100) % 65536}ms") }
-        }
-        12 => {
-            out.push_str("\n; PADDING: ")
-            for b in d { out.push_hex(b.to_u64(),2,.Upper) }
-        }
-        15 => {
-            if d.len() < 2 { return false }
-            let text = std.text.from_utf8(d[2..d.len()].to_vec()) ?? { return false }
-            let info = std.bytes.load_u16_be(d,0)
-            out.push_str("\n; EDE: $info")
-            if name_of(EDE_NAMES,info) is .Some(s) { out.push_str(" ($s)") }
-            out.push_str(": ($text)")
-        }
-        _ => push_local(mut out,opt)
-    }
-    true
-}
-
-priv fn push_local(mut out: std.bytes.Bytes, opt: EdnsOption) {
-    out.push_str("\n; LOCAL OPT: ${opt.code}:0x")
-    push_lower_hex(mut out,opt.data.view_of())
-}
-
 // miekg OPT.String: the pseudo-section, without the RR header.
 priv fn push_opt(mut out: std.bytes.Bytes, rr: RR, options: Vec<EdnsOption>) {
     out.push_str("\n;; OPT PSEUDOSECTION:\n; EDNS: version ${(rr.ttl >> 16) & 255}; ")
@@ -323,12 +207,7 @@ priv fn push_opt(mut out: std.bytes.Bytes, rr: RR, options: Vec<EdnsOption>) {
         out.push_str(", ")
     }
     out.push_str("udp: ${rr.class}")
-    for opt in options {
-        // Data miekg could not parse, or ESU/EDE text that is not UTF-8, is
-        // shown as LOCAL OPT.
-        let one = std.bytes.Bytes.new()
-        if push_option(mut one,opt) { out.push_bytes(one.view_of()) } else { push_local(mut out,opt) }
-    }
+    for opt in options { push_option(mut out,opt) }
 }
 
 priv fn push_header(mut out: std.bytes.Bytes, rr: RR, class: str, rtype: str) {

@@ -196,7 +196,70 @@ priv fn names() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
+// One typed option per line: a kind and its fields, tab-separated, with
+// octets and text in hex and an address as 4 or 16 octets. Out: the hex of
+// a message holding just that option in OPT (or "refused" if pack fails),
+// a tab, the hex of the OPT record's text, and "same" when unpacking that
+// message gives the option back (else "differs").
+priv fn options() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let opt = typed_option(line.split("\t"))?
+        let rr = dns.RR { name: ".", class: 512, ttl: 0, data: .Opt([opt.clone()]) }
+        let m = dns.Msg { id: 0, flags: 0, additional: [rr.clone()] }
+        let same = false
+        match try m.pack(false) {
+            .Ok(wire) => {
+                for b in wire { out.push_hex(b.to_u64(),2,.Lower) }
+                same = match try dns.unpack(wire.view_of()) {
+                    .Ok(back) => back.edns_options() == [opt.clone()],
+                    .Err(_) => false,
+                }
+            }
+            .Err(_) => out.push_str("refused")
+        }
+        out.push_byte('\t')
+        push_text_hex(mut out,rr.to_string())
+        out.push_str(if same { "\tsame" } else { "\tdiffers" })
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn num(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
+
+priv fn hex_text(s: str) -> str fails { std.Malformed } { std.text.from_utf8(std.enc.hex_decode_vec(s)?) ?? fail std.Malformed { at: 0 } }
+
+priv fn typed_option(f: Vec<str>) -> dns.EdnsOption fails { std.Malformed, std.Overflow } {
+    let kind = f[0].clone()
+    if kind == "llq" { return .Llq { version: num(f[1])?.to_u16(), opcode: num(f[2])?.to_u16(), error: num(f[3])?.to_u16(), id: num(f[4])?, lease_life: num(f[5])?.to_u32() } }
+    if kind == "ul" { return .Ul { lease: num(f[1])?.to_u32(), key_lease: num(f[2])?.to_u32() } }
+    if kind == "nsid" { return .Nsid(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "esu" { return .Esu(hex_text(f[1])?) }
+    if kind == "dau" { return .Dau(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "dhu" { return .Dhu(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "n3u" { return .N3u(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "expire" { return .Expire(if f[1] == "-" { .None } else { .Some(num(f[1])?.to_u32()) }) }
+    if kind == "cookie" { return .Cookie(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "keepalive" { return .TcpKeepalive(num(f[1])?.to_u16()) }
+    if kind == "padding" { return .Padding(std.enc.hex_decode_vec(f[1])?) }
+    if kind == "ede" { return .Ede { info_code: num(f[1])?.to_u16(), extra_text: hex_text(f[2])? } }
+    if kind == "local" { return .Local { code: num(f[1])?.to_u16(), data: std.enc.hex_decode_vec(f[2])? } }
+    if kind != "subnet" { fail std.Malformed { at: 0 } }
+    let a = std.enc.hex_decode_vec(f[4])?
+    let address: std.sys.IpAddr = if a.len() == 4 {
+        .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(a.view_of(),0)))
+    } else {
+        if a.len() != 16 { fail std.Malformed { at: 0 } }
+        let o: [u8; 16] = [0; 16]
+        for i in 0..16 { o[i] = a[i] }
+        .V6(std.sys.Ipv6Addr.from_octets(o))
+    }
+    .Subnet(dns.Subnet { family: num(f[1])?.to_u16(), source_netmask: num(f[2])?.to_u8(), source_scope: num(f[3])?.to_u8(), address })
+}
+
+pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -204,6 +267,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
         if mode == "names-wire" { names_wire()?; return }
         if mode == "truncate" { truncate()?; return }
         if mode == "present" { present()?; return }
+        if mode == "options" { options()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

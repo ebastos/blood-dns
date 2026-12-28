@@ -72,14 +72,6 @@ priv fn put_chunks(mut b: std.bytes.Bytes, chunks: Vec<Vec<u8>>) fails { Error }
     }
 }
 
-priv fn put_options(mut b: std.bytes.Bytes, options: Vec<EdnsOption>) fails { Error } {
-    for opt in options {
-        b.push_u16_be(opt.code)
-        b.push_u16_be(checked16(opt.data.len())?)
-        b.push_bytes(opt.data.view_of())
-    }
-}
-
 priv fn put_caa(mut b: std.bytes.Bytes, flags: u8, tag: str, value: Vec<u8>) fails { Error } {
     if tag.len() > 255 { fail .InvalidRecord }
     b.push_byte(flags)

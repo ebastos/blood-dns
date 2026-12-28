@@ -76,7 +76,7 @@ priv fn parse_opt(mut r: Reader) -> Data fails { Error } {
     while !r.done() {
         let code = r.u16()?
         let n = r.u16()?.to_u64()
-        options.push(EdnsOption { code, data: r.take(n)? })
+        options.push(decode_option(code,r.take(n)?))
     }
     .Opt(options)
 }

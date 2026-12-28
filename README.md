@@ -102,7 +102,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   dig-like `Msg.String()` text, including the OPT pseudo-section, and are
   checked against miekg on random messages. Types Blood does not model print
   in RFC 3597 form (`TYPE35 \# 2 abcd`) even where miekg has a typed struct.
-  An EDNS0 option with a length miekg's option unpack refuses prints as
+  An EDNS0 option miekg's option unpack refuses (a bad length, say) prints as
   `LOCAL OPT`; miekg rejects such a message. Known divergence: EDE or ESU
   text that is not UTF-8 also prints as `LOCAL OPT`, where miekg prints the
   raw bytes (a Blood `str` must be UTF-8); likewise NULL data that is not
@@ -226,9 +226,41 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   `set_rcode`, `Msg.reply` and `set_opcode` trap on out-of-range codes
   (rcode above 0xfff, opcode above 15) rather than failing.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
-  defaults are 1232 and false.
-  EDNS option codes and payloads are preserved. DO requests records; it
-  does not validate DNSSEC. `msg.rcode()` includes the extended RCODE.
+  defaults are 1232 and false. DO requests records; it does not validate
+  DNSSEC. `msg.rcode()` includes the extended RCODE.
+- OPT options are `dns.EdnsOption` values, typed as in miekg's edns.go:
+  `Llq`, `Ul`, `Nsid`, `Esu`, `Dau`, `Dhu`, `N3u`, `Subnet` (a `dns.Subnet`),
+  `Expire`, `Cookie`, `TcpKeepalive`, `Padding`, `Ede`, and
+  `Local { code, data }` for any other code. Unpack keeps an option typed
+  only when packing the typed value writes the same octets. An unknown code,
+  data miekg's option unpack rejects, ESU or EDE text that is not UTF-8 and
+  non-canonical forms (an 8-octet UL with a zero key lease, LLQ or EXPIRE
+  with trailing octets, a two-octet zero keepalive, or subnet address bits
+  past the netmask) stay `Local`, so every option repacks as received. A
+  `Local` prints as miekg prints the option it unpacks from the same octets;
+  miekg prints a hand-built `EDNS0_LOCAL` under a typed code as `LOCAL OPT`.
+  Pack masks a subnet address to its netmask and writes (netmask+7)/8 octets.
+  It refuses what miekg's pack refuses (a family above 2, a netmask wider
+  than the family, a family 1 address that is not IPv4 or IPv4-mapped, family
+  0 with a netmask) and, stricter than miekg, a scope wider than the family,
+  which miekg's unpack rejects. Family 2 sends an IPv4 address IPv4-mapped,
+  as Go's 16-octet `net.IP` does. Helpers: `msg.edns_options()`,
+  `edns_option(code)`, `add_edns_option(opt)` (last), `set_edns_option(opt)`
+  (in place of the first option with that code, dropping later ones;
+  otherwise last but before a trailing Padding), `remove_edns_option(code)`,
+  `client_subnet()` and `set_client_subnet(address, netmask)`, `cookie()` and
+  `set_cookie(octets)`, `nsid()` and `request_nsid()`, and
+  `extended_errors()` and `add_extended_error(info_code, text)`. The adders
+  and setters add OPT with the `set_edns()` defaults when missing, so do not
+  use them on a reply to a query without OPT (RFC 6891 section 7).
+  `dns.Subnet.new` masks the address to the netmask (a wider netmask is a
+  contract trap), so a set subnet unpacks equal. `client_subnet()` reads a
+  `Local` subnet as miekg does, zero-filling a short address and keeping host
+  bits (RFC 7871 has servers answer those with FORMERR); `extended_errors()`
+  returns EDE text that is not UTF-8 with U+FFFD replacements. Cookie lengths
+  are not checked, as in miekg. `dns.extended_error_code_to_string` and
+  `dns.string_to_extended_error_code` use miekg's EDE names, and
+  `dns.EDNS0NSID` and the like are miekg's option codes.
 - `dns.Client {}` defaults to UDP with a 2-second budget. A matching TC
   reply retries over TCP within that same budget. Set `transport: .Tcp` or
   `tcp_fallback: false` to override. The result includes the final transport

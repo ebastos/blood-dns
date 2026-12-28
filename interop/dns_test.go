@@ -1841,3 +1841,182 @@ func TestDNSSECRejectionParity(t *testing.T) {
 	}
 	t.Logf("%d frames: %d rejected by both, %d accepted by both, %d cut off", len(frames), rejected, accepted, cut)
 }
+
+// optionCase is one hand-built typed option: the oracle's input line and
+// the miekg option built from the same fields.
+type optionCase struct {
+	line string
+	opt  dns.EDNS0
+}
+
+// optionCases covers every typed option, with the subnet edge cases (each
+// family, netmask bounds, unmasked bits, IPv4 in family 2, IPv6 in family
+// 1) and Local options under both unknown and typed codes.
+func optionCases(r *rand.Rand) []optionCase {
+	rb := func(n int) []byte {
+		b := make([]byte, n)
+		r.Read(b)
+		return b
+	}
+	texts := []string{"", "x", "sip:+1@example.org", "bad sig é", "π\t;\"()"}
+	var out []optionCase
+	add := func(line string, opt dns.EDNS0) { out = append(out, optionCase{line, opt}) }
+	for i := 0; i < 40; i++ {
+		l := &dns.EDNS0_LLQ{Version: uint16(r.Intn(65536)), Opcode: uint16(r.Intn(65536)), Error: uint16(r.Intn(65536)), Id: r.Uint64(), LeaseLife: r.Uint32()}
+		add(fmt.Sprintf("llq\t%d\t%d\t%d\t%d\t%d", l.Version, l.Opcode, l.Error, l.Id, l.LeaseLife), l)
+		u := &dns.EDNS0_UL{Lease: r.Uint32()}
+		if r.Intn(2) == 0 {
+			u.KeyLease = r.Uint32()
+		}
+		add(fmt.Sprintf("ul\t%d\t%d", u.Lease, u.KeyLease), u)
+		b := rb(r.Intn(12))
+		add("nsid\t"+hex.EncodeToString(b), &dns.EDNS0_NSID{Code: dns.EDNS0NSID, Nsid: hex.EncodeToString(b)})
+		s := texts[r.Intn(len(texts))]
+		add("esu\t"+hex.EncodeToString([]byte(s)), &dns.EDNS0_ESU{Code: dns.EDNS0ESU, Uri: s})
+		algs := []byte{1, 2, 3, 5, 8, 13, 15, 16, 200, 252}
+		a := make([]byte, r.Intn(5))
+		for j := range a {
+			a[j] = algs[r.Intn(len(algs))]
+		}
+		ah := hex.EncodeToString(a)
+		add("dau\t"+ah, &dns.EDNS0_DAU{Code: dns.EDNS0DAU, AlgCode: a})
+		add("dhu\t"+ah, &dns.EDNS0_DHU{Code: dns.EDNS0DHU, AlgCode: a})
+		add("n3u\t"+ah, &dns.EDNS0_N3U{Code: dns.EDNS0N3U, AlgCode: a})
+		if r.Intn(3) == 0 {
+			add("expire\t-", &dns.EDNS0_EXPIRE{Code: dns.EDNS0EXPIRE, Empty: true})
+		} else {
+			e := r.Uint32()
+			add(fmt.Sprintf("expire\t%d", e), &dns.EDNS0_EXPIRE{Code: dns.EDNS0EXPIRE, Expire: e})
+		}
+		c := rb([]int{8, 16, 24, 40, 3}[r.Intn(5)])
+		add("cookie\t"+hex.EncodeToString(c), &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: hex.EncodeToString(c)})
+		k := uint16([]int{0, 1, 50, 655, 656, 65535}[r.Intn(6)])
+		add(fmt.Sprintf("keepalive\t%d", k), &dns.EDNS0_TCP_KEEPALIVE{Code: dns.EDNS0TCPKEEPALIVE, Timeout: k})
+		p := make([]byte, r.Intn(10))
+		if r.Intn(2) == 0 {
+			p = rb(len(p))
+		}
+		add("padding\t"+hex.EncodeToString(p), &dns.EDNS0_PADDING{Padding: p})
+		info := uint16([]int{0, 6, 18, 24, 25, 300}[r.Intn(6)])
+		s = texts[r.Intn(len(texts))]
+		add(fmt.Sprintf("ede\t%d\t%s", info, hex.EncodeToString([]byte(s))), &dns.EDNS0_EDE{InfoCode: info, ExtraText: s})
+		code := uint16([]int{13, 14, 16, 65001, 65534, 65535, 2, 3, 8, 9, 10, 11, 15}[r.Intn(13)])
+		d := rb(r.Intn(10))
+		add(fmt.Sprintf("local\t%d\t%s", code, hex.EncodeToString(d)), &dns.EDNS0_LOCAL{Code: code, Data: d})
+	}
+	for i := 0; i < 200; i++ {
+		family := uint16([]int{0, 1, 1, 2, 2, 3}[r.Intn(6)])
+		e := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: family}
+		var blood []byte
+		switch r.Intn(3) {
+		case 0:
+			blood = rb(4)
+			e.Address = net.IP(blood).To16()
+		case 1:
+			blood = append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255}, rb(4)...)
+			e.Address = net.IP(blood)
+		default:
+			blood = rb(16)
+			e.Address = net.IP(blood)
+		}
+		width := []int{0, 32, 128, 32}[family]
+		e.SourceNetmask = uint8([]int{0, r.Intn(width + 1), width, width + 1}[r.Intn(4)])
+		e.SourceScope = uint8([]int{0, r.Intn(width + 1), width + 1}[r.Intn(3)])
+		add(fmt.Sprintf("subnet\t%d\t%d\t%d\t%s", e.Family, e.SourceNetmask, e.SourceScope, hex.EncodeToString(blood)), e)
+	}
+	return out
+}
+
+// sameAfterUnpack reports whether a packed typed option should unpack to
+// the value Blood packed. Only a subnet can change: pack drops address bits
+// past the netmask (and the whole address for family 0), and Blood unpacks
+// families 0 and 1 as IPv4 and family 2 as IPv6, whatever form it was given.
+func sameAfterUnpack(c optionCase, wire []byte) bool {
+	s, ok := c.opt.(*dns.EDNS0_SUBNET)
+	if !ok {
+		return true
+	}
+	var u dns.Msg
+	if u.Unpack(wire) != nil {
+		return false
+	}
+	back := u.IsEdns0().Option[0].(*dns.EDNS0_SUBNET)
+	f := strings.Split(c.line, "\t")
+	v4Given := len(f[4]) == 8
+	return back.Address.Equal(s.Address) && v4Given == (s.Family != 2)
+}
+
+// optionMsg is a message holding just opt in a class-512 OPT record.
+func optionMsg(opt dns.EDNS0) *dns.Msg {
+	m := new(dns.Msg)
+	m.Extra = []dns.RR{&dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 512}, Option: []dns.EDNS0{opt}}}
+	return m
+}
+
+// TestEdnsOptionPack packs hand-built typed options on both sides and
+// compares the wire and the OPT text. Known divergences: Blood refuses a
+// subnet scope wider than the family (miekg packs one its unpack rejects),
+// and a Local option under a typed code prints as miekg prints that option
+// after unpacking the octets (miekg prints LOCAL OPT for the hand-built
+// value). Every typed option Blood packs must unpack to the same value.
+func TestEdnsOptionPack(t *testing.T) {
+	cases := optionCases(rand.New(rand.NewSource(17)))
+	var in strings.Builder
+	for _, c := range cases {
+		in.WriteString(c.line + "\n")
+	}
+	cmd := oracle(t, "options")
+	cmd.Stdin = strings.NewReader(in.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("options: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(cases) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(cases), len(rows), out)
+	}
+	packed, refused, scope, same := 0, 0, 0, 0
+	kinds := map[string]int{}
+	for i, c := range cases {
+		fields := strings.Split(rows[i], "\t")
+		m := optionMsg(c.opt)
+		wire, err := m.Pack()
+		want := hex.EncodeToString(wire)
+		if s, ok := c.opt.(*dns.EDNS0_SUBNET); ok && err == nil && s.Family != 0 {
+			if width := map[uint16]uint8{1: 32, 2: 128}[s.Family]; s.SourceScope > width {
+				want, err = "refused", fmt.Errorf("scope")
+				scope++
+			}
+		}
+		if err != nil {
+			want = "refused"
+			refused++
+		} else {
+			packed++
+		}
+		if fields[0] != want {
+			t.Errorf("%q pack\n want %s\n  got %s", c.line, want, fields[0])
+		}
+		text := m.Extra[0].String()
+		if _, ok := c.opt.(*dns.EDNS0_LOCAL); ok && wire != nil {
+			var u dns.Msg
+			if u.Unpack(wire) == nil {
+				expectLocalText(&u)
+				text = u.Extra[0].String()
+			}
+		}
+		if got, _ := hex.DecodeString(fields[1]); string(got) != text {
+			t.Errorf("%q text\n want %q\n  got %q", c.line, text, got)
+		}
+		kind := strings.SplitN(c.line, "\t", 2)[0]
+		if kind != "local" && want != "refused" {
+			if wantSame := sameAfterUnpack(c, wire); (fields[2] == "same") != wantSame {
+				t.Errorf("%q: Blood unpacks its packed option %s, want same=%v", c.line, fields[2], wantSame)
+			} else if wantSame {
+				same++
+			}
+		}
+		kinds[kind]++
+	}
+	t.Logf("%d options (%v): %d packed by both, %d refused (%d by Blood only, for the scope), %d typed ones unpack unchanged", len(cases), kinds, packed, refused, scope, same)
+}
