@@ -259,6 +259,46 @@ priv fn typed_option(f: Vec<str>) -> dns.EdnsOption fails { std.Malformed, std.O
     .Subnet(dns.Subnet { family: num(f[1])?.to_u16(), source_netmask: num(f[2])?.to_u8(), source_scope: num(f[3])?.to_u8(), address })
 }
 
+// One hex-encoded string per line, parsed with dns.new_rr. Out: "none",
+// or "err", a tab and the hex of the error text, or "ok", a tab, the hex of
+// a message holding just the record, in the additional section so that OPT
+// packs too (or "packerr" if pack
+// fails), a tab, the hex of the record's text, a tab and "same" when
+// parsing that text gives the record back ("unsupported" when its type has
+// no text parser yet, else "differs").
+priv fn new_rr() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        match try dns.new_rr(hex_text(line)?) {
+            .Ok(.None) => out.push_str("none")
+            .Ok(.Some(rr)) => {
+                out.push_str("ok\t")
+                let m = dns.Msg { id: 0, additional: [rr.clone()] }
+                match try m.pack(false) {
+                    .Ok(wire) => for b in wire { out.push_hex(b.to_u64(),2,.Lower) }
+                    .Err(_) => out.push_str("packerr")
+                }
+                out.push_byte('\t')
+                let text = rr.to_string()
+                push_text_hex(mut out,text)
+                let again = match try dns.new_rr(text) {
+                    .Ok(.Some(back)) => if back == rr { "same" } else { "differs" }
+                    .Err(e) if e.message.contains("not supported yet") => "unsupported"
+                    _ => "differs"
+                }
+                out.push_str("\t$again")
+            }
+            .Err(e) => {
+                out.push_str("err\t")
+                push_text_hex(mut out,e.to_string())
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -268,6 +308,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "truncate" { truncate()?; return }
         if mode == "present" { present()?; return }
         if mode == "options" { options()?; return }
+        if mode == "newrr" { new_rr()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

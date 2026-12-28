@@ -1,0 +1,682 @@
+namespace dns
+
+// Text parsing, ported from miekg/dns v1.1.57 scan.go: the zone file lexer
+// and the record header grammar. scan_rr.blood parses the RDATA.
+
+/// A presentation-format parse failure, as miekg's `ParseError`: what went
+/// wrong, the token it happened at, and that token's line and column (the
+/// column of the octet that ended the token, as miekg counts it).
+@derive(Eq, Show)
+pub struct ParseError {
+    pub file: str = "",
+    pub message: str,
+    pub token: str,
+    pub line: u64,
+    pub column: u64,
+}
+
+/// miekg `ParseError.Error`: `file: dns: message: "token" at line: L:C`,
+/// with the token quoted as Go's `strconv.QuoteToASCII` does.
+pub fn ParseError.to_string(e: ParseError) -> str {
+    let file = if e.file.is_empty() { "" } else { "${e.file}: " }
+    "${file}dns: ${e.message}: ${quote_ascii(e.token)} at line: ${e.line}:${e.column}"
+}
+
+// Go strconv.QuoteToASCII for valid UTF-8.
+priv fn quote_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for r in s.chars() {
+        if r == 0x22 || r == 0x5c {
+            out.push_byte('\\')
+            out.push_byte(r.to_u8())
+        } else if r >= 0x20 && r < 0x7f {
+            out.push_byte(r.to_u8())
+        } else if r == 7 {
+            out.push_str("\\a")
+        } else if r == 8 {
+            out.push_str("\\b")
+        } else if r == 12 {
+            out.push_str("\\f")
+        } else if r == 10 {
+            out.push_str("\\n")
+        } else if r == 13 {
+            out.push_str("\\r")
+        } else if r == 9 {
+            out.push_str("\\t")
+        } else if r == 11 {
+            out.push_str("\\v")
+        } else if r < 0x20 || r == 0x7f {
+            out.push_str("\\x")
+            out.push_hex(r.to_u64(),2,.Lower)
+        } else if r < 0x10000 {
+            out.push_str("\\u")
+            out.push_hex(r.to_u64(),4,.Lower)
+        } else {
+            out.push_str("\\U")
+            out.push_hex(r.to_u64(),8,.Lower)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+// miekg zEOF..zDirGenerate.
+@derive(Copy, Eq)
+priv enum Tok {
+    Eof, String, Blank, Quote, Newline, Rrtype, Owner, Class, DirOrigin, DirTtl, DirInclude, DirGenerate,
+}
+
+// miekg lex. `torc` is the type or class of an Rrtype or Class token.
+priv struct Lex {
+    token: str = "",
+    err: bool = false,
+    value: Tok = .Eof,
+    torc: u16 = 0,
+    line: u64 = 0,
+    column: u64 = 0,
+}
+
+// miekg maxTok: the token and comment buffers start at, and grow by, this.
+priv const MAX_TOK: u64 = 512
+
+// miekg zlexer over a whole input. `l` is reused from token to token, so a
+// token keeps the kind and type of the one before when nothing resets them,
+// as in miekg.
+priv struct Lexer {
+    src: str,
+    at: u64 = 0,
+    line: u64 = 1,
+    column: u64 = 0,
+    com_buf: Vec<u8> = [],
+    comment: Vec<u8> = [],
+    l: Lex = Lex {},
+    cached: Option<Lex> = .None,
+    brace: i64 = 0,
+    quote: bool = false,
+    space: bool = false,
+    commt: bool = false,
+    rrtype: bool = false,
+    owner: bool = true,
+    next_l: bool = false,
+    eol: bool = false,
+}
+
+priv fn Lexer.read_byte(mut z: Lexer) -> Option<u8> {
+    if z.at >= z.src.len() { return .None }
+    let c = z.src.byte(z.at)
+    z.at += 1
+    // The line count moves on with the octet after a newline, so a token
+    // that a newline ends is reported on its own line.
+    if z.eol {
+        z.line += 1
+        z.column = 0
+        z.eol = false
+    }
+    if c == '\n' { z.eol = true } else { z.column += 1 }
+    .Some(c)
+}
+
+// Go strings.ToUpper, as far as type and class names can tell: ASCII, and
+// the two non-ASCII letters whose capitals are ASCII (dotless i and long s).
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c-32)
+        } else if c == 0xc4 && i+1 < s.len() && s.byte(i+1) == 0xb1 {
+            out.push_byte('I')
+            i += 1
+        } else if c == 0xc5 && i+1 < s.len() && s.byte(i+1) == 0xbf {
+            out.push_byte('S')
+            i += 1
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// Go strconv.ParseUint(s, 10, bits) with `max` the largest value: digits
+// only, at least one.
+priv fn parse_uint(s: str, max: u64) -> Option<u64> {
+    parse_uint_from(s,0,max)
+}
+
+priv fn parse_uint_from(s: str, from: u64, max: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let v: u64 = 0
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if !digit(c) { return .None }
+        v = v*10 + (c-'0').to_u64()
+        if v > max { return .None }
+    }
+    .Some(v)
+}
+
+// miekg typeToInt and classToInt: the number after "TYPE" or "CLASS".
+priv fn type_to_int(token: str) -> Option<u16> { .Some(parse_uint_from(token,4,0xffff)?.to_u16()) }
+priv fn class_to_int(token: str) -> Option<u16> { .Some(parse_uint_from(token,5,0xffff)?.to_u16()) }
+
+/// miekg `stringToTTL`: seconds from a number with optional `s`, `m`, `h`,
+/// `d` and `w` units in either case, as in `1h30m`. Like miekg, the sum
+/// wraps at 2^32 and the empty string is 0.
+pub fn string_to_ttl(token: str) -> Option<u32> {
+    let mask: u64 = 0xffffffff
+    let (s, i): (u64, u64) = (0, 0)
+    for k in 0..token.len() {
+        let c = token.byte(k)
+        let unit: u64 = if c == 's' || c == 'S' { 1 } else if c == 'm' || c == 'M' { 60 } else if c == 'h' || c == 'H' { 3600 } else if c == 'd' || c == 'D' { 86400 } else if c == 'w' || c == 'W' { 604800 } else { 0 }
+        if unit != 0 {
+            s = (s + i*unit) & mask
+            i = 0
+        } else if digit(c) {
+            i = (i*10 + (c-'0').to_u64()) & mask
+        } else {
+            return .None
+        }
+    }
+    .Some(((s + i) & mask).to_u32())
+}
+
+// Text of a token or comment buffer. Tokens split UTF-8 input only at ASCII
+// octets, so they stay UTF-8.
+priv fn text_of(b: std.bytes.Bytes) -> str { b.to_str() ?? "" }
+
+// Classify a token that a blank ended, as miekg does there: the first type
+// mnemonic or TYPEnnn on a line is the RR type, and a class mnemonic or
+// CLASSnnn a class. Returns false after flagging a bad TYPE or CLASS.
+priv fn Lexer.classify(mut z: Lexer) -> bool {
+    if z.rrtype { return true }
+    let up = upper(z.l.token)
+    if string_to_type(up) is .Some(t) {
+        z.l.value = .Rrtype
+        z.l.torc = t
+        z.rrtype = true
+    } else if up.starts_with("TYPE") {
+        let .Some(t) = type_to_int(z.l.token) else {
+            z.l.token = "unknown RR type"
+            z.l.err = true
+            return false
+        }
+        z.l.value = .Rrtype
+        z.l.torc = t
+        z.rrtype = true
+    }
+    if string_to_class(up) is .Some(t) {
+        z.l.value = .Class
+        z.l.torc = t
+    } else if up.starts_with("CLASS") {
+        let .Some(t) = class_to_int(z.l.token) else {
+            z.l.token = "unknown class"
+            z.l.err = true
+            return false
+        }
+        z.l.value = .Class
+        z.l.torc = t
+    }
+    true
+}
+
+priv fn Lexer.fault(mut z: Lexer, message: str) -> (Lex, bool) {
+    z.l.token = message.clone()
+    z.l.err = true
+    (z.l.clone(), true)
+}
+
+// miekg zlexer.Peek. Like miekg, a second peek after one that produced two
+// tokens shows the second.
+priv fn Lexer.peek(mut z: Lexer) -> Lex {
+    if z.next_l { return z.l.clone() }
+    let (l, ok) = z.lex()
+    if !ok { return l }
+    if z.next_l { z.cached = .Some(l.clone()) } else { z.next_l = true }
+    l
+}
+
+// The next token, for the RDATA parsers in scan_rr.blood (a `priv` method
+// is for its own file only). At the end of the input it is the end token.
+priv fn next_token(mut c: Lexer) -> Lex {
+    let (l, _) = c.lex()
+    l
+}
+
+// miekg zlexer.Next: the next token, or false at the end of the input. A
+// lexer error is a token with `err` set, after which only the end follows.
+priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
+    if z.cached is .Some(c) {
+        let out = c.clone()
+        z.cached = .None
+        return (out, true)
+    }
+    if z.next_l {
+        z.next_l = false
+        return (z.l.clone(), true)
+    }
+    if z.l.err { return (Lex {}, false) }
+    let text = std.bytes.Bytes.new()
+    let com = std.bytes.Bytes.new()
+    let com_cap = MAX_TOK
+    let escape = false
+    // miekg copies a pending comment into a fresh buffer, keeping at most
+    // its first MAX_TOK octets.
+    if !z.com_buf.is_empty() {
+        com.push_bytes(z.com_buf.view_of()[0..std.num.min(z.com_buf.len(),MAX_TOK)])
+        z.com_buf = []
+    }
+    z.comment = []
+    while true {
+        let .Some(x) = z.read_byte() else { break }
+        z.l.line = z.line
+        z.l.column = z.column
+        if com.len() >= com_cap { com_cap += MAX_TOK }
+        if x == ' ' || x == '\t' {
+            if escape || z.quote {
+                text.push_byte(x)
+                escape = false
+                continue
+            }
+            if z.commt {
+                com.push_byte(x)
+                continue
+            }
+            let ret: Option<Lex> = .None
+            if text.is_empty() {
+                // A blank at the start of a line; the grammar handles it.
+            } else if z.owner {
+                z.l.value = .Owner
+                z.l.token = text_of(text)
+                let up = upper(z.l.token)
+                if up == "$$TTL" {
+                    z.l.value = .DirTtl
+                } else if up == "$$ORIGIN" {
+                    z.l.value = .DirOrigin
+                } else if up == "$$INCLUDE" {
+                    z.l.value = .DirInclude
+                } else if up == "$$GENERATE" {
+                    z.l.value = .DirGenerate
+                }
+                ret = .Some(z.l.clone())
+            } else {
+                z.l.value = .String
+                z.l.token = text_of(text)
+                if !z.classify() { return (z.l.clone(), true) }
+                ret = .Some(z.l.clone())
+            }
+            z.owner = false
+            if !z.space {
+                z.space = true
+                z.l.value = .Blank
+                z.l.token = " "
+                if ret.is_none() { return (z.l.clone(), true) }
+                z.next_l = true
+            }
+            if ret is .Some(r) { return (r.clone(), true) }
+        } else if x == ';' {
+            if escape || z.quote {
+                text.push_byte(x)
+                escape = false
+                continue
+            }
+            z.commt = true
+            z.com_buf = []
+            if com.len() > 1 {
+                // A newline inside braces ended an earlier comment line.
+                com.push_byte(' ')
+                if com.len() >= com_cap { return z.fault("comment length insufficient for parsing") }
+            }
+            com.push_byte(';')
+            if !text.is_empty() {
+                z.com_buf = std.bytes.of_str(text_of(com))
+                z.l.value = .String
+                z.l.token = text_of(text)
+                return (z.l.clone(), true)
+            }
+        } else if x == '\r' {
+            escape = false
+            if z.quote { text.push_byte(x) }
+        } else if x == '\n' {
+            escape = false
+            if z.quote {
+                text.push_byte(x)
+                continue
+            }
+            if z.commt {
+                z.commt = false
+                z.rrtype = false
+                if z.brace == 0 {
+                    z.owner = true
+                    z.l.value = .Newline
+                    z.l.token = "\n"
+                    z.comment = std.bytes.of_str(text_of(com))
+                    return (z.l.clone(), true)
+                }
+                z.com_buf = std.bytes.of_str(text_of(com))
+                continue
+            }
+            if z.brace == 0 {
+                let ret: Option<Lex> = .None
+                if !text.is_empty() {
+                    z.l.value = .String
+                    z.l.token = text_of(text)
+                    // Only a type mnemonic counts here, not TYPEnnn or a class.
+                    if !z.rrtype {
+                        if string_to_type(upper(z.l.token)) is .Some(t) {
+                            z.rrtype = true
+                            z.l.value = .Rrtype
+                            z.l.torc = t
+                        }
+                    }
+                    ret = .Some(z.l.clone())
+                }
+                z.l.value = .Newline
+                z.l.token = "\n"
+                z.comment = std.mem.take(mut z.com_buf)
+                z.rrtype = false
+                z.owner = true
+                if ret is .Some(r) {
+                    z.next_l = true
+                    return (r.clone(), true)
+                }
+                return (z.l.clone(), true)
+            }
+        } else if x == '\\' {
+            if z.commt {
+                com.push_byte(x)
+                continue
+            }
+            text.push_byte(x)
+            escape = !escape
+        } else if x == '"' {
+            if z.commt {
+                com.push_byte(x)
+                continue
+            }
+            if escape {
+                text.push_byte(x)
+                escape = false
+                continue
+            }
+            z.space = false
+            let ret: Option<Lex> = .None
+            if !text.is_empty() {
+                z.l.value = .String
+                z.l.token = text_of(text)
+                ret = .Some(z.l.clone())
+            }
+            z.l.value = .Quote
+            z.l.token = "\""
+            z.quote = !z.quote
+            if ret is .Some(r) {
+                z.next_l = true
+                return (r.clone(), true)
+            }
+            return (z.l.clone(), true)
+        } else if x == '(' || x == ')' {
+            if z.commt {
+                com.push_byte(x)
+                continue
+            }
+            if escape || z.quote {
+                text.push_byte(x)
+                escape = false
+                continue
+            }
+            if x == ')' {
+                z.brace -= 1
+                if z.brace < 0 { return z.fault("extra closing brace") }
+            } else {
+                z.brace += 1
+            }
+        } else {
+            escape = false
+            if z.commt {
+                com.push_byte(x)
+                continue
+            }
+            text.push_byte(x)
+            z.space = false
+        }
+    }
+    let ret: Option<Lex> = .None
+    if !text.is_empty() {
+        z.l.value = .String
+        z.l.token = text_of(text)
+        ret = .Some(z.l.clone())
+        if com.is_empty() { return (z.l.clone(), true) }
+    }
+    if !com.is_empty() {
+        z.l.value = .Newline
+        z.l.token = "\n"
+        z.comment = std.bytes.of_str(text_of(com))
+        if ret is .Some(r) {
+            z.next_l = true
+            return (r.clone(), true)
+        }
+        return (z.l.clone(), true)
+    }
+    if z.brace != 0 { return z.fault("unbalanced brace") }
+    (Lex {}, false)
+}
+
+// miekg ttlState: the TTL for records that omit one, and whether $TTL set it.
+@derive(Copy)
+priv struct TtlState { ttl: u32, by_directive: bool }
+
+// The record header being built; miekg keeps it across records so a line
+// that omits the owner inherits it.
+priv struct Header { name: str = "", rrtype: u16 = 0, class: u16 = IN, ttl: u32 = 0 }
+
+// miekg's header grammar states (zExpectOwnerDir and the rest).
+@derive(Copy, Eq)
+priv enum State {
+    OwnerDir, OwnerBl, Any, AnyNoClass, AnyNoClassBl, AnyNoTtl, AnyNoTtlBl, Rrtype, RrtypeBl, Rdata,
+}
+
+// miekg ZoneParser, without directives for now.
+priv struct Scanner {
+    c: Lexer,
+    origin: str,
+    file: str = "",
+    default_ttl: Option<TtlState> = .None,
+    h: Header = Header {},
+}
+
+priv fn Scanner.error(p: Scanner, message: str, l: Lex) -> ParseError {
+    ParseError { file: p.file.clone(), message: message.clone(), token: l.token.clone(), line: l.line, column: l.column }
+}
+
+// miekg's ParseError from an RDATA parser, which names no token when it
+// has none of its own: then the token is `l`, the one before the RDATA.
+priv fn Scanner.located(p: Scanner, e: ParseError, l: Lex) -> ParseError {
+    if e.line == 0 && e.column == 0 && e.token.is_empty() { return p.error(e.message,l) }
+    ParseError { file: p.file.clone(), message: e.message.clone(), token: e.token.clone(), line: e.line, column: e.column }
+}
+
+priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
+    let ttl = string_to_ttl(l.token) ?? fail p.error("not a TTL",l)
+    p.h.ttl = ttl
+    let directive = match p.default_ttl { .Some(d) => d.by_directive, .None => false }
+    if !directive { p.default_ttl = .Some(TtlState { ttl, by_directive: false }) }
+}
+
+// miekg ZoneParser.Next, for the forms a single record can take:
+//
+//   0. RRTYPE                        (everything up to the type omitted)
+//   1. owner RRTYPE                  (class and TTL omitted)
+//   2. owner TTL RRTYPE              (class omitted)
+//   3. owner TTL CLASS RRTYPE
+//   4. owner CLASS RRTYPE            (TTL omitted)
+//   5. owner CLASS TTL RRTYPE
+priv fn Scanner.step(mut p: Scanner) -> Option<RR> fails { ParseError } {
+    let st: State = .OwnerDir
+    while true {
+        let (l, ok) = p.c.lex()
+        if !ok { break }
+        if l.err { fail p.error(l.token,l) }
+        match st {
+            .OwnerDir => {
+                if p.default_ttl is .Some(d) { p.h.ttl = d.ttl }
+                p.h.class = IN
+                match l.value {
+                    .Newline => { st = .OwnerDir }
+                    .Owner => {
+                        p.h.name = to_absolute_name(l.token,p.origin) ?? fail p.error("bad owner name",l)
+                        st = .OwnerBl
+                    }
+                    .DirTtl | .DirOrigin | .DirInclude | .DirGenerate => fail p.error("directives are not supported yet",l)
+                    .Rrtype => {
+                        p.h.rrtype = l.torc
+                        st = .Rdata
+                    }
+                    .Class => {
+                        p.h.class = l.torc
+                        st = .AnyNoClassBl
+                    }
+                    // Nothing on the line but the type follows.
+                    .Blank => ()
+                    .String => {
+                        p.take_ttl(l)?
+                        st = .AnyNoTtlBl
+                    }
+                    _ => fail p.error("syntax error at beginning",l)
+                }
+            }
+            .OwnerBl => {
+                if l.value != .Blank { fail p.error("no blank after owner",l) }
+                st = .Any
+            }
+            .Any => {
+                match l.value {
+                    .Rrtype => {
+                        if p.default_ttl.is_none() { fail p.error("missing TTL with no previous value",l) }
+                        p.h.rrtype = l.torc
+                        st = .Rdata
+                    }
+                    .Class => {
+                        p.h.class = l.torc
+                        st = .AnyNoClassBl
+                    }
+                    .String => {
+                        p.take_ttl(l)?
+                        st = .AnyNoTtlBl
+                    }
+                    _ => fail p.error("expecting RR type, TTL or class, not this...",l)
+                }
+            }
+            .AnyNoClassBl => {
+                if l.value != .Blank { fail p.error("no blank before class",l) }
+                st = .AnyNoClass
+            }
+            .AnyNoTtlBl => {
+                if l.value != .Blank { fail p.error("no blank before TTL",l) }
+                st = .AnyNoTtl
+            }
+            .AnyNoTtl => {
+                match l.value {
+                    .Class => {
+                        p.h.class = l.torc
+                        st = .RrtypeBl
+                    }
+                    .Rrtype => {
+                        p.h.rrtype = l.torc
+                        st = .Rdata
+                    }
+                    _ => fail p.error("expecting RR type or class, not this...",l)
+                }
+            }
+            .AnyNoClass => {
+                match l.value {
+                    .String => {
+                        p.take_ttl(l)?
+                        st = .RrtypeBl
+                    }
+                    .Rrtype => {
+                        p.h.rrtype = l.torc
+                        st = .Rdata
+                    }
+                    _ => fail p.error("expecting RR type or TTL, not this...",l)
+                }
+            }
+            .RrtypeBl => {
+                if l.value != .Blank { fail p.error("no blank before RR type",l) }
+                st = .Rrtype
+            }
+            .Rrtype => {
+                if l.value != .Rrtype { fail p.error("unknown RR type",l) }
+                p.h.rrtype = l.torc
+                st = .Rdata
+            }
+            .Rdata => return .Some(p.record(l)?)
+        }
+    }
+    // An input with no records is not an error.
+    .None
+}
+
+// The RDATA of the record whose header is in `p.h`; `l` is the token after
+// the type. Types with a typed variant (and ANY) take their own syntax or
+// the RFC 3597 form; other types only the RFC 3597 form.
+priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
+    let code = p.h.rrtype
+    let typed = has_typed_variant(code) || code == ANY
+    let generic = typed && p.c.peek().token == "\\#"
+    let data: Data = if p.c.peek().token == "" {
+        // No RDATA at all: an RFC 2136 update record.
+        slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
+        empty_data(code)
+    } else {
+        if l.value == .Newline { fail p.error("unexpected newline",l) }
+        let parsed = try {
+            if generic || !typed { generic_rdata(mut p.c,code,typed)? } else { parse_rdata(mut p.c,p.origin,code)? }
+        }
+        match parsed {
+            .Ok(d) => d
+            .Err(e) => fail p.located(e,l)
+        }
+    }
+    RR { name: p.h.name.clone(), class: p.h.class, ttl: p.h.ttl, data }
+}
+
+/// miekg `NewRR`: parse one record in zone file syntax, with class IN and
+/// TTL 3600 unless given, and the root as origin for relative names. Only
+/// the first record is returned; `.None` when the text holds none. Names
+/// keep their case but get canonical escapes (`normalize_name`), where
+/// miekg keeps them as written; an escape the packer refuses fails here.
+///
+/// The RDATA syntax so far covers A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA,
+/// TXT, SPF, AVC, NINFO, SRV and CAA, and the RFC 3597 `\# len hex` form
+/// for every type.
+/// Other typed types fail with "… presentation format not supported yet",
+/// and $ORIGIN, $TTL, $INCLUDE and $GENERATE with "directives are not
+/// supported yet".
+pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
+    // The lexer needs a closing newline.
+    let text = if !s.is_empty() && !s.ends_with("\n") { "$s\n" } else { s.clone() }
+    let p = Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) }
+    p.step()?
+}
+
+// miekg toAbsoluteName: `@` is the origin, an absolute name stays as it
+// is, and a relative one gets the origin appended. Both need a valid name.
+// The result has canonical escapes (normalize_name), so a parsed record is
+// the one that unpacking its wire gives; miekg keeps the name as written.
+// A name ending in a lone backslash stays relative with the origin added,
+// which miekg accepts here and then cannot pack; it is refused here.
+priv fn to_absolute_name(name: str, origin: str) -> Option<str> {
+    if name == "@" {
+        if origin.is_empty() { return .None }
+        return .Some(origin.clone())
+    }
+    if is_domain_name(name).is_none() { return .None }
+    let full = if is_fqdn(name) { name.clone() } else if origin.is_empty() { return .None } else if origin == "." { "$name." } else { "$name.$origin" }
+    if !is_fqdn(full) { return .None }
+    match try normalize_name(full) {
+        .Ok(n) => .Some(n)
+        .Err(_) => .None
+    }
+}

@@ -1,0 +1,120 @@
+namespace dns
+
+priv fn parse_error(s: str) -> str {
+    match try new_rr(s) {
+        .Ok(.Some(rr)) => "ok ${rr.to_string()}"
+        .Ok(.None) => "none"
+        .Err(e) => e.to_string()
+    }
+}
+
+priv fn parsed(s: str) -> RR fails { ParseError, std.Malformed } { new_rr(s)? ?? fail std.Malformed { at: 0 } }
+
+test "new_rr reads back the text of every record it parses" {
+    let owner = "x\\.y.example.org."
+    let rrs: Vec<RR> = [
+        RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.LOCALHOST) },
+        RR { name: owner.clone(), class: CH, data: .Aaaa(std.sys.Ipv6Addr.parse("2001:db8::1")?) },
+        RR { name: "a\\000b\\ c.", class: 77, ttl: 4294967295, data: .Ns("ns\\;1.example.") },
+        RR { name: owner.clone(), data: .Cname(".") },
+        RR { name: owner.clone(), class: ANY, data: .Ptr("\\255.in-addr.arpa.") },
+        RR { name: owner.clone(), data: .Dname("example.") },
+        RR { name: owner.clone(), data: .Mx { preference: 65535, exchange: "mail.example.org." } },
+        RR { name: owner.clone(), data: .Soa(Soa { ns: "ns.example.org.", mbox: "host\\.master.example.org.",
+            serial: 4294967295, refresh: 7200, retry: 3, expire: 4, minimum: 5 }) },
+        RR { name: owner.clone(), data: .Srv { priority: 0, weight: 1, port: 443, target: "srv.example.org." } },
+        RR { name: owner.clone(), data: .Txt([[0,255,10,34,92],[],[65,32,59]]) },
+        RR { name: owner.clone(), data: .Txt([]) },
+        RR { name: owner.clone(), data: .Spf([std.bytes.of_str("v=spf1 -all"),[0,34]]) },
+        RR { name: owner.clone(), data: .Avc([[],[97,92,59]]) },
+        RR { name: owner.clone(), data: .Ninfo([[1,2,3]]) },
+        RR { name: owner.clone(), data: .Caa { flags: 128, tag: "issue", value: std.bytes.of_str("ca.example; x=\"1\"") } },
+        RR { name: owner.clone(), class: NONE, data: .Unknown { code: 65400, bytes: [192,12,0,1] } },
+        RR { name: owner.clone(), data: .Unknown { code: 65401, bytes: [] } },
+    ]
+    for rr in rrs {
+        let text = rr.to_string()
+        assert parsed(text)? == rr
+    }
+}
+
+test "new_rr header forms" {
+    let want = RR { name: "a.", ttl: 300, data: .A(std.sys.Ipv4Addr.parse("1.2.3.4")?) }
+    assert parsed("a. 300 IN A 1.2.3.4")? == want
+    assert parsed("a. IN 300 A 1.2.3.4")? == want
+    assert parsed("a 5m A 1.2.3.4")? == want
+    assert parsed("a. TYPE1 \\# 4 01020304 ; comment")? == RR { ttl: 3600, ..want }
+    assert parsed("a. ( CLASS3\n 300 ) PTR b")? == RR { name: "a.", class: CH, ttl: 300, data: .Ptr("b.") }
+    assert parsed("a. in mx 1 b.")?.data == .Mx { preference: 1, exchange: "b." }
+    // miekg's case folding maps U+017F (long s) to S.
+    assert parsed("a. ſoa a. b. 1 2 3 4 5")?.rtype() == SOA
+    // Absent SOA timers are zero.
+    assert parsed("a. SOA a. b. 7")?.data == .Soa(Soa { ns: "a.", mbox: "b.", serial: 7, refresh: 0, retry: 0, expire: 0, minimum: 0 })
+    assert string_to_ttl("1w2d3h4m5s") == .Some(788645)
+    assert string_to_ttl("4294967296") == .Some(0)
+    assert string_to_ttl("1x").is_none()
+}
+
+test "new_rr text strings, quotes and parentheses" {
+    assert parsed("a. TXT \"a b\" c \"\" \\065\\\"")?.data == .Txt([[97,32,98],[99],[],[65,34]])
+    assert parsed("a. TXT ( a\n b ) ; c")?.data == .Txt([[97],[98]])
+    assert parsed("a. NINFO a \"b c\"")?.data == .Ninfo([[97],[98,32,99]])
+    let long = parsed("a. TXT ${"x".repeat(300)}")?
+    assert long.data is .Txt(chunks) && chunks.len() == 2 && chunks[0].len() == 255
+    assert parsed("a. CAA 0 issue \"ca.example\"")?.data == .Caa { flags: 0, tag: "issue", value: std.bytes.of_str("ca.example") }
+}
+
+test "new_rr empty input, updates and the generic form" {
+    assert new_rr("")?.is_none()
+    assert new_rr("; only a comment\n\n")?.is_none()
+    // RFC 2136: a record with no RDATA.
+    assert parsed("a. NONE A")? == RR { name: "a.", class: NONE, ttl: 3600, data: .Empty { code: A } }
+    assert parsed("a. NONE TXT")?.data == .Txt([])
+    assert parse_error("a. IN TYPE65400 ; c") == "dns: bad RFC3597 Rdata: \"\\n\" at line: 1:19"
+    // As in miekg, ANY here is the type, and TYPEnnn ending the line is
+    // not a type.
+    assert parse_error("a. ANY A") == "dns: not a TTL: \"A\" at line: 1:8"
+    assert parse_error("a. IN TYPE65400") == "dns: not a TTL: \"TYPE65400\" at line: 1:15"
+    // RFC 3597 for a typed type unpacks its RDATA, ignoring extra octets.
+    assert parsed("a. MX \\# 4 000a0000")?.data == .Mx { preference: 10, exchange: "." }
+    assert parsed("a. A \\# 5 0102030405")?.data == .A(std.sys.Ipv4Addr.parse("1.2.3.4")?)
+    assert parsed("a. TXT \\# 0")?.data == .Txt([])
+    assert parsed("a. TYPE65400 \\# 3 ab cdEF")?.data == .Unknown { code: 65400, bytes: [171,205,239] }
+    // A blank first line has no owner, as in miekg.
+    assert parsed(" A 1.1.1.1")?.name == ""
+}
+
+test "new_rr errors match miekg" {
+    assert parse_error("a 1.2.3.4") == "dns: not a TTL: \"1.2.3.4\" at line: 1:9"
+    assert parse_error("a. IN A 1.2.3") == "dns: bad A A: \"1.2.3\" at line: 1:13"
+    assert parse_error("a. IN AAAA 1.2.3.4") == "dns: bad AAAA AAAA: \"1.2.3.4\" at line: 1:18"
+    assert parse_error("a. IN A 1.1.1.1 garbage") == "dns: garbage after rdata: \"garbage\" at line: 1:23"
+    assert parse_error("a. IN IN A 1.1.1.1") == "dns: expecting RR type or TTL, not this...: \"IN\" at line: 1:9"
+    assert parse_error("a. IN SOA ns mbox 1h 2 3 4 5") == "dns: bad SOA zone parameter: \"1h\" at line: 1:21"
+    assert parse_error("a. IN TXT \"unterminated") == "dns: bad TXT Txt: \" \" at line: 1:10"
+    assert parse_error("a. IN TXT (a") == "dns: bad TXT Txt: \"unbalanced brace\" at line: 1:12"
+    assert parse_error("a. IN TXT a)") == "dns: bad TXT Txt: \"extra closing brace\" at line: 1:12"
+    assert parse_error("a. IN CAA 0 issue \"a\" \"b\"") == "dns: bad CAA Value: \"issue\" at line: 1:18"
+    assert parse_error("a. IN MX 65536 mail") == "dns: bad MX Pref: \"65536\" at line: 1:15"
+    assert parse_error("a. IN SRV 1 2 3") == "dns: bad SRV Target: \" \" at line: 1:10"
+    assert parse_error("a. IN NS a..b") == "dns: bad NS Ns: \"a..b\" at line: 1:13"
+    assert parse_error("a. CLASS65536 A 1.1.1.1") == "dns: unknown class: \"unknown class\" at line: 1:14"
+    assert parse_error("a. IN TYPE65400 \\# 3 abcd") == "dns: bad RFC3597 Rdata: \"3\" at line: 1:21"
+    assert parse_error("a. IN TYPE65400 \\# x 00") == "dns: bad RFC3597 Rdata : \"x\" at line: 1:21"
+    assert parse_error("a. SPF (x") == "dns: bad SPF Txt: \"unbalanced brace\" at line: 1:9"
+    assert parse_error("a. AVC \"x") == "dns: bad AVC Txt: \" \" at line: 1:7"
+    assert parse_error("a. NINFO a)") == "dns: bad NINFO ZSData: \"extra closing brace\" at line: 1:11"
+    assert parse_error("a. IN OPT x") == "dns: OPT records do not have a presentation format: \" \" at line: 1:10"
+    assert parse_error("a\tA 1.1.1.1\x01") == "dns: bad A A: \"1.1.1.1\\x01\" at line: 1:12"
+}
+
+test "new_rr errors Blood words its own way" {
+    // miekg checks the hex when it packs, and reports its unpack error.
+    assert parse_error("a. IN TYPE65400 \\# 1 0g") == "dns: encoding/hex: invalid byte: U+0067 'g': \" \" at line: 1:16"
+    assert parse_error("a. IN A \\# 3 010203") == "dns: bad RFC3597 Rdata for A: \" \" at line: 1:8"
+    // Name escapes the packer refuses, and a CAA tag that is not UTF-8.
+    assert parse_error("a. IN PTR \\12x.") == "dns: bad PTR Ptr: \"\\\\12x.\" at line: 1:15"
+    assert parse_error("a. IN CAA 0 is\\255sue \"x\"") == "dns: bad CAA Tag: \"is\\\\255sue\" at line: 1:22"
+    assert parse_error("a. IN HINFO a b") == "dns: HINFO presentation format not supported yet: \" \" at line: 1:12"
+    assert parse_error("$$TTL 300") == "dns: directives are not supported yet: \"$$TTL\" at line: 1:5"
+}

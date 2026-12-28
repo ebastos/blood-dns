@@ -110,6 +110,32 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   pseudo-section is the first OPT; unpack allows only one. Not covered,
   because `unpack` rejects messages miekg accepts and prints: more than one
   OPT, OPT outside the additional section, and a CAA tag that is not UTF-8.
+- `dns.new_rr(text)` ports miekg `NewRR` for one record: owner, TTL and
+  class in either order (`TYPEnnn`, `CLASSnnn`, TTL units such as `1h30m`),
+  comments, parentheses and quoted strings, with origin `.` and a default
+  TTL of 3600. It returns `.None` for blank or comment-only text and fails
+  with a `dns.ParseError` whose `to_string()` is miekg's error text,
+  positions included. A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, TXT,
+  SPF, AVC, NINFO and CAA have their own syntax; every type takes RFC 3597
+  `\# len hex`, and a typed one unpacks it (extra octets ignored, as miekg
+  does). No RDATA at all gives the RFC 2136 empty value. Other types fail
+  with `<TYPE> presentation format not supported yet`, and `$` directives
+  with `directives are not supported yet`, where miekg applies them (a lone
+  `$TTL` or `$ORIGIN` line gives no record). `dns.string_to_ttl` ports
+  `stringToTTL`. For the types above `new_rr(rr.to_string()) == rr`, except
+  with empty RDATA or a CAA value octet `\` (its text is ambiguous, as in
+  miekg), and interop checks new_rr against miekg on random record text,
+  edge cases and mutations: same accept/reject, errors, wire and text.
+  Known divergences: names get canonical escapes, and a name escape the
+  packer refuses (`\1x`, `\256`, a final lone backslash) fails to parse;
+  hex for an untyped type is checked at parse time, where miekg fails at
+  pack; a typed RFC 3597 body Blood cannot unpack fails as
+  `bad RFC3597 Rdata for <TYPE>`, not with miekg's unpack error; a CAA tag
+  that is not UTF-8 is refused. With no RDATA miekg packs zero fields (20
+  octets for SOA); Blood packs an empty RDATA. A line that starts with a
+  blank has the empty owner, as in miekg, which packs it as the root;
+  Blood's pack refuses it. Likewise an OPT record parses with any owner,
+  but Blood packs OPT only with the root as owner.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -294,7 +320,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, system search domains, zone-file parsing, transfers,
-dynamic updates, TSIG signing, DNSSEC validation, DoT or DoH. Use a trusted
-resolver; plain DNS is not authenticated. See [NOTICE](NOTICE) for upstream
-attribution.
+resolution, caching, system search domains, zone files (only single
+records, with `new_rr`), transfers, dynamic updates, TSIG signing, DNSSEC
+validation, DoT or DoH. Use a trusted resolver; plain DNS is not
+authenticated. See [NOTICE](NOTICE) for upstream attribution.

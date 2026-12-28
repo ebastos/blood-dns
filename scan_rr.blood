@@ -1,0 +1,318 @@
+namespace dns
+
+// RDATA parsers, ported from miekg/dns v1.1.57 scan_rr.go. Each reads the
+// tokens after the type's blank. Errors carry the token they happened at;
+// one with no token takes the token before the RDATA (Scanner.located).
+
+priv fn bad(message: str, l: Lex) -> ParseError {
+    ParseError { message: message.clone(), token: l.token.clone(), line: l.line, column: l.column }
+}
+
+// A ParseError with no token of its own.
+priv fn bad_here(message: str) -> ParseError { ParseError { message: message.clone(), token: "", line: 0, column: 0 } }
+
+// miekg slurpRemainder: after the RDATA only a blank and the end of the
+// line may follow.
+priv fn slurp_remainder(mut c: Lexer) fails { ParseError } {
+    let l = next_token(mut c)
+    if l.value == .Blank {
+        let end = next_token(mut c)
+        if end.value != .Newline && end.value != .Eof { fail bad("garbage after rdata",end) }
+    } else if l.value != .Newline && l.value != .Eof {
+        fail bad("garbage after rdata",l)
+    }
+}
+
+// Discard one token: miekg skips the blank between fields without looking.
+priv fn skip(mut c: Lexer) { let _ = next_token(mut c) }
+
+priv fn name_field(mut c: Lexer, origin: str, message: str) -> str fails { ParseError } {
+    let l = next_token(mut c)
+    match to_absolute_name(l.token,origin) {
+        .Some(name) if !l.err => name
+        _ => fail bad(message,l)
+    }
+}
+
+priv fn uint_field(mut c: Lexer, max: u64, message: str) -> u64 fails { ParseError } {
+    let l = next_token(mut c)
+    match parse_uint(l.token,max) {
+        .Some(v) if !l.err => v
+        _ => fail bad(message,l)
+    }
+}
+
+// miekg endingToString: the rest of the line's strings, blanks dropped.
+priv fn ending_to_string(mut c: Lexer, message: str) -> str fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    let first = next_token(mut c)
+    let l = first
+    while l.value != .Newline && l.value != .Eof {
+        if l.err { fail bad(message,l) }
+        match l.value {
+            .String => out.push_str(l.token)
+            .Blank => ()
+            _ => fail bad(message,l)
+        }
+        let n = next_token(mut c)
+        l = n
+    }
+    out.to_str() ?? ""
+}
+
+// miekg endingToTxtSlice: the rest of the line as character-strings, still
+// escaped. Quoted strings may be empty; an unquoted string longer than 255
+// octets is cut into 255-octet pieces before unescaping, as miekg cuts it.
+priv fn ending_to_txt_slice(mut c: Lexer, message: str) -> Vec<Vec<u8>> fails { ParseError } {
+    let first = next_token(mut c)
+    if first.err { fail bad(message,first) }
+    let l = first
+    let out: Vec<Vec<u8>> = []
+    let quote = false
+    let empty = false
+    while l.value != .Newline && l.value != .Eof {
+        if l.err { fail bad(message,l) }
+        match l.value {
+            .String => {
+                empty = false
+                let b = std.bytes.of_str(l.token)
+                let at: u64 = 0
+                while at+255 < b.len() {
+                    out.push(b.view_of()[at..at+255].to_vec())
+                    at += 255
+                }
+                out.push(b.view_of()[at..b.len()].to_vec())
+            }
+            .Blank => if quote { fail bad(message,l) }
+            .Quote => {
+                if empty && quote { out.push([]) }
+                quote = !quote
+                empty = true
+            }
+            _ => fail bad(message,l)
+        }
+        let n = next_token(mut c)
+        l = n
+    }
+    if quote { fail bad(message,l) }
+    out
+}
+
+// miekg packTxtString and packOctetString: `\DDD` is one octet (modulo 256,
+// as miekg computes it), `\X` is X, and a final lone backslash is dropped.
+priv fn unescape(s: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 1
+            if i == s.len() { break }
+            if i+3 <= s.len() && digit(s[i]) && digit(s[i+1]) && digit(s[i+2]) {
+                let n = (s[i]-'0').to_u64()*100 + (s[i+1]-'0').to_u64()*10 + (s[i+2]-'0').to_u64()
+                out.push_byte((n % 256).to_u8())
+                i += 2
+            } else {
+                out.push_byte(s[i])
+            }
+        } else {
+            out.push_byte(s[i])
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c-'0') }
+    if c >= 'a' && c <= 'f' { return .Some(c-'a'+10) }
+    if c >= 'A' && c <= 'F' { return .Some(c-'A'+10) }
+    .None
+}
+
+// Go's hex.DecodeString on an even-length string, failing with its message
+// for the first invalid octet: "encoding/hex: invalid byte: U+0067 'g'".
+priv fn hex_octets(s: str) -> Vec<u8> fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i+1 < s.len() {
+        let hi = hex_value(s.byte(i)) ?? fail bad_here(invalid_hex(s.byte(i)))
+        let lo = hex_value(s.byte(i+1)) ?? fail bad_here(invalid_hex(s.byte(i+1)))
+        out.push_byte(hi*16 + lo)
+        i += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Go's "%#U" of the octet as a rune: U+00XX, then the character in quotes
+// when Go counts it printable.
+priv fn invalid_hex(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("encoding/hex: invalid byte: U+")
+    out.push_hex(b.to_u64(),4,.Upper)
+    if (b >= 0x20 && b < 0x7f) || (b >= 0xa1 && b != 0xad) {
+        out.push_str(" '")
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            let utf8: [u8; 2] = [0xc0 | (b >> 6), 0x80 | (b & 0x3f)]
+            out.push_str(std.text.from_utf8_slice(utf8[..]) ?? "")
+        }
+        out.push_byte('\'')
+    }
+    out.to_str() ?? ""
+}
+
+// miekg RFC3597.parse: `\# rdlength hex`, the hex in any number of strings.
+// The length is checked here; the hex digits when they are decoded.
+priv fn rfc3597_hex(mut c: Lexer) -> str fails { ParseError } {
+    let l = next_token(mut c)
+    if l.token != "\\#" { fail bad("bad RFC3597 Rdata",l) }
+    skip(mut c)
+    let n = next_token(mut c)
+    // miekg's message has the trailing space.
+    let size = match parse_uint(n.token,0xffff) {
+        .Some(v) if !n.err => v
+        _ => fail bad("bad RFC3597 Rdata ",n)
+    }
+    let hex = ending_to_string(mut c,"bad RFC3597 Rdata")?
+    if size*2 != hex.len() { fail bad("bad RFC3597 Rdata",n) }
+    hex
+}
+
+// The RFC 3597 form. A typed type unpacks the octets as miekg's
+// fromRFC3597 does: no octets is the type's empty value, and octets left
+// over after the RDATA are ignored. miekg keeps an untyped record's hex
+// unchecked until it packs; here an Unknown needs valid hex at once.
+priv fn generic_rdata(mut c: Lexer, code: u16, typed: bool) -> Data fails { ParseError } {
+    let bytes = hex_octets(rfc3597_hex(mut c)?)?
+    if !typed { return .Unknown { code, bytes } }
+    if bytes.is_empty() { return empty_data(code) }
+    // miekg's ANY unpacks nothing and ignores the octets.
+    if code == ANY { return .Empty { code } }
+    let r = Reader { w: bytes.view_of(), pos: 0 }
+    parse_data(mut r,code) catch { _ => fail bad_here("bad RFC3597 Rdata for ${type_to_string(code)}") }
+}
+
+priv fn parse_a(mut c: Lexer) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    // IPv4 text has no colon; Ipv4Addr.parse is as strict as Go's ParseIP.
+    let ip = match try std.sys.Ipv4Addr.parse(l.token) {
+        .Ok(ip) if !l.err => ip
+        _ => fail bad("bad A A",l)
+    }
+    slurp_remainder(mut c)?
+    .A(ip)
+}
+
+priv fn parse_aaaa_text(mut c: Lexer) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    // IPv6 text needs a colon, so a bare IPv4 address is refused.
+    let ip = match try std.sys.Ipv6Addr.parse(l.token) {
+        .Ok(ip) if !l.err && l.token.contains(":") => ip
+        _ => fail bad("bad AAAA AAAA",l)
+    }
+    slurp_remainder(mut c)?
+    .Aaaa(ip)
+}
+
+priv fn parse_soa_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let ns = name_field(mut c,origin,"bad SOA Ns")?
+    skip(mut c)
+    let mbox = name_field(mut c,origin,"bad SOA Mbox")?
+    skip(mut c)
+    let v: [u32; 5] = [0; 5]
+    for i in 0..5 {
+        let l = next_token(mut c)
+        if l.err { fail bad("bad SOA zone parameter",l) }
+        v[i] = match parse_uint(l.token,0xffffffff) {
+            .Some(n) => n.to_u32()
+            // The serial must be a number; the timers may have units.
+            .None => if i == 0 { fail bad("bad SOA zone parameter",l) } else { string_to_ttl(l.token) ?? fail bad("bad SOA zone parameter",l) }
+        }
+        if i < 4 { skip(mut c) }
+    }
+    slurp_remainder(mut c)?
+    .Soa(Soa { ns, mbox, serial: v[0], refresh: v[1], retry: v[2], expire: v[3], minimum: v[4] })
+}
+
+priv fn parse_srv_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let priority = uint_field(mut c,0xffff,"bad SRV Priority")?.to_u16()
+    skip(mut c)
+    let weight = uint_field(mut c,0xffff,"bad SRV Weight")?.to_u16()
+    skip(mut c)
+    let port = uint_field(mut c,0xffff,"bad SRV Port")?.to_u16()
+    skip(mut c)
+    let target = name_field(mut c,origin,"bad SRV Target")?
+    slurp_remainder(mut c)?
+    .Srv { priority, weight, port, target }
+}
+
+// The tag is kept as text, so one whose octets are not UTF-8 is refused
+// (unpack refuses it too); miekg accepts it.
+priv fn parse_caa_text(mut c: Lexer) -> Data fails { ParseError } {
+    let flags = uint_field(mut c,255,"bad CAA Flag")?.to_u8()
+    skip(mut c)
+    let l = next_token(mut c)
+    if l.value != .String { fail bad("bad CAA Tag",l) }
+    skip(mut c)
+    let s = ending_to_txt_slice(mut c,"bad CAA Value")?
+    if s.len() != 1 { fail bad("bad CAA Value",l) }
+    // The UTF-8 check comes last, so every error miekg reports for the
+    // record is reported first, at the same token.
+    let tag = std.text.from_utf8(unescape(std.bytes.of_str(l.token).view_of())) ?? fail bad("bad CAA Tag",l)
+    .Caa { flags, tag, value: unescape(s[0].view_of()) }
+}
+
+// TXT and the types miekg parses the same way, with their own messages.
+priv fn parse_txt_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let message = match code {
+        SPF => "bad SPF Txt"
+        AVC => "bad AVC Txt"
+        NINFO => "bad NINFO ZSData"
+        _ => "bad TXT Txt"
+    }
+    let chunks: Vec<Vec<u8>> = []
+    for s in ending_to_txt_slice(mut c,message)? { chunks.push(unescape(s.view_of())) }
+    match code {
+        SPF => .Spf(chunks)
+        AVC => .Avc(chunks)
+        NINFO => .Ninfo(chunks)
+        _ => .Txt(chunks)
+    }
+}
+
+priv fn parse_name_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let message = match code {
+        NS => "bad NS Ns"
+        CNAME => "bad CNAME Target"
+        PTR => "bad PTR Ptr"
+        _ => "bad DNAME Target"
+    }
+    let name = name_field(mut c,origin,message)?
+    slurp_remainder(mut c)?
+    name_data(code,move name)
+}
+
+priv fn parse_mx_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let preference = uint_field(mut c,0xffff,"bad MX Pref")?.to_u16()
+    skip(mut c)
+    let exchange = name_field(mut c,origin,"bad MX Mx")?
+    slurp_remainder(mut c)?
+    .Mx { preference, exchange }
+}
+
+// A typed type's own presentation syntax.
+priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    match code {
+        A => parse_a(mut c)?
+        AAAA => parse_aaaa_text(mut c)?
+        NS | CNAME | PTR | DNAME => parse_name_text(mut c,origin,code)?
+        MX => parse_mx_text(mut c,origin)?
+        SOA => parse_soa_text(mut c,origin)?
+        SRV => parse_srv_text(mut c,origin)?
+        TXT | SPF | AVC | NINFO => parse_txt_text(mut c,code)?
+        CAA => parse_caa_text(mut c)?
+        OPT | ANY | NULL | TSIG => fail bad_here("${type_to_string(code)} records do not have a presentation format")
+        _ => fail bad_here("${type_to_string(code)} presentation format not supported yet")
+    }
+}
