@@ -117,3 +117,73 @@ test "every typed variant is known and cannot be smuggled through Unknown" {
     q.answer.push(RR { name: ".", data: .Unknown { code: A, bytes: [127,0,0,1] } })
     assert (try q.pack()).is_err()
 }
+
+test "type names use miekg spellings and unnamed codes print generically" {
+    assert type_to_string(A) == "A" && type_to_string(NSAPPTR) == "NSAP-PTR"
+    assert type_to_string(0) == "None" && type_to_string(65535) == "Reserved"
+    assert type_to_string(DLV) == "DLV" && type_to_string(AMTRELAY) == "AMTRELAY"
+    assert type_to_string(11) == "TYPE11" && type_to_string(65400) == "TYPE65400"
+    assert string_to_type("HTTPS") == .Some(HTTPS) && string_to_type("NSAP-PTR") == .Some(23u16)
+    assert string_to_type("ANY") == .Some(ANY)
+    assert string_to_type("https").is_none() && string_to_type("TYPE1").is_none()
+    for code in 0..=65535u64 {
+        let name = type_to_string(code.to_u16())
+        match string_to_type(name) {
+            .Some(c) => assert c == code.to_u16()
+            .None => assert name == "TYPE$code"
+        }
+    }
+}
+
+test "class names round-trip except ANY, which miekg prints as CLASS255" {
+    assert class_to_string(IN) == "IN" && class_to_string(CS) == "CS"
+    assert class_to_string(CH) == "CH" && class_to_string(HS) == "HS"
+    assert class_to_string(NONE) == "NONE" && class_to_string(ANY) == "CLASS255"
+    assert class_to_string(1232) == "CLASS1232"
+    assert string_to_class("CH") == .Some(3u16) && string_to_class("ANY") == .Some(255u16)
+    assert string_to_class("CLASS1").is_none()
+}
+
+test "opcode and rcode names cover the extended rcodes and miekg aliases" {
+    assert opcode_to_string(QUERY) == "QUERY" && opcode_to_string(NOTIFY) == "NOTIFY"
+    assert opcode_to_string(UPDATE) == "UPDATE" && opcode_to_string(3) == "OPCODE3"
+    assert opcode_to_string(15) == "OPCODE15"
+    assert string_to_opcode("IQUERY") == .Some(IQUERY) && string_to_opcode("STATUS") == .Some(STATUS)
+    assert string_to_opcode("NOTIMP").is_none()
+    assert rcode_to_string(NOTIMP) == "NOTIMP" && rcode_to_string(BADVERS) == "BADSIG"
+    assert rcode_to_string(BADCOOKIE) == "BADCOOKIE" && rcode_to_string(11) == "RCODE11"
+    assert rcode_to_string(4095) == "RCODE4095"
+    assert string_to_rcode("NOTIMPL") == .Some(NOTIMP) && string_to_rcode("NOTIMP") == .Some(4u16)
+    assert string_to_rcode("BADTRUNC") == .Some(22u16) && string_to_rcode("BADVERS").is_none()
+    for code in 0..24u64 {
+        let name = rcode_to_string(code.to_u16())
+        if !name.starts_with("RCODE") { assert string_to_rcode(name) == .Some(code.to_u16()) }
+    }
+    let m = Msg.reply(Msg.query(1,".",A),NOERROR)
+    m.set_edns(1232,false)
+    m.additional[0].ttl = m.additional[0].ttl | (1u32 << 24)
+    assert rcode_to_string(m.rcode()) == "BADSIG"
+}
+
+test "every type constant maps to its miekg mnemonic and back" {
+    let expected: [(u16, str); 84] = [
+        (A, "A"), (NS, "NS"), (MD, "MD"), (MF, "MF"), (CNAME, "CNAME"), (SOA, "SOA"),
+        (MB, "MB"), (MG, "MG"), (MR, "MR"), (NULL, "NULL"), (PTR, "PTR"), (HINFO, "HINFO"),
+        (MINFO, "MINFO"), (MX, "MX"), (TXT, "TXT"), (RP, "RP"), (AFSDB, "AFSDB"), (X25, "X25"),
+        (ISDN, "ISDN"), (RT, "RT"), (NSAPPTR, "NSAP-PTR"), (SIG, "SIG"), (KEY, "KEY"), (PX, "PX"),
+        (GPOS, "GPOS"), (AAAA, "AAAA"), (LOC, "LOC"), (NXT, "NXT"), (EID, "EID"), (NIMLOC, "NIMLOC"),
+        (SRV, "SRV"), (ATMA, "ATMA"), (NAPTR, "NAPTR"), (KX, "KX"), (CERT, "CERT"), (DNAME, "DNAME"),
+        (OPT, "OPT"), (APL, "APL"), (DS, "DS"), (SSHFP, "SSHFP"), (IPSECKEY, "IPSECKEY"), (RRSIG, "RRSIG"),
+        (NSEC, "NSEC"), (DNSKEY, "DNSKEY"), (DHCID, "DHCID"), (NSEC3, "NSEC3"), (NSEC3PARAM, "NSEC3PARAM"), (TLSA, "TLSA"),
+        (SMIMEA, "SMIMEA"), (HIP, "HIP"), (NINFO, "NINFO"), (RKEY, "RKEY"), (TALINK, "TALINK"), (CDS, "CDS"),
+        (CDNSKEY, "CDNSKEY"), (OPENPGPKEY, "OPENPGPKEY"), (CSYNC, "CSYNC"), (ZONEMD, "ZONEMD"), (SVCB, "SVCB"), (HTTPS, "HTTPS"),
+        (SPF, "SPF"), (UINFO, "UINFO"), (UID, "UID"), (GID, "GID"), (UNSPEC, "UNSPEC"), (NID, "NID"),
+        (L32, "L32"), (L64, "L64"), (LP, "LP"), (EUI48, "EUI48"), (EUI64, "EUI64"), (TKEY, "TKEY"),
+        (TSIG, "TSIG"), (IXFR, "IXFR"), (AXFR, "AXFR"), (MAILB, "MAILB"), (MAILA, "MAILA"), (ANY, "ANY"),
+        (URI, "URI"), (CAA, "CAA"), (AVC, "AVC"), (AMTRELAY, "AMTRELAY"), (TA, "TA"), (DLV, "DLV"),
+    ]
+    for e in expected {
+        assert type_to_string(e.0) == e.1
+        assert string_to_type(e.1) == .Some(e.0)
+    }
+}

@@ -1,0 +1,70 @@
+# Feature-parity plan: blood-dns vs miekg/dns v1.1.57
+
+## Where we are (about 1,000 lines)
+
+- Message pack/unpack with name compression, header flags, EDNS OPT and the DO bit.
+- Typed records: A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, OPT. Others decode as Unknown.
+- Client: UDP with TCP fallback on truncation, timeout, `exchange` and `lookup`.
+- Server: one-shot UDP/TCP helpers and `udp_reply` truncation.
+- Go interop tests against miekg/dns.
+
+## Gaps, in build order
+
+Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `interop/dns_test.go`.
+
+1. Core wire completeness
+   - Full constant tables: every RR type, class (CH, HS, NONE, ANY), opcode (QUERY, NOTIFY, UPDATE) and rcode, including extended rcodes through OPT. Add name maps (`TypeToString`, `StringToType`, and the same for rcodes).
+   - Strict name handling: label/length limits, escaped `\DDD` and `\.` text form, case-insensitive compare, canonical lowercase, and pointer-loop protection.
+   - Helpers matching miekg: `IsFqdn`, `Fqdn`, `SplitDomainName`, `CountLabel`, `CompareDomainName`, `IsSubDomain`, `IsDomainName`, `ReverseAddr`.
+   - `Msg` helpers: `SetQuestion`, `SetReply`, `SetRcode`, `SetEdns0`, `IsEdns0`, `Copy`, `Len`, `Truncate(size)` with miekg's RRset-aware rules, and `Compress` toggle.
+   - `RR.String()` in presentation format and `Msg.String()` in dig style.
+
+2. More RR types (typed encode/decode/String)
+   - Common: HINFO, NAPTR, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SVCB, HTTPS (with SvcParams), LOC, CERT, RP, AFSDB, NULL, SPF.
+   - DNSSEC: DS, DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, CDS, CDNSKEY, CSYNC, ZONEMD, with type-bitmap codec.
+   - Transaction/meta: TSIG, TKEY, plus RFC 3597 generic `\# len hex` form for unknown types.
+   - EDNS options as typed values: NSID, client subnet (ECS), cookie, padding, TCP keepalive, expire, extended DNS error (EDE), UL, DAU/DHU/N3U, local options.
+
+3. Text parsing
+   - `NewRR(str)` for a single record.
+   - Zone file parser (`ZoneParser`): `$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`, parentheses, comments, quoted strings, relative names and owner inheritance.
+
+4. DNSSEC
+   - Key tag, DS digest (SHA-1/256/384), canonical RRset ordering and wire form.
+   - Sign and verify RRSIG for RSA/SHA-256/512, ECDSA P-256/P-384 and Ed25519. This depends on what Blood's stdlib offers for crypto; check first and record any gap.
+   - Key generation and private-key file read/write (BIND format).
+   - NSEC/NSEC3 hashing and denial-of-existence checks.
+
+5. Transaction security
+   - TSIG sign/verify (HMAC-SHA1/224/256/384/512) for client, server and multi-message transfers.
+   - SIG(0) sign/verify, reusing the DNSSEC signers.
+
+6. Client parity
+   - Reusable `Conn` (`Dial`, `ReadMsg`, `WriteMsg`), TCP pipelining with ID matching, configurable UDP size, net choice (udp, tcp, tcp-tls).
+   - DNS over TLS if Blood exposes TLS; otherwise note as blocked.
+   - `ClientConfigFromFile` for `/etc/resolv.conf` (nameservers, search, ndots, timeout, attempts) and name expansion with search lists.
+   - Context-style cancellation and per-exchange deadlines.
+
+7. Server parity
+   - Long-running `Server` with `ListenAndServe`, `ActivateAndServe`, graceful `Shutdown`, worker pool, read/write timeouts.
+   - `ServeMux` with `HandleFunc` and longest-suffix zone matching; `ResponseWriter` with `WriteMsg`, `LocalAddr`, `RemoteAddr`, `Hijack`.
+   - `MsgAcceptFunc` filtering, TSIG secret maps, TCP idle timeouts and multiple queries per connection.
+
+8. Zone transfers, NOTIFY and UPDATE
+   - `Transfer` for AXFR/IXFR, both inbound (`In`) and outbound (`Out`), with TSIG on each envelope.
+   - Dynamic update builders: `Insert`, `Remove`, `RemoveRRset`, `RemoveName`, `NameUsed`, `NameNotUsed`, `RRsetUsed`, `RRsetNotUsed`.
+   - NOTIFY send and receive.
+
+9. Utilities and polish
+   - `dnsutil`-style helpers (`AddOrigin`, `TrimDomainName`), RR `Header()` and `Copy`, `IsDuplicate`, `Dedup`.
+   - Fuzz-style tests for unpack and the zone parser, plus benchmarks.
+   - Update the README with an API map from miekg names to Blood names.
+
+## Risks to check first
+
+- Crypto and TLS support in Blood 0.0.25 stdlib. Items 4, 5 and DoT depend on it.
+- Concurrency primitives for a multi-worker server and pipelined client.
+
+## Definition of done
+
+Every miekg/dns public type and function either has a Blood equivalent listed in the README API map, or is marked as not applicable with a reason. The interop suite round-trips every RR type and every message feature against miekg/dns v1.1.57.
