@@ -1,0 +1,53 @@
+namespace oracle
+
+priv fn answer(request: dns.Msg) -> dns.Msg {
+    let m = dns.Msg.reply(request,dns.NOERROR)
+    m.flags = m.flags | dns.AA
+    if request.question.len() == 1 {
+        m.answer.push(dns.RR { name: request.question[0].name.clone(), ttl: 42, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    }
+    m
+}
+
+priv fn server(tcp: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let fd = if tcp { std.sys.Net.listen(addr,std.sys.ListenOptions {})? } else { std.sys.Net.socket(.V4,.Datagram)? }
+    defer std.sys.Net.close_quiet(move fd)
+    if !tcp { std.sys.Net.bind(fd,addr)? }
+    std.sys.Stdio.write_out("${std.sys.Net.local_port(fd)?}\n")?
+    if tcp {
+        let peer = std.sys.Net.accept(fd)?
+        defer std.sys.Net.close_quiet(move peer)
+        dns.serve_tcp_once(peer,2000,{ q => answer(q) })?
+    } else {
+        dns.serve_udp_once(fd,{ q => answer(q) })?
+    }
+}
+
+priv fn round_trip() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(65535)?
+    let msg = dns.unpack(raw.view_of())?
+    std.sys.Stdio.write_out(msg.pack()?.view_of())?
+}
+
+priv fn print_reply(result: dns.Exchange) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ips = std.text.join(result.message.addresses(),",")
+    // Show renders "Transport.Tcp"; the Go oracle expects the bare name.
+    let transport = if result.transport == .Tcp { "Tcp" } else { "Udp" }
+    std.sys.Stdio.write_out("$transport:${result.message.rcode()}:$ips")?
+}
+
+pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
+    provide { std.sys.Host } {
+        let mode = std.sys.Env.arg(0) ?? "wire"
+        if mode == "wire" { round_trip()?; return }
+        if mode == "serve-udp" || mode == "serve-tcp" { server(mode == "serve-tcp")?; return }
+        let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
+        let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 2000 } }
+        let result = client.lookup(addr,mode,dns.A) catch {
+            dns.Error.Timeout => { std.sys.Stdio.write_out("timeout")?; return }
+            e => fail e
+        }
+        print_reply(result)?
+    }
+}

@@ -1,0 +1,162 @@
+namespace dns
+
+priv struct Encoder {
+    buf: std.bytes.Bytes,
+    compress: bool,
+    suffixes: Map<str,u16>,
+}
+
+/// RFC 3597 forbids compressing names inside RDATA of types defined later
+/// than RFC 1035, such as SRV and DNAME.
+@derive(Copy, Eq)
+priv enum Compression { Allowed, Forbidden }
+
+priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error } {
+    let raw = name_bytes(name)?
+    let w = raw.view_of()
+    let i: u64 = 0
+    while w[i] != 0 {
+        if e.compress && mode == .Allowed {
+            let cursor = i
+            let key = read_name(w,mut cursor)?
+            if e.suffixes.lookup(key) is .Some(offset) {
+                e.buf.push_u16_be(0xc000 | offset)
+                return
+            }
+            // Pointers carry 14 bits of offset.
+            if e.buf.len() < 16384 { e.suffixes.insert(key,e.buf.len().to_u16()) }
+        }
+        let end = i+1+w[i].to_u64()
+        e.buf.push_bytes(w[i..end])
+        i = end
+    }
+    e.buf.push_byte(0)
+}
+
+priv fn checked16(n: u64) -> u16 fails { Error } {
+    if n > 65535 { fail .TooLarge }
+    n.to_u16()
+}
+
+priv fn validate_edns(m: Msg) fails { Error } {
+    for rr in m.answer { if rr.rtype() == OPT { fail .InvalidRecord } }
+    for rr in m.authority { if rr.rtype() == OPT { fail .InvalidRecord } }
+    let found = false
+    for rr in m.additional {
+        if rr.rtype() != OPT { continue }
+        if found || rr.name != "." { fail .InvalidRecord }
+        found = true
+    }
+}
+
+priv fn put_soa(mut e: Encoder, soa: Soa) fails { Error } {
+    write_name(mut e,soa.ns,.Allowed)?
+    write_name(mut e,soa.mbox,.Allowed)?
+    e.buf.push_u32_be(soa.serial)
+    e.buf.push_u32_be(soa.refresh)
+    e.buf.push_u32_be(soa.retry)
+    e.buf.push_u32_be(soa.expire)
+    e.buf.push_u32_be(soa.minimum)
+}
+
+priv fn put_chunks(mut b: std.bytes.Bytes, chunks: Vec<Vec<u8>>) fails { Error } {
+    for chunk in chunks {
+        if chunk.len() > 255 { fail .InvalidRecord }
+        b.push_byte(chunk.len().to_u8())
+        b.push_bytes(chunk.view_of())
+    }
+}
+
+priv fn put_options(mut b: std.bytes.Bytes, options: Vec<EdnsOption>) fails { Error } {
+    for opt in options {
+        b.push_u16_be(opt.code)
+        b.push_u16_be(checked16(opt.data.len())?)
+        b.push_bytes(opt.data.view_of())
+    }
+}
+
+priv fn put_caa(mut b: std.bytes.Bytes, flags: u8, tag: str, value: Vec<u8>) fails { Error } {
+    if tag.len() > 255 { fail .InvalidRecord }
+    b.push_byte(flags)
+    b.push_byte(tag.len().to_u8())
+    b.push_str(tag)
+    b.push_bytes(value.view_of())
+}
+
+// Grouped by RDATA shape, matching `RR.rtype` and `parse_data`.
+priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
+    match data {
+        .Ns(name) | .Cname(name) | .Ptr(name) => write_name(mut e,name,.Allowed)?
+        .Dname(name) => write_name(mut e,name,.Forbidden)?
+        .A(_) | .Aaaa(_) | .Txt(_) | .Caa { .. } | .Opt(_) | .Unknown { .. } => put_flat(mut e.buf,data)?
+        .Mx { preference, exchange } => {
+            e.buf.push_u16_be(preference)
+            write_name(mut e,exchange,.Allowed)?
+        }
+        .Srv { priority, weight, port, target } => {
+            e.buf.push_u16_be(priority)
+            e.buf.push_u16_be(weight)
+            e.buf.push_u16_be(port)
+            write_name(mut e,target,.Forbidden)?
+        }
+        .Soa(soa) => put_soa(mut e,soa)?
+    }
+}
+
+// RDATA with no domain names (opaque Unknown bytes included), so no
+// compression state is needed.
+priv fn put_flat(mut b: std.bytes.Bytes, data: Data) fails { Error } {
+    match data {
+        .A(ip) => b.push_u32_be(ip.bits())
+        .Aaaa(ip) => b.push_bytes(ip.octets())
+        .Txt(chunks) => put_chunks(mut b,chunks)?
+        .Caa { flags, tag, value } => put_caa(mut b,flags,tag,value)?
+        .Opt(opts) => put_options(mut b,opts)?
+        .Unknown { code, bytes } => put_unknown(mut b,code,bytes)?
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn put_unknown(mut b: std.bytes.Bytes, code: u16, bytes: Vec<u8>) fails { Error } {
+    // A typed variant exists; opaque bytes would bypass its validation.
+    if has_typed_variant(code) { fail .InvalidRecord }
+    b.push_bytes(bytes.view_of())
+}
+
+priv fn put_section(mut e: Encoder, records: Vec<RR>) fails { Error } {
+    for rr in records {
+        write_name(mut e,rr.name,.Allowed)?
+        e.buf.push_u16_be(rr.rtype())
+        e.buf.push_u16_be(rr.class)
+        e.buf.push_u32_be(rr.ttl)
+        let start = e.buf.len()
+        e.buf.push_u16_be(0)
+        put_data(mut e,rr.data)?
+        let size = checked16(e.buf.len()-start-2)?
+        e.buf.set(start,(size >> 8).to_u8())
+        e.buf.set(start+1,(size & 255).to_u8())
+    }
+}
+
+/// Size is checked once at the end: a message over 64 KiB also implies an
+/// oversized RDATA, so per-field checks would only fail earlier.
+pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
+    validate_edns(m)?
+    let e = Encoder { buf: std.bytes.Bytes.new(), compress, suffixes: Map.new() }
+    e.buf.push_u16_be(m.id)
+    e.buf.push_u16_be(m.flags)
+    e.buf.push_u16_be(checked16(m.question.len())?)
+    e.buf.push_u16_be(checked16(m.answer.len())?)
+    e.buf.push_u16_be(checked16(m.authority.len())?)
+    e.buf.push_u16_be(checked16(m.additional.len())?)
+    for q in m.question {
+        write_name(mut e,q.name,.Allowed)?
+        e.buf.push_u16_be(q.qtype)
+        e.buf.push_u16_be(q.qclass)
+    }
+    put_section(mut e,m.answer)?
+    put_section(mut e,m.authority)?
+    put_section(mut e,m.additional)?
+    if e.buf.len() > 65535 { fail .TooLarge }
+    std.bytes.Bytes.into_vec(move e.buf)
+}

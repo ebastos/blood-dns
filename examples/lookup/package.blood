@@ -1,0 +1,6 @@
+Package {
+    name: "lookup"
+    entry: "lookup.main"
+    caps: [.Net, .Clock, .Random, .Env, .Stdio]
+    deps: [Dep { name: "dns", caps: [.Clock, .Net, .Random] }]
+}

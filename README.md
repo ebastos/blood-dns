@@ -1,0 +1,111 @@
+# blood-dns
+
+A native Blood DNS message library and stub client with small server helpers.
+The API follows [miekg/dns](https://github.com/miekg/dns) where practical.
+The library needs only Blood's standard library. It does not run `dig`, load
+Go code, or use FFI. The interoperability tests use miekg/dns v1.1.57.
+
+## Try a query
+
+With Blood 0.0.25 and a native Clang toolchain:
+
+```sh
+mkdir -p bin
+blood build lookup.main -o bin/lookup
+bin/lookup 1.1.1.1:53 example.org
+```
+
+Replace the endpoint with your resolver's address. For IPv6 include brackets
+around the IP, e.g. `[::1]:53`. The example prints A addresses to stdout and
+the response code, transport and elapsed nanoseconds to stderr. It exits 1
+for a negative or empty answer.
+
+## Use from another Blood application
+
+For local development, put the library and your app in the same Blood
+workspace. Copy the library's `package.blood`, top-level source files and
+`wire/` into a member named `dns/`. Do not copy the repository's workspace
+manifest, examples, or interop test program into that member.
+
+```blood
+// workspace.blood at the common parent
+Workspace { members: ["dns", "app"] }
+```
+
+```blood
+// app/package.blood
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [Dep { name: "dns", caps: [.Net, .Clock, .Random] }]
+}
+```
+
+```blood
+namespace app
+
+pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
+    provide { std.sys.Host } {
+        let resolver = std.sys.SocketAddr.parse("1.1.1.1:53")?
+        let client = dns.Client { timeout_ms: 3000 }
+        let result = client.lookup(resolver,"example.org",dns.A)?
+        let reply = result.message
+        if reply.rcode() == dns.NOERROR {
+            for ip in reply.addresses() { std.sys.Stdio.write_out("$ip\n")? }
+        }
+    }
+}
+```
+
+## API
+
+- `dns.Msg.query(id, name, qtype)` creates a recursive IN query. Use
+  `client.lookup` for a random ID, or `client.exchange(addr, msg)` for a
+  caller-built message. The latter preserves your ID and flags.
+- `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
+  disable compression and `dns.unpack(packet.view_of())` to parse it.
+  The codec checks bounds, RDLENGTH, pointer direction and expanded name
+  length. It rejects trailing bytes. TCP length framing is handled separately.
+- `dns.fqdn(name)` validates a presentation name and returns its canonical
+  escaped absolute form without changing case. Use ASCII or preconverted
+  IDNA names for ordinary hostnames. `dns.reverse_addr(ip)` accepts a
+  `std.sys.IpAddr` and returns the corresponding PTR owner name.
+- `msg.question`, `answer`, `authority` and `additional` are ordered vectors.
+  Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types:
+  A, AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA and OPT. Unknown
+  RDATA is opaque; only re-emit it if it contains no packet-relative pointers.
+- `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO.
+  EDNS option codes and payloads are preserved. DO requests records; it
+  does not validate DNSSEC. `msg.rcode()` includes the extended RCODE.
+- `dns.Client {}` defaults to UDP with a 2-second budget. A matching TC
+  reply retries over TCP within that same budget. Set `transport: .Tcp` or
+  `tcp_fallback: false` to override. The result includes the final transport
+  and elapsed nanoseconds. I/O and protocol errors are failures; NXDOMAIN
+  and SERVFAIL are valid responses. `addresses()` collects answer-section
+  A/AAAA records, not a validated CNAME chain.
+- `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
+  handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
+  framed request on an accepted socket, leaving it nonblocking. The caller
+  owns socket lifetime, request loops, concurrency and policy. The UDP
+  helper returns a truncated question-only reply when the answer is too big.
+  See [the test server](interop/main.blood).
+
+## Verification
+
+```sh
+make test       # Blood unit tests, no external DNS service
+make interop    # build the Blood peer, run Go loopback tests
+make check      # both suites, type checking, lint, example build
+```
+
+The Go harness needs Go 1.23+ and fetches its pinned dependencies on first
+use. It compares uncompressed wire bytes after round-tripping compressed
+and uncompressed Go packets through Blood. It also tests both directions
+over UDP and TCP, negative answers, mismatches, timeout and truncation.
+
+## Scope
+
+This is not a full port of miekg/dns. It does not implement recursive
+resolution, caching, system search domains, zone-file parsing, transfers,
+dynamic updates, TSIG, DNSSEC validation, DoT or DoH. Use a trusted resolver;
+plain DNS is not authenticated. See [NOTICE](NOTICE) for upstream attribution.

@@ -1,0 +1,152 @@
+namespace dns
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ShortPacket, InvalidName, BadPointer, InvalidRecord, InvalidMessage,
+    TooLarge, Timeout, Mismatch, Truncated, InvalidTimeout, RandomUnavailable,
+}
+
+@derive(Eq)
+pub struct Question {
+    pub name: str,
+    pub qtype: u16,
+    pub qclass: u16 = IN,
+}
+
+@derive(Eq)
+pub struct EdnsOption { pub code: u16, pub data: Vec<u8> }
+
+@derive(Eq)
+pub struct Soa {
+    pub ns: str, pub mbox: str, pub serial: u32, pub refresh: u32,
+    pub retry: u32, pub expire: u32, pub minimum: u32,
+}
+
+/// TXT chunks and unrecognized RDATA are binary, not necessarily UTF-8.
+@derive(Eq)
+pub enum Data {
+    A { ip: std.sys.Ipv4Addr },
+    Aaaa { ip: std.sys.Ipv6Addr },
+    Ns { name: str },
+    Cname { name: str },
+    Ptr { name: str },
+    Dname { name: str },
+    Mx { preference: u16, exchange: str },
+    Soa { value: Soa },
+    Txt { chunks: Vec<Vec<u8>> },
+    Srv { priority: u16, weight: u16, port: u16, target: str },
+    Caa { flags: u8, tag: str, value: Vec<u8> },
+    Opt { options: Vec<EdnsOption> },
+    Unknown { code: u16, bytes: Vec<u8> },
+}
+
+@derive(Eq)
+pub struct RR {
+    pub name: str,
+    pub class: u16 = IN,
+    pub ttl: u32 = 0,
+    pub data: Data,
+}
+
+pub fn RR.rtype(rr: RR) -> u16 {
+    match rr.data {
+        .Ns(_) | .Cname(_) | .Ptr(_) | .Dname(_) => name_type(rr.data)
+        .A(_) | .Aaaa(_) | .Txt(_) | .Caa { .. } | .Opt(_) => flat_type(rr.data)
+        .Mx { .. } => MX
+        .Srv { .. } => SRV
+        .Soa(_) => SOA
+        .Unknown { code, .. } => code
+    }
+}
+
+// Records whose RDATA is a single domain name.
+priv fn name_type(data: Data) -> u16 {
+    match data {
+        .Ns(_) => NS
+        .Cname(_) => CNAME
+        .Ptr(_) => PTR
+        _ => DNAME
+    }
+}
+
+// Records whose RDATA contains no domain names.
+priv fn flat_type(data: Data) -> u16 {
+    match data {
+        .A(_) => A
+        .Aaaa(_) => AAAA
+        .Txt(_) => TXT
+        .Caa { .. } => CAA
+        _ => OPT
+    }
+}
+
+/// True for every type `RR.rtype` returns from a typed variant.
+pub fn has_typed_variant(code: u16) -> bool {
+    match code {
+        A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | TXT | SRV | CAA | OPT => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct Msg {
+    pub id: u16,
+    pub flags: u16 = 0,
+    pub question: Vec<Question> = [],
+    pub answer: Vec<RR> = [],
+    pub authority: Vec<RR> = [],
+    pub additional: Vec<RR> = [],
+}
+
+pub fn Msg.query(id: u16, name: str, qtype: u16) -> Msg {
+    let fqdn = if name.ends_with(".") { name.clone() } else { "$name." }
+    Msg { id, flags: RD, question: [Question { name: fqdn, qtype }] }
+}
+
+/// Echo the ID, question, opcode, RD and CD of a request.
+pub fn Msg.reply(request: Msg, rcode: u16) -> Msg {
+    let copied = request.flags & (OPCODE_MASK | RD | CD)
+    Msg { id: request.id, flags: QR | copied | (rcode & RCODE_MASK), question: request.question.clone() }
+}
+
+pub fn Msg.is_response(m: Msg) -> bool { (m.flags & QR) != 0 }
+pub fn Msg.truncated(m: Msg) -> bool { (m.flags & TC) != 0 }
+
+/// Index of the OPT pseudo-record. `validate_edns` guarantees at most one.
+pub fn Msg.opt_index(m: Msg) -> Option<u64> {
+    for i in 0..m.additional.len() {
+        if m.additional[i].data is .Opt { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Msg.rcode(m: Msg) -> u16 {
+    let low = m.flags & RCODE_MASK
+    match m.opt_index() {
+        .Some(i) => low | ((m.additional[i].ttl >> 24).to_u16() << 4)
+        .None => low
+    }
+}
+
+pub fn Msg.set_edns(mut m: Msg, size: u16, dnssec_ok: bool) {
+    let bit: u32 = if dnssec_ok { DO } else { 0 }
+    match m.opt_index() {
+        .Some(i) => {
+            m.additional[i].class = size
+            m.additional[i].ttl = (m.additional[i].ttl & (0xffffffff ^ DO)) | bit
+        }
+        .None => m.additional.push(RR { name: ".", class: size, ttl: bit, data: .Opt([]) })
+    }
+}
+
+pub fn Msg.addresses(m: Msg) -> Vec<str> {
+    let out: Vec<str> = []
+    for rr in m.answer {
+        match rr.data {
+            .A(ip) => out.push(ip.text())
+            .Aaaa(ip) => out.push(ip.text())
+            _ => ()
+        }
+    }
+    out
+}

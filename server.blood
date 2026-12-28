@@ -1,0 +1,51 @@
+namespace dns
+
+/// Return a question-only truncated response if the full answer exceeds the
+/// requester's advertised UDP payload or the server's configured ceiling.
+pub fn udp_reply(request: Msg, response: Msg, max_size: u16 = 1232) -> Vec<u8> fails { Error } {
+    if !matches(request,response) { fail .Mismatch }
+    let limit: u16 = match request.opt_index() {
+        .Some(i) => std.num.max(512,std.num.min(max_size,request.additional[i].class))
+        .None => 512
+    }
+    let packet = response.pack()?
+    if packet.len() <= limit.to_u64() { return packet }
+    let small = Msg { id: response.id, flags: response.flags | TC, question: response.question.clone() }
+    let truncated = small.pack()?
+    if truncated.len() > limit.to_u64() { fail .TooLarge }
+    truncated
+}
+
+// Shared by both transports: decode, reject responses, run the handler and
+// check the handler answered the question it was asked.
+priv fn handle(wire: [u8], handler: Msg -> Msg) -> (Msg, Msg) fails { Error } {
+    let request = unpack(wire)?
+    if request.is_response() { fail .InvalidMessage }
+    let response = handler(request)
+    if !matches(request,response) { fail .Mismatch }
+    (request, response)
+}
+
+/// Handle one datagram on a caller-owned bound UDP socket.
+pub fn serve_udp_once(fd: std.os.Fd, handler: Msg -> Msg)
+    needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let buf = std.bytes.Bytes.new()
+    let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
+    let (request, response) = handle(buf.view_of(),handler)?
+    let wire = udp_reply(request,response)?
+    let _ = std.sys.Net.send_to(fd,peer.addr,wire.view_of())?
+}
+
+/// Handle one frame on a caller-owned connected TCP socket, left nonblocking.
+pub fn serve_tcp_once(fd: std.os.Fd, timeout_ms: u32, handler: Msg -> Msg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    if timeout_ms == 0 { fail .InvalidTimeout }
+    let deadline = std.sys.Clock.now()+timeout_ms.to_u64()*1000000
+    std.sys.Net.set_nonblocking(fd,true)?
+    let w = open_waiter(fd,deadline)?
+    defer close_waiter(mut w)
+    let input = read_frame(fd,mut w)?
+    let (_, response) = handle(input.view_of(),handler)?
+    let wire = response.pack()?
+    write_frame(fd,mut w,wire.view_of())?
+}

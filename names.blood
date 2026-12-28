@@ -1,0 +1,130 @@
+namespace dns
+
+// Presentation form uses a final dot and decimal escapes for non-printable octets.
+priv fn label_text(bytes: [u8], mut out: std.bytes.Bytes) {
+    for c in bytes {
+        if c < 33 || c > 126 {
+            out.push_byte('\\')
+            out.push_byte('0' + c/100)
+            out.push_byte('0' + c/10%10)
+            out.push_byte('0' + c%10)
+        } else {
+            if c == '.' || c == '\\' { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('.')
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn escape(s: str, mut pos: u64) -> u8 fails { Error } {
+    if pos >= s.len() { fail .InvalidName }
+    let c = s.byte(pos)
+    pos += 1
+    if !digit(c) { return c }
+    if pos+2 > s.len() || !digit(s.byte(pos)) || !digit(s.byte(pos+1)) { fail .InvalidName }
+    let n = (c-'0').to_u16()*100 + (s.byte(pos)-'0').to_u16()*10 + (s.byte(pos+1)-'0').to_u16()
+    if n > 255 { fail .InvalidName }
+    pos += 2
+    n.to_u8()
+}
+
+priv fn write_label(s: str, mut pos: u64, mut b: std.bytes.Bytes) fails { Error } {
+    let start = b.len()
+    b.push_byte(0)
+    while pos < s.len() {
+        let c = s.byte(pos)
+        pos += 1
+        if c == '.' { break }
+        if b.len()-start > 63 { fail .InvalidName }
+        b.push_byte(if c == '\\' { escape(s,mut pos)? } else { c })
+    }
+    let size = b.len()-start-1
+    if size == 0 || b.len() >= 255 { fail .InvalidName }
+    b.set(start,size.to_u8())
+}
+
+priv fn name_bytes(s: str) -> std.bytes.Bytes fails { Error } {
+    if s.is_empty() { fail .InvalidName }
+    let b = std.bytes.Bytes.new()
+    if s != "." {
+        let pos: u64 = 0
+        while pos < s.len() { write_label(s,mut pos,mut b)? }
+    }
+    b.push_byte(0)
+    b
+}
+
+pub fn fqdn(s: str) -> str fails { Error } {
+    let b = name_bytes(s)?
+    let pos: u64 = 0
+    read_name(b.view_of(),mut pos)?
+}
+
+/// Construct a PTR owner name for either address family.
+pub fn reverse_addr(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(v4) => {
+            let b = v4.octets()
+            "${b[3]}.${b[2]}.${b[1]}.${b[0]}.in-addr.arpa."
+        }
+        .V6(v6) => {
+            let b = v6.octets()
+            let out = std.bytes.Bytes.new()
+            for i in 0..16 {
+                let byte = b[15-i].to_u64()
+                out.push_hex(byte & 15,1,.Lower)
+                out.push_byte('.')
+                out.push_hex(byte >> 4,1,.Lower)
+                out.push_byte('.')
+            }
+            out.push_str("ip6.arpa.")
+            out.to_str() ?? ""
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NameCursor {
+    at: u64, ceiling: u64, jumps: u64 = 0, expanded: u64 = 1,
+}
+
+// A pointer must lead to a prior part of the message. Lower the ceiling on
+// every jump so a label cannot advance back into a pointer cycle.
+priv fn jump(w: [u8], mut c: NameCursor, mut pos: u64) fails { Error } {
+    if c.at+2 > c.ceiling { fail .ShortPacket }
+    let target = (std.bytes.load_u16_be(w,c.at) & 0x3fff).to_u64()
+    if target >= c.at || c.jumps >= 128 { fail .BadPointer }
+    if c.jumps == 0 { pos = c.at+2 }
+    c.jumps += 1
+    c.ceiling = c.at
+    c.at = target
+}
+
+priv fn read_label(w: [u8], mut c: NameCursor, n: u64, mut out: std.bytes.Bytes) fails { Error } {
+    c.expanded += n+1
+    if n > 63 || c.expanded > 255 { fail .InvalidName }
+    if c.at+n > c.ceiling { fail .ShortPacket }
+    label_text(w[c.at..c.at+n],mut out)
+    c.at += n
+}
+
+priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
+    let c = NameCursor { at: pos, ceiling: w.len() }
+    let out = std.bytes.Bytes.new()
+    loop {
+        if c.at >= c.ceiling { fail .ShortPacket }
+        let n = w[c.at].to_u64()
+        if n >= 192 {
+            jump(w,mut c,mut pos)?
+            continue
+        }
+        c.at += 1
+        if n == 0 { break }
+        read_label(w,mut c,n,mut out)?
+    }
+    if c.jumps == 0 { pos = c.at }
+    if out.is_empty() { return "." }
+    out.to_str() ?? fail .InvalidName
+}

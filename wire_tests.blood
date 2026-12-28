@@ -1,0 +1,119 @@
+namespace dns
+
+priv fn fixture() -> Msg fails { std.Malformed } {
+    let m = Msg.query(1234,"example.org",A)
+    m.flags = QR | RD | RA
+    let owner = "example.org."
+    m.answer.push(RR { name: owner.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    m.answer.push(RR { name: owner.clone(), data: .Aaaa(std.sys.Ipv6Addr.parse("2001:db8::1")?) })
+    m.answer.push(RR { name: owner.clone(), data: .Mx { preference: 10, exchange: "mail.example.org." } })
+    m.answer.push(RR { name: owner.clone(), data: .Txt([[0,255,10],[],[65]]) })
+    m.answer.push(RR { name: owner.clone(), data: .Srv { priority: 0, weight: 1, port: 443, target: "srv.example.org." } })
+    m.answer.push(RR { name: owner.clone(), data: .Caa { flags: 0, tag: "issue", value: [65] } })
+    m.authority.push(RR { name: owner.clone(), data: .Ns("ns.example.org.") })
+    m.authority.push(RR { name: owner.clone(), data: .Soa(Soa { ns: "ns.example.org.", mbox: "hostmaster.example.org.",
+        serial: 4294967295, refresh: 2, retry: 3, expire: 4, minimum: 5 }) })
+    m.additional.push(RR { name: owner.clone(), data: .Unknown { code: 65400, bytes: [192,12,0,1] } })
+    m.additional.push(RR { name: ".", class: 1232, ttl: 32768, data: .Opt([EdnsOption { code: 65001, data: [1,2] }]) })
+    m
+}
+
+test "compression preserves sections, binary chunks, EDNS and opaque records" {
+    let m = fixture()?
+    let compressed = m.pack()?
+    let plain = m.pack(false)?
+    assert compressed.len() < plain.len()
+    assert unpack(compressed.view_of())? == m
+    assert unpack(plain.view_of())? == m
+    assert m.addresses().len() == 2
+}
+
+test "every incomplete prefix is rejected rather than returning a partial message" {
+    let w = fixture()?.pack()?
+    for i in 0..w.len() {
+        assert (try unpack(w.view_of()[0..i])).is_err()
+    }
+}
+
+test "name pointers cannot cycle or jump forward and reserved tags are not labels" {
+    let w: Vec<u8> = [0,1,1,0,0,1,0,0,0,0,0,0,192,12,0,1,0,1]
+    assert (try unpack(w.view_of())).is_err()
+    w[13] = 14
+    assert (try unpack(w.view_of())).is_err()
+    w[12] = 64
+    assert (try unpack(w.view_of())).is_err()
+}
+
+test "escaped labels retain octets and presentation dots are not label boundaries" {
+    assert fqdn("a\\.b.\\000\\255.example")? == "a\\.b.\\000\\255.example."
+    assert fqdn(".")? == "."
+    assert (try fqdn("bad..example")).is_err()
+    let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert (try fqdn("${label}x.example")).is_err()
+    assert (try fqdn("$label.$label.$label.$label.")).is_err()
+}
+
+test "RDLENGTH cannot borrow a byte from the following record" {
+    let m = Msg.query(1,".",A)
+    m.answer.push(RR { name: ".", data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    let w = m.pack(false)?
+    w[27] = 3
+    assert (try unpack(w.view_of())).is_err()
+}
+
+test "EDNS negotiation is idempotent and preserves non-DO flags and options" {
+    let m = fixture()?
+    m.additional[1].ttl = 0x01008001
+    m.set_edns(1400,false)
+    assert m.additional.len() == 2
+    assert m.additional[1].ttl == 0x01000001
+    assert m.rcode() == 16
+    m.additional.push(RR { name: ".", data: .Opt([]) })
+    assert (try m.pack()).is_err()
+}
+
+test "PTR names reverse IPv4 octets and individual IPv6 nibbles" {
+    assert reverse_addr(std.sys.IpAddr.parse("192.0.2.1")?) == "1.2.0.192.in-addr.arpa."
+    assert reverse_addr(std.sys.IpAddr.parse("2001:db8::ab")?) == "b.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
+}
+
+test "UDP truncation respects both EDNS and the server ceiling" {
+    let q = Msg.query(17,"example.org.",TXT)
+    let r = Msg.reply(q,NOERROR)
+    let chunk: Vec<u8> = Vec.filled(240,65)
+    r.answer.push(RR { name: "example.org.", data: .Txt([chunk.clone(),chunk.clone(),chunk]) })
+    let small = unpack(udp_reply(q,r)?.view_of())?
+    assert small.truncated() && small.answer.is_empty() && small.question == q.question
+    q.set_edns(1232,false)
+    assert unpack(udp_reply(q,r)?.view_of())? == r
+    assert unpack(udp_reply(q,r,600)?.view_of())?.truncated()
+}
+
+test "a forged answer cannot substitute question type, class, ID or opcode" {
+    let q = Msg.query(22,"EXAMPLE.org",A)
+    let r = Msg.reply(q,NOERROR)
+    r.question[0].name = "example.org."
+    assert matches(q,r)
+    r.question[0].qtype = AAAA
+    assert !matches(q,r)
+    r.question[0].qtype = A
+    r.question[0].qclass = 3
+    assert !matches(q,r)
+    r.question[0].qclass = IN
+    r.id = 21
+    assert !matches(q,r)
+    r.id = 22
+    r.flags = r.flags | 0x0800
+    assert !matches(q,r)
+}
+
+test "every typed variant is known and cannot be smuggled through Unknown" {
+    let m = fixture()?
+    for rr in m.answer { assert has_typed_variant(rr.rtype()) }
+    for rr in m.authority { assert has_typed_variant(rr.rtype()) }
+    assert has_typed_variant(m.additional[1].rtype())
+    assert !has_typed_variant(m.additional[0].rtype())
+    let q = Msg.query(1,".",A)
+    q.answer.push(RR { name: ".", data: .Unknown { code: A, bytes: [127,0,0,1] } })
+    assert (try q.pack()).is_err()
+}

@@ -1,0 +1,20 @@
+namespace lookup
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, dns.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: lookup <resolver-ip:port> <name>")
+            return 2
+        }
+        let addr = std.sys.SocketAddr.parse(args[0])?
+        let client = dns.Client { timeout_ms: 3000 }
+        let result = client.lookup(addr,args[1],dns.A)?
+        let msg = result.message
+        std.sys.Stdio.eprintln("rcode=${msg.rcode()} transport=${result.transport} elapsed_ns=${result.elapsed_ns}")
+        if msg.rcode() != dns.NOERROR { return 1 }
+        let ips = msg.addresses()
+        for ip in ips { std.sys.Stdio.write_out("$ip\n")? }
+        if ips.is_empty() { 1 } else { 0 }
+    }
+}

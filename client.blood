@@ -1,0 +1,181 @@
+namespace dns
+
+@derive(Copy, Eq, Show)
+pub enum Transport { Udp, Tcp }
+
+@derive(Copy)
+pub struct Client {
+    pub transport: Transport = .Udp,
+    pub timeout_ms: u32 = 2000,
+    pub tcp_fallback: bool = true,
+}
+
+pub struct Exchange {
+    pub message: Msg,
+    pub elapsed_ns: u64,
+    pub transport: Transport,
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    deadline-now
+}
+
+// One poller per exchange. Interest changes only when switching between
+// writing and reading.
+priv struct Waiter {
+    poller: std.sys.Poller,
+    flag: std.sys.InterestFlag,
+    deadline: u64,
+}
+
+priv const TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv fn open_waiter(fd: std.os.Fd, deadline: u64) -> Waiter
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller,fd.borrow(),TOKEN,std.sys.Interest.of(.Readable))?
+    Waiter { poller, flag: .Readable, deadline }
+}
+
+priv fn close_waiter(mut w: Waiter) needs { std.sys.Poll } { std.sys.Poll.close(mut w.poller) ?? () }
+
+priv fn Waiter.wait(mut w: Waiter, fd: std.os.Fd, flag: std.sys.InterestFlag)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, Error } {
+    if w.flag != flag {
+        std.sys.Poll.modify_fd(mut w.poller,fd.borrow(),TOKEN,std.sys.Interest.of(flag))?
+        w.flag = flag
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut w.poller,mut events,.Some(remaining(w.deadline)?))? == 0 {
+        events.clear()
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, mut w: Waiter, n: u64) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        w.wait(fd,.Readable)?
+        let left = n-b.len()
+        let count = std.sys.Net.recv_upto(fd,mut b,left) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        if count == 0 { fail .ShortPacket }
+    }
+    b
+}
+
+priv fn read_frame(fd: std.os.Fd, mut w: Waiter) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let header = read_exact(fd,mut w,2)?
+    let n = std.bytes.load_u16_be(header.view_of(),0).to_u64()
+    if n < 12 { fail .ShortPacket }
+    read_exact(fd,mut w,n)?
+}
+
+priv fn write_frame(fd: std.os.Fd, mut w: Waiter, packet: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(checked16(packet.len())?)
+    b.push_bytes(packet)
+    let pos: u64 = 0
+    while pos < b.len() {
+        w.wait(fd,.Writable)?
+        let sent = std.sys.Net.send_from(fd,b,pos) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        if sent == 0 { fail .ShortPacket }
+        pos += sent
+    }
+}
+
+priv fn matches(request: Msg, response: Msg) -> bool {
+    if request.id != response.id || !response.is_response() { return false }
+    if (request.flags & 0x7800) != (response.flags & 0x7800) { return false }
+    if request.question.len() != response.question.len() { return false }
+    for i in 0..request.question.len() {
+        let a = request.question[i]
+        let b = response.question[i]
+        if a.qclass != b.qclass || a.qtype != b.qtype { return false }
+        let name = fqdn(a.name) ?? return false
+        if !name.eq_ignore_ascii_case(b.name) { return false }
+    }
+    true
+}
+
+priv fn tcp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadline: u64) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let ns = remaining(deadline)?.to_i64()
+    let limit = std.os.Timespec { sec: ns/1000000000, nsec: ns%1000000000 }
+    let fd = std.sys.Net.connect(addr,.Some(limit)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout
+        e => fail e
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    let w = open_waiter(fd,deadline)?
+    defer close_waiter(mut w)
+    write_frame(fd,mut w,packet)?
+    let reply = read_frame(fd,mut w)?
+    // The stream is connected to the server, so a bad reply is a real failure.
+    let msg = unpack(reply.view_of())?
+    if !matches(request,msg) { fail .Mismatch }
+    if msg.truncated() { fail .Truncated }
+    msg
+}
+
+priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadline: u64) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let fd = std.sys.Net.socket(addr.family(),.Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true)?
+    let w = open_waiter(fd,deadline)?
+    defer close_waiter(mut w)
+    let _ = std.sys.Net.send_to(fd,addr,packet)?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        w.wait(fd,.Readable)?
+        buf.clear()
+        let info = std.sys.Net.recv_from(fd,mut buf,65535) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        // Anyone can send a datagram here. Ignore anything that is not a
+        // well-formed answer to this request and keep waiting until the deadline.
+        if info.addr != addr { continue }
+        if (try unpack(buf.view_of())) is .Ok(response) {
+            if matches(request,response) { return response }
+        }
+    }
+}
+
+/// Exchange one DNS message. Negative DNS replies are returned with their RCODE.
+pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    if client.timeout_ms == 0 { fail .InvalidTimeout }
+    if request.is_response() { fail .InvalidMessage }
+    let packet = request.pack()?
+    let start = std.sys.Clock.now()
+    let deadline = start+client.timeout_ms.to_u64()*1000000
+    let transport = client.transport
+    let message = match transport {
+        .Udp => udp_exchange(addr,request,packet.view_of(),deadline)?
+        .Tcp => tcp_exchange(addr,request,packet.view_of(),deadline)?
+    }
+    if transport == .Udp && message.truncated() && client.tcp_fallback {
+        transport = .Tcp
+        message = tcp_exchange(addr,request,packet.view_of(),deadline)?
+    }
+    Exchange { message, elapsed_ns: std.sys.Clock.now()-start, transport }
+}
+
+pub fn Client.lookup(client: Client, addr: std.sys.SocketAddr, name: str, qtype: u16) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error } {
+    let random = std.sys.Random.bytes(2) ?? fail .RandomUnavailable
+    let id = std.bytes.load_u16_be(random.view_of(),0)
+    client.exchange(addr,Msg.query(id,fqdn(name)?,qtype))?
+}
