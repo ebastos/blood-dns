@@ -88,6 +88,34 @@ priv fn put_caa(mut b: std.bytes.Bytes, flags: u8, tag: str, value: Vec<u8>) fai
     b.push_bytes(value.view_of())
 }
 
+priv fn put_tlsa(mut b: std.bytes.Bytes, t: Tlsa) {
+    b.push_byte(t.usage)
+    b.push_byte(t.selector)
+    b.push_byte(t.matching_type)
+    b.push_bytes(t.certificate.view_of())
+}
+
+// The `blob_type` records: RDATA with no domain names.
+priv fn put_blob(mut b: std.bytes.Bytes, data: Data) fails { Error } {
+    match data {
+        .Null(bytes) | .Openpgpkey(bytes) => b.push_bytes(bytes.view_of())
+        .Hinfo { cpu, os } => put_chunks(mut b,[cpu.clone(),os.clone()])?
+        .Sshfp { algorithm, fp_type, fingerprint } => {
+            b.push_byte(algorithm)
+            b.push_byte(fp_type)
+            b.push_bytes(fingerprint.view_of())
+        }
+        .Tlsa(t) | .Smimea(t) => put_tlsa(mut b,t)
+        .Uri { priority, weight, target } => {
+            b.push_u16_be(priority)
+            b.push_u16_be(weight)
+            b.push_bytes(target.view_of())
+        }
+        .Spf(chunks) => put_chunks(mut b,chunks)?
+        _ => fail .InvalidRecord
+    }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype` and `parse_data`.
 priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
     match data {
@@ -105,6 +133,16 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,target,.Forbidden)?
         }
         .Soa(soa) => put_soa(mut e,soa)?
+        // miekg packs RP and AFSDB names uncompressed.
+        .Rp { mbox, txt } => {
+            write_name(mut e,mbox,.Forbidden)?
+            write_name(mut e,txt,.Forbidden)?
+        }
+        .Afsdb { subtype, hostname } => {
+            e.buf.push_u16_be(subtype)
+            write_name(mut e,hostname,.Forbidden)?
+        }
+        .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => put_blob(mut e.buf,data)?
         // No RDATA. Other codes have one canonical empty form already.
         .Empty { code } => if !has_empty_form(code) { fail .InvalidRecord }
     }

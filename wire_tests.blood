@@ -740,12 +740,14 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, HINFO, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
     assert empty_data(MX) == .Empty { code: MX } && empty_data(TXT) == .Txt([])
-    assert empty_data(OPT) == .Opt([]) && empty_data(HINFO) == .Unknown { code: HINFO, bytes: [] }
+    assert empty_data(OPT) == .Opt([]) && empty_data(NAPTR) == .Unknown { code: NAPTR, bytes: [] }
+    assert empty_data(HINFO) == .Empty { code: HINFO } && empty_data(SPF) == .Spf([])
+    assert empty_data(NULL) == .Null([]) && empty_data(OPENPGPKEY) == .Openpgpkey([])
     // Each packs with no RDATA.
     let m = Msg.query(1,".",A)
     for code in codes { m.answer.push(RR { name: ".", class: ANY, data: empty_data(code) }) }
@@ -759,4 +761,102 @@ test "type ANY is always empty, as miekg's ANY struct is" {
     let q = Msg.query(1,".",A)
     q.answer.push(RR { name: ".", data: .Unknown { code: ANY, bytes: [] } })
     assert (try q.pack()).is_err()
+}
+
+priv fn ex_rr(data: Data) -> RR { RR { name: "example.com.", ttl: 300, data: data.clone() } }
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.into_vec()
+}
+
+test "the simple fixed-layout types pack and print as miekg does" {
+    let cpu = str_bytes("IN\"TEL\\")
+    cpu.push(255)
+    let cert = Tlsa { usage: 3, selector: 1, matching_type: 1, certificate: [0xde, 0xad, 0xbe, 0xef] }
+    let m = Msg { id: 1, flags: QR, answer: [
+        ex_rr(.Hinfo { cpu, os: str_bytes("Linux") }),
+        ex_rr(.Null(str_bytes("hello\tworld"))),
+        ex_rr(.Rp { mbox: "admin.example.com.", txt: "txt.example.com." }),
+        ex_rr(.Afsdb { subtype: 1, hostname: "afs.example.com." }),
+        ex_rr(.Sshfp { algorithm: 1, fp_type: 2, fingerprint: [0xab, 0xcd, 0xef, 0x01] }),
+        ex_rr(.Tlsa(cert)),
+        ex_rr(.Openpgpkey([1, 2, 3, 255])),
+        ex_rr(.Uri { priority: 10, weight: 1, target: str_bytes("https://example.com/\"a") }),
+        ex_rr(.Spf([str_bytes("v=spf1 -all"),str_bytes("x")])),
+        ex_rr(.Mx { preference: 1, exchange: "afs.example.com." }),
+    ] }
+    // RP and AFSDB names are not compressed, but the MX points into AFSDB.
+    let wire = std.enc.hex_decode_vec("000180000000000a00000000076578616d706c6503636f6d00000d00010000012c000f08494e2254454c5cff054c696e7578c00c000a00010000012c000b68656c6c6f09776f726c64c00c001100010000012c00240561646d696e076578616d706c6503636f6d0003747874076578616d706c6503636f6d00c00c001200010000012c0013000103616673076578616d706c6503636f6d00c00c002c00010000012c00060102abcdef01c00c003400010000012c0007030101deadbeefc00c003d00010000012c0004010203ffc00c010000010000012c001a000a000168747470733a2f2f6578616d706c652e636f6d2f2261c00c006300010000012c000e0b763d73706631202d616c6c0178c00c000f00010000012c00040001c087")?
+    assert m.pack()? == wire
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tHINFO\t\"IN\\\"TEL\\\\\\255\" \"Linux\"",
+        ";example.com.\t300\tIN\tNULL\thello\tworld",
+        "example.com.\t300\tIN\tRP\tadmin.example.com. txt.example.com.",
+        "example.com.\t300\tIN\tAFSDB\t1 afs.example.com.",
+        "example.com.\t300\tIN\tSSHFP\t1 2 ABCDEF01",
+        "example.com.\t300\tIN\tTLSA\t3 1 1 deadbeef",
+        "example.com.\t300\tIN\tOPENPGPKEY\tAQID/w==",
+        "example.com.\t300\tIN\tURI\t10 1 \"https://example.com/\\\"a\"",
+        "example.com.\t300\tIN\tSPF\t\"v=spf1 -all\" \"x\"",
+        "example.com.\t300\tIN\tMX\t1 afs.example.com.",
+    ]
+    for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+}
+
+priv fn ab_hex(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n { b.push_str("ab") }
+    b.to_str() ?? ""
+}
+
+priv fn smimea_string(n: u64) -> str {
+    let cert: Vec<u8> = []
+    for _ in 0..n { cert.push(0xab) }
+    ex_rr(.Smimea(Tlsa { usage: 3, selector: 0, matching_type: 1, certificate: cert })).to_string()
+}
+
+test "SMIMEA splits its hex like miekg splitN" {
+    let head = "example.com.\t300\tIN\tSMIMEA\t3 0 1 "
+    assert smimea_string(2) == "${head}abab"
+    assert smimea_string(511) == "$head${ab_hex(511)}"
+    // A multiple of 1024 digits ends with an empty chunk.
+    assert smimea_string(512) == "$head${ab_hex(512)} "
+    assert smimea_string(600) == "$head${ab_hex(512)} ${ab_hex(88)}"
+    assert smimea_string(1024) == "$head${ab_hex(512)} ${ab_hex(512)} "
+}
+
+test "empty RDATA of the simple types prints miekg's zero values" {
+    let want: Vec<(u16, str)> = [
+        (NULL, ";.\t0\tIN\tNULL\t"), (HINFO, ".\t0\tIN\tHINFO\t\"\" \"\""), (RP, ".\t0\tIN\tRP\t "),
+        (AFSDB, ".\t0\tIN\tAFSDB\t0 "), (SSHFP, ".\t0\tIN\tSSHFP\t0 0 "), (TLSA, ".\t0\tIN\tTLSA\t0 0 0 "),
+        (SMIMEA, ".\t0\tIN\tSMIMEA\t0 0 0 "), (OPENPGPKEY, ".\t0\tIN\tOPENPGPKEY\t"),
+        (URI, ".\t0\tIN\tURI\t0 0 \"\""), (SPF, ".\t0\tIN\tSPF\t"),
+    ]
+    for (code, s) in want {
+        let m = unpack(one_answer(code,[]).view_of())?
+        assert m.answer[0].to_string() == s
+        assert m.pack()? == one_answer(code,[])
+    }
+}
+
+test "NULL data that is not UTF-8 prints in RFC 3597 form" {
+    assert ex_rr(.Null([0xff, 0x00])).to_string() == ";example.com.\t300\tIN\tNULL\t\\# 2 ff00"
+}
+
+test "RDATA ending between fields is rejected" {
+    // miekg accepts every case here, zeroing the missing fields (see README).
+    let cut: Vec<(u16, Vec<u8>)> = [
+        (MX, [0, 1]), (SRV, [0, 1]), (SRV, [0, 1, 0, 2]), (SRV, [0, 1, 0, 2, 0, 3]),
+        (SOA, [0]), (SOA, [0, 0]), (SOA, [0, 0, 0, 0, 0, 1]), (HINFO, [1, 65]), (RP, [0]),
+        (AFSDB, [0, 1]), (SSHFP, [1]), (TLSA, [3]), (TLSA, [3, 1]), (SMIMEA, [3]),
+        (SMIMEA, [3, 1]), (URI, [0, 1]),
+    ]
+    for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
+    // Truncated inside a field: miekg rejects these too.
+    assert (try unpack(one_answer(URI,[0u8, 1u8, 0u8]).view_of())).is_err()
+    assert (try unpack(one_answer(SPF,[5u8, 65u8]).view_of())).is_err()
 }

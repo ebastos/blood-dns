@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"math/rand"
@@ -558,7 +559,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(12) {
+		switch r.Intn(22) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -581,6 +582,28 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			return &dns.PTR{Hdr: hdr(dns.TypePTR), Ptr: pick()}
 		case 10:
 			return &dns.CAA{Hdr: hdr(dns.TypeCAA), Tag: "issue", Value: text(1 + r.Intn(40))}
+		case 11:
+			return &dns.RP{Hdr: hdr(dns.TypeRP), Mbox: pick(), Txt: pick()}
+		case 12:
+			return &dns.AFSDB{Hdr: hdr(dns.TypeAFSDB), Subtype: 1, Hostname: pick()}
+		case 13:
+			return &dns.HINFO{Hdr: hdr(dns.TypeHINFO), Cpu: text(r.Intn(20)), Os: text(r.Intn(20))}
+		case 14:
+			return &dns.TLSA{Hdr: hdr(dns.TypeTLSA), Usage: 3, Selector: 1, MatchingType: 1, Certificate: hex.EncodeToString([]byte(text(r.Intn(64))))}
+		case 15:
+			return &dns.SPF{Hdr: hdr(dns.TypeSPF), Txt: []string{text(1 + r.Intn(200))}}
+		case 16:
+			return &dns.URI{Hdr: hdr(dns.TypeURI), Priority: 1, Weight: 2, Target: text(r.Intn(40))}
+		case 17:
+			return &dns.NULL{Hdr: hdr(dns.TypeNULL), Data: text(r.Intn(40))}
+		case 18:
+			return &dns.SSHFP{Hdr: hdr(dns.TypeSSHFP), Algorithm: 4, Type: 2, FingerPrint: hex.EncodeToString([]byte(text(32)))}
+		case 19:
+			return &dns.SMIMEA{Hdr: hdr(dns.TypeSMIMEA), Usage: 3, Selector: 0, MatchingType: 1, Certificate: hex.EncodeToString([]byte(text(r.Intn(600))))}
+		case 20:
+			// miekg's Len counts base64 DecodedLen, exact only for multiples
+			// of 3 octets (see README); Blood's len is always exact.
+			return &dns.OPENPGPKEY{Hdr: hdr(dns.TypeOPENPGPKEY), PublicKey: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(27))))}
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -775,7 +798,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(16) {
+		switch r.Intn(26) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -809,7 +832,9 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			// RDLENGTH 0, as in RFC 2136 deletes: miekg's ANY struct packs
 			// only the header and keeps the type.
 			codes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeNS, dns.TypeCNAME, dns.TypePTR, dns.TypeDNAME,
-				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250))}
+				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250)),
+				dns.TypeNULL, dns.TypeHINFO, dns.TypeRP, dns.TypeAFSDB, dns.TypeSSHFP, dns.TypeTLSA,
+				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -818,6 +843,46 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				rdata = append(rdata, 5, 'i', 's', 's', 'u', 'e')
 			}
 			return &dns.RFC3597{Hdr: hdr(dns.TypeCAA), Rdata: hex.EncodeToString(rdata)}
+		case 14:
+			// Raw data: half the time arbitrary bytes, which need not be
+			// UTF-8 (see expectNullText).
+			data := randBytes(r.Intn(12), "ab \t\n;\"\\")
+			if r.Intn(2) == 0 {
+				data = randBytes(r.Intn(12), "")
+			} else if r.Intn(2) == 0 {
+				data = append(data, "é"...)
+			}
+			return &dns.NULL{Hdr: hdr(dns.TypeNULL), Data: string(data)}
+		case 15:
+			return &dns.HINFO{Hdr: hdr(dns.TypeHINFO), Cpu: txt(), Os: txt()}
+		case 16:
+			return &dns.RP{Hdr: hdr(dns.TypeRP), Mbox: name(), Txt: name()}
+		case 17:
+			return &dns.AFSDB{Hdr: hdr(dns.TypeAFSDB), Subtype: uint16(r.Intn(65536)), Hostname: name()}
+		case 18:
+			return &dns.SSHFP{Hdr: hdr(dns.TypeSSHFP), Algorithm: uint8(r.Intn(256)), Type: uint8(r.Intn(256)),
+				FingerPrint: hex.EncodeToString(randBytes(r.Intn(33), ""))}
+		case 19:
+			return &dns.TLSA{Hdr: hdr(dns.TypeTLSA), Usage: uint8(r.Intn(256)), Selector: uint8(r.Intn(256)),
+				MatchingType: uint8(r.Intn(256)), Certificate: hex.EncodeToString(randBytes(r.Intn(40), ""))}
+		case 20:
+			// Around miekg's 1024-digit split, which leaves a trailing
+			// empty chunk at exact multiples.
+			n := []int{0, 3, 511, 512, 513, 1024, 1100}[r.Intn(7)]
+			return &dns.SMIMEA{Hdr: hdr(dns.TypeSMIMEA), Usage: uint8(r.Intn(256)), Selector: uint8(r.Intn(256)),
+				MatchingType: uint8(r.Intn(256)), Certificate: hex.EncodeToString(randBytes(n, ""))}
+		case 21:
+			return &dns.OPENPGPKEY{Hdr: hdr(dns.TypeOPENPGPKEY), PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(40), ""))}
+		case 22:
+			// Raw like the CAA value (see expectRepack).
+			return &dns.URI{Hdr: hdr(dns.TypeURI), Priority: uint16(r.Intn(65536)), Weight: uint16(r.Intn(65536)),
+				Target: string(randBytes(r.Intn(16), "ab;\\.0129 \"\x01\xfe"))}
+		case 23:
+			var chunks []string
+			for n := r.Intn(4); n > 0; n-- {
+				chunks = append(chunks, txt())
+			}
+			return &dns.SPF{Hdr: hdr(dns.TypeSPF), Txt: chunks}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -948,12 +1013,14 @@ func isDigits(s string) bool {
 var emptyForm = map[uint16]bool{
 	dns.TypeA: true, dns.TypeAAAA: true, dns.TypeNS: true, dns.TypeCNAME: true, dns.TypePTR: true,
 	dns.TypeDNAME: true, dns.TypeMX: true, dns.TypeSOA: true, dns.TypeSRV: true, dns.TypeCAA: true,
-	dns.TypeANY: true,
+	dns.TypeANY: true, dns.TypeHINFO: true, dns.TypeRP: true, dns.TypeAFSDB: true, dns.TypeSSHFP: true,
+	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
 // own Pack, except that a record that arrived with RDLENGTH 0 stays empty
-// (miekg writes the zero values of MX, SOA, SRV and CAA fields instead).
+// (miekg writes the zero values of the emptyForm types' fields instead), and
+// CAA values and URI targets are written as received.
 // It reports how many records arrived empty.
 func expectRepack(m *dns.Msg, options []dns.EDNS0) ([]byte, int, error) {
 	c := m.Copy()
@@ -974,6 +1041,9 @@ func expectRepack(m *dns.Msg, options []dns.EDNS0) ([]byte, int, error) {
 				tag := unescapeString(caa.Tag)
 				rdata := append([]byte{caa.Flag, byte(len(tag))}, tag...)
 				sec[i] = &dns.RFC3597{Hdr: *h, Rdata: hex.EncodeToString(append(rdata, caa.Value...))}
+			} else if uri, ok := rr.(*dns.URI); ok {
+				rdata := []byte{byte(uri.Priority >> 8), byte(uri.Priority), byte(uri.Weight >> 8), byte(uri.Weight)}
+				sec[i] = &dns.RFC3597{Hdr: *h, Rdata: hex.EncodeToString(append(rdata, uri.Target...))}
 			}
 		}
 	}
@@ -1009,6 +1079,29 @@ func expectLocalText(m *dns.Msg) bool {
 	return changed
 }
 
+// nullText prints a NULL record whose data is not UTF-8 the way Blood does:
+// miekg's comment line with the data in RFC 3597 form.
+type nullText struct{ *dns.NULL }
+
+func (n nullText) String() string {
+	return ";" + n.Hdr.String() + fmt.Sprintf("\\# %d %x", len(n.Data), n.Data)
+}
+
+// expectNullText applies that rule to an unpacked message and reports how
+// many records it rewrote.
+func expectNullText(m *dns.Msg) int {
+	n := 0
+	for _, sec := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for i, rr := range sec {
+			if v, ok := rr.(*dns.NULL); ok && !utf8.ValidString(v.Data) {
+				sec[i] = nullText{v}
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func TestPresentationFormat(t *testing.T) {
 	frames := presentCorpus(rand.New(rand.NewSource(11)))
 	var in bytes.Buffer
@@ -1026,7 +1119,7 @@ func TestPresentationFormat(t *testing.T) {
 	if len(rows) != len(frames) {
 		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
 	}
-	compared, records, skipped, localText, emptyRecords, deletes := 0, 0, 0, 0, 0, 0
+	compared, records, skipped, localText, emptyRecords, deletes, nullBinary := 0, 0, 0, 0, 0, 0, 0
 	for i, pf := range frames {
 		f := pf.wire
 		var m dns.Msg
@@ -1050,6 +1143,7 @@ func TestPresentationFormat(t *testing.T) {
 		if expectLocalText(&m) {
 			localText++
 		}
+		nullBinary += expectNullText(&m)
 		if strings.HasPrefix(rows[i], "err") {
 			t.Errorf("frame %d: Blood %s, miekg accepted %x", i, rows[i], f)
 			continue
@@ -1078,9 +1172,9 @@ func TestPresentationFormat(t *testing.T) {
 		compared++
 		records += len(want) - 1
 	}
-	t.Logf("%d frames: %d compared (%d records, %d with empty RDATA, %d UPDATE deletes), %d with non-UTF-8 ESU/EDE text, %d refused by miekg",
-		len(frames), compared, records, emptyRecords, deletes, localText, skipped)
-	if skipped != 0 || compared < 300 || localText == 0 || emptyRecords < 100 || deletes < 20 {
-		t.Fatalf("corpus too weak: %d compared, %d empty RDATA, %d deletes, %d non-UTF-8 text, %d refused", compared, emptyRecords, deletes, localText, skipped)
+	t.Logf("%d frames: %d compared (%d records, %d with empty RDATA, %d UPDATE deletes), %d with non-UTF-8 ESU/EDE text, %d non-UTF-8 NULL, %d refused by miekg",
+		len(frames), compared, records, emptyRecords, deletes, localText, nullBinary, skipped)
+	if skipped != 0 || compared < 300 || localText == 0 || emptyRecords < 100 || deletes < 20 || nullBinary == 0 {
+		t.Fatalf("corpus too weak: %d compared, %d empty RDATA, %d deletes, %d non-UTF-8 text, %d non-UTF-8 NULL, %d refused", compared, emptyRecords, deletes, localText, nullBinary, skipped)
 	}
 }

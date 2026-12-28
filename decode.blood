@@ -50,13 +50,14 @@ priv fn parse_aaaa(mut r: Reader) -> Data fails { Error } {
     .Aaaa(std.sys.Ipv6Addr.from_octets(octets))
 }
 
-priv fn parse_txt(mut r: Reader) -> Data fails { Error } {
+// TXT and SPF character-strings.
+priv fn parse_chunks(mut r: Reader) -> Vec<Vec<u8>> fails { Error } {
     let chunks: Vec<Vec<u8>> = []
     while !r.done() {
         let n = r.u8()?.to_u64()
         chunks.push(r.take(n)?)
     }
-    .Txt(chunks)
+    chunks
 }
 
 priv fn parse_opt(mut r: Reader) -> Data fails { Error } {
@@ -101,6 +102,56 @@ priv fn parse_srv(mut r: Reader) -> Data fails { Error } {
     .Srv { priority, weight, port, target: r.name()? }
 }
 
+priv fn parse_hinfo(mut r: Reader) -> Data fails { Error } {
+    let n = r.u8()?.to_u64()
+    let cpu = r.take(n)?
+    let m = r.u8()?.to_u64()
+    .Hinfo { cpu, os: r.take(m)? }
+}
+
+priv fn parse_sshfp(mut r: Reader) -> Data fails { Error } {
+    let algorithm = r.u8()?
+    let fp_type = r.u8()?
+    .Sshfp { algorithm, fp_type, fingerprint: r.rest()? }
+}
+
+priv fn parse_tlsa(mut r: Reader) -> Tlsa fails { Error } {
+    let usage = r.u8()?
+    let selector = r.u8()?
+    let matching_type = r.u8()?
+    Tlsa { usage, selector, matching_type, certificate: r.rest()? }
+}
+
+priv fn parse_uri(mut r: Reader) -> Data fails { Error } {
+    let priority = r.u16()?
+    let weight = r.u16()?
+    .Uri { priority, weight, target: r.rest()? }
+}
+
+// Only called for RP and AFSDB.
+priv fn parse_named(mut r: Reader, code: u16) -> Data fails { Error } {
+    if code == RP {
+        let mbox = r.name()?
+        return .Rp { mbox, txt: r.name()? }
+    }
+    let subtype = r.u16()?
+    .Afsdb { subtype, hostname: r.name()? }
+}
+
+// Only called for the `blob_type` codes.
+priv fn parse_blob(mut r: Reader, code: u16) -> Data fails { Error } {
+    match code {
+        NULL => .Null(r.rest()?)
+        HINFO => parse_hinfo(mut r)?
+        SSHFP => parse_sshfp(mut r)?
+        TLSA => .Tlsa(parse_tlsa(mut r)?)
+        SMIMEA => .Smimea(parse_tlsa(mut r)?)
+        OPENPGPKEY => .Openpgpkey(r.rest()?)
+        URI => parse_uri(mut r)?
+        _ => .Spf(parse_chunks(mut r)?)
+    }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype`, `put_data` and `has_typed_variant`.
 priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
@@ -109,6 +160,8 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         MX => parse_mx(mut r)?
         SRV => parse_srv(mut r)?
         SOA => parse_soa(mut r)?
+        RP | AFSDB => parse_named(mut r,code)?
+        NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord
         _ => .Unknown { code, bytes: r.rest()? }
@@ -130,7 +183,7 @@ priv fn parse_flat(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
         A => .A(std.sys.Ipv4Addr.from_bits(r.u32()?))
         AAAA => parse_aaaa(mut r)?
-        TXT => parse_txt(mut r)?
+        TXT => .Txt(parse_chunks(mut r)?)
         CAA => parse_caa(mut r)?
         _ => parse_opt(mut r)?
     }

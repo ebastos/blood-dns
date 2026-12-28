@@ -334,6 +334,52 @@ priv fn push_header(mut out: std.bytes.Bytes, rr: RR, class: str, rtype: str) {
     out.push_byte('\t')
 }
 
+// miekg sprintTxt: each string quoted and escaped, space separated.
+priv fn push_chunks(mut out: std.bytes.Bytes, chunks: Vec<Vec<u8>>) {
+    for i in 0..chunks.len() {
+        out.push_str(if i > 0 { " \"" } else { "\"" })
+        for b in chunks[i] { txt_byte(mut out,b) }
+        out.push_byte('"')
+    }
+}
+
+// miekg SMIMEA.String: the hex in splitN chunks of 1024 digits, which ends
+// with an empty chunk (so a trailing space) at a multiple of 1024.
+priv fn push_split_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        if i > 0 && i % 512 == 0 { out.push_byte(' ') }
+        out.push_hex(bytes[i].to_u64(),2,.Lower)
+    }
+    if bytes.len() >= 512 && bytes.len() % 512 == 0 { out.push_byte(' ') }
+}
+
+// The `blob_type` records.
+priv fn push_blob(mut out: std.bytes.Bytes, data: Data) {
+    match data {
+        .Hinfo { cpu, os } => push_chunks(mut out,[cpu.clone(),os.clone()])
+        .Sshfp { algorithm, fp_type, fingerprint } => {
+            out.push_str("$algorithm $fp_type ")
+            for b in fingerprint { out.push_hex(b.to_u64(),2,.Upper) }
+        }
+        .Tlsa(t) => {
+            out.push_str("${t.usage} ${t.selector} ${t.matching_type} ")
+            push_lower_hex(mut out,t.certificate.view_of())
+        }
+        .Smimea(t) => {
+            out.push_str("${t.usage} ${t.selector} ${t.matching_type} ")
+            push_split_hex(mut out,t.certificate.view_of())
+        }
+        .Openpgpkey(key) => out.push_str(std.enc.base64_str(key.view_of(),.Standard))
+        .Uri { priority, weight, target } => {
+            out.push_str("$priority $weight ")
+            txt_octet(mut out,target.view_of())
+        }
+        .Spf(chunks) => push_chunks(mut out,chunks)
+        // NULL is printed by RR.to_string.
+        _ => ()
+    }
+}
+
 priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
     match data {
         .A(ip) => push_ipv4(mut out,ip.bits())
@@ -349,13 +395,7 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             out.push_str("${sprint_name(soa.ns)} ${sprint_name(soa.mbox)}")
             out.push_str(" ${soa.serial} ${soa.refresh} ${soa.retry} ${soa.expire} ${soa.minimum}")
         }
-        .Txt(chunks) => {
-            for i in 0..chunks.len() {
-                out.push_str(if i > 0 { " \"" } else { "\"" })
-                for b in chunks[i] { txt_byte(mut out,b) }
-                out.push_byte('"')
-            }
-        }
+        .Txt(chunks) => push_chunks(mut out,chunks)
         .Srv { priority, weight, port, target } => out.push_str("$priority $weight $port ${sprint_name(target)}")
         .Caa { flags, tag, value } => {
             out.push_str("$flags ")
@@ -370,11 +410,26 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             SOA => "  0 0 0 0 0",
             SRV => "0 0 0 ",
             CAA => "0  \"\"",
+            HINFO => "\"\" \"\"",
+            RP => " ",
+            AFSDB => "0 ",
+            SSHFP => "0 0 ",
+            TLSA | SMIMEA => "0 0 0 ",
+            URI => "0 0 \"\"",
             _ => "",
         })
+        .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
+        .Afsdb { subtype, hostname } => out.push_str("$subtype ${sprint_name(hostname)}")
+        .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.
         .Opt(_) | .Unknown { .. } => ()
     }
+}
+
+// RFC 3597 generic RDATA: "\\# 2 abcd".
+priv fn push_generic(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str("\\# ${bytes.len()} ")
+    push_lower_hex(mut out,bytes)
 }
 
 /// miekg `RR.String`: "name\tttl\tclass\ttype\t" and the RDATA. OPT gives
@@ -386,8 +441,14 @@ pub fn RR.to_string(rr: RR) -> str {
         .Opt(options) => push_opt(mut out,rr,options)
         .Unknown { code, bytes } => {
             push_header(mut out,rr,"CLASS${rr.class}","TYPE$code")
-            out.push_str("\\# ${bytes.len()} ")
-            push_lower_hex(mut out,bytes.view_of())
+            push_generic(mut out,bytes.view_of())
+        }
+        .Null(bytes) => {
+            // miekg NULL.String: a comment line with the raw data. Data that
+            // is not UTF-8 cannot be in a str, so it is shown in RFC 3597 form.
+            out.push_byte(';')
+            push_header(mut out,rr,class_to_string(rr.class),"NULL")
+            if (try std.text.from_utf8(bytes)) is .Ok(s) { out.push_str(s) } else { push_generic(mut out,bytes.view_of()) }
         }
         _ => {
             push_header(mut out,rr,class_to_string(rr.class),type_to_string(rr.rtype()))
