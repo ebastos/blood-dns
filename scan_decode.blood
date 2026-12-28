@@ -1,0 +1,261 @@
+namespace dns
+
+// Go standard library decoders the RDATA parsers need exactly: base64 with
+// Go's error offsets, strconv.ParseFloat's syntax, and Go's float to
+// uint32 conversion. miekg keeps base64 as text and decodes it when it
+// packs; here it is decoded at parse time with the same error text.
+
+priv fn base64_value(c: u8) -> Option<u8> {
+    if c >= 'A' && c <= 'Z' { return .Some(c-'A') }
+    if c >= 'a' && c <= 'z' { return .Some(c-'a'+26) }
+    if c >= '0' && c <= '9' { return .Some(c-'0'+52) }
+    if c == '+' { return .Some(62) }
+    if c == '/' { return .Some(63) }
+    .None
+}
+
+priv fn corrupt_base64(at: u64) -> ParseError { bad_here("illegal base64 data at input byte $at") }
+
+priv fn is_cr_lf(c: u8) -> bool { c == '\n' || c == '\r' }
+
+// Go base64.StdEncoding.DecodeString: padding required, trailing bits not
+// checked, CR and LF skipped. A failure is Go's CorruptInputError text.
+priv fn base64_octets(s: str) -> Vec<u8> fails { ParseError } {
+    let src = std.bytes.of_str(s)
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    let si: u64 = 0
+    // Go decodeQuantum, one quantum of up to four characters at a time.
+    while si < n {
+        let dbuf: [u64; 4] = [0; 4]
+        let dlen: u64 = 4
+        let j: u64 = 0
+        while j < 4 {
+            if si == n {
+                if j == 0 { return std.bytes.Bytes.into_vec(move out) }
+                fail corrupt_base64(si-j)
+            }
+            let c = src[si]
+            si += 1
+            if base64_value(c) is .Some(v) {
+                dbuf[j] = v.to_u64()
+                j += 1
+                continue
+            }
+            if is_cr_lf(c) { continue }
+            if c != '=' || j < 2 { fail corrupt_base64(si-1) }
+            if j == 2 {
+                // "==": the second `=` must follow, newlines aside.
+                while si < n && is_cr_lf(src[si]) { si += 1 }
+                if si == n { fail corrupt_base64(n) }
+                if src[si] != '=' { fail corrupt_base64(si-1) }
+                si += 1
+            }
+            while si < n && is_cr_lf(src[si]) { si += 1 }
+            if si < n { fail corrupt_base64(si) }
+            dlen = j
+            break
+        }
+        let val = dbuf[0] << 18 | dbuf[1] << 12 | dbuf[2] << 6 | dbuf[3]
+        out.push_byte((val >> 16).to_u8())
+        if dlen > 2 { out.push_byte(((val >> 8) & 0xff).to_u8()) }
+        if dlen > 3 { out.push_byte((val & 0xff).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn lower_ascii(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c+32 } else { c } }
+
+// Whether s is word, ignoring ASCII case.
+priv fn fold_is(s: [u8], word: str) -> bool {
+    if s.len() != word.len() { return false }
+    for i in 0..s.len() {
+        if lower_ascii(s[i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+// Go underscoreOK: each `_` sits between digits (or after a base prefix).
+priv fn underscore_ok(s: [u8]) -> bool {
+    let i: u64 = if !s.is_empty() && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    let saw: u8 = '^'
+    let hex = false
+    if i+2 <= s.len() && s[i] == '0' && (lower_ascii(s[i+1]) == 'b' || lower_ascii(s[i+1]) == 'o' || lower_ascii(s[i+1]) == 'x') {
+        hex = lower_ascii(s[i+1]) == 'x'
+        i += 2
+        saw = '0'
+    }
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if digit(c) || (hex && lower_ascii(c) >= 'a' && lower_ascii(c) <= 'f') {
+            saw = '0'
+            continue
+        }
+        if c == '_' {
+            if saw != '0' { return false }
+            saw = '_'
+            continue
+        }
+        if saw == '_' { return false }
+        saw = '!'
+    }
+    saw != '_'
+}
+
+// Go atofHex for float64: mantissa times 2^exp, rounded to nearest even.
+// None when out of range.
+priv fn atof_hex(mantissa: u64, exp: i64, neg: bool, trunc: bool) -> Option<f64> {
+    let max_exp: i64 = 1023
+    let min_exp: i64 = -1022
+    let m = mantissa
+    let e = exp + 52
+    while m != 0 && m >> 54 == 0 {
+        m = m << 1
+        e -= 1
+    }
+    if trunc { m = m | 1 }
+    while m >> 55 != 0 {
+        m = (m >> 1) | (m & 1)
+        e += 1
+    }
+    while m > 1 && e < min_exp-2 {
+        m = (m >> 1) | (m & 1)
+        e += 1
+    }
+    let round = m & 3
+    m = m >> 2
+    round = round | (m & 1)
+    e += 2
+    if round == 3 {
+        m += 1
+        if m == 1 << 53 {
+            m = m >> 1
+            e += 1
+        }
+    }
+    if m >> 52 == 0 { e = -1023 }
+    if e > max_exp { return .None }
+    let bits = (m & ((1 << 52) - 1)) | (((e + 1023).to_u64() & 0x7ff) << 52)
+    let sign: u64 = if neg { 1 << 63 } else { 0 }
+    .Some(std.f64.from_bits(bits | sign))
+}
+
+// Go strconv.ParseFloat(s, 64), success only: decimal and hexadecimal
+// forms with `_` separators, and inf, infinity and nan in any case. A
+// value out of range (a ParseFloat error) is None.
+priv fn go_parse_float(s: str) -> Option<f64> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    // Go special.
+    let sign: u64 = if n > 0 && (b[0] == '+' || b[0] == '-') { 1 } else { 0 }
+    let rest = b.view_of()[sign..n]
+    if fold_is(rest,"inf") || fold_is(rest,"infinity") {
+        return .Some(if sign == 1 && b[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+    }
+    if sign == 0 && fold_is(rest,"nan") { return .Some(std.f64.NAN) }
+    // Go readFloat, which must take all of s.
+    let i = sign
+    let neg = sign == 1 && b[0] == '-'
+    let hex = false
+    if i+2 < n && b[i] == '0' && lower_ascii(b[i+1]) == 'x' {
+        hex = true
+        i += 2
+    }
+    let base: u64 = if hex { 16 } else { 10 }
+    let max_digits: i64 = if hex { 16 } else { 19 }
+    let underscores = false
+    let sawdot = false
+    let sawdigits = false
+    let nd: i64 = 0
+    let nd_mant: i64 = 0
+    let dp: i64 = 0
+    let mantissa: u64 = 0
+    let trunc = false
+    // The decimal text without underscores, for parse_f64.
+    let plain = std.bytes.Bytes.new()
+    if neg { plain.push_byte('-') }
+    while i < n {
+        let c = b[i]
+        if c == '_' {
+            underscores = true
+        } else if c == '.' {
+            if sawdot { break }
+            sawdot = true
+            dp = nd
+            plain.push_byte('.')
+        } else if digit(c) || (hex && lower_ascii(c) >= 'a' && lower_ascii(c) <= 'f') {
+            sawdigits = true
+            plain.push_byte(c)
+            let v: u64 = if digit(c) { (c-'0').to_u64() } else { (lower_ascii(c)-'a'+10).to_u64() }
+            if v == 0 && nd == 0 {
+                dp -= 1
+            } else {
+                nd += 1
+                if nd_mant < max_digits {
+                    mantissa = mantissa*base + v
+                    nd_mant += 1
+                } else if v != 0 {
+                    trunc = true
+                }
+            }
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !sawdigits { return .None }
+    if !sawdot { dp = nd }
+    if hex {
+        dp *= 4
+        nd_mant *= 4
+    }
+    let exp_char: u8 = if hex { 'p' } else { 'e' }
+    if i < n && lower_ascii(b[i]) == exp_char {
+        i += 1
+        if i >= n { return .None }
+        let esign: i64 = 1
+        if b[i] == '+' {
+            i += 1
+        } else if b[i] == '-' {
+            i += 1
+            esign = -1
+        }
+        if i >= n || !digit(b[i]) { return .None }
+        let e: i64 = 0
+        while i < n && (digit(b[i]) || b[i] == '_') {
+            if b[i] == '_' {
+                underscores = true
+            } else if e < 10000 {
+                e = e*10 + (b[i]-'0').to_i64()
+            }
+            i += 1
+        }
+        dp += e*esign
+        plain.push_str(if esign < 0 { "e-$e" } else { "e$e" })
+    } else if hex {
+        return .None
+    }
+    if i != n { return .None }
+    if underscores && !underscore_ok(b.view_of()) { return .None }
+    if hex { return atof_hex(mantissa,if mantissa != 0 { dp - nd_mant } else { 0 },neg,trunc) }
+    let f = match try std.num.parse_f64(plain.to_str() ?? "") {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    if std.f64.is_infinite(f) { return .None }
+    .Some(f)
+}
+
+// Go uint32(f) as amd64 computes it: truncated to int64, then the low 32
+// bits, with NaN and values outside the int64 range giving 0. miekg's LOC
+// altitude, uint32(f*100.0 + 1e7 + 0.5), depends on the platform: arm64,
+// ppc64 and s390x fuse the multiply and add into one rounding, and arm64
+// saturates at 2^63 or more. Blood always gives amd64's result, with the
+// arithmetic unfused.
+priv fn go_float_u32(f: f64) -> u32 {
+    if std.f64.is_nan(f) || f >= 9223372036854775808.0 || f < -9223372036854775808.0 { return 0 }
+    let v = f.to_i64()
+    let low = v % 4294967296
+    (if low < 0 { low + 4294967296 } else { low }).to_u32()
+}

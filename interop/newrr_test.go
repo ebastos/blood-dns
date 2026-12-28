@@ -1,12 +1,15 @@
 package interop
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,7 +71,22 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 	var out []string
 	for len(out) < n {
 		var rr dns.RR
-		switch r.Intn(16) {
+		str := func(n int) string { return escapeBytes(randBytes(r.Intn(n), ""), false) }
+		u8 := func() uint8 { return uint8(r.Intn(256)) }
+		u16 := func() uint16 { return uint16(r.Intn(65536)) }
+		cm := func() uint8 {
+			if r.Intn(8) == 0 {
+				return 0
+			}
+			return uint8(1+r.Intn(9))<<4 | uint8(r.Intn(10))
+		}
+		coord := func(max int) uint32 {
+			if r.Intn(2) == 0 {
+				return dns.LOC_EQUATOR + uint32(r.Intn(max*3600000+1))
+			}
+			return dns.LOC_EQUATOR - uint32(r.Intn(max*3600000+1))
+		}
+		switch r.Intn(28) {
 		case 0:
 			rr = &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -111,6 +129,34 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			// backslash as it is, so values here have none.
 			rr = &dns.CAA{Hdr: hdr(dns.TypeCAA), Flag: uint8(r.Intn(256)), Tag: string(randBytes(1+r.Intn(9), "issuewildIODEF0129")),
 				Value: string(randBytes(r.Intn(24), "ab;.0129 :/=\"\x01\x7f\xfe"))}
+		case 16:
+			rr = &dns.HINFO{Hdr: hdr(dns.TypeHINFO), Cpu: str(20), Os: str(20)}
+		case 17:
+			rr = &dns.RP{Hdr: hdr(dns.TypeRP), Mbox: name(), Txt: name()}
+		case 18:
+			rr = &dns.AFSDB{Hdr: hdr(dns.TypeAFSDB), Subtype: u16(), Hostname: name()}
+		case 19:
+			rr = &dns.SSHFP{Hdr: hdr(dns.TypeSSHFP), Algorithm: u8(), Type: u8(), FingerPrint: hex.EncodeToString(randBytes(r.Intn(33), ""))}
+		case 20:
+			rr = &dns.TLSA{Hdr: hdr(dns.TypeTLSA), Usage: u8(), Selector: u8(), MatchingType: u8(), Certificate: hex.EncodeToString(randBytes(r.Intn(40), ""))}
+		case 21:
+			rr = &dns.SMIMEA{Hdr: hdr(dns.TypeSMIMEA), Usage: u8(), Selector: u8(), MatchingType: u8(), Certificate: hex.EncodeToString(randBytes(r.Intn(140), ""))}
+		case 22:
+			rr = &dns.OPENPGPKEY{Hdr: hdr(dns.TypeOPENPGPKEY), PublicKey: base64.StdEncoding.EncodeToString(randBytes(1+r.Intn(40), ""))}
+		case 23:
+			// As for CAA, miekg prints the target with sprintTxtOctet,
+			// so targets here have no backslash.
+			target := strings.ReplaceAll(string(randBytes(r.Intn(40), "")), "\\", "")
+			rr = &dns.URI{Hdr: hdr(dns.TypeURI), Priority: u16(), Weight: u16(), Target: escapeBytes([]byte(target), false)}
+		case 24:
+			rr = &dns.NAPTR{Hdr: hdr(dns.TypeNAPTR), Order: u16(), Preference: u16(), Flags: str(4), Service: str(12), Regexp: str(30), Replacement: name()}
+		case 25:
+			types := []uint16{1, 2, 3, 4, 5, 6, 7, 8, 253, 254, 0, 9, 65535}
+			algs := []uint8{1, 2, 3, 5, 8, 13, 15, 16, 252, 253, 254, 0, 4, 200}
+			rr = &dns.CERT{Hdr: hdr(dns.TypeCERT), Type: types[r.Intn(len(types))], KeyTag: u16(), Algorithm: algs[r.Intn(len(algs))],
+				Certificate: base64.StdEncoding.EncodeToString(randBytes(1+r.Intn(40), ""))}
+		case 26, 27:
+			rr = &dns.LOC{Hdr: hdr(dns.TypeLOC), Size: cm(), HorizPre: cm(), VertPre: cm(), Latitude: coord(90), Longitude: coord(180), Altitude: r.Uint32()}
 		default:
 			rr = &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(255))), Rdata: hex.EncodeToString(randBytes(r.Intn(30), ""))}
 		}
@@ -159,12 +205,55 @@ var newRREdges = []string{
 	"a. SPF \"v=spf1 -all\"", "a. SPF", "a. SPF (x", "a. AVC a \"b c\"", "a. AVC \"x", "a. NINFO a b", "a. NINFO a)",
 	"a. SPF \\# 3 026869", "a. NINFO \\# 0", "a. AVC \\# 2 0500",
 	"a. IN A 0.0.0.0", "a. IN AAAA ::", "a. IN AAAA 1::2::3", "a. IN AAAA :::", "a. IN AAAA ::1x",
+	"a. HINFO", "a. HINFO \"x86\" \"Linux\"", "a. HINFO x86 Linux", "a. HINFO \"x86 Linux\"", "a. HINFO \"one\"", "a. HINFO a b c d",
+	"a. HINFO \"a\\ b\"", "a. HINFO \"a\u00a0b\"", "a. HINFO \"a\u2003b\"", "a. HINFO \"a\\tb\"", "a. HINFO \"\" \"\"", "a. HINFO \"\"",
+	"a. HINFO \"x", "a. HINFO \"" + strings.Repeat("c", 300) + "\"", "a. HINFO c " + strings.Repeat("o", 300), "a. HINFO a\\",
+	"a. HINFO \\# 2 0000", "a. HINFO \\# 1 00", "a. HINFO \\# 3 016100",
+	"a. RP mbox.a. txt.a.", "a. RP mbox txt", "a. RP @ @", "a. RP mbox", "a. RP mbox. txt. x", "a. RP a..b c.", "a. RP a. \\1x",
+	"a. AFSDB 1 h.a.", "a. AFSDB 65536 h.", "a. AFSDB x h.", "a. AFSDB 1", "a. AFSDB 1 \"h\"", "a. AFSDB 1 h. j",
+	"a. SSHFP 1 1 dd465c09cfa51fb45020cc83316fff21b9ec74ac", "a. SSHFP 1 1 DD46 5C09", "a. SSHFP 1 1 abc", "a. SSHFP 1 1 zz",
+	"a. SSHFP 1 1 ab\\", "a. SSHFP 256 1 ab", "a. SSHFP 1 x ab", "a. SSHFP 1 1", "a. SSHFP 1 1 \"ab\"", "a. SSHFP 1 1 a;b", "a. SSHFP 1",
+	"a. TLSA 3 1 1 abcdef", "a. TLSA 3 1 1 ab cd ef", "a. TLSA 3 1 1", "a. TLSA 3 1", "a. TLSA 3 1 256 ab", "a. TLSA 3 x 1 ab", "a. TLSA 3 1 1 a",
+	"a. TLSA 3 1 1 ag", "a. TLSA 3 1 1 (ab\n cd)", "a. TLSA 3 1 1 \"ab\"", "a. SMIMEA 3 1 1 abcdef", "a. SMIMEA 3 1 1 a", "a. SMIMEA x 1 1 ab",
+	"a. SMIMEA 3 1 1 " + strings.Repeat("ab", 80), "a. TLSA \\# 3 030101", "a. TLSA \\# 2 0301",
+	"a. OPENPGPKEY AQID", "a. OPENPGPKEY AQ==", "a. OPENPGPKEY AQI=", "a. OPENPGPKEY AQ", "a. OPENPGPKEY A", "a. OPENPGPKEY AQ=",
+	"a. OPENPGPKEY AQ==AQ==", "a. OPENPGPKEY AQ== x", "a. OPENPGPKEY A Q I D", "a. OPENPGPKEY !!!!", "a. OPENPGPKEY AQ=x", "a. OPENPGPKEY =",
+	"a. OPENPGPKEY AB==", "a. OPENPGPKEY AQ\r==", "a. OPENPGPKEY \"AQID\"", "a. OPENPGPKEY AQID;c", "a. OPENPGPKEY ( AQ\n ID )",
+	"a. URI 10 1 \"https://example.com/\"", "a. URI 10 1 https://x/", "a. URI 10 1", "a. URI 10 1 \"a\" \"b\"", "a. URI 10 1 \"\"",
+	"a. URI 10 x \"a\"", "a. URI 65536 1 \"a\"", "a. URI 10 1 \"a\\\"b\"", "a. URI 10 1 \"\\065\"", "a. URI 10 1 \"" + strings.Repeat("u", 300) + "\"",
+	"a. URI 10 1 \"x", "a. URI \\# 4 000a0001",
+	"a. NAPTR 100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:x@y!\" .", "a. NAPTR 100 10 \"\" \"\" \"\" r", "a. NAPTR 100 10 u \"s\" \"r\" .",
+	"a. NAPTR 100 10 \"u\" s \"r\" .", "a. NAPTR 100 10 \"u\" \"s\" r .", "a. NAPTR 100 10 \"u\" \"s\" \"r\"", "a. NAPTR 100 10 \"u\" \"s\" \"r\" . x",
+	"a. NAPTR 100", "a. NAPTR x 10 \"\" \"\" \"\" .", "a. NAPTR 100 x \"\" \"\" \"\" .", "a. NAPTR 100 10 \"a b\" \"\" \"\" .",
+	"a. NAPTR 100 10 \"u\"\"s\" \"r\" .", "a. NAPTR 100 10 \"u\" \"s\" \"r\" a..b", "a. NAPTR 100 10 \"\\\\\" \"\\065\" \"\\\"\" .",
+	"a. NAPTR 100 10 \"" + strings.Repeat("f", 256) + "\" \"\" \"\" .",
+	"a. CERT PKIX 1 RSASHA256 AQID", "a. CERT 1 1 8 AQID", "a. CERT pkix 1 8 AQID", "a. CERT PKIX 1 rsasha256 AQID", "a. CERT URI 0 PRIVATEOID AQ==",
+	"a. CERT 65536 1 8 AQID", "a. CERT X 1 8 AQID", "a. CERT 1 x 8 AQID", "a. CERT 1 1 256 AQID", "a. CERT 1 1 8", "a. CERT 1 1 8 A",
+	"a. CERT 1 1 8 AQ ID", "a. CERT 1 1 8 \"AQID\"", "a. CERT IACPKIX 65535 INDIRECT AQID", "a. CERT IPIX 1 ECC-GOST AQID", "a. CERT 1",
+	"a. LOC 52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m", "a. LOC 52 N 4 E 0", "a. LOC 52 22 N 4 53 E 0m", "a. LOC 90 N 180 W 0",
+	"a. LOC 91 N 4 E 0", "a. LOC 90 1 N 4 E 0", "a. LOC 90 0 0.001 N 4 E 0", "a. LOC 52 60 N 4 E 0", "a. LOC 52 22 60 N 4 E 0",
+	"a. LOC 52 22 59.9999 N 4 E 0", "a. LOC 52 22 -1 N 4 E 0", "a. LOC 52 22 NaN N 4 E 0", "a. LOC 52 22 1e1 N 4 E 0", "a. LOC 52 22 0x1p3 N 4 E 0",
+	"a. LOC 52 22 1_0 N 4 E 0", "a. LOC 52 22 1__0 N 4 E 0", "a. LOC 52 22 _1 N 4 E 0", "a. LOC 52 22 .5 N 4 E 0", "a. LOC 52 22 5. N 4 E 0",
+	"a. LOC 52 22 + N 4 E 0", "a. LOC 52 22 inf N 4 E 0", "a. LOC 52 22 0.29 N 4 E 0.29", "a. LOC 52 n 4 e 0", "a. LOC 52 s 4 w 0",
+	"a. LOC 52 X 4 E 0", "a. LOC 52 22 23 X 4 E 0", "a. LOC 52 N 181 E 0", "a. LOC 52 N 180 1 E 0", "a. LOC 52 N 4 60 E 0",
+	"a. LOC 52 N 4 0 60 E 0", "a. LOC 52 N 4 0 1 X 0", "a. LOC 52 N 4 X 0", "a. LOC 52 N 4 E", "a. LOC 52 N 4 E m", "a. LOC 52 N 4 E xm",
+	"a. LOC 52 N 4 E 1M", "a. LOC 52 N 4 E -100001m", "a. LOC 52 N 4 E 50000000", "a. LOC 52 N 4 E 1e300", "a. LOC 52 N 4 E -1e300",
+	"a. LOC 52 N 4 E inf", "a. LOC 52 N 4 E 1e19", "a. LOC 52 N 4 E 127942.63499999998",
+	"a. LOC 52 N 4 E -1.413096785e+06", "a. LOC 52 N 4 E -5.441152515e+06", "a. LOC 52 N 4 E -Inf", "a. LOC 52 N 4 E nan", "a. LOC 52 N 4 E 1e309", "a. LOC 52 N 4 E 0x1.8p1",
+	"a. LOC 52 N 4 E 0x1p-1080", "a. LOC 52 N 4 E 0x1p1024", "a. LOC 52 N 4 E 0x_1p3", "a. LOC 52 N 4 E 0x1p", "a. LOC 52 N 4 E 0x",
+	"a. LOC 52 N 4 E 1.005", "a. LOC 52 N 4 E 42849672.95", "a. LOC 52 N 4 E 0 1m", "a. LOC 52 N 4 E 0 1.5m 2.25m 3.1m",
+	"a. LOC 52 N 4 E 0 .01 0.1 9.99", "a. LOC 52 N 4 E 0 90000000 90000000.00 90000000.01", "a. LOC 52 N 4 E 0 90000001",
+	"a. LOC 52 N 4 E 0 1.234", "a. LOC 52 N 4 E 0 +1", "a. LOC 52 N 4 E 0 1.+1", "a. LOC 52 N 4 E 0 1. 2", "a. LOC 52 N 4 E 0 . 2",
+	"a. LOC 52 N 4 E 0 m", "a. LOC 52 N 4 E 0 1 2 3 4 5", "a. LOC 52 N 4 E 0 1 2 x 4", "a. LOC 52 N 4 E 0 1 \"2\"",
+	"a. LOC 52 N 4 E 0 0000000000000000000001", "a. LOC 52 N 4 E 0 123456789012345678901", "a. LOC 52 N 4 E 0 0.0 0 00.00",
+	"a. LOC 52 N 4 E 0 (1\n 2)", "a. LOC 52 N 4 E 0 1;c", "a. LOC x N 4 E 0", "a. LOC", "a. LOC 52", "a. LOC 52 N",
+	"a. LOC \\# 16 0012161300000000000000000000000000", "a. LOC \\# 16 00121613800000008000000000989680",
 }
 
 // mutate applies a few random edits to s.
 func mutate(r *rand.Rand, s string) string {
 	b := []byte(s)
-	alphabet := " \t\n;()\"\\#$@.:0123456789abcAIN\r\x00\xc5\xbf"
+	alphabet := " \t\n;()\"\\#$@.:0123456789abcAIN\r\x00\xc5\xbfNSEWmx_=+/-"
 	for n := 1 + r.Intn(3); n > 0; n-- {
 		switch r.Intn(4) {
 		case 0:
@@ -268,12 +357,20 @@ func unsupported(msg string) bool {
 	return strings.HasSuffix(msg, " presentation format not supported yet") || msg == "directives are not supported yet"
 }
 
+// decodeError says whether msg is a Go hex or base64 decoding error, which
+// Blood reports at parse time.
+func decodeError(msg string) bool {
+	return strings.HasPrefix(msg, "encoding/hex: invalid byte: ") || msg == "encoding/hex: odd length hex string" ||
+		strings.HasPrefix(msg, "illegal base64 data at input byte ")
+}
+
 // nameField is a domain name in a record and the error for a bad one.
 type nameField struct{ name, message string }
 
 // nameMessages are the errors for the domain names the parsers read.
 var nameMessages = map[string]bool{"bad owner name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
-	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true}
+	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true,
+	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true}
 
 // rrNames is the owner and the domain names in the RDATA, as miekg holds
 // them, each with the error Blood gives for it.
@@ -294,6 +391,12 @@ func rrNames(rr dns.RR) []nameField {
 		names = append(names, nameField{x.Ns, "bad SOA Ns"}, nameField{x.Mbox, "bad SOA Mbox"})
 	case *dns.SRV:
 		names = append(names, nameField{x.Target, "bad SRV Target"})
+	case *dns.RP:
+		names = append(names, nameField{x.Mbox, "bad RP Mbox"}, nameField{x.Txt, "bad RP Txt"})
+	case *dns.AFSDB:
+		names = append(names, nameField{x.Hostname, "bad AFSDB Hostname"})
+	case *dns.NAPTR:
+		names = append(names, nameField{x.Replacement, "bad NAPTR Replacement"})
 	}
 	return names
 }
@@ -311,15 +414,88 @@ func refusedName(rr dns.RR, msg, tok string) bool {
 }
 
 // zeroFilled says whether miekg's record from the RFC 3597 text c holds
-// more RDATA than c declares, its unpack having zeroed the missing fields.
+// more RDATA than c declares, its unpack having zeroed the missing fields,
+// or ends before a name, which miekg leaves empty and packs as nothing.
+// It only applies to text with a `\# len` body, and the only empty
+// domain-name field such a record can hold is one its RDATA ended before
+// (a presentation name is never empty), so it is used only for Blood's
+// "bad RFC3597 Rdata" refusal.
 func zeroFilled(c string, rr dns.RR) bool {
-	m := regexp.MustCompile(`\\# +(\d+)`).FindStringSubmatch(c)
+	m := regexp.MustCompile(`\\#[ \t]+(\d+)`).FindStringSubmatch(c)
 	if m == nil {
 		return false
 	}
 	declared, _ := strconv.Atoi(m[1])
 	x := new(dns.RFC3597)
+	v := reflect.ValueOf(rr).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		if strings.Contains(v.Type().Field(i).Tag.Get("dns"), "domain-name") && v.Field(i).String() == "" {
+			return true
+		}
+	}
 	return x.ToRFC3597(rr) == nil && len(x.Rdata)/2 > declared
+}
+
+// platformFloat says whether Blood's record from the LOC text c, packed as
+// bloodWire, differs from miekg's rr only in an altitude where miekg is
+// platform-dependent: off amd64, a token f of c for which the fused
+// f*100+1e7 differs from the unfused one or f*100+1e7+0.5 is 2^63 or more,
+// and Blood's altitude is amd64's result for f.
+func platformFloat(c string, rr dns.RR, bloodWire string) bool {
+	loc, ok := rr.(*dns.LOC)
+	if !ok || runtime.GOARCH == "amd64" {
+		return false
+	}
+	wire, err := hex.DecodeString(bloodWire)
+	m := new(dns.Msg)
+	if err != nil || m.Unpack(wire) != nil || len(m.Extra) != 1 {
+		return false
+	}
+	b, ok := m.Extra[0].(*dns.LOC)
+	if !ok {
+		return false
+	}
+	same := *loc
+	same.Altitude = b.Altitude
+	if w, err := packAnswer(&same); err != nil || w != bloodWire {
+		return false
+	}
+	// The tokens of c, near enough: miekg's lexer drops \r, and a comment
+	// runs to the end of the line.
+	var toks []string
+	for _, line := range strings.Split(strings.ReplaceAll(c, "\r", ""), "\n") {
+		line, _, _ = strings.Cut(line, ";")
+		toks = append(toks, strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune(" \t()\"", r) })...)
+	}
+	for _, tok := range toks {
+		f, err := strconv.ParseFloat(strings.TrimRight(tok, "mM"), 64)
+		if err != nil {
+			continue
+		}
+		unfused := float64(f*100) + 1e7 + 0.5
+		fused := math.FMA(f, 100, 1e7) + 0.5
+		amd64 := uint32(0)
+		if !math.IsNaN(unfused) && unfused < 1<<63 && unfused >= -(1<<63) {
+			amd64 = uint32(int64(unfused))
+		}
+		if (fused != unfused || unfused >= 1<<63) && b.Altitude == amd64 {
+			return true
+		}
+	}
+	return false
+}
+
+// rawNameOctet says whether a name of rr holds an octet miekg prints raw
+// but Blood escapes (a control octet, a space or a non-ASCII one).
+func rawNameOctet(rr dns.RR) bool {
+	for _, f := range rrNames(rr) {
+		for i := 0; i < len(f.name); i++ {
+			if f.name[i] <= ' ' || f.name[i] >= 0x7f {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // zeroRdata says whether rr is a typed record with no RDATA set, as miekg
@@ -436,8 +612,10 @@ func TestNewRR(t *testing.T) {
 					// RDATA ending between fields: Blood's unpack refuses it,
 					// miekg's zeroes the rest (a README divergence).
 					counts["short RDATA"]++
-				case perr != nil && strings.HasPrefix(bMsg, "encoding/hex: invalid byte: "):
-					counts["hex checked early"]++
+				case perr != nil && decodeError(bMsg) && strings.HasSuffix(perr.Error(), bMsg):
+					// miekg keeps hex and base64 as text and fails to pack
+					// it with the same error.
+					counts["decoded early"]++
 				case isCAA && !utf8.Valid(unescapeString(caa.Tag)) && (bMsg == "bad CAA Tag" || bMsg == "bad RFC3597 Rdata for CAA"):
 					counts["CAA tag not UTF-8"]++
 				default:
@@ -452,8 +630,15 @@ func TestNewRR(t *testing.T) {
 			if perr != nil {
 				want = "packerr"
 			}
+			platform := platformFloat(c, rr, f[1])
 			switch {
 			case f[1] == want:
+			case platform:
+				// miekg's LOC altitude depends on the platform's float
+				// arithmetic; Blood matches amd64 (a README divergence).
+				counts["platform float"]++
+				counts["parsed"]++
+				continue
 			case rr.Header().Rrtype == dns.TypeOPT && rr.Header().Name != "." && f[1] == "packerr":
 				// Blood packs OPT only with the root as owner.
 				counts["OPT owner"]++
@@ -473,19 +658,42 @@ func TestNewRR(t *testing.T) {
 			null, isNull := rr.(*dns.NULL)
 			rawNull := isNull && !utf8.ValidString(null.Data)
 			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || string(text) != u.String()) {
-				t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
+				if u == nil && f[1] == "packerr" {
+					// Neither packs it (a string over 255 octets, an empty
+					// owner), so miekg's text keeps the escapes as written;
+					// Blood's are canonical.
+					counts["unpackable text"]++
+				} else if _, rest, _ := strings.Cut(rr.String(), "\t"); u == nil && zeroRdata(rr) && strings.HasSuffix(string(text), "\t"+rest) {
+					// No RDATA: miekg's zero fields do not unpack (SOA's
+					// empty names), so only the owner's escapes differ.
+					counts["unpackable text"]++
+				} else {
+					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
+				}
 			}
 			model := rr
 			if u != nil {
 				model = u
 			}
 			caa, isCAA := model.(*dns.CAA)
+			uri, isURI := model.(*dns.URI)
 			if f[3] == "unsupported" {
 				counts["reparse unsupported"]++
-			} else if isCAA && strings.Contains(caa.Value, "\\") {
-				// The text of a value octet `\` is ambiguous (miekg prints it
-				// bare and its repack reads escapes in the value).
-				counts["CAA value backslash"]++
+			} else if isCAA && strings.Contains(caa.Value, "\\") || isURI && strings.Contains(uri.Target, "\\") {
+				// The text of a CAA value or URI target octet `\` is
+				// ambiguous (miekg prints it bare and its repack reads
+				// escapes in the value).
+				counts["octet backslash"]++
+			} else if zeroRdata(rr) && f[3] == "differs" && goRoundTrip(model) {
+				// No RDATA is the RFC 2136 empty value, whose text is not
+				// that value but the zero fields' (a README divergence):
+				// CERT prints "0 0 0 ", HINFO "" "", and so on.
+				counts["empty RDATA reparse"]++
+			} else if u == nil && f[1] == "packerr" && f[3] == "same" && rawNameOctet(rr) && !goRoundTrip(model) {
+				// Unpackable, so there is no canonical model: miekg's text
+				// has a raw octet (a newline, say) in a name, which its
+				// lexer does not read back; Blood's text escapes it.
+				counts["unpackable text"]++
 			} else if wantSame := goRoundTrip(model); (f[3] == "same") != wantSame {
 				t.Errorf("%q: Blood reparses its text %s, miekg same=%v", c, f[3], wantSame)
 			}

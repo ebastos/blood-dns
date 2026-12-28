@@ -29,6 +29,20 @@ test "new_rr reads back the text of every record it parses" {
         RR { name: owner.clone(), data: .Avc([[],[97,92,59]]) },
         RR { name: owner.clone(), data: .Ninfo([[1,2,3]]) },
         RR { name: owner.clone(), data: .Caa { flags: 128, tag: "issue", value: std.bytes.of_str("ca.example; x=\"1\"") } },
+        RR { name: owner.clone(), data: .Hinfo { cpu: std.bytes.of_str("x86 64"), os: [0,34,92] } },
+        RR { name: owner.clone(), data: .Rp { mbox: "admin.example.", txt: "." } },
+        RR { name: owner.clone(), data: .Afsdb { subtype: 65535, hostname: "afs\\@.example." } },
+        RR { name: owner.clone(), data: .Sshfp { algorithm: 4, fp_type: 2, fingerprint: [0,171,255] } },
+        RR { name: owner.clone(), data: .Tlsa(Tlsa { usage: 3, selector: 1, matching_type: 1, certificate: [222,173] }) },
+        RR { name: owner.clone(), data: .Smimea(Tlsa { usage: 0, selector: 0, matching_type: 255, certificate: std.bytes.of_str("x".repeat(100)) }) },
+        RR { name: owner.clone(), data: .Openpgpkey([1,2,3,4]) },
+        RR { name: owner.clone(), data: .Uri { priority: 10, weight: 1, target: std.bytes.of_str("https://x/\"a b\"") } },
+        RR { name: owner.clone(), data: .Naptr(Naptr { order: 100, preference: 10, flags: std.bytes.of_str("u"), service: [],
+            regexp: std.bytes.of_str("!^.*$$!sip:\\1@x!"), replacement: "." }) },
+        RR { name: owner.clone(), data: .Cert { cert_type: 1, key_tag: 7, algorithm: 8, certificate: [255,0] } },
+        RR { name: owner.clone(), data: .Cert { cert_type: 9, key_tag: 0, algorithm: 200, certificate: [1] } },
+        RR { name: owner.clone(), data: .Loc(Loc { version: 0, size: 0x12, horiz_pre: 0x16, vert_pre: 0x13,
+            latitude: 0x80000000 - 188543500, longitude: 0x80000000 + 17612250, altitude: 9999750 }) },
         RR { name: owner.clone(), class: NONE, data: .Unknown { code: 65400, bytes: [192,12,0,1] } },
         RR { name: owner.clone(), data: .Unknown { code: 65401, bytes: [] } },
     ]
@@ -62,6 +76,32 @@ test "new_rr text strings, quotes and parentheses" {
     let long = parsed("a. TXT ${"x".repeat(300)}")?
     assert long.data is .Txt(chunks) && chunks.len() == 2 && chunks[0].len() == 255
     assert parsed("a. CAA 0 issue \"ca.example\"")?.data == .Caa { flags: 0, tag: "issue", value: std.bytes.of_str("ca.example") }
+}
+
+test "new_rr strings, hex, base64 and LOC" {
+    // One HINFO string is split at white space; more are CPU then OS.
+    assert parsed("a. HINFO \"x86 Linux\"")?.data == .Hinfo { cpu: std.bytes.of_str("x86"), os: std.bytes.of_str("Linux") }
+    assert parsed("a. HINFO a b c")?.data == .Hinfo { cpu: [97], os: std.bytes.of_str("b c") }
+    assert parsed("a. HINFO one")?.data == .Hinfo { cpu: std.bytes.of_str("one"), os: [] }
+    assert parsed("a. TLSA 3 1 1 ab CD")?.data == .Tlsa(Tlsa { usage: 3, selector: 1, matching_type: 1, certificate: [171,205] })
+    assert parsed("a. CERT PKIX 1 RSASHA256 AQID")?.data == .Cert { cert_type: 1, key_tag: 1, algorithm: 8, certificate: [1,2,3] }
+    assert parsed("a. NAPTR 100 10 \"\" \"\" \"\" r")?.data == .Naptr(Naptr { order: 100, preference: 10, flags: [], service: [],
+        regexp: [], replacement: "r." })
+    // LOC: minutes and seconds optional, sizes in metres with an `m`.
+    let loc = parsed("a. LOC 52 22 23.5 S 4 53 32.25 W -2.5m 1.5m 2.25 3.1m")?
+    assert loc.data == .Loc(Loc { version: 0, size: 0x12, horiz_pre: 0x22, vert_pre: 0x32,
+        latitude: 0x80000000 - 188543500, longitude: 0x80000000 - 17612250, altitude: 9999750 })
+    // Go's ParseFloat syntax, and its uint32 conversion wrapping below 0.
+    assert parsed("a. LOC 52 N 4 E 0x1.8p1")?.data is .Loc(l) && l.altitude == 10000300
+    assert parsed("a. LOC 52 N 4 E -100001m")?.data is .Loc(l) && l.altitude == 4294967197
+    // amd64 semantics: no fused multiply-add, and 0 at 2^63 or more.
+    assert parsed("a. LOC 52 N 4 E 127942.63499999998")?.data is .Loc(l) && l.altitude == 22794264
+    assert parsed("a. LOC 52 N 4 E -1.413096785e+06")?.data is .Loc(l) && l.altitude == 4163657618
+    assert parsed("a. LOC 52 N 4 E -5.441152515e+06")?.data is .Loc(l) && l.altitude == 3760852045
+    assert parsed("a. LOC 52 N 4 E 1e19")?.data is .Loc(l) && l.altitude == 0
+    assert parsed("a. LOC 52 N 4 E inf")?.data is .Loc(l) && l.altitude == 0
+    assert parsed("a. LOC 52 N 4 E 1_0")?.data is .Loc(l) && l.altitude == 10001000
+    assert go_parse_float("1__0").is_none() && go_parse_float("1e400").is_none() && go_parse_float("+nan").is_none()
 }
 
 test "new_rr empty input, updates and the generic form" {
@@ -104,6 +144,16 @@ test "new_rr errors match miekg" {
     assert parse_error("a. SPF (x") == "dns: bad SPF Txt: \"unbalanced brace\" at line: 1:9"
     assert parse_error("a. AVC \"x") == "dns: bad AVC Txt: \" \" at line: 1:7"
     assert parse_error("a. NINFO a)") == "dns: bad NINFO ZSData: \"extra closing brace\" at line: 1:11"
+    assert parse_error("a. URI 10 1 \"a\" \"b\"") == "dns: bad URI Target: \"1\" at line: 1:12"
+    assert parse_error("a. NAPTR 100 10 u \"s\" \"r\" .") == "dns: bad NAPTR Flags: \"u\" at line: 1:18"
+    assert parse_error("a. CERT X 1 8 AQID") == "dns: bad CERT Type: \"X\" at line: 1:10"
+    assert parse_error("a. LOC 52 22 60 N 4 E 0") == "dns: bad LOC Latitude seconds: \"60\" at line: 1:16"
+    assert parse_error("a. LOC 90 1 N 4 E 0") == "dns: bad LOC Latitude seconds: \"N\" at line: 1:14"
+    assert parse_error("a. LOC 52 N 4 E xm") == "dns: bad LOC Altitude: \"x\" at line: 1:18"
+    assert parse_error("a. LOC 52 N 4 E 0 1.234") == "dns: bad LOC Size: \"1.234\" at line: 1:23"
+    assert parse_error("a. TLSA 3 1 256 ab") == "dns: bad TLSA MatchingType: \"256\" at line: 1:16"
+    assert parse_error("a. RP mbox") == "dns: bad RP Txt: \" \" at line: 1:6"
+    assert parse_error("a. AFSDB 65536 h.") == "dns: bad AFSDB Subtype: \"65536\" at line: 1:15"
     assert parse_error("a. IN OPT x") == "dns: OPT records do not have a presentation format: \" \" at line: 1:10"
     assert parse_error("a\tA 1.1.1.1\x01") == "dns: bad A A: \"1.1.1.1\\x01\" at line: 1:12"
 }
@@ -115,6 +165,9 @@ test "new_rr errors Blood words its own way" {
     // Name escapes the packer refuses, and a CAA tag that is not UTF-8.
     assert parse_error("a. IN PTR \\12x.") == "dns: bad PTR Ptr: \"\\\\12x.\" at line: 1:15"
     assert parse_error("a. IN CAA 0 is\\255sue \"x\"") == "dns: bad CAA Tag: \"is\\\\255sue\" at line: 1:22"
-    assert parse_error("a. IN HINFO a b") == "dns: HINFO presentation format not supported yet: \" \" at line: 1:12"
+    // miekg keeps hex and base64 as text and fails when it packs them.
+    assert parse_error("a. SSHFP 1 1 abc") == "dns: encoding/hex: odd length hex string: \" \" at line: 1:9"
+    assert parse_error("a. OPENPGPKEY AQ=") == "dns: illegal base64 data at input byte 3: \" \" at line: 1:14"
+    assert parse_error("a. IN DS 1 2 3 ab") == "dns: DS presentation format not supported yet: \" \" at line: 1:9"
     assert parse_error("$$TTL 300") == "dns: directives are not supported yet: \"$$TTL\" at line: 1:5"
 }

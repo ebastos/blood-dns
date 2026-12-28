@@ -129,8 +129,8 @@ priv fn hex_value(c: u8) -> Option<u8> {
     .None
 }
 
-// Go's hex.DecodeString on an even-length string, failing with its message
-// for the first invalid octet: "encoding/hex: invalid byte: U+0067 'g'".
+// Go's hex.DecodeString, failing with its message for the first invalid
+// octet ("encoding/hex: invalid byte: U+0067 'g'"), then for an odd length.
 priv fn hex_octets(s: str) -> Vec<u8> fails { ParseError } {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -139,6 +139,10 @@ priv fn hex_octets(s: str) -> Vec<u8> fails { ParseError } {
         let lo = hex_value(s.byte(i+1)) ?? fail bad_here(invalid_hex(s.byte(i+1)))
         out.push_byte(hi*16 + lo)
         i += 2
+    }
+    if i < s.len() {
+        if hex_value(s.byte(i)) is .None { fail bad_here(invalid_hex(s.byte(i))) }
+        fail bad_here("encoding/hex: odd length hex string")
     }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -301,6 +305,159 @@ priv fn parse_mx_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
     .Mx { preference, exchange }
 }
 
+priv fn parse_rp_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let mbox = name_field(mut c,origin,"bad RP Mbox")?
+    skip(mut c)
+    let txt = name_field(mut c,origin,"bad RP Txt")?
+    slurp_remainder(mut c)?
+    .Rp { mbox, txt }
+}
+
+priv fn parse_afsdb_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let subtype = uint_field(mut c,0xffff,"bad AFSDB Subtype")?.to_u16()
+    skip(mut c)
+    let hostname = name_field(mut c,origin,"bad AFSDB Hostname")?
+    slurp_remainder(mut c)?
+    .Afsdb { subtype, hostname }
+}
+
+// Go unicode.IsSpace, which strings.Fields splits on.
+priv fn is_go_space(r: u32) -> bool {
+    (r >= 9 && r <= 13) || r == 32 || r == 0x85 || r == 0xa0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200a) ||
+        r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000
+}
+
+// Go strings.Fields on one escaped character-string.
+priv fn fields(s: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    // s is escaped text from a str, so always UTF-8 (other octets are
+    // `\DDD` escapes); the fallback is never taken.
+    let text = std.text.from_utf8(s.to_vec()) ?? ""
+    let start: u64 = 0
+    let at: u64 = 0
+    for r in text.chars() {
+        let width: u64 = if r < 0x80 { 1 } else if r < 0x800 { 2 } else if r < 0x10000 { 3 } else { 4 }
+        if is_go_space(r) {
+            if at > start { out.push(s[start..at].to_vec()) }
+            start = at + width
+        }
+        at += width
+    }
+    if at > start { out.push(s[start..at].to_vec()) }
+    out
+}
+
+// miekg HINFO.parse: the first string is the CPU and the rest, joined by
+// spaces, the OS; one string alone is split at white space.
+priv fn parse_hinfo_text(mut c: Lexer) -> Data fails { ParseError } {
+    let chunks = ending_to_txt_slice(mut c,"bad HINFO Fields")?
+    if chunks.is_empty() { return .Hinfo { cpu: [], os: [] } }
+    if chunks.len() == 1 {
+        let out = fields(chunks[0].view_of())
+        if out.len() > 1 { chunks = out } else { chunks.push([]) }
+    }
+    let os = std.bytes.Bytes.new()
+    for i in 1..chunks.len() {
+        if i > 1 { os.push_byte(' ') }
+        os.push_bytes(chunks[i].view_of())
+    }
+    .Hinfo { cpu: unescape(chunks[0].view_of()), os: unescape(os.view_of()) }
+}
+
+priv fn parse_sshfp_text(mut c: Lexer) -> Data fails { ParseError } {
+    let algorithm = uint_field(mut c,255,"bad SSHFP Algorithm")?.to_u8()
+    skip(mut c)
+    let fp_type = uint_field(mut c,255,"bad SSHFP Type")?.to_u8()
+    skip(mut c)
+    let fingerprint = hex_octets(ending_to_string(mut c,"bad SSHFP Fingerprint")?)?
+    .Sshfp { algorithm, fp_type, fingerprint }
+}
+
+// TLSA and SMIMEA. miekg reads the certificate with no blank skipped
+// first; ending_to_string drops blanks anyway.
+priv fn parse_tlsa_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let t = if code == TLSA { "TLSA" } else { "SMIMEA" }
+    let usage = uint_field(mut c,255,"bad $t Usage")?.to_u8()
+    skip(mut c)
+    let selector = uint_field(mut c,255,"bad $t Selector")?.to_u8()
+    skip(mut c)
+    let matching_type = uint_field(mut c,255,"bad $t MatchingType")?.to_u8()
+    let certificate = hex_octets(ending_to_string(mut c,"bad $t Certificate")?)?
+    let value = Tlsa { usage, selector, matching_type, certificate }
+    if code == TLSA { .Tlsa(value) } else { .Smimea(value) }
+}
+
+priv fn parse_openpgpkey_text(mut c: Lexer) -> Data fails { ParseError } {
+    .Openpgpkey(base64_octets(ending_to_string(mut c,"bad OPENPGPKEY PublicKey")?)?)
+}
+
+// The target is one character-string; miekg reports any other count at
+// the weight.
+priv fn parse_uri_text(mut c: Lexer) -> Data fails { ParseError } {
+    let priority = uint_field(mut c,0xffff,"bad URI Priority")?.to_u16()
+    skip(mut c)
+    let l = next_token(mut c)
+    let weight = match parse_uint(l.token,0xffff) {
+        .Some(v) if !l.err => v.to_u16()
+        _ => fail bad("bad URI Weight",l)
+    }
+    skip(mut c)
+    let s = ending_to_txt_slice(mut c,"bad URI Target")?
+    if s.len() != 1 { fail bad("bad URI Target",l) }
+    .Uri { priority, weight, target: unescape(s[0].view_of()) }
+}
+
+// A NAPTR string: quoted, possibly empty.
+priv fn naptr_string(mut c: Lexer, message: str) -> Vec<u8> fails { ParseError } {
+    skip(mut c)
+    let open = next_token(mut c)
+    if open.value != .Quote { fail bad(message,open) }
+    let l = next_token(mut c)
+    match l.value {
+        .String => {
+            let close = next_token(mut c)
+            if close.value != .Quote { fail bad(message,close) }
+            unescape(std.bytes.of_str(l.token).view_of())
+        }
+        .Quote => []
+        _ => fail bad(message,l)
+    }
+}
+
+priv fn parse_naptr_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let order = uint_field(mut c,0xffff,"bad NAPTR Order")?.to_u16()
+    skip(mut c)
+    let preference = uint_field(mut c,0xffff,"bad NAPTR Preference")?.to_u16()
+    let flags = naptr_string(mut c,"bad NAPTR Flags")?
+    let service = naptr_string(mut c,"bad NAPTR Service")?
+    let regexp = naptr_string(mut c,"bad NAPTR Regexp")?
+    skip(mut c)
+    let replacement = name_field(mut c,origin,"bad NAPTR Replacement")?
+    slurp_remainder(mut c)?
+    .Naptr(Naptr { order, preference, flags, service, regexp, replacement })
+}
+
+// miekg CERT.parse. The type and algorithm are a mnemonic (as written:
+// miekg's maps are case-sensitive) or a number; miekg checks neither for a
+// lexer error, whose text is no mnemonic or number.
+priv fn parse_cert_text(mut c: Lexer) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    let cert_type = match code_of(CERT_TYPE_NAMES,l.token) {
+        .Some(v) => v
+        .None => (parse_uint(l.token,0xffff) ?? fail bad("bad CERT Type",l)).to_u16()
+    }
+    skip(mut c)
+    let key_tag = uint_field(mut c,0xffff,"bad CERT KeyTag")?.to_u16()
+    skip(mut c)
+    let a = next_token(mut c)
+    let algorithm = match code_of(ALGORITHM_NAMES,a.token) {
+        .Some(v) => v.to_u8()
+        .None => (parse_uint(a.token,255) ?? fail bad("bad CERT Algorithm",a)).to_u8()
+    }
+    let certificate = base64_octets(ending_to_string(mut c,"bad CERT Certificate")?)?
+    .Cert { cert_type, key_tag, algorithm, certificate }
+}
+
 // A typed type's own presentation syntax.
 priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
     match code {
@@ -312,7 +469,129 @@ priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseE
         SRV => parse_srv_text(mut c,origin)?
         TXT | SPF | AVC | NINFO => parse_txt_text(mut c,code)?
         CAA => parse_caa_text(mut c)?
+        RP => parse_rp_text(mut c,origin)?
+        AFSDB => parse_afsdb_text(mut c,origin)?
+        HINFO => parse_hinfo_text(mut c)?
+        SSHFP => parse_sshfp_text(mut c)?
+        TLSA | SMIMEA => parse_tlsa_text(mut c,code)?
+        OPENPGPKEY => parse_openpgpkey_text(mut c)?
+        URI => parse_uri_text(mut c)?
+        NAPTR => parse_naptr_text(mut c,origin)?
+        CERT => parse_cert_text(mut c)?
+        LOC => parse_loc_text(mut c)?
         OPT | ANY | NULL | TSIG => fail bad_here("${type_to_string(code)} records do not have a presentation format")
         _ => fail bad_here("${type_to_string(code)} presentation format not supported yet")
     }
+}
+
+// miekg LOC_EQUATOR: latitude and longitude 0.
+priv const LOC_EQUATOR: u32 = 0x80000000
+
+// miekg locCheckNorth and locCheckEast: a hemisphere letter after the
+// degrees, minutes or seconds.
+priv fn loc_hemisphere(token: str, v: u32, max: u32, plus: str, minus: str) -> Option<u32> {
+    if v > max { return .None }
+    let up = upper(token)
+    if token.len() == 1 && up == plus { return .Some(LOC_EQUATOR + v) }
+    if token.len() == 1 && up == minus { return .Some(LOC_EQUATOR - v) }
+    .None
+}
+
+// A latitude or longitude: degrees, then optional minutes and seconds,
+// then the hemisphere.
+priv fn loc_coordinate(mut c: Lexer, what: str, max_degrees: u64, plus: str, minus: str, hemispheres: str) -> u32 fails { ParseError } {
+    let max = max_degrees.to_u32()*3600000
+    let l = next_token(mut c)
+    let v = match parse_uint(l.token,0xffffffff) {
+        .Some(d) if !l.err && d <= max_degrees => d.to_u32()*3600000
+        _ => fail bad("bad LOC $what",l)
+    }
+    skip(mut c)
+    let m = next_token(mut c)
+    if loc_hemisphere(m.token,v,max,plus,minus) is .Some(r) { return r }
+    v += match parse_uint(m.token,0xffffffff) {
+        .Some(n) if !m.err && n <= 59 => n.to_u32()*60000
+        _ => fail bad("bad LOC $what minutes",m)
+    }
+    skip(mut c)
+    let s = next_token(mut c)
+    // NaN passes the range check, as in miekg.
+    v += match go_parse_float(s.token) {
+        .Some(f) if !s.err && !(f < 0.0) && !(f >= 60.0) => go_float_u32(1000.0*f)
+        _ => fail bad("bad LOC $what seconds",s)
+    }
+    skip(mut c)
+    let h = next_token(mut c)
+    loc_hemisphere(h.token,v,max,plus,minus) ?? fail bad("bad LOC $what $hemispheres",h)
+}
+
+// miekg stringToCm: metres with up to two decimals, an optional `m`, as
+// the RFC 1876 mantissa (high nibble) and power of ten (low nibble) in cm.
+priv fn string_to_cm(token: str) -> Option<u8> {
+    let t = if token.ends_with("m") || token.ends_with("M") { token[0..token.len()-1].clone() } else { token.clone() }
+    let (m_str, cm_str, has_cm) = match (try t.find(".")).ok() {
+        .Some(i) => (t[0..i].clone(), t[i+1..t.len()].clone(), true)
+        .None => (t.clone(), "", false)
+    }
+    let cmeters: u64 = 0
+    if has_cm {
+        if cm_str.is_empty() || cm_str.len() > 2 || !all_digits(cm_str) { return .None }
+        cmeters = parse_uint(cm_str,99)?
+        if cm_str.len() == 1 { cmeters *= 10 }
+    }
+    let meters: u64 = 0
+    if !has_cm || !m_str.is_empty() {
+        if m_str.is_empty() || !all_digits(m_str) { return .None }
+        // Go's Atoi; any value over the limit is refused alike.
+        for i in 0..m_str.len() { meters = std.num.min(meters*10 + (m_str.byte(i)-'0').to_u64(),100000000) }
+        if meters > 90000000 || (meters == 90000000 && cmeters != 0) { return .None }
+    }
+    let e: u8 = if meters > 0 { 2 } else { 0 }
+    let val = if meters > 0 { meters } else { cmeters }
+    while val >= 10 {
+        e += 1
+        val /= 10
+    }
+    .Some((e & 0x0f) | ((val.to_u8() << 4) & 0xf0))
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+// miekg LOC.parse. Size and precisions default to 1m, 10000m and 10m; a
+// fourth or later value is ignored, as in miekg.
+priv fn parse_loc_text(mut c: Lexer) -> Data fails { ParseError } {
+    let latitude = loc_coordinate(mut c,"Latitude",90,"N","S","North/South")?
+    skip(mut c)
+    let longitude = loc_coordinate(mut c,"Longitude",180,"E","W","East/West")?
+    skip(mut c)
+    let l = next_token(mut c)
+    if l.token.is_empty() || l.err { fail bad("bad LOC Altitude",l) }
+    // miekg reports the token without its `m`.
+    let a = l.clone()
+    if a.token.ends_with("m") || a.token.ends_with("M") { a.token = a.token[0..a.token.len()-1].clone() }
+    let f = go_parse_float(a.token) ?? fail bad("bad LOC Altitude",a)
+    // Unfused, as on amd64; see go_float_u32.
+    let altitude = go_float_u32(f*100.0 + 10000000.0 + 0.5)
+    let v: [u8; 3] = [0x12, 0x16, 0x13]
+    let messages: [str; 3] = ["bad LOC Size", "bad LOC HorizPre", "bad LOC VertPre"]
+    let count: u64 = 0
+    let n = next_token(mut c)
+    while n.value != .Newline && n.value != .Eof {
+        match n.value {
+            .String => {
+                if count < 3 { v[count] = string_to_cm(n.token) ?? fail bad(messages[count],n) }
+                count += 1
+            }
+            .Blank => ()
+            _ => fail bad("bad LOC Size, HorizPre or VertPre",n)
+        }
+        let next = next_token(mut c)
+        n = next
+    }
+    .Loc(Loc { version: 0, size: v[0], horiz_pre: v[1], vert_pre: v[2], latitude, longitude, altitude })
 }

@@ -649,8 +649,9 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 /// miekg keeps them as written; an escape the packer refuses fails here.
 ///
 /// The RDATA syntax so far covers A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA,
-/// TXT, SPF, AVC, NINFO, SRV and CAA, and the RFC 3597 `\# len hex` form
-/// for every type.
+/// TXT, SPF, AVC, NINFO, SRV, CAA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA,
+/// OPENPGPKEY, URI, NAPTR, CERT and LOC, and the RFC 3597 `\# len hex`
+/// form for every type.
 /// Other typed types fail with "… presentation format not supported yet",
 /// and $ORIGIN, $TTL, $INCLUDE and $GENERATE with "directives are not
 /// supported yet".
