@@ -740,7 +740,7 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
@@ -837,6 +837,10 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (URI, ".\t0\tIN\tURI\t0 0 \"\""), (SPF, ".\t0\tIN\tSPF\t"),
         (NAPTR, ".\t0\tIN\tNAPTR\t0 0 \"\" \"\" \"\" "), (CERT, ".\t0\tIN\tCERT\t0 0 0 "),
         (SVCB, ".\t0\tIN\tSVCB\t0 "), (HTTPS, ".\t0\tIN\tHTTPS\t0 "),
+        (DS, ".\t0\tIN\tDS\t0 0 0 "), (CDS, ".\t0\tIN\tCDS\t0 0 0 "), (DNSKEY, ".\t0\tIN\tDNSKEY\t0 0 0 "),
+        (CDNSKEY, ".\t0\tIN\tCDNSKEY\t0 0 0 "), (NSEC, ".\t0\tIN\tNSEC\t"),
+        (RRSIG, ".\t0\tIN\tRRSIG\tNone 0 0 0 19700101000000 19700101000000 0  "),
+        (NSEC3, ".\t0\tIN\tNSEC3\t0 0 0 - "), (NSEC3PARAM, ".\t0\tIN\tNSEC3PARAM\t0 0 0 -"),
         (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
@@ -859,11 +863,20 @@ test "RDATA ending between fields is rejected" {
         (SMIMEA, [3, 1]), (URI, [0, 1]), (NAPTR, [0, 1]), (NAPTR, [0, 1, 0, 2, 1, 65]),
         (CERT, [0, 1]), (CERT, [0, 1, 0, 2]), (LOC, [0]), (LOC, [0, 1, 2, 3, 0, 0, 0, 0]),
         (SVCB, [0]), (SVCB, [0, 1]), (HTTPS, [0, 1]), (HTTPS, [0, 1, 1]),
+        (DS, [0, 1]), (DS, [0, 1, 8]), (CDS, [0, 1, 8]), (DNSKEY, [1, 1]), (CDNSKEY, [1, 1, 3]),
+        (RRSIG, [0, 1]), (RRSIG, [0, 1, 13]), (RRSIG, [0, 1, 13, 2]), (RRSIG, [0, 1, 13, 2, 0, 0, 1, 44]),
+        (RRSIG, [0, 1, 13, 2, 0, 0, 1, 44, 0, 0, 0, 9]), (RRSIG, [0, 1, 13, 2, 0, 0, 1, 44, 0, 0, 0, 9, 0, 0, 0, 1]),
+        (RRSIG, [0, 1, 13, 2, 0, 0, 1, 44, 0, 0, 0, 9, 0, 0, 0, 1, 0, 7]),
+        (NSEC3, [1]), (NSEC3, [1, 0]), (NSEC3, [1, 0, 0, 10]), (NSEC3, [1, 0, 0, 10, 0]), (NSEC3, [1, 0, 0, 10, 2]),
+        (NSEC3, [1, 0, 0, 10, 0, 5]), (NSEC3PARAM, [1]), (NSEC3PARAM, [1, 0]), (NSEC3PARAM, [1, 0, 0, 10]),
+        (NSEC3PARAM, [1, 0, 0, 10, 4]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
     assert (try unpack(one_answer(URI,[0u8, 1u8, 0u8]).view_of())).is_err()
     assert (try unpack(one_answer(SPF,[5u8, 65u8]).view_of())).is_err()
+    assert (try unpack(one_answer(NSEC3,[1u8, 0u8, 0u8, 10u8, 2u8, 0xaau8]).view_of())).is_err()
+    assert (try unpack(one_answer(NSEC3PARAM,[1u8, 0u8, 0u8, 10u8, 2u8, 0xaau8]).view_of())).is_err()
 }
 
 priv fn loc(size: u8, horiz_pre: u8, vert_pre: u8, latitude: u32, longitude: u32, altitude: u32) -> RR {
@@ -1042,4 +1055,125 @@ test "an IPv4-mapped ipv6hint prints as <nil>, as miekg's net.IP does" {
     let r = ex_rr(.Https(Svcb { priority: 1, target: ".", params: [.Ipv6Hint([ip6("::1"),ip6("::ffff:192.0.2.1")])] }))
     assert r.to_string() == "example.com.\t300\tIN\tHTTPS\t1 . ipv6hint=\"<nil>\""
     assert svc_key_to_string(65535) == "" && svc_key_to_string(8) == "key8"
+}
+
+priv fn hashed20() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..20u64 { v.push((i*13).to_u8()) }
+    v
+}
+
+// miekg packs this with Compress set: the A owner points into the NSEC next.
+test "later names point into an NSEC next name" {
+    let m = Msg { id: 0x4a17, flags: RD, question: [Question { name: "example.org.", qtype: ANY }], answer: [
+        RR { name: "a.b.example.org.", ttl: 1, data: .Nsec { next: "xy.example.org.", types: [1] } },
+        RR { name: "xy.example.org.", ttl: 1, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) },
+    ] }
+    let wire = std.enc.hex_decode_vec("4a1701000001000200000000076578616d706c65036f72670000ff000101610162c00c002f0001000000010013027879076578616d706c65036f726700000140c02d0001000100000001000401020304")?
+    assert m.pack()? == wire
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+}
+
+test "the DNSSEC types pack, unpack and print as miekg does" {
+    let nsec3 = Nsec3 { hash: 1, flags: 1, iterations: 10, salt: [0xaa, 0xbb], next_hashed: hashed20(), types: [1, 28, 46] }
+    let m = Msg { id: 0, answer: [
+        ex_rr(.Ds(Ds { key_tag: 12345, algorithm: 8, digest_type: 2, digest: [0xde, 0xad, 0xbe, 0xef] })),
+        ex_rr(.Cds(Ds { key_tag: 1, algorithm: 13, digest_type: 4, digest: [0xab] })),
+        ex_rr(.Dnskey(Dnskey { flags: 257, protocol: 3, algorithm: 13, public_key: [1, 2, 3, 255] })),
+        ex_rr(.Cdnskey(Dnskey { flags: 0, protocol: 3, algorithm: 0, public_key: [] })),
+        ex_rr(.Rrsig(Rrsig { type_covered: A, algorithm: 13, labels: 2, orig_ttl: 300, expiration: 0xffffffff,
+            inception: 0x80000000, key_tag: 12345, signer_name: "example.com.", signature: [1, 2, 3] })),
+        ex_rr(.Rrsig(Rrsig { type_covered: 65400, algorithm: 8, labels: 0, orig_ttl: 0, expiration: 1798000000,
+            inception: 0, key_tag: 0, signer_name: ".", signature: [] })),
+        ex_rr(.Nsec { next: "a.example.com.", types: [1, 2, 6, 15, 16, 46, 47, 48, 256, 1234, 65280, 65535] }),
+        ex_rr(.Nsec3(nsec3)),
+        ex_rr(.Nsec3(Nsec3 { hash: 1, flags: 0, iterations: 0, salt: [], next_hashed: [], types: [] })),
+        ex_rr(.Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 10, salt: [0xaa, 0xbb, 0xcc, 0xdd] })),
+        ex_rr(.Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 0, salt: [] })),
+        RR { name: "a.example.com.", ttl: 300, data: .Nsec { next: "example.com.", types: [] } },
+    ] }
+    // miekg's compressed Pack. The signer and next names are not compressed,
+    // but the last owner points into the first NSEC's next name.
+    let wire = std.enc.hex_decode_vec("000000000000000c00000000076578616d706c6503636f6d00002b00010000012c000830390802deadbeefc00c003b00010000012c000500010d04abc00c003000010000012c00080101030d010203ffc00c003c00010000012c000400000300c00c002e00010000012c002200010d020000012cffffffff800000003039076578616d706c6503636f6d00010203c00c002e00010000012c0013ff780800000000006b2b4d8000000000000000c00c002f00010000012c005a0161076578616d706c6503636f6d00000762018000000380010180041b000000000000000000000000000000000000000000000000000020ff208000000000000000000000000000000000000000000000000000000000000001c00c003200010000012c00240101000a02aabb14000d1a2734414e5b6875828f9ca9b6c3d0ddeaf70006400000080002c00c003200010000012c0006010000000000c00c003300010000012c00090100000a04aabbccddc00c003300010000012c00050100000000c0b9002f00010000012c000d076578616d706c6503636f6d00")?
+    assert m.pack()? == wire
+    // miekg's Len says 426, over-counting the base64 fields (see README).
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tDS\t12345 8 2 DEADBEEF",
+        "example.com.\t300\tIN\tCDS\t1 13 4 AB",
+        "example.com.\t300\tIN\tDNSKEY\t257 3 13 AQID/w==",
+        "example.com.\t300\tIN\tCDNSKEY\t0 3 0 ",
+        "example.com.\t300\tIN\tRRSIG\tA 13 2 300 21060207062815 20380119031408 12345 example.com. AQID",
+        "example.com.\t300\tIN\tRRSIG\tTYPE65400 8 0 0 20261223042640 19700101000000 0 . ",
+        "example.com.\t300\tIN\tNSEC\ta.example.com. A NS SOA MX TXT RRSIG NSEC DNSKEY URI TYPE1234 TYPE65280 Reserved",
+        "example.com.\t300\tIN\tNSEC3\t1 1 10 AABB 006HK9PK8575MQ3LGA7PPADMOF8DRQNN A AAAA RRSIG",
+        "example.com.\t300\tIN\tNSEC3\t1 0 0 - ",
+        "example.com.\t300\tIN\tNSEC3PARAM\t1 0 10 AABBCCDD",
+        "example.com.\t300\tIN\tNSEC3PARAM\t1 0 0 -",
+        "a.example.com.\t300\tIN\tNSEC\texample.com.",
+    ]
+    for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+}
+
+test "RRSIG times print as UTC YYYYMMDDHHMMSS, as miekg TimeToString does" {
+    assert time_to_string(0) == "19700101000000"
+    assert time_to_string(951782400) == "20000229000000"
+    assert time_to_string(951868799) == "20000229235959"
+    assert time_to_string(0x7fffffff) == "20380119031407"
+    assert time_to_string(0xffffffff) == "21060207062815"
+}
+
+priv fn nsec_rdata(bitmap: str) -> Vec<u8> {
+    // Next name ".", then `bitmap` in hex.
+    std.enc.hex_decode_vec("00$bitmap") ?? []
+}
+
+test "type bitmaps that miekg's unpack refuses are rejected" {
+    let bad: Vec<str> = [
+        "01014000014000",  // windows out of order
+        "0001400001c0",  // window repeated
+        "0000",  // empty window
+        "0021${ab_hex(33)}",  // window of 33 octets
+        "000240",  // window overflows the RDATA
+        "00",  // window header cut off
+    ]
+    for b in bad {
+        assert (try unpack(one_answer(NSEC,nsec_rdata(b).view_of()).view_of())).is_err()
+        let rd = std.enc.hex_decode_vec("010000000000$b") ?? []
+        assert (try unpack(one_answer(NSEC3,rd.view_of()).view_of())).is_err()
+    }
+    // A 32-octet window, and zero octets, are accepted; repacking drops a
+    // window with no bits, as miekg's does.
+    let full = unpack(one_answer(NSEC,nsec_rdata("ff20${ab_hex(32)}").view_of()).view_of())?
+    assert full.answer[0].data is .Nsec { types, .. } && types.len() == 160 && types[0] == 0xff00 && types[159] == 0xffff
+    let zero = unpack(one_answer(NSEC,nsec_rdata("000100010140").view_of()).view_of())?
+    assert zero.answer[0].data == .Nsec { next: ".", types: [257] }
+    assert zero.pack()? == one_answer(NSEC,nsec_rdata("010140").view_of())
+}
+
+priv fn nsec_packs(types: Vec<u16>) -> Option<Vec<u8>> {
+    let m = Msg { id: 1, answer: [RR { name: ".", data: .Nsec { next: ".", types: types.clone() } }] }
+    match try m.pack() {
+        .Ok(w) => .Some(w.view_of()[12+11..].to_vec())
+        .Err(_) => .None
+    }
+}
+
+test "type bitmaps pack as miekg's packDataNsec does" {
+    // Types sharing an octet may be unordered or repeated; earlier octets
+    // and windows may not come back.
+    assert nsec_packs([2,1,1,8]) == .Some(std.enc.hex_decode_vec("0000026080")?)
+    assert nsec_packs([1,256,257,512]) == .Some(std.enc.hex_decode_vec("000001400101c0020180")?)
+    assert nsec_packs([0]) == .Some(std.enc.hex_decode_vec("00000180")?)
+    assert nsec_packs([]) == .Some([0])
+    assert nsec_packs([8,1]).is_none() && nsec_packs([256,1]).is_none()
+    // Salt and hash lengths are one octet.
+    let long: Vec<u8> = []
+    for _ in 0..256 { long.push(0) }
+    let a = Msg { id: 1, answer: [ex_rr(.Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 0, salt: long.clone() }))] }
+    assert (try a.pack()).is_err()
+    let b = Msg { id: 1, answer: [ex_rr(.Nsec3(Nsec3 { hash: 1, flags: 0, iterations: 0, salt: [], next_hashed: long, types: [] }))] }
+    assert (try b.pack()).is_err()
 }

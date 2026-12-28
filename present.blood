@@ -504,12 +504,17 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             NAPTR => "0 0 \"\" \"\" \"\" ",
             CERT => "0 0 0 ",
             SVCB | HTTPS => "0 ",
+            DS | CDS | DNSKEY | CDNSKEY => "0 0 0 ",
+            RRSIG => "None 0 0 0 19700101000000 19700101000000 0  ",
+            NSEC3 => "0 0 0 - ",
+            NSEC3PARAM => "0 0 0 -",
             _ => "",
         })
         .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
         .Afsdb { subtype, hostname } => out.push_str("$subtype ${sprint_name(hostname)}")
         .Naptr(n) => push_naptr(mut out,n)
         .Svcb(s) | .Https(s) => push_svcb(mut out,s)
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) => push_dnssec(mut out,data)
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
         .Cert { .. } | .Loc(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.

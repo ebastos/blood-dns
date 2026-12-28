@@ -202,6 +202,65 @@ priv fn parse_svcb(mut r: Reader) -> Svcb fails { Error } {
     Svcb { priority, target, params }
 }
 
+priv fn parse_ds(mut r: Reader) -> Ds fails { Error } {
+    let key_tag = r.u16()?
+    let algorithm = r.u8()?
+    let digest_type = r.u8()?
+    Ds { key_tag, algorithm, digest_type, digest: r.rest()? }
+}
+
+priv fn parse_dnskey(mut r: Reader) -> Dnskey fails { Error } {
+    let flags = r.u16()?
+    let protocol = r.u8()?
+    let algorithm = r.u8()?
+    Dnskey { flags, protocol, algorithm, public_key: r.rest()? }
+}
+
+priv fn parse_rrsig(mut r: Reader) -> Rrsig fails { Error } {
+    let type_covered = r.u16()?
+    let algorithm = r.u8()?
+    let labels = r.u8()?
+    let orig_ttl = r.u32()?
+    let expiration = r.u32()?
+    let inception = r.u32()?
+    let key_tag = r.u16()?
+    let signer_name = r.name()?
+    Rrsig { type_covered, algorithm, labels, orig_ttl, expiration, inception, key_tag, signer_name, signature: r.rest()? }
+}
+
+priv fn parse_nsec3param(mut r: Reader) -> Nsec3param fails { Error } {
+    let hash = r.u8()?
+    let flags = r.u8()?
+    let iterations = r.u16()?
+    let n = r.u8()?.to_u64()
+    Nsec3param { hash, flags, iterations, salt: r.take(n)? }
+}
+
+// Only called for the DNSSEC codes.
+priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
+    match code {
+        DS => .Ds(parse_ds(mut r)?)
+        CDS => .Cds(parse_ds(mut r)?)
+        DNSKEY => .Dnskey(parse_dnskey(mut r)?)
+        CDNSKEY => .Cdnskey(parse_dnskey(mut r)?)
+        RRSIG => .Rrsig(parse_rrsig(mut r)?)
+        NSEC => {
+            let next = r.name()?
+            .Nsec { next, types: parse_type_bitmap(r.rest()?.view_of())? }
+        }
+        NSEC3 => {
+            let p = parse_nsec3param(mut r)?
+            let n = r.u8()?.to_u64()
+            let next_hashed = r.take(n)?
+            let types = parse_type_bitmap(r.rest()?.view_of())?
+            .Nsec3(Nsec3 { hash: p.hash, flags: p.flags, iterations: p.iterations, salt: move p.salt, next_hashed, types })
+        }
+        NSEC3PARAM => .Nsec3param(parse_nsec3param(mut r)?)
+        // Only `parse_data`'s DNSSEC arm calls this, with the codes above.
+        _ => fail .InvalidRecord
+    }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype`, `put_data` and `has_typed_variant`.
 priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
@@ -213,6 +272,7 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         RP | AFSDB | NAPTR => parse_named(mut r,code)?
         SVCB => .Svcb(parse_svcb(mut r)?)
         HTTPS => .Https(parse_svcb(mut r)?)
+        DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => parse_dnssec(mut r,code)?
         NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord

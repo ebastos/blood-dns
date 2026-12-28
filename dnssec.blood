@@ -1,0 +1,207 @@
+namespace dns
+
+// DNSSEC record types (RFC 4034, RFC 5155, RFC 7344), wire and
+// presentation only, following miekg types.go and msg_helpers.go.
+
+/// DS and CDS RDATA (RFC 4034 section 5, RFC 7344).
+@derive(Eq)
+pub struct Ds { pub key_tag: u16, pub algorithm: u8, pub digest_type: u8, pub digest: Vec<u8> }
+
+/// DNSKEY and CDNSKEY RDATA (RFC 4034 section 2, RFC 7344).
+@derive(Eq)
+pub struct Dnskey { pub flags: u16, pub protocol: u8, pub algorithm: u8, pub public_key: Vec<u8> }
+
+/// RRSIG RDATA (RFC 4034 section 3). Times are seconds since the epoch.
+@derive(Eq)
+pub struct Rrsig {
+    pub type_covered: u16, pub algorithm: u8, pub labels: u8, pub orig_ttl: u32,
+    pub expiration: u32, pub inception: u32, pub key_tag: u16, pub signer_name: str,
+    pub signature: Vec<u8>,
+}
+
+/// NSEC3 RDATA (RFC 5155 section 3). `next_hashed` is the raw hash, printed
+/// in base32hex; `types` is the type bitmap as a list of codes.
+@derive(Eq)
+pub struct Nsec3 {
+    pub hash: u8, pub flags: u8, pub iterations: u16, pub salt: Vec<u8>,
+    pub next_hashed: Vec<u8>, pub types: Vec<u16>,
+}
+
+/// NSEC3PARAM RDATA (RFC 5155 section 4).
+@derive(Eq)
+pub struct Nsec3param { pub hash: u8, pub flags: u8, pub iterations: u16, pub salt: Vec<u8> }
+
+// --- type bitmap (RFC 4034 section 4.1.2), shared by NSEC and NSEC3 ---
+
+// miekg unpackDataNsec: windows strictly increasing, each 1-32 octets and
+// within the RDATA. Zero octets, even a block of them, are accepted.
+priv fn parse_type_bitmap(w: [u8]) -> Vec<u16> fails { Error } {
+    let types: Vec<u16> = []
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    while i < w.len() {
+        if i+2 > w.len() { fail .InvalidRecord }
+        let window = w[i].to_u64()
+        let n = w[i+1].to_u64()
+        i += 2
+        if last is .Some(l) && window <= l { fail .InvalidRecord }
+        if n == 0 || n > 32 || i+n > w.len() { fail .InvalidRecord }
+        for j in 0..n {
+            let b = w[i+j]
+            for bit in 0..8u64 {
+                if (b >> (7-bit).to_u8()) & 1 == 1 { types.push((window*256+j*8+bit).to_u16()) }
+            }
+        }
+        i += n
+        last = .Some(window)
+    }
+    types
+}
+
+priv fn put_window(mut b: std.bytes.Bytes, window: u16, block: [u8], n: u16) {
+    b.push_byte(window.to_u8())
+    b.push_byte(n.to_u8())
+    b.push_bytes(block[0..n.to_u64()])
+}
+
+// miekg packDataNsec: a type may not sort before an earlier one's window or
+// octet; types sharing an octet may come in any order and may repeat.
+priv fn put_type_bitmap(mut b: std.bytes.Bytes, types: Vec<u16>) fails { Error } {
+    let window: u16 = 0
+    let n: u16 = 0
+    let block: [u8; 32] = [0; 32]
+    for t in types {
+        let w = t / 256
+        let len = (t % 256) / 8 + 1
+        if w > window && n != 0 {
+            put_window(mut b,window,block,n)
+            block = [0; 32]
+            n = 0
+        }
+        if w < window || len < n { fail .InvalidRecord }
+        let at = ((t % 256) / 8).to_u64()
+        block[at] = block[at] | (0x80u8 >> (t % 8).to_u8())
+        window = w
+        n = len
+    }
+    if n != 0 { put_window(mut b,window,block,n) }
+}
+
+// --- encode ---
+
+priv fn put_salt(mut b: std.bytes.Bytes, salt: Vec<u8>) fails { Error } {
+    if salt.len() > 255 { fail .InvalidRecord }
+    b.push_byte(salt.len().to_u8())
+    b.push_bytes(salt.view_of())
+}
+
+// Signer and next names are packed uncompressed, as miekg packs them.
+priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
+    match data {
+        .Ds(d) | .Cds(d) => {
+            e.buf.push_u16_be(d.key_tag)
+            e.buf.push_byte(d.algorithm)
+            e.buf.push_byte(d.digest_type)
+            e.buf.push_bytes(d.digest.view_of())
+        }
+        .Dnskey(k) | .Cdnskey(k) => {
+            e.buf.push_u16_be(k.flags)
+            e.buf.push_byte(k.protocol)
+            e.buf.push_byte(k.algorithm)
+            e.buf.push_bytes(k.public_key.view_of())
+        }
+        .Rrsig(s) => {
+            e.buf.push_u16_be(s.type_covered)
+            e.buf.push_byte(s.algorithm)
+            e.buf.push_byte(s.labels)
+            e.buf.push_u32_be(s.orig_ttl)
+            e.buf.push_u32_be(s.expiration)
+            e.buf.push_u32_be(s.inception)
+            e.buf.push_u16_be(s.key_tag)
+            write_name(mut e,s.signer_name,.Forbidden)?
+            e.buf.push_bytes(s.signature.view_of())
+        }
+        .Nsec { next, types } => {
+            write_name(mut e,next,.Forbidden)?
+            put_type_bitmap(mut e.buf,types)?
+        }
+        .Nsec3(n) => {
+            e.buf.push_byte(n.hash)
+            e.buf.push_byte(n.flags)
+            e.buf.push_u16_be(n.iterations)
+            put_salt(mut e.buf,n.salt)?
+            put_salt(mut e.buf,n.next_hashed)?
+            put_type_bitmap(mut e.buf,n.types)?
+        }
+        .Nsec3param(p) => {
+            e.buf.push_byte(p.hash)
+            e.buf.push_byte(p.flags)
+            e.buf.push_u16_be(p.iterations)
+            put_salt(mut e.buf,p.salt)?
+        }
+        _ => fail .InvalidRecord
+    }
+}
+
+// --- present ---
+
+/// miekg `TimeToString` as YYYYMMDDHHMMSS in UTC. Its RFC 1982 adjustment
+/// only moves times at least 2^32 seconds ahead of the clock, which no u32
+/// is for any clock after 1970, so the adjustment is always zero and the
+/// result is the plain epoch time.
+pub fn time_to_string(t: u32) -> str {
+    let s = t.to_i64()
+    let d = std.time.civil_from_days(s / 86400)
+    let r = (s % 86400).to_u32()
+    let out = std.bytes.Bytes.new()
+    out.push_str("${d.year}")
+    push_pad2(mut out,d.month.to_u32())
+    push_pad2(mut out,d.day.to_u32())
+    push_pad2(mut out,r / 3600)
+    push_pad2(mut out,r / 60 % 60)
+    push_pad2(mut out,r % 60)
+    out.to_str() ?? ""
+}
+
+priv fn push_types(mut out: std.bytes.Bytes, types: Vec<u16>) {
+    for t in types { out.push_str(" ${type_to_string(t)}") }
+}
+
+// miekg saltToString: upper-case hex, "-" when empty.
+priv fn push_salt(mut out: std.bytes.Bytes, salt: Vec<u8>) {
+    if salt.len() == 0 { return out.push_byte('-') }
+    for b in salt { out.push_hex(b.to_u64(),2,.Upper) }
+}
+
+priv fn push_dnssec(mut out: std.bytes.Bytes, data: Data) {
+    match data {
+        .Ds(d) | .Cds(d) => {
+            out.push_str("${d.key_tag} ${d.algorithm} ${d.digest_type} ")
+            for b in d.digest { out.push_hex(b.to_u64(),2,.Upper) }
+        }
+        .Dnskey(k) | .Cdnskey(k) => {
+            out.push_str("${k.flags} ${k.protocol} ${k.algorithm} ")
+            out.push_str(std.enc.base64_str(k.public_key.view_of(),.Standard))
+        }
+        .Rrsig(s) => {
+            out.push_str("${type_to_string(s.type_covered)} ${s.algorithm} ${s.labels} ${s.orig_ttl} ")
+            out.push_str("${time_to_string(s.expiration)} ${time_to_string(s.inception)} ${s.key_tag} ")
+            out.push_str("${sprint_name(s.signer_name)} ${std.enc.base64_str(s.signature.view_of(),.Standard)}")
+        }
+        .Nsec { next, types } => {
+            out.push_str(sprint_name(next))
+            push_types(mut out,types)
+        }
+        .Nsec3(n) => {
+            out.push_str("${n.hash} ${n.flags} ${n.iterations} ")
+            push_salt(mut out,n.salt)
+            out.push_str(" ${std.enc.base32_str(n.next_hashed.view_of(),.HexNoPad)}")
+            push_types(mut out,n.types)
+        }
+        .Nsec3param(p) => {
+            out.push_str("${p.hash} ${p.flags} ${p.iterations} ")
+            push_salt(mut out,p.salt)
+        }
+        _ => ()
+    }
+}

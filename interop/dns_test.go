@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -559,7 +561,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(27) {
+		switch r.Intn(31) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -624,6 +626,24 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			}
 			s.Hdr.Rrtype = dns.TypeHTTPS
 			return &dns.HTTPS{SVCB: s}
+		case 26:
+			return &dns.DS{Hdr: hdr(dns.TypeDS), KeyTag: 1, Algorithm: 13, DigestType: 2, Digest: hex.EncodeToString([]byte(text(32)))}
+		case 27:
+			// Multiples of 3 octets, as for OPENPGPKEY.
+			return &dns.DNSKEY{Hdr: hdr(dns.TypeDNSKEY), Flags: 257, Protocol: 3, Algorithm: 13,
+				PublicKey: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(30))))}
+		case 28:
+			// The signer and next names are never compressed, but later
+			// names may point into them. miekg's Len counts an empty type
+			// bitmap as 2 octets and NSEC3 hashes by their base32 text, so
+			// bitmaps here are non-empty and NSEC3 is left out.
+			return &dns.RRSIG{Hdr: hdr(dns.TypeRRSIG), TypeCovered: dns.TypeA, Algorithm: 13, Labels: 2, OrigTtl: 300,
+				Expiration: r.Uint32(), Inception: r.Uint32(), KeyTag: 1, SignerName: pick(),
+				Signature: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(30))))}
+		case 29:
+			return &dns.NSEC{Hdr: hdr(dns.TypeNSEC), NextDomain: pick(), TypeBitMap: []uint16{dns.TypeA, dns.TypeRRSIG, dns.TypeNSEC, uint16(1000 + r.Intn(64000))}}
+		case 30:
+			return &dns.NSEC3PARAM{Hdr: hdr(dns.TypeNSEC3PARAM), Hash: 1, Iterations: 0, SaltLength: 4, Salt: "aabbccdd"}
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -818,7 +838,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(31) {
+		switch r.Intn(39) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -855,7 +875,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250)),
 				dns.TypeNULL, dns.TypeHINFO, dns.TypeRP, dns.TypeAFSDB, dns.TypeSSHFP, dns.TypeTLSA,
 				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC,
-				dns.TypeSVCB, dns.TypeHTTPS}
+				dns.TypeSVCB, dns.TypeHTTPS, dns.TypeDS, dns.TypeCDS, dns.TypeDNSKEY, dns.TypeCDNSKEY,
+				dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -936,6 +957,48 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			return &dns.SVCB{Hdr: hdr(dns.TypeSVCB), Priority: uint16(r.Intn(3)), Target: name(), Value: svcbParams(r, v6, randBytes)}
 		case 28:
 			return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr(dns.TypeHTTPS), Priority: uint16(r.Intn(65536)), Target: name(), Value: svcbParams(r, v6, randBytes)}}
+		case 29, 30:
+			ds := dns.DS{Hdr: hdr(dns.TypeDS), KeyTag: uint16(r.Intn(65536)), Algorithm: uint8(r.Intn(256)),
+				DigestType: uint8(r.Intn(256)), Digest: hex.EncodeToString(randBytes(r.Intn(49), ""))}
+			if r.Intn(2) == 0 {
+				return &ds
+			}
+			ds.Hdr.Rrtype = dns.TypeCDS
+			return &dns.CDS{DS: ds}
+		case 31, 32:
+			key := dns.DNSKEY{Hdr: hdr(dns.TypeDNSKEY), Flags: []uint16{256, 257, uint16(r.Intn(65536))}[r.Intn(3)],
+				Protocol: uint8(r.Intn(256)), Algorithm: uint8(r.Intn(256)), PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(70), ""))}
+			if r.Intn(2) == 0 {
+				return &key
+			}
+			key.Hdr.Rrtype = dns.TypeCDNSKEY
+			return &dns.CDNSKEY{DNSKEY: key}
+		case 33, 34:
+			// Times around the epoch, 2^31 and 2^32, leap days and arbitrary.
+			when := func() uint32 {
+				switch r.Intn(4) {
+				case 0:
+					return []uint32{0, 1, 951782399, 951782400, 1<<31 - 1, 1 << 31, 1<<32 - 1}[r.Intn(7)]
+				case 1:
+					return uint32(time.Now().Unix()) + uint32(r.Intn(1<<20))
+				}
+				return r.Uint32()
+			}
+			covered := []uint16{dns.TypeA, dns.TypeSOA, dns.TypeNSEC3, 0, 65535, uint16(r.Intn(65536))}[r.Intn(6)]
+			return &dns.RRSIG{Hdr: hdr(dns.TypeRRSIG), TypeCovered: covered, Algorithm: uint8(r.Intn(256)), Labels: uint8(r.Intn(256)),
+				OrigTtl: r.Uint32(), Expiration: when(), Inception: when(), KeyTag: uint16(r.Intn(65536)), SignerName: name(),
+				Signature: base64.StdEncoding.EncodeToString(randBytes(r.Intn(70), ""))}
+		case 35:
+			return &dns.NSEC{Hdr: hdr(dns.TypeNSEC), NextDomain: name(), TypeBitMap: typeBitmap(r)}
+		case 36, 37:
+			salt := hex.EncodeToString(randBytes([]int{0, 0, 1, 4, 8, 255}[r.Intn(6)], ""))
+			next := base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(randBytes([]int{0, 1, 20, 32, 255}[r.Intn(5)], ""))
+			if r.Intn(2) == 0 {
+				return &dns.NSEC3PARAM{Hdr: hdr(dns.TypeNSEC3PARAM), Hash: uint8(r.Intn(256)), Flags: uint8(r.Intn(256)),
+					Iterations: uint16(r.Intn(65536)), SaltLength: uint8(len(salt) / 2), Salt: salt}
+			}
+			return &dns.NSEC3{Hdr: hdr(dns.TypeNSEC3), Hash: uint8(r.Intn(256)), Flags: uint8(r.Intn(256)), Iterations: uint16(r.Intn(65536)),
+				SaltLength: uint8(len(salt) / 2), Salt: salt, HashLength: uint8(len(next) * 5 / 8), NextDomain: next, TypeBitMap: typeBitmap(r)}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1068,7 +1131,9 @@ var emptyForm = map[uint16]bool{
 	dns.TypeDNAME: true, dns.TypeMX: true, dns.TypeSOA: true, dns.TypeSRV: true, dns.TypeCAA: true,
 	dns.TypeANY: true, dns.TypeHINFO: true, dns.TypeRP: true, dns.TypeAFSDB: true, dns.TypeSSHFP: true,
 	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true, dns.TypeNAPTR: true, dns.TypeCERT: true,
-	dns.TypeLOC: true, dns.TypeSVCB: true, dns.TypeHTTPS: true,
+	dns.TypeLOC: true, dns.TypeSVCB: true, dns.TypeHTTPS: true, dns.TypeDS: true, dns.TypeCDS: true,
+	dns.TypeDNSKEY: true, dns.TypeCDNSKEY: true, dns.TypeRRSIG: true, dns.TypeNSEC: true, dns.TypeNSEC3: true,
+	dns.TypeNSEC3PARAM: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
@@ -1390,4 +1455,120 @@ func TestSVCBRejectionParity(t *testing.T) {
 		}
 	}
 	t.Logf("%d frames: %d rejected by both, %d accepted by both", len(frames), rejected, accepted)
+}
+
+// typeBitmap is a sorted, duplicate-free type list as miekg's packDataNsec
+// needs: window 0 types, window boundaries, the top of the range and
+// arbitrary codes, empty a fifth of the time.
+func typeBitmap(r *rand.Rand) []uint16 {
+	if r.Intn(5) == 0 {
+		return nil
+	}
+	seen := map[uint16]bool{}
+	var out []uint16
+	for n := 1 + r.Intn(10); n > 0; n-- {
+		t := []uint16{uint16(r.Intn(64)), uint16(r.Intn(300)), 255, 256, 511, 65535, uint16(r.Intn(65536))}[r.Intn(7)]
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// TestDNSSECRejectionParity feeds raw DNSSEC RDATA (packed through
+// dns.RFC3597) to both sides: Blood must reject what miekg's Unpack
+// rejects, and print and repack the rest as miekg does, except for RDATA
+// cut off between fields, which miekg accepts and Blood rejects (see
+// README). The cases follow wire_tests.blood.
+func TestDNSSECRejectionParity(t *testing.T) {
+	type rcase struct {
+		rt     uint16
+		rdata  string
+		cutOff bool
+	}
+	bitmaps := []string{
+		"01014000014000", "0001400001c0", "0000", "0021" + strings.Repeat("ab", 33), "000240", "00", // refused
+		"", "0001400101c0", "ff20" + strings.Repeat("ab", 32), "000100010140", // accepted
+	}
+	cases := []rcase{
+		{dns.TypeDS, "00", false}, {dns.TypeDS, "0001", true}, {dns.TypeDS, "000108", true}, {dns.TypeDS, "00010802", false},
+		{dns.TypeCDS, "000108", true}, {dns.TypeDNSKEY, "0101", true}, {dns.TypeDNSKEY, "010103", true},
+		{dns.TypeDNSKEY, "0101030d", false}, {dns.TypeCDNSKEY, "0101030dff", false},
+		{dns.TypeRRSIG, "0001", true}, {dns.TypeRRSIG, "00010d", true}, {dns.TypeRRSIG, "00010d02", true},
+		{dns.TypeRRSIG, "00010d020000012c", true}, {dns.TypeRRSIG, "00010d020000012c00000009", true},
+		{dns.TypeRRSIG, "00010d020000012c0000000900000001", true}, {dns.TypeRRSIG, "00010d020000012c00000009000000010007", true},
+		{dns.TypeRRSIG, "00010d020000012c0000000900000001000700", false}, {dns.TypeRRSIG, "00010d020000012c000000090000000100070001", false},
+		{dns.TypeRRSIG, "00010d020000012c00000009000000010007c000", false},
+		{dns.TypeNSEC3, "01", true}, {dns.TypeNSEC3, "0100", true}, {dns.TypeNSEC3, "0100000a", true},
+		{dns.TypeNSEC3, "0100000a00", true}, {dns.TypeNSEC3, "0100000a02", true}, {dns.TypeNSEC3, "0100000a0005", true},
+		{dns.TypeNSEC3, "0100000a02aa", false}, {dns.TypeNSEC3, "0100000a02aabb", false}, {dns.TypeNSEC3, "0100000a000001", false},
+		{dns.TypeNSEC3PARAM, "01", true}, {dns.TypeNSEC3PARAM, "0100", true}, {dns.TypeNSEC3PARAM, "0100000a", true},
+		{dns.TypeNSEC3PARAM, "0100000a04", true}, {dns.TypeNSEC3PARAM, "0100000a02aa", false},
+		{dns.TypeNSEC3PARAM, "0100000a00", false}, {dns.TypeNSEC3PARAM, "0100000a01aabb", false},
+		{dns.TypeNSEC, "", false}, {dns.TypeNSEC, "01", false},
+	}
+	for _, b := range bitmaps {
+		cases = append(cases, rcase{dns.TypeNSEC, "00" + b, false}, rcase{dns.TypeNSEC3, "010000000000" + b, false},
+			rcase{dns.TypeNSEC3, "0100000a02aabb02cafe" + b, false})
+	}
+	var frames [][]byte
+	for i, c := range cases {
+		m := new(dns.Msg)
+		m.Answer = []dns.RR{&dns.RFC3597{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: c.rt, Class: dns.ClassINET, Ttl: 300}, Rdata: c.rdata}}
+		wire, err := m.Pack()
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		frames = append(frames, wire)
+	}
+	var in bytes.Buffer
+	for _, f := range frames {
+		in.Write([]byte{byte(len(f) >> 8), byte(len(f))})
+		in.Write(f)
+	}
+	cmd := oracle(t, "present")
+	cmd.Stdin = &in
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("present: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(frames) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
+	}
+	rejected, accepted, cut := 0, 0, 0
+	for i, f := range frames {
+		c := cases[i]
+		var m dns.Msg
+		miekgErr := m.Unpack(f)
+		bloodErr := strings.HasPrefix(rows[i], "err")
+		if c.cutOff {
+			if miekgErr != nil || !bloodErr {
+				t.Errorf("type %d %q: cut off, want miekg to accept (%v) and Blood to reject (%q)", c.rt, c.rdata, miekgErr, rows[i])
+			}
+			cut++
+			continue
+		}
+		if (miekgErr != nil) != bloodErr {
+			t.Errorf("type %d %q: miekg %v, Blood %q", c.rt, c.rdata, miekgErr, rows[i])
+			continue
+		}
+		if bloodErr {
+			rejected++
+			continue
+		}
+		accepted++
+		fields := strings.Split(rows[i], "\t")
+		if want, err := m.Pack(); err != nil {
+			t.Errorf("type %d %q: miekg repack: %v", c.rt, c.rdata, err)
+		} else if fields[0] != hex.EncodeToString(want) {
+			t.Errorf("type %d %q repack\n want %x\n  got %s", c.rt, c.rdata, want, fields[0])
+		}
+		if got, _ := hex.DecodeString(fields[2]); string(got) != m.Answer[0].String() {
+			t.Errorf("type %d %q\n want %q\n  got %q", c.rt, c.rdata, m.Answer[0].String(), got)
+		}
+	}
+	t.Logf("%d frames: %d rejected by both, %d accepted by both, %d cut off", len(frames), rejected, accepted, cut)
 }
