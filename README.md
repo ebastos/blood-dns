@@ -88,6 +88,18 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   and stops at the first that does not. OPT is kept and moved last, TC is
   set if any record (additional included) was dropped, and a message ending
   in TSIG is left alone.
+- `rr.to_string()` and `msg.to_string()` print miekg's `RR.String()` and
+  dig-like `Msg.String()` text, including the OPT pseudo-section, and are
+  checked against miekg on random messages. Types Blood does not model print
+  in RFC 3597 form (`TYPE13 \# 2 abcd`) even where miekg has a typed struct.
+  An EDNS0 option with a length miekg's option unpack refuses prints as
+  `LOCAL OPT`; miekg rejects such a message. Known divergence: EDE or ESU
+  text that is not UTF-8 also prints as `LOCAL OPT`, where miekg prints the
+  raw bytes (a Blood `str` must be UTF-8). The pseudo-section is the first
+  OPT; unpack allows only one. Not covered, because `unpack` rejects
+  messages miekg accepts and prints: zero-length RDATA for typed records
+  (to be fixed next), more than one OPT, OPT outside the additional section,
+  trailing bytes after the last record, and a CAA tag that is not UTF-8.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

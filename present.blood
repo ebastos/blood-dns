@@ -1,0 +1,443 @@
+namespace dns
+
+// Presentation format, following miekg/dns v1.1.57 `String` methods
+// (types.go, edns.go, msg.go). Output is byte-for-byte what miekg prints for
+// the same wire message.
+
+// The header Z bit, which miekg prints as "z".
+priv const Z_FLAG: u16 = 0x0040
+
+priv fn push_ddd(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('\\')
+    out.push_byte('0'+b/100)
+    out.push_byte('0'+(b/10)%10)
+    out.push_byte('0'+b%10)
+}
+
+// miekg nextByte: one byte of escaped text and how many octets it used, or
+// 0 for a dangling backslash. `\DDD` wraps modulo 256, as in miekg.
+priv fn next_byte(s: [u8], at: u64) -> (u8, u64) {
+    if at >= s.len() { return (0, 0) }
+    if s[at] != '\\' { return (s[at], 1) }
+    let left = s.len()-at
+    if left == 1 { return (0, 0) }
+    if left >= 4 && digit(s[at+1]) && digit(s[at+2]) && digit(s[at+3]) {
+        let n = (s[at+1]-'0').to_u64()*100 + (s[at+2]-'0').to_u64()*10 + (s[at+3]-'0').to_u64()
+        return ((n % 256).to_u8(), 4)
+    }
+    (s[at+1], 2)
+}
+
+// miekg writeTXTStringByte.
+priv fn txt_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '"' || b == '\\' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b < 32 || b > 126 {
+        push_ddd(mut out,b)
+    } else {
+        out.push_byte(b)
+    }
+}
+
+/// miekg `sprintName`: re-escape a presentation name canonically. Names
+/// decoded by `unpack` are already canonical and come back unchanged.
+pub fn sprint_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let building = false
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            if building { out.push_byte('.') }
+            i += 1
+            continue
+        }
+        let (b, n) = next_byte(name,i)
+        if n == 0 {
+            // Drop a dangling backslash.
+            if !building { return name[0..i].clone() }
+            break
+        }
+        let plain = !label_special(b) && b >= 32 && b <= 126
+        if !plain && !building {
+            out.push_str(name[0..i])
+            building = true
+        }
+        if label_special(b) {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if !plain {
+            push_ddd(mut out,b)
+        } else if building {
+            out.push_byte(b)
+        }
+        i += n
+    }
+    if !building { return name.clone() }
+    out.to_str() ?? name.clone()
+}
+
+// miekg sprintTxtOctet over raw CAA value bytes: miekg keeps the value
+// unescaped, so a backslash in it is read as the start of an escape.
+priv fn txt_octet(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        if i+1 < s.len() && s[i] == '\\' && s[i+1] == '.' {
+            out.push_bytes(s[i..i+2])
+            i += 2
+            continue
+        }
+        let (b, n) = next_byte(s,i)
+        if n == 0 { i += 1 } else { txt_byte(mut out,b) }
+        i += n
+    }
+    out.push_byte('"')
+}
+
+// ::ffff:a.b.c.d, which Go prints dotted.
+priv fn is_v4_mapped(o: [u8]) -> bool {
+    for i in 0..10 { if o[i] != 0 { return false } }
+    o[10] == 255 && o[11] == 255
+}
+
+priv fn push_ipv4(mut out: std.bytes.Bytes, bits: u32) {
+    out.push_str("${bits >> 24}.${(bits >> 16) & 255}.${(bits >> 8) & 255}.${bits & 255}")
+}
+
+// Go net.IP.String for 16 octets: IPv4-mapped addresses print dotted, and
+// others compress the first longest run of two or more zero groups.
+priv fn push_ipv6(mut out: std.bytes.Bytes, o: [u8]) {
+    if is_v4_mapped(o) {
+        push_ipv4(mut out,std.bytes.load_u32_be(o,12))
+        return
+    }
+    let groups: Vec<u64> = []
+    for i in 0..8 { groups.push(std.bytes.load_u16_be(o,i*2).to_u64()) }
+    let (start, end): (u64, u64) = (8, 8)
+    let i: u64 = 0
+    while i < 8 {
+        let j = i
+        while j < 8 && groups[j] == 0 { j += 1 }
+        if j-i >= 2 && j-i > end-start {
+            start = i
+            end = j
+        }
+        i = if j > i { j } else { i+1 }
+    }
+    let k: u64 = 0
+    while k < 8 {
+        if k == start {
+            out.push_str("::")
+            k = end
+            if k >= 8 { break }
+        } else if k > 0 {
+            out.push_byte(':')
+        }
+        out.push_str(hex_text(groups[k]))
+        k += 1
+    }
+}
+
+priv fn hex_text(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for shift in [12u64, 8, 4, 0] {
+        let d = (v >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            started = true
+            out.push_hex(d,1,.Lower)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_lower_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes { out.push_hex(b.to_u64(),2,.Lower) }
+}
+
+// miekg AlgorithmToString (DNSSEC algorithm numbers).
+priv const ALGORITHM_NAMES: [(u16, str); 16] = [
+    (1, "RSAMD5"), (2, "DH"), (3, "DSA"), (5, "RSASHA1"), (6, "DSA-NSEC3-SHA1"),
+    (7, "RSASHA1-NSEC3-SHA1"), (8, "RSASHA256"), (10, "RSASHA512"), (12, "ECC-GOST"),
+    (13, "ECDSAP256SHA256"), (14, "ECDSAP384SHA384"), (15, "ED25519"), (16, "ED448"),
+    (252, "INDIRECT"), (253, "PRIVATEDNS"), (254, "PRIVATEOID"),
+]
+
+// miekg HashToString, used for both DHU and N3U.
+priv const HASH_NAMES: [(u16, str); 5] = [
+    (1, "SHA1"), (2, "SHA256"), (3, "GOST94"), (4, "SHA384"), (5, "SHA512"),
+]
+
+// miekg ExtendedErrorCodeToString (RFC 8914).
+priv const EDE_NAMES: [(u16, str); 25] = [
+    (0, "Other"), (1, "Unsupported DNSKEY Algorithm"), (2, "Unsupported DS Digest Type"),
+    (3, "Stale Answer"), (4, "Forged Answer"), (5, "DNSSEC Indeterminate"),
+    (6, "DNSSEC Bogus"), (7, "Signature Expired"), (8, "Signature Not Yet Valid"),
+    (9, "DNSKEY Missing"), (10, "RRSIGs Missing"), (11, "No Zone Key Bit Set"),
+    (12, "NSEC Missing"), (13, "Cached Error"), (14, "Not Ready"), (15, "Blocked"),
+    (16, "Censored"), (17, "Filtered"), (18, "Prohibited"), (19, "Stale NXDOMAIN Answer"),
+    (20, "Not Authoritative"), (21, "Not Supported"), (22, "No Reachable Authority"),
+    (23, "Network Error"), (24, "Invalid Data"),
+]
+
+priv fn push_algorithms(mut out: std.bytes.Bytes, table: [(u16, str)], data: [u8]) {
+    for b in data {
+        out.push_byte(' ')
+        match name_of(table,b.to_u16()) {
+            .Some(s) => out.push_str(s)
+            .None => out.push_str("$b")
+        }
+    }
+}
+
+// miekg EDNS0_SUBNET: unpack rules, then String.
+priv fn push_subnet(mut out: std.bytes.Bytes, d: [u8]) -> bool {
+    if d.len() < 4 { return false }
+    let family = std.bytes.load_u16_be(d,0)
+    let (mask, scope) = (d[2], d[3])
+    let addr: [u8; 16] = [0u8; 16]
+    let width: u64 = if family == 2 { 16 } else { 4 }
+    if family == 0 && mask != 0 { return false }
+    if family == 1 && (mask > 32 || scope > 32) { return false }
+    if family == 2 && (mask > 128 || scope > 128) { return false }
+    if family > 2 { return false }
+    if family != 0 {
+        let i: u64 = 0
+        while i < width && 4+i < d.len() {
+            addr[i] = d[4+i]
+            i += 1
+        }
+    }
+    out.push_str("\n; SUBNET: ")
+    if family == 2 {
+        let mapped = is_v4_mapped(addr)
+        if !mapped { out.push_byte('[') }
+        push_ipv6(mut out,addr)
+        if !mapped { out.push_byte(']') }
+    } else {
+        push_ipv4(mut out,std.bytes.load_u32_be(addr,0))
+    }
+    out.push_str("/$mask/$scope")
+    true
+}
+
+// One option in miekg's OPT pseudo-section form. False when miekg's option
+// unpack would reject the data (a bad length: miekg then rejects the whole
+// message) or, for ESU and EDE, when the text is not UTF-8: miekg prints
+// those raw bytes, which a Blood `str` cannot hold.
+priv fn push_option(mut out: std.bytes.Bytes, opt: EdnsOption) -> bool {
+    let d = opt.data.view_of()
+    match opt.code {
+        1 => {
+            if d.len() < 18 { return false }
+            out.push_str("\n; LONG LIVED QUERIES: ${std.bytes.load_u16_be(d,0)} ${std.bytes.load_u16_be(d,2)}")
+            out.push_str(" ${std.bytes.load_u16_be(d,4)} ${std.bytes.load_u64_be(d,6)} ${std.bytes.load_u32_be(d,14)}")
+        }
+        2 => {
+            if d.len() != 4 && d.len() != 8 { return false }
+            let key: u32 = if d.len() == 8 { std.bytes.load_u32_be(d,4) } else { 0 }
+            out.push_str("\n; UPDATE LEASE: ${std.bytes.load_u32_be(d,0)} $key")
+        }
+        3 => {
+            out.push_str("\n; NSID: ")
+            push_lower_hex(mut out,d)
+            out.push_str("  ")
+            // Go's string(byte) is the code point, so 0x80-0xff take two octets.
+            for b in d {
+                out.push_byte('(')
+                if b < 128 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(0xc0 | (b >> 6))
+                    out.push_byte(0x80 | (b & 63))
+                }
+                out.push_byte(')')
+            }
+        }
+        4 => {
+            let text = std.text.from_utf8(opt.data) ?? { return false }
+            out.push_str("\n; ESU: ")
+            out.push_str(text)
+        }
+        5 | 6 | 7 => {
+            out.push_str(match opt.code {
+                5 => "\n; DNSSEC ALGORITHM UNDERSTOOD: ",
+                6 => "\n; DS HASH UNDERSTOOD: ",
+                _ => "\n; NSEC3 HASH UNDERSTOOD: ",
+            })
+            if opt.code == 5 { push_algorithms(mut out,ALGORITHM_NAMES,d) } else { push_algorithms(mut out,HASH_NAMES,d) }
+        }
+        8 => return push_subnet(mut out,d)
+        9 => {
+            if d.len() > 0 && d.len() < 4 { return false }
+            out.push_str("\n; EXPIRE: ")
+            if d.len() > 0 { out.push_str("${std.bytes.load_u32_be(d,0)}") }
+        }
+        10 => {
+            out.push_str("\n; COOKIE: ")
+            push_lower_hex(mut out,d)
+        }
+        11 => {
+            if d.len() != 0 && d.len() != 2 { return false }
+            let t: u64 = if d.len() == 2 { std.bytes.load_u16_be(d,0).to_u64() } else { 0 }
+            out.push_str("\n; KEEPALIVE: use tcp keep-alive")
+            // miekg multiplies in uint16, so large timeouts wrap.
+            if t == 0 { out.push_str(", timeout omitted") } else { out.push_str(", timeout ${(t*100) % 65536}ms") }
+        }
+        12 => {
+            out.push_str("\n; PADDING: ")
+            for b in d { out.push_hex(b.to_u64(),2,.Upper) }
+        }
+        15 => {
+            if d.len() < 2 { return false }
+            let text = std.text.from_utf8(d[2..d.len()].to_vec()) ?? { return false }
+            let info = std.bytes.load_u16_be(d,0)
+            out.push_str("\n; EDE: $info")
+            if name_of(EDE_NAMES,info) is .Some(s) { out.push_str(" ($s)") }
+            out.push_str(": ($text)")
+        }
+        _ => push_local(mut out,opt)
+    }
+    true
+}
+
+priv fn push_local(mut out: std.bytes.Bytes, opt: EdnsOption) {
+    out.push_str("\n; LOCAL OPT: ${opt.code}:0x")
+    push_lower_hex(mut out,opt.data.view_of())
+}
+
+// miekg OPT.String: the pseudo-section, without the RR header.
+priv fn push_opt(mut out: std.bytes.Bytes, rr: RR, options: Vec<EdnsOption>) {
+    out.push_str("\n;; OPT PSEUDOSECTION:\n; EDNS: version ${(rr.ttl >> 16) & 255}; ")
+    out.push_str(if (rr.ttl & DO) != 0 { "flags: do; " } else { "flags:; " })
+    if (rr.ttl & 0x7fff) != 0 {
+        out.push_str("MBZ: 0x")
+        out.push_hex((rr.ttl & 0x7fff).to_u64(),4,.Lower)
+        out.push_str(", ")
+    }
+    out.push_str("udp: ${rr.class}")
+    for opt in options {
+        // Data miekg could not parse, or ESU/EDE text that is not UTF-8, is
+        // shown as LOCAL OPT.
+        let one = std.bytes.Bytes.new()
+        if push_option(mut one,opt) { out.push_bytes(one.view_of()) } else { push_local(mut out,opt) }
+    }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, rr: RR, class: str, rtype: str) {
+    out.push_str(sprint_name(rr.name))
+    out.push_str("\t${rr.ttl}\t")
+    out.push_str(class)
+    out.push_byte('\t')
+    out.push_str(rtype)
+    out.push_byte('\t')
+}
+
+priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
+    match data {
+        .A(ip) => push_ipv4(mut out,ip.bits())
+        .Aaaa(ip) => {
+            // miekg AAAA.String writes "::ffff:" before Go's dotted form.
+            let o = ip.octets()
+            if is_v4_mapped(o) { out.push_str("::ffff:") }
+            push_ipv6(mut out,o)
+        }
+        .Ns(name) | .Cname(name) | .Ptr(name) | .Dname(name) => out.push_str(sprint_name(name))
+        .Mx { preference, exchange } => out.push_str("$preference ${sprint_name(exchange)}")
+        .Soa(soa) => {
+            out.push_str("${sprint_name(soa.ns)} ${sprint_name(soa.mbox)}")
+            out.push_str(" ${soa.serial} ${soa.refresh} ${soa.retry} ${soa.expire} ${soa.minimum}")
+        }
+        .Txt(chunks) => {
+            for i in 0..chunks.len() {
+                out.push_str(if i > 0 { " \"" } else { "\"" })
+                for b in chunks[i] { txt_byte(mut out,b) }
+                out.push_byte('"')
+            }
+        }
+        .Srv { priority, weight, port, target } => out.push_str("$priority $weight $port ${sprint_name(target)}")
+        .Caa { flags, tag, value } => {
+            out.push_str("$flags ")
+            // miekg keeps the tag escaped as unpackString leaves it.
+            for i in 0..tag.len() { txt_byte(mut out,tag.byte(i)) }
+            out.push_byte(' ')
+            txt_octet(mut out,value.view_of())
+        }
+        // Unreachable: RR.to_string prints these two itself.
+        .Opt(_) | .Unknown { .. } => ()
+    }
+}
+
+/// miekg `RR.String`: "name\tttl\tclass\ttype\t" and the RDATA. OPT gives
+/// miekg's pseudo-section text instead, and Unknown the RFC 3597 form with
+/// numeric class and type ("CLASS1\tTYPE65280\t\\# 2 abcd").
+pub fn RR.to_string(rr: RR) -> str {
+    let out = std.bytes.Bytes.new()
+    match rr.data {
+        .Opt(options) => push_opt(mut out,rr,options)
+        .Unknown { code, bytes } => {
+            push_header(mut out,rr,"CLASS${rr.class}","TYPE$code")
+            out.push_str("\\# ${bytes.len()} ")
+            push_lower_hex(mut out,bytes.view_of())
+        }
+        _ => {
+            push_header(mut out,rr,class_to_string(rr.class),type_to_string(rr.rtype()))
+            push_rdata(mut out,rr.data)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// miekg `Question.String`, dig style: ";name\tclass\t type".
+pub fn Question.to_string(q: Question) -> str {
+    ";${sprint_name(q.name)}\t${class_to_string(q.qclass)}\t ${type_to_string(q.qtype)}"
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, title: str, records: Vec<RR>, skip_opt: bool) {
+    out.push_str("\n;; $title SECTION:\n")
+    for rr in records {
+        if skip_opt && rr.rtype() == OPT { continue }
+        out.push_str(rr.to_string())
+        out.push_byte('\n')
+    }
+}
+
+/// miekg `Msg.String`, dig style: header line, flags and counts, the OPT
+/// pseudo-section, then each non-empty section. Like miekg, an opcode or
+/// rcode with no mnemonic prints as an empty string, and UPDATE messages use
+/// the ZONE/PREREQ/UPDATE names. The pseudo-section is the first OPT
+/// (`opt_index`); miekg's `IsEdns0` takes the last, the same record since
+/// unpack and pack allow only one.
+pub fn Msg.to_string(m: Msg) -> str {
+    let out = std.bytes.Bytes.new()
+    let opcode = m.opcode()
+    out.push_str(";; opcode: ${name_of(OPCODE_NAMES,opcode) ?? ""}")
+    out.push_str(", status: ${name_of(RCODE_NAMES,m.rcode()) ?? ""}, id: ${m.id}\n;; flags:")
+    let bits: [(u16, str); 8] = [
+        (QR, " qr"), (AA, " aa"), (TC, " tc"), (RD, " rd"), (RA, " ra"), (Z_FLAG, " z"), (AD, " ad"), (CD, " cd"),
+    ]
+    for b in bits { if (m.flags & b.0) != 0 { out.push_str(b.1) } }
+    let update = opcode == UPDATE
+    let names: [str; 4] = if update { ["ZONE", "PREREQ", "UPDATE", "ADDITIONAL"] } else { ["QUERY", "ANSWER", "AUTHORITY", "ADDITIONAL"] }
+    out.push_str("; ${names[0]}: ${m.question.len()}, ${names[1]}: ${m.answer.len()}, ")
+    out.push_str("${names[2]}: ${m.authority.len()}, ${names[3]}: ${m.additional.len()}\n")
+    let opt = m.opt_index()
+    if opt is .Some(i) {
+        out.push_str(m.additional[i].to_string())
+        out.push_byte('\n')
+    }
+    if !m.question.is_empty() {
+        out.push_str(if update { "\n;; ZONE SECTION:\n" } else { "\n;; QUESTION SECTION:\n" })
+        for q in m.question {
+            out.push_str(q.to_string())
+            out.push_byte('\n')
+        }
+    }
+    if !m.answer.is_empty() { push_section(mut out,if update { "PREREQUISITE" } else { "ANSWER" },m.answer,false) }
+    if !m.authority.is_empty() { push_section(mut out,if update { "UPDATE" } else { "AUTHORITY" },m.authority,false) }
+    if !m.additional.is_empty() && (opt.is_none() || m.additional.len() > 1) {
+        push_section(mut out,"ADDITIONAL",m.additional,true)
+    }
+    out.to_str() ?? ""
+}

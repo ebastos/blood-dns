@@ -555,3 +555,122 @@ test "udp_reply fails TooLarge when the question and OPT alone overflow" {
     }
     assert too_large
 }
+
+// Expected strings below are miekg v1.1.57 RR.String() / Msg.String() output.
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn concat(parts: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_str(p) }
+    b.to_str() ?? ""
+}
+
+priv fn rr_text(name: str, data: Data) -> str {
+    RR { name: name.clone(), ttl: 60, data: data.clone() }.to_string()
+}
+
+test "to_string prints each typed record as miekg does" {
+    assert rr_text("x.",.A(std.sys.Ipv4Addr.from_bits(0xc0000201))) == "x.\t60\tIN\tA\t192.0.2.1"
+    assert rr_text("x.",.Ns("ns.example.org.")) == "x.\t60\tIN\tNS\tns.example.org."
+    assert rr_text("x.",.Cname("a\\.b.")) == "x.\t60\tIN\tCNAME\ta\\.b."
+    assert rr_text("x.",.Ptr(".")) == "x.\t60\tIN\tPTR\t."
+    assert rr_text("x.",.Dname("example.org.")) == "x.\t60\tIN\tDNAME\texample.org."
+    assert rr_text("x.",.Mx { preference: 10, exchange: "mx.example.org." }) == "x.\t60\tIN\tMX\t10 mx.example.org."
+    let soa = Soa { ns: "ns.example.org.", mbox: "a\\.b.example.org.", serial: 1, refresh: 2, retry: 3, expire: 4, minimum: 5 }
+    assert rr_text("example.org.",.Soa(soa)) == "example.org.\t60\tIN\tSOA\tns.example.org. a\\.b.example.org. 1 2 3 4 5"
+    assert rr_text("_sip._tcp.x.",.Srv { priority: 1, weight: 2, port: 5060, target: "." }) == "_sip._tcp.x.\t60\tIN\tSRV\t1 2 5060 ."
+    let r = RR { name: "x.", class: CH, ttl: 0, data: .Txt([text_bytes("v")]) }
+    assert r.to_string() == "x.\t0\tCH\tTXT\t\"v\""
+}
+
+test "AAAA uses the shortest form, first longest zero run, and v4-mapped dots" {
+    let cases: Vec<(str, str)> = [
+        ("::", "::"), ("::ffff:1.2.3.4", "::ffff:1.2.3.4"), ("2001:db8::1", "2001:db8::1"),
+        ("2001:0:0:1::1", "2001:0:0:1::1"), ("1:0:0:2:0:0:3:4", "1::2:0:0:3:4"),
+        ("1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"), ("::1.2.3.4", "::102:304"), ("FE80::", "fe80::"),
+    ]
+    for c in cases {
+        let (input, want) = c
+        assert rr_text("x.",.Aaaa(std.sys.Ipv6Addr.parse(input)?)) == "x.\t60\tIN\tAAAA\t$want"
+    }
+}
+
+test "TXT escapes quotes, backslashes and binary bytes" {
+    let chunks: Vec<Vec<u8>> = [text_bytes("a\"b\\c"), [0u8, 255u8, 32u8], []]
+    assert rr_text("t.",.Txt(chunks)) == "t.\t60\tIN\tTXT\t\"a\\\"b\\\\c\" \"\\000\\255 \" \"\""
+    assert rr_text("t.",.Txt([])) == "t.\t60\tIN\tTXT\t"
+}
+
+test "CAA keeps \\. and decodes other escapes in the value" {
+    let value = text_bytes("ca.example; a\\.b\\065\"q")
+    value.push(1)
+    assert rr_text("c.",.Caa { flags: 128, tag: "issue", value }) == "c.\t60\tIN\tCAA\t128 issue \"ca.example; a\\.bA\\\"q\\001\""
+}
+
+test "unknown types use RFC 3597 form, with a trailing space when empty" {
+    let r = RR { name: "u.", class: CH, ttl: 1, data: .Unknown { code: 65280, bytes: [] } }
+    assert r.to_string() == "u.\t1\tCLASS3\tTYPE65280\t\\# 0 "
+    let h = RR { name: "u.", class: 77, ttl: 1, data: .Unknown { code: 65281, bytes: [0xabu8, 1u8] } }
+    assert h.to_string() == "u.\t1\tCLASS77\tTYPE65281\t\\# 2 ab01"
+}
+
+priv fn edns_query() -> Msg {
+    let m = Msg.query(7,"example.org.",MX)
+    m.answer.push(RR { name: "example.org.", ttl: 60, data: .Mx { preference: 10, exchange: "mx.example.org." } })
+    let ede: Vec<u8> = [0u8, 18u8]
+    ede.push_bytes(text_bytes("blocked"))
+    let options: Vec<EdnsOption> = [
+        EdnsOption { code: 3, data: text_bytes("ns1") },
+        EdnsOption { code: 10, data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] },
+        EdnsOption { code: 15, data: ede },
+        EdnsOption { code: 8, data: [0u8, 2u8, 56u8, 0u8, 0x20u8, 1u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8] },
+        EdnsOption { code: 11, data: [0u8, 50u8] },
+        EdnsOption { code: 65001, data: [0xabu8] },
+        EdnsOption { code: 5, data: [8u8, 13u8, 200u8] },
+    ]
+    // DO plus MBZ bit 0x0010.
+    m.additional.push(RR { name: ".", class: 1232, ttl: 0x8010, data: .Opt(options) })
+    m
+}
+
+test "Msg.to_string prints a query with its OPT pseudo-section like dig" {
+    let want = concat([";; opcode: QUERY, status: NOERROR, id: 7\n;; flags: rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1\n\n",
+        ";; OPT PSEUDOSECTION:\n; EDNS: version 0; flags: do; MBZ: 0x0010, udp: 1232\n; NSID: 6e7331  (n)(s)(1)\n",
+        "; COOKIE: 0102030405060708\n; EDE: 18 (Prohibited): (blocked)\n; SUBNET: [2001:db8::]/56/0\n",
+        "; KEEPALIVE: use tcp keep-alive, timeout 5000ms\n; LOCAL OPT: 65001:0xab\n",
+        "; DNSSEC ALGORITHM UNDERSTOOD:  RSASHA256 ECDSAP256SHA256 200\n\n",
+        ";; QUESTION SECTION:\n;example.org.\tIN\t MX\n\n;; ANSWER SECTION:\nexample.org.\t60\tIN\tMX\t10 mx.example.org.\n"])
+    assert edns_query().to_string() == want
+}
+
+test "Msg.to_string names UPDATE sections ZONE, PREREQUISITE and UPDATE" {
+    let m = Msg { id: 9, flags: 0, question: [Question { name: "example.org.", qtype: SOA }] }
+    m.set_opcode(UPDATE)
+    m.answer.push(RR { name: "a.example.org.", class: ANY, ttl: 0, data: .A(std.sys.Ipv4Addr.from_bits(0)) })
+    m.authority.push(RR { name: "a.example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+    let want = concat([";; opcode: UPDATE, status: NOERROR, id: 9\n;; flags:; ZONE: 1, PREREQ: 1, UPDATE: 1, ADDITIONAL: 0\n\n",
+        ";; ZONE SECTION:\n;example.org.\tIN\t SOA\n\n;; PREREQUISITE SECTION:\na.example.org.\t0\tCLASS255\tA\t0.0.0.0\n\n",
+        ";; UPDATE SECTION:\na.example.org.\t60\tIN\tA\t192.0.2.1\n"])
+    assert m.to_string() == want
+}
+
+test "Msg.to_string uses the extended rcode and blank names for unassigned codes" {
+    let m = Msg.query(1,".",A)
+    m.set_rcode(BADVERS)
+    m.set_opcode(3)
+    // miekg's RcodeToString names 16 BADSIG (it shares the code with BADVERS).
+    assert m.to_string().starts_with(";; opcode: , status: BADSIG, id: 1\n;; flags: rd; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1\n")
+}
+
+test "a bad option length and non-UTF-8 EDE text print as LOCAL OPT" {
+    // EDE text that is not UTF-8 (miekg prints the raw bytes: a known
+    // divergence) and a 3-byte UL lease (miekg rejects the message).
+    let options: Vec<EdnsOption> = [EdnsOption { code: 15, data: [0u8, 1u8, 0xffu8] }, EdnsOption { code: 2, data: [1u8, 2u8, 3u8] }]
+    let opt = RR { name: ".", class: 512, ttl: 0, data: .Opt(options) }
+    assert opt.to_string() == "\n;; OPT PSEUDOSECTION:\n; EDNS: version 0; flags:; udp: 512\n; LOCAL OPT: 15:0x0001ff\n; LOCAL OPT: 2:0x010203"
+}

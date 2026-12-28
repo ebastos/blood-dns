@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 )
@@ -695,5 +696,269 @@ func TestTruncateAndLen(t *testing.T) {
 	t.Logf("%d frames: %d truncated, %d gained TC, %d fit uncompressed", len(frames), cut, tc, kept)
 	if cut < len(frames)/4 || kept < len(frames)/20 {
 		t.Fatalf("corpus too weak: %d truncated, %d untouched of %d", cut, kept, len(frames))
+	}
+}
+
+// escapeBytes renders raw bytes in miekg's escaped string form, for names
+// (label=true, using its label specials) or TXT/CAA strings.
+func escapeBytes(raw []byte, label bool) string {
+	var b strings.Builder
+	for _, c := range raw {
+		switch {
+		case label && strings.IndexByte(". '@;()\"\\", c) >= 0, !label && (c == '"' || c == '\\'):
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c < ' ' || c > '~':
+			fmt.Fprintf(&b, "\\%03d", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// presentCorpus covers every record type Blood models, all EDNS0 options
+// miekg prints specially, odd header bits, UPDATE and unnamed opcodes and
+// rcodes, binary names and IPv6 zero runs.
+func presentCorpus(r *rand.Rand) [][]byte {
+	pool := []string{".", "example.org.", "WWW.Example.org.", "x\\.y.example.org.", "_sip._tcp.example.org."}
+	randBytes := func(n int, alphabet string) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			if alphabet == "" {
+				b[i] = byte(r.Intn(256))
+			} else {
+				b[i] = alphabet[r.Intn(len(alphabet))]
+			}
+		}
+		return b
+	}
+	name := func() string {
+		if r.Intn(3) > 0 {
+			return pool[r.Intn(len(pool))]
+		}
+		s := ""
+		for n := 1 + r.Intn(3); n > 0; n-- {
+			s += escapeBytes(randBytes(1+r.Intn(8), "ab.\\\" ;()@'\x00\x7f\xff-"), true) + "."
+		}
+		return s
+	}
+	classes := []uint16{dns.ClassINET, dns.ClassINET, dns.ClassCHAOS, dns.ClassHESIOD, dns.ClassNONE, dns.ClassANY, 77}
+	hdr := func(t uint16) dns.RR_Header {
+		return dns.RR_Header{Name: name(), Rrtype: t, Class: classes[r.Intn(len(classes))], Ttl: r.Uint32()}
+	}
+	v6 := func() net.IP {
+		ip := make(net.IP, 16)
+		switch r.Intn(5) {
+		case 0: // all zero
+		case 1:
+			copy(ip[10:], []byte{255, 255, 192, 0, 2, byte(r.Intn(256))})
+		case 2:
+			copy(ip[12:], []byte{192, 0, 2, 1}) // IPv4-compatible, printed in hex
+		default:
+			for g := 0; g < 8; g++ {
+				if r.Intn(2) == 0 {
+					v := r.Intn(65536) >> (4 * r.Intn(4))
+					ip[2*g], ip[2*g+1] = byte(v>>8), byte(v)
+				}
+			}
+		}
+		return ip
+	}
+	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
+	record := func() dns.RR {
+		switch r.Intn(13) {
+		case 0:
+			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
+		case 1:
+			return &dns.AAAA{Hdr: hdr(dns.TypeAAAA), AAAA: v6()}
+		case 2:
+			return &dns.NS{Hdr: hdr(dns.TypeNS), Ns: name()}
+		case 3:
+			return &dns.CNAME{Hdr: hdr(dns.TypeCNAME), Target: name()}
+		case 4:
+			return &dns.PTR{Hdr: hdr(dns.TypePTR), Ptr: name()}
+		case 5:
+			return &dns.DNAME{Hdr: hdr(dns.TypeDNAME), Target: name()}
+		case 6:
+			return &dns.MX{Hdr: hdr(dns.TypeMX), Preference: uint16(r.Intn(65536)), Mx: name()}
+		case 7:
+			return &dns.SOA{Hdr: hdr(dns.TypeSOA), Ns: name(), Mbox: name(), Serial: r.Uint32(), Refresh: r.Uint32(), Retry: 3, Expire: 4, Minttl: r.Uint32()}
+		case 8:
+			var chunks []string
+			for n := r.Intn(4); n > 0; n-- {
+				chunks = append(chunks, txt())
+			}
+			return &dns.TXT{Hdr: hdr(dns.TypeTXT), Txt: chunks}
+		case 9:
+			return &dns.SRV{Hdr: hdr(dns.TypeSRV), Priority: uint16(r.Intn(65536)), Weight: 7, Port: 443, Target: name()}
+		case 10:
+			// The value is kept raw by miekg, so backslashes and digits in it
+			// exercise sprintTxtOctet's escape handling.
+			return &dns.CAA{Hdr: hdr(dns.TypeCAA), Flag: uint8(r.Intn(256)), Tag: escapeBytes(randBytes(1+r.Intn(6), "issuewild\"\\"), false),
+				Value: string(randBytes(r.Intn(16), "ab;\\.0129 \"\x01\xfe"))}
+		default:
+			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
+		}
+	}
+	option := func() dns.EDNS0 {
+		codes := []uint16{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 13, 65001}
+		code := codes[r.Intn(len(codes))]
+		var data []byte
+		switch code {
+		case 1:
+			data = randBytes(18+r.Intn(3), "")
+		case 2:
+			data = randBytes(4*(1+r.Intn(2)), "")
+		case 4:
+			data = []byte("sip:+1é@example.org")[:r.Intn(20)]
+		case 5, 6, 7:
+			data = randBytes(r.Intn(6), "\x01\x02\x03\x04\x05\x06\x08\x0a\x0d\x0f\x10\xfc\xfd\xfe\x63")
+		case 8:
+			fam := r.Intn(3)
+			n := []int{0, 4, 16}[fam]
+			data = append([]byte{0, byte(fam), byte(r.Intn(n*8 + 1)), byte(r.Intn(n*8 + 1))}, randBytes(r.Intn(n+1), "")...)
+			if fam == 2 && r.Intn(3) == 0 {
+				data = append(data[:4], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 0, 0, 1)
+			}
+		case 9:
+			data = randBytes(4*r.Intn(2), "")
+		case 11:
+			data = randBytes(2*r.Intn(2), "")
+		case 15:
+			// Cutting é in half, or a stray 0xff, gives text that is not
+			// UTF-8, which Blood prints as LOCAL OPT (see expectLocalText).
+			data = append(randBytes(2, "\x00\x01\x02\x05\x0f\x18\x19\x30"), "bad sig é"[:r.Intn(11)]...)
+			if r.Intn(8) == 0 {
+				data = append(data, 0xff)
+			}
+		default:
+			data = randBytes(r.Intn(12), "")
+		}
+		return &dns.EDNS0_LOCAL{Code: code, Data: data}
+	}
+	var out [][]byte
+	for len(out) < 400 {
+		m := new(dns.Msg)
+		m.Id = uint16(r.Intn(65536))
+		m.Opcode = []int{0, 0, 1, 2, 3, 4, 5, 15}[r.Intn(8)]
+		m.Response, m.Authoritative, m.Truncated = r.Intn(2) == 0, r.Intn(2) == 0, r.Intn(4) == 0
+		m.RecursionDesired, m.RecursionAvailable, m.Zero = r.Intn(2) == 0, r.Intn(2) == 0, r.Intn(6) == 0
+		m.AuthenticatedData, m.CheckingDisabled = r.Intn(4) == 0, r.Intn(4) == 0
+		m.Rcode = r.Intn(16)
+		for n := r.Intn(3); n > 0; n-- {
+			m.Question = append(m.Question, dns.Question{Name: name(), Qtype: uint16(r.Intn(300)), Qclass: classes[r.Intn(len(classes))]})
+		}
+		for _, sec := range []*[]dns.RR{&m.Answer, &m.Ns, &m.Extra} {
+			for n := r.Intn(5); n > 0; n-- {
+				*sec = append(*sec, record())
+			}
+		}
+		if r.Intn(3) > 0 {
+			opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: uint16(r.Intn(65536))}}
+			opt.Hdr.Ttl = uint32(r.Intn(3))<<16 | uint32(r.Intn(2))<<15
+			if r.Intn(4) == 0 {
+				opt.Hdr.Ttl |= uint32(1 + r.Intn(0x7fff))
+			}
+			for n := r.Intn(4); n > 0; n-- {
+				opt.Option = append(opt.Option, option())
+			}
+			at := r.Intn(len(m.Extra) + 1)
+			m.Extra = append(m.Extra[:at], append([]dns.RR{opt}, m.Extra[at:]...)...)
+			m.Rcode = []int{0, 3, 16, 23, 30, 4095}[r.Intn(6)]
+		}
+		m.Compress = r.Intn(2) == 0
+		wire, err := m.Pack()
+		if err != nil {
+			continue
+		}
+		out = append(out, wire)
+	}
+	return out
+}
+
+// expectLocalText applies Blood's documented rule to an unpacked message:
+// ESU and EDE options whose text is not UTF-8 print as LOCAL OPT (miekg
+// prints the raw bytes). It reports whether any option was rewritten.
+func expectLocalText(m *dns.Msg) bool {
+	opt := m.IsEdns0()
+	if opt == nil {
+		return false
+	}
+	changed := false
+	for i, o := range opt.Option {
+		switch v := o.(type) {
+		case *dns.EDNS0_ESU:
+			if !utf8.ValidString(v.Uri) {
+				opt.Option[i] = &dns.EDNS0_LOCAL{Code: v.Option(), Data: []byte(v.Uri)}
+				changed = true
+			}
+		case *dns.EDNS0_EDE:
+			if !utf8.ValidString(v.ExtraText) {
+				data := append([]byte{byte(v.InfoCode >> 8), byte(v.InfoCode)}, v.ExtraText...)
+				opt.Option[i] = &dns.EDNS0_LOCAL{Code: v.Option(), Data: data}
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func TestPresentationFormat(t *testing.T) {
+	frames := presentCorpus(rand.New(rand.NewSource(11)))
+	var in bytes.Buffer
+	for _, f := range frames {
+		in.Write([]byte{byte(len(f) >> 8), byte(len(f))})
+		in.Write(f)
+	}
+	cmd := oracle(t, "present")
+	cmd.Stdin = &in
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("present: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(frames) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
+	}
+	compared, records, skipped, localText := 0, 0, 0, 0
+	for i, f := range frames {
+		var m dns.Msg
+		if err := m.Unpack(f); err != nil {
+			skipped++
+			t.Errorf("frame %d: miekg refused %x: %v", i, f, err)
+			continue
+		}
+		if expectLocalText(&m) {
+			localText++
+		}
+		if strings.HasPrefix(rows[i], "err") {
+			t.Errorf("frame %d: Blood %s, miekg accepted %x", i, rows[i], f)
+			continue
+		}
+		fields := strings.Split(rows[i], "\t")
+		want := []string{m.String()}
+		for _, sec := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+			for _, rr := range sec {
+				want = append(want, rr.String())
+			}
+		}
+		if len(fields) != len(want) {
+			t.Errorf("frame %d: %d strings, want %d", i, len(fields), len(want))
+			continue
+		}
+		for j, w := range want {
+			got, _ := hex.DecodeString(fields[j])
+			if string(got) != w {
+				t.Errorf("frame %d string %d\n want %q\n  got %q", i, j, w, got)
+			}
+		}
+		compared++
+		records += len(want) - 1
+	}
+	t.Logf("%d frames: %d compared (%d records), %d with non-UTF-8 ESU/EDE text, %d refused by miekg",
+		len(frames), compared, records, localText, skipped)
+	if skipped != 0 || compared < 300 || localText == 0 {
+		t.Fatalf("corpus too weak: %d compared, %d non-UTF-8 text, %d refused", compared, localText, skipped)
 	}
 }
