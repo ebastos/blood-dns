@@ -106,7 +106,7 @@ priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
             e.buf.push_byte(d.digest_type)
             e.buf.push_bytes(d.digest.view_of())
         }
-        .Dnskey(k) | .Cdnskey(k) | .Key(k) => {
+        .Dnskey(k) | .Cdnskey(k) | .Key(k) | .Rkey(k) => {
             e.buf.push_u16_be(k.flags)
             e.buf.push_byte(k.protocol)
             e.buf.push_byte(k.algorithm)
@@ -162,8 +162,11 @@ priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
 /// only moves times at least 2^32 seconds ahead of the clock, which no u32
 /// is for any clock after 1970, so the adjustment is always zero and the
 /// result is the plain epoch time.
-pub fn time_to_string(t: u32) -> str {
-    let s = t.to_i64()
+pub fn time_to_string(t: u32) -> str { epoch_to_string(t.to_i64()) }
+
+// YYYYMMDDHHMMSS in UTC for `s` seconds since the epoch (s >= 0), the year
+// as wide as it needs, like Go's time.Format.
+priv fn epoch_to_string(s: i64) -> str {
     let d = std.time.civil_from_days(s / 86400)
     let r = (s % 86400).to_u32()
     let out = std.bytes.Bytes.new()
@@ -192,7 +195,7 @@ priv fn push_dnssec(mut out: std.bytes.Bytes, data: Data) {
             out.push_str("${d.key_tag} ${d.algorithm} ${d.digest_type} ")
             for b in d.digest { out.push_hex(b.to_u64(),2,.Upper) }
         }
-        .Dnskey(k) | .Cdnskey(k) | .Key(k) => {
+        .Dnskey(k) | .Cdnskey(k) | .Key(k) | .Rkey(k) => {
             out.push_str("${k.flags} ${k.protocol} ${k.algorithm} ")
             out.push_str(std.enc.base64_str(k.public_key.view_of(),.Standard))
         }

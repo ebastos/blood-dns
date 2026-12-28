@@ -67,11 +67,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   miekg, names that may not be compressed (SRV and DNAME targets) can still
   be pointed to by later names. `msg.len(compress)` is the exact packed size,
   like miekg `Msg.Len`, and is not capped at 64 KiB. miekg's `Len` overcounts
-  an OPENPGPKEY, DNSKEY or KEY key, CERT certificate, RRSIG or SIG signature
-  or DHCID digest whose length is not a multiple of 3 octets (it uses the
-  base64 decoded-length bound), an NSEC3 (it counts the base32 text of the
-  next hashed owner and 2 octets more), an empty NSEC, NSEC3 or CSYNC type
-  bitmap (counted as 2 octets), and TXT, SPF, HINFO, NAPTR, X25, UINFO, GPOS,
+  an OPENPGPKEY, DNSKEY, KEY or RKEY key, CERT certificate, RRSIG or SIG
+  signature, DHCID digest or HIP or IPSECKEY public key whose length is not a
+  multiple of 3 octets (it uses the base64 decoded-length bound), an NSEC3
+  (it counts the base32 text of the next hashed owner and 2 octets more), an
+  empty NSEC, NSEC3 or CSYNC type bitmap (counted as 2 octets), an APL prefix
+  whose masked address ends in zero octets (counted before they are dropped),
+  an IPSECKEY or AMTRELAY gateway host that is the root or has escapes (it
+  counts the text and 1 octet), and TXT, SPF, HINFO, NAPTR, X25, UINFO, GPOS,
   AVC and NINFO strings and CAA tags with escapes (it counts the escaped
   text), so its `Truncate` can drop a record Blood keeps. `msg.clone()` is a
   deep copy (miekg `Msg.Copy`). The codec checks bounds, RDLENGTH and the
@@ -90,11 +93,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   framing is handled separately.
 - `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
   per RRset, with a 512-octet floor, and returns whether to pack compressed:
-  false if the message already fits uncompressed, which leaves it
-  unchanged. Otherwise it keeps records in order while they fit compressed
-  and stops at the first that does not. OPT is kept and moved last, TC is
-  set if any record (additional included) was dropped, and a message ending
-  in TSIG is left alone.
+  false if the message already fits uncompressed, which leaves it unchanged.
+  Otherwise it keeps records in order while they fit compressed and stops at
+  the first that does not. OPT is kept and moved last, TC is set if any
+  record (additional included) was dropped, and a message ending in TSIG (now
+  a typed `Tsig` record, no longer `Unknown`) is left alone.
 - `rr.to_string()` and `msg.to_string()` print miekg's `RR.String()` and
   dig-like `Msg.String()` text, including the OPT pseudo-section, and are
   checked against miekg on random messages. Types Blood does not model print
@@ -123,16 +126,32 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   values), SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3,
   NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MB, MD, MF, MG, MR, MINFO,
   NSAP-PTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID, GID,
-  X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC and DHCID (KEY, SIG, DLV and TA
-  share the DNSKEY, RRSIG and DS layouts and Data structs). As in miekg, MB,
-  MD, MF, MG, MR and MINFO names are compressed; L64 locators print in
-  upper-case and NID node IDs in lower-case hex groups, EUI48 and EUI64 as
-  lower-case hex pairs joined by `-`, EID and NIMLOC in upper-case hex and
-  DHCID in base64; X25 and GPOS strings print unquoted (UINFO, AVC and NINFO
-  quoted). Pack is stricter than miekg in refusing an EUI48 address above 48
-  bits (miekg drops the high bits). As in miekg, RP and AFSDB names, the
-  NAPTR replacement, the SVCB target, the RRSIG and SIG signer, the NSEC next
-  name and the NSAP-PTR, TALINK, KX, PX, RT and LP names are packed
+  X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC, DHCID, APL, HIP, IPSECKEY,
+  AMTRELAY, RKEY, TKEY and TSIG (KEY, SIG, DLV, TA and RKEY share the DNSKEY,
+  RRSIG and DS layouts and Data structs). As in miekg, MB, MD, MF, MG, MR and
+  MINFO names are compressed; L64 locators print in upper-case and NID node
+  IDs in lower-case hex groups, EUI48 and EUI64 as lower-case hex pairs
+  joined by `-`, EID and NIMLOC in upper-case hex and DHCID in base64; X25
+  and GPOS strings print unquoted (UINFO, AVC and NINFO quoted). Pack is
+  stricter than miekg in refusing an EUI48 address above 48 bits (miekg drops
+  the high bits). APL items are `dns.AplPrefix` values; as in miekg, unpack
+  keeps address bits past the prefix (they print) and pack masks them off and
+  drops trailing zero octets. IPSECKEY and AMTRELAY gateways are
+  `dns.Gateway` values (`Other` for a gateway type miekg reads nothing for,
+  printed `.`), and an IPv4-mapped IPv6 gateway prints dotted, as Go's
+  `net.IP` does. miekg reads no AMTRELAY gateway when the D bit is set, so
+  Blood rejects D with gateway type 1-3 on unpack (miekg rejects the gateway
+  octets, or keeps an empty gateway without them) and refuses it on pack. The
+  HIP, TKEY and TSIG length fields come from the vectors. TKEY prints as a
+  `;` comment and TSIG as miekg's `;; TSIG PSEUDOSECTION` text, each with an
+  extra space after the header; TSIG times print as the full 48-bit UTC date,
+  and pack refuses higher bits (miekg drops them). Gateway hosts and TKEY and
+  TSIG algorithm names print as stored, as in miekg, while HIP servers are
+  escaped. TKEY and TSIG are records only: there is no signing or
+  verification. As in miekg, RP and AFSDB names, the NAPTR replacement, the
+  SVCB target, the RRSIG and SIG signer, the NSEC next name, the NSAP-PTR,
+  TALINK, KX, PX, RT and LP names, the HIP rendezvous servers, the IPSECKEY
+  and AMTRELAY gateway hosts and the TKEY and TSIG algorithm names are packed
   uncompressed but later names may point into them, and a URI target is raw
   octets like a CAA value. SVCB params are typed `dns.SvcParam` values for
   keys 0-7 (mandatory, alpn, no-default-alpn, port, ipv4hint, ech, ipv6hint,
@@ -169,33 +188,36 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC,
   NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MB, MD, MF, MG, MR,
   MINFO, NSAP-PTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID,
-  GID, X25, UINFO, GPOS and ANY, packs back with no RDATA, and prints as
-  miekg prints its zero-valued struct (`MX\t0 `, `SOA\t  0 0 0 0 0`). Type
-  ANY never has RDATA, as with miekg's ANY struct ("delete all RRsets"
-  records), and RDATA on it is an error. An RRset delete is
-  `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`. Empty TXT, SPF,
-  OPT, NULL, OPENPGPKEY, AVC, NINFO, EID, NIMLOC, DHCID and unknown types
-  stay `Txt([])`, `Spf([])`, `Opt([])`, `Null([])`, `Openpgpkey([])`,
-  `Avc([])`, `Ninfo([])`, `Eid([])`, `Nimloc([])`, `Dhcid([])` and `Unknown`
-  with no bytes, and packing `Empty` for those codes fails. miekg itself
-  repacks the other empty typed records with zero-valued fields (MX as 2
-  octets, SOA as 20); Blood keeps them empty. `dns.empty_data(code)` returns
-  the canonical empty value for any type, the one `unpack` gives for RDLENGTH
-  0. A CAA with only the flag byte decodes with an empty tag and value and,
-  like miekg, repacks as 2 octets (flag, 0). Known divergence: RDATA that
-  ends between two fields of MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA,
-  SMIMEA, URI, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY,
-  RRSIG, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MINFO, TALINK,
-  KX, PX, RT, LP, L32, L64, NID or GPOS (say an AFSDB with only its subtype,
+  GID, X25, UINFO, GPOS, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY, TSIG and ANY,
+  packs back with no RDATA, and prints as miekg prints its zero-valued struct
+  (`MX\t0 `, `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's
+  ANY struct ("delete all RRsets" records), and RDATA on it is an error. An
+  RRset delete is `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`.
+  Empty TXT, SPF, OPT, NULL, OPENPGPKEY, AVC, NINFO, EID, NIMLOC, DHCID, APL
+  and unknown types stay `Txt([])`, `Spf([])`, `Opt([])`, `Null([])`,
+  `Openpgpkey([])`, `Avc([])`, `Ninfo([])`, `Eid([])`, `Nimloc([])`,
+  `Dhcid([])`, `Apl([])` and `Unknown` with no bytes, and packing `Empty` for
+  those codes fails. miekg itself repacks the other empty typed records with
+  zero-valued fields (MX as 2 octets, SOA as 20); Blood keeps them empty.
+  `dns.empty_data(code)` returns the canonical empty value for any type, the
+  one `unpack` gives for RDLENGTH 0. A CAA with only the flag byte decodes
+  with an empty tag and value and, like miekg, repacks as 2 octets (flag, 0).
+  Known divergence: RDATA that ends between two fields of MX, SRV, SOA,
+  HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC, SVCB, HTTPS,
+  DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA,
+  CSYNC, ZONEMD, MINFO, TALINK, KX, PX, RT, LP, L32, L64, NID, GPOS, HIP,
+  IPSECKEY, AMTRELAY, RKEY, TKEY or TSIG (say an AFSDB with only its subtype,
   an RP with only the mailbox, an SVCB with only its priority, a DS, DNSKEY,
   DLV, TA or KEY that stops after its first fields, an RRSIG or SIG that
   stops between header fields, a CSYNC with only its serial, a ZONEMD that
   stops before its hash, a MINFO or TALINK with only its first name, a KX,
   PX, RT, LP, L32, L64 or NID with only its preference, a PX with only two
-  fields, a GPOS with fewer than three strings, or an NSEC3 that stops after
-  a header field or its hash length, except right after the salt, which miekg
-  rejects too) is an error, where miekg keeps the fields read so far and
-  zeroes the rest.
+  fields, a GPOS with fewer than three strings, a HIP, IPSECKEY or AMTRELAY
+  that stops before its HIT, key or gateway, an RKEY that stops after its
+  first fields, a TKEY or TSIG that stops between fields, or an NSEC3 that
+  stops after a header field or its hash length, except right after the salt,
+  which miekg rejects too) is an error, where miekg keeps the fields read so
+  far and zeroes the rest.
 - `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
   `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
   OPT and adding one (`set_edns()` defaults) for extended rcodes such as
@@ -241,5 +263,6 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, zone-file parsing, transfers,
-dynamic updates, TSIG, DNSSEC validation, DoT or DoH. Use a trusted resolver;
-plain DNS is not authenticated. See [NOTICE](NOTICE) for upstream attribution.
+dynamic updates, TSIG signing, DNSSEC validation, DoT or DoH. Use a trusted
+resolver; plain DNS is not authenticated. See [NOTICE](NOTICE) for upstream
+attribution.

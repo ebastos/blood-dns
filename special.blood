@@ -1,0 +1,250 @@
+namespace dns
+
+// The miekg types with structured RDATA: APL address prefix lists (RFC
+// 3123), HIP (RFC 8005), the IPSECKEY (RFC 4025) and AMTRELAY (RFC 8777)
+// gateways, and the TKEY (RFC 2930) and TSIG (RFC 8945) meta-records, wire
+// and presentation only. RKEY shares the DNSKEY layout (dnssec.blood). Wire
+// and presentation follow miekg types.go, zmsg.go and msg_helpers.go.
+
+/// One APL item: `!` when `negation`, the family from `address` (1 for
+/// IPv4, 2 for IPv6) and a prefix length of at most 32 or 128. As in miekg,
+/// unpack keeps address bits past the prefix (they print), and pack masks
+/// them off and drops trailing zero octets (RFC 3123 section 4.1).
+@derive(Copy, Eq)
+pub struct AplPrefix { pub negation: bool, pub prefix: u8, pub address: std.sys.IpAddr }
+
+/// HIP RDATA. The HIT and public key lengths are those of the vectors (at
+/// most 255 and 65535 octets). Rendezvous servers are packed uncompressed.
+@derive(Eq)
+pub struct Hip { pub algorithm: u8, pub hit: Vec<u8>, pub public_key: Vec<u8>, pub servers: Vec<str> }
+
+/// An IPSECKEY or AMTRELAY gateway. The variant gives the gateway type
+/// (0-3); `Other` is a type miekg reads no gateway for (4 and up, at most
+/// 127 for AMTRELAY), which prints as `.` like `None`. A host is packed
+/// uncompressed.
+@derive(Eq)
+pub enum Gateway {
+    None,
+    Ipv4 { ip: std.sys.Ipv4Addr },
+    Ipv6 { ip: std.sys.Ipv6Addr },
+    Host { name: str },
+    Other { gateway_type: u8 },
+}
+
+/// IPSECKEY RDATA.
+@derive(Eq)
+pub struct Ipseckey { pub precedence: u8, pub algorithm: u8, pub gateway: Gateway, pub public_key: Vec<u8> }
+
+/// TKEY RDATA. The key and other-data lengths are those of the vectors.
+@derive(Eq)
+pub struct Tkey {
+    pub algorithm: str, pub inception: u32, pub expiration: u32, pub mode: u16,
+    pub error: u16, pub key: Vec<u8>, pub other: Vec<u8>,
+}
+
+/// TSIG RDATA. `time_signed` is a 48-bit time; the MAC and other-data
+/// lengths are those of the vectors.
+@derive(Eq)
+pub struct Tsig {
+    pub algorithm: str, pub time_signed: u64, pub fudge: u16, pub mac: Vec<u8>,
+    pub orig_id: u16, pub error: u16, pub other: Vec<u8>,
+}
+
+// Only `RR.rtype`'s arm for these variants calls this.
+priv fn special_type(data: Data) -> u16 {
+    match data {
+        .Apl(_) => APL
+        .Hip(_) => HIP
+        .Ipseckey(_) => IPSECKEY
+        .Amtrelay { .. } => AMTRELAY
+        .Tkey(_) => TKEY
+        .Tsig(_) => TSIG
+        _ => 0
+    }
+}
+
+// --- encode ---
+
+priv fn gateway_type(g: Gateway) -> u8 {
+    match g {
+        .None => 0
+        .Ipv4(_) => 1
+        .Ipv6(_) => 2
+        .Host(_) => 3
+        .Other(t) => t
+    }
+}
+
+priv fn put_gateway(mut e: Encoder, g: Gateway) fails { Error } {
+    match g {
+        .Ipv4(ip) => e.buf.push_u32_be(ip.bits())
+        .Ipv6(ip) => e.buf.push_bytes(ip.octets())
+        .Host(name) => write_name(mut e,name,.Forbidden)?
+        .Other(t) => if t < 4 { fail .InvalidRecord }
+        .None => ()
+    }
+}
+
+// miekg packDataAplPrefix: the address masked to the prefix, at most
+// (prefix+7)/8 octets, trailing zero octets dropped.
+priv fn put_apl(mut b: std.bytes.Bytes, p: AplPrefix) fails { Error } {
+    let o: [u8; 16] = [0; 16]
+    let (family, size): (u16, u64) = match p.address {
+        .V4(ip) => {
+            let v4 = ip.octets()
+            for i in 0..4 { o[i] = v4[i] }
+            (1, 4)
+        }
+        .V6(ip) => {
+            o = ip.octets()
+            (2, 16)
+        }
+    }
+    let bits = p.prefix.to_u64()
+    if bits > 8*size { fail .InvalidRecord }
+    let n = (bits+7)/8
+    if bits % 8 != 0 { o[n-1] = (o[n-1].to_u64() & ((0xffu64 << (8-bits%8).to_u8()) & 0xff)).to_u8() }
+    while n > 0 && o[n-1] == 0 { n -= 1 }
+    b.push_u16_be(family)
+    b.push_byte(p.prefix)
+    b.push_byte(if p.negation { 0x80 | n.to_u8() } else { n.to_u8() })
+    b.push_bytes(o[0..n])
+}
+
+// Lengths are taken from the vectors, so values too long for their length
+// field fail. TSIG's 48-bit time refuses higher bits (miekg drops them).
+priv fn put_special(mut e: Encoder, data: Data) fails { Error } {
+    match data {
+        .Apl(prefixes) => for p in prefixes { put_apl(mut e.buf,p)? }
+        .Hip(h) => {
+            if h.hit.len() > 255 || h.public_key.len() > 65535 { fail .InvalidRecord }
+            e.buf.push_byte(h.hit.len().to_u8())
+            e.buf.push_byte(h.algorithm)
+            e.buf.push_u16_be(h.public_key.len().to_u16())
+            e.buf.push_bytes(h.hit.view_of())
+            e.buf.push_bytes(h.public_key.view_of())
+            for s in h.servers { write_name(mut e,s,.Forbidden)? }
+        }
+        .Ipseckey(k) => {
+            e.buf.push_byte(k.precedence)
+            e.buf.push_byte(gateway_type(k.gateway))
+            e.buf.push_byte(k.algorithm)
+            put_gateway(mut e,k.gateway)?
+            e.buf.push_bytes(k.public_key.view_of())
+        }
+        // miekg reads no gateway when the D bit is set (it switches on the
+        // whole octet), so D with an address or host does not round-trip.
+        .Amtrelay { precedence, discovery, gateway } => {
+            let t = gateway_type(gateway)
+            if t > 127 || (discovery && t >= 1 && t <= 3) { fail .InvalidRecord }
+            e.buf.push_byte(precedence)
+            e.buf.push_byte(if discovery { 0x80 | t } else { t })
+            put_gateway(mut e,gateway)?
+        }
+        .Tkey(k) => {
+            if k.key.len() > 65535 || k.other.len() > 65535 { fail .InvalidRecord }
+            write_name(mut e,k.algorithm,.Forbidden)?
+            e.buf.push_u32_be(k.inception)
+            e.buf.push_u32_be(k.expiration)
+            e.buf.push_u16_be(k.mode)
+            e.buf.push_u16_be(k.error)
+            e.buf.push_u16_be(k.key.len().to_u16())
+            e.buf.push_bytes(k.key.view_of())
+            e.buf.push_u16_be(k.other.len().to_u16())
+            e.buf.push_bytes(k.other.view_of())
+        }
+        .Tsig(s) => {
+            if s.time_signed >> 48 != 0 || s.mac.len() > 65535 || s.other.len() > 65535 { fail .InvalidRecord }
+            write_name(mut e,s.algorithm,.Forbidden)?
+            e.buf.push_u16_be((s.time_signed >> 32).to_u16())
+            e.buf.push_u32_be((s.time_signed & 0xffffffff).to_u32())
+            e.buf.push_u16_be(s.fudge)
+            e.buf.push_u16_be(s.mac.len().to_u16())
+            e.buf.push_bytes(s.mac.view_of())
+            e.buf.push_u16_be(s.orig_id)
+            e.buf.push_u16_be(s.error)
+            e.buf.push_u16_be(s.other.len().to_u16())
+            e.buf.push_bytes(s.other.view_of())
+        }
+        _ => fail .InvalidRecord
+    }
+}
+
+// --- present ---
+
+// Go net.IP.String, which IPSECKEY and AMTRELAY print (no "::ffff:" before
+// a dotted IPv4-mapped address, unlike AAAA).
+priv fn push_gateway(mut out: std.bytes.Bytes, g: Gateway) {
+    match g {
+        .Ipv4(ip) => push_ipv4(mut out,ip.bits())
+        .Ipv6(ip) => push_ipv6(mut out,ip.octets())
+        // miekg prints GatewayHost as stored, not through sprintName.
+        .Host(name) => out.push_str(name)
+        .None | .Other(_) => out.push_byte('.')
+    }
+}
+
+// miekg APLPrefix.str: "!1:192.0.2.0/24", IPv4-mapped IPv6 as
+// "2:::ffff:192.0.2.1/128".
+priv fn push_apl(mut out: std.bytes.Bytes, p: AplPrefix) {
+    if p.negation { out.push_byte('!') }
+    match p.address {
+        .V4(ip) => {
+            out.push_str("1:")
+            push_ipv4(mut out,ip.bits())
+        }
+        .V6(ip) => {
+            out.push_str("2:")
+            let o = ip.octets()
+            if is_v4_mapped(o) { out.push_str("::ffff:") }
+            push_ipv6(mut out,o)
+        }
+    }
+    out.push_str("/${p.prefix}")
+}
+
+// TKEY and TSIG print after the header with miekg's extra space and
+// leading comment marks; `RR.to_string` writes those.
+priv fn push_special(mut out: std.bytes.Bytes, data: Data) {
+    match data {
+        .Apl(prefixes) => for i in 0..prefixes.len() {
+            if i > 0 { out.push_byte(' ') }
+            push_apl(mut out,prefixes[i])
+        }
+        .Hip(h) => {
+            out.push_str("${h.algorithm} ")
+            push_lower_hex(mut out,h.hit.view_of())
+            out.push_byte(' ')
+            out.push_str(std.enc.base64_str(h.public_key.view_of(),.Standard))
+            for s in h.servers { out.push_str(" ${sprint_name(s)}") }
+        }
+        .Ipseckey(k) => {
+            out.push_str("${k.precedence} ${gateway_type(k.gateway)} ${k.algorithm} ")
+            push_gateway(mut out,k.gateway)
+            out.push_byte(' ')
+            out.push_str(std.enc.base64_str(k.public_key.view_of(),.Standard))
+        }
+        .Amtrelay { precedence, discovery, gateway } => {
+            out.push_str("$precedence ${if discovery { 1u8 } else { 0u8 }} ${gateway_type(gateway) & 0x7f} ")
+            push_gateway(mut out,gateway)
+        }
+        .Tkey(k) => {
+            // miekg prints the algorithm as stored, not through sprintName.
+            out.push_str("${k.algorithm} ${time_to_string(k.inception)} ${time_to_string(k.expiration)}")
+            out.push_str(" ${k.mode} ${k.error} ${k.key.len()} ")
+            push_lower_hex(mut out,k.key.view_of())
+            out.push_str(" ${k.other.len()} ")
+            push_lower_hex(mut out,k.other.view_of())
+        }
+        // miekg tsigTimeToString: the full 48-bit time as a UTC date. The
+        // algorithm prints as stored, as for TKEY.
+        .Tsig(s) => {
+            out.push_str("${s.algorithm} ${epoch_to_string((s.time_signed & 0xffffffffffff).to_i64())}")
+            out.push_str(" ${s.fudge} ${s.mac.len()} ")
+            for b in s.mac { out.push_hex(b.to_u64(),2,.Upper) }
+            out.push_str(" ${s.orig_id} ${s.error} ${s.other.len()} ")
+            push_lower_hex(mut out,s.other.view_of())
+        }
+        _ => ()
+    }
+}

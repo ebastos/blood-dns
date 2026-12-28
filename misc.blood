@@ -1,6 +1,6 @@
 namespace dns
 
-// The remaining simple types miekg types: the RFC 1035 mailbox records,
+// The remaining simple types miekg defines: the RFC 1035 mailbox records,
 // the name-bearing KX, PX, RT, LP, TALINK and NSAP-PTR, the ILNP locators
 // (RFC 6742), EUI48/EUI64 (RFC 7043), UID/GID/UINFO, X25, GPOS (RFC 1712),
 // the TXT-like AVC and NINFO, and the opaque EID, NIMLOC and DHCID. Wire and
@@ -149,6 +149,9 @@ priv fn push_misc(mut out: std.bytes.Bytes, data: Data) {
             out.push_str("$preference ")
             push_locator64(mut out,node_id,.Lower)
         }
+        // A hand-built address above 48 bits (which pack refuses) prints its
+        // low 48 bits here; miekg prints the first 12 hex digits of the
+        // wider value.
         .Eui48(address) => push_eui(mut out,address,6)
         .Eui64(address) => push_eui(mut out,address,8)
         .Uid(value) | .Gid(value) => out.push_str("$value")

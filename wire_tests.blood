@@ -740,16 +740,17 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MB, MD, MF, MG, MR, MINFO, NSAPPTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID, GID, X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC, DHCID, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MB, MD, MF, MG, MR, MINFO, NSAPPTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID, GID, X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC, DHCID, APL, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
     assert empty_data(MX) == .Empty { code: MX } && empty_data(TXT) == .Txt([])
-    assert empty_data(OPT) == .Opt([]) && empty_data(TSIG) == .Unknown { code: TSIG, bytes: [] }
+    assert empty_data(OPT) == .Opt([]) && empty_data(65280) == .Unknown { code: 65280, bytes: [] }
     assert empty_data(HINFO) == .Empty { code: HINFO } && empty_data(SPF) == .Spf([])
     assert empty_data(NULL) == .Null([]) && empty_data(OPENPGPKEY) == .Openpgpkey([])
     assert empty_data(AVC) == .Avc([]) && empty_data(NINFO) == .Ninfo([]) && empty_data(EID) == .Eid([])
     assert empty_data(NIMLOC) == .Nimloc([]) && empty_data(DHCID) == .Dhcid([]) && empty_data(MB) == .Empty { code: MB }
+    assert empty_data(APL) == .Apl([]) && empty_data(TSIG) == .Empty { code: TSIG } && empty_data(RKEY) == .Empty { code: RKEY }
     // Each packs with no RDATA.
     let m = Msg.query(1,".",A)
     for code in codes { m.answer.push(RR { name: ".", class: ANY, data: empty_data(code) }) }
@@ -855,7 +856,11 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (UID, ".\t0\tIN\tUID\t0"), (GID, ".\t0\tIN\tGID\t0"), (X25, ".\t0\tIN\tX25\t"),
         (UINFO, ".\t0\tIN\tUINFO\t\"\""), (GPOS, ".\t0\tIN\tGPOS\t  "),
         (AVC, ".\t0\tIN\tAVC\t"), (NINFO, ".\t0\tIN\tNINFO\t"), (EID, ".\t0\tIN\tEID\t"),
-        (NIMLOC, ".\t0\tIN\tNIMLOC\t"), (DHCID, ".\t0\tIN\tDHCID\t"),
+        (NIMLOC, ".\t0\tIN\tNIMLOC\t"), (DHCID, ".\t0\tIN\tDHCID\t"), (APL, ".\t0\tIN\tAPL\t"),
+        (HIP, ".\t0\tIN\tHIP\t0  "), (IPSECKEY, ".\t0\tIN\tIPSECKEY\t0 0 0 . "),
+        (AMTRELAY, ".\t0\tIN\tAMTRELAY\t0 0 0 ."), (RKEY, ".\t0\tIN\tRKEY\t0 0 0 "),
+        (TKEY, ";.\t0\tIN\tTKEY\t  19700101000000 19700101000000 0 0 0  0 "),
+        (TSIG, "\n;; TSIG PSEUDOSECTION:\n; .\t0\tIN\tTSIG\t  19700101000000 0 0  0 0 0 "),
         (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
@@ -889,6 +894,15 @@ test "RDATA ending between fields is rejected" {
         (CSYNC, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1, 1]),
         (MINFO, [0]), (TALINK, [0]), (KX, [0, 10]), (PX, [0, 10]), (PX, [0, 10, 0]), (RT, [0, 1]),
         (LP, [0, 2]), (L32, [0, 3]), (L64, [0, 4]), (NID, [0, 5]), (GPOS, [0]), (GPOS, [0, 0]),
+        (HIP, [1]), (HIP, [1, 2]), (HIP, [1, 2, 0, 0]), (HIP, [0, 2, 0, 1]), (IPSECKEY, [1]), (IPSECKEY, [1, 1]),
+        (IPSECKEY, [1, 1, 2]), (IPSECKEY, [1, 3, 2]), (AMTRELAY, [1]), (AMTRELAY, [1, 2]), (AMTRELAY, [1, 0x81]),
+        (RKEY, [1, 0]), (RKEY, [1, 0, 3]), (TKEY, [0]), (TKEY, [0, 0, 0, 0, 1]), (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2]),
+        (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3]), (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 0]),
+        (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0]), (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0, 1]),
+        (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 1]), (TSIG, [0]), (TSIG, [0, 0, 0, 0, 0, 0, 1]),
+        (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44]), (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 0]),
+        (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 0, 0, 7]), (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 0, 0, 7, 0, 0]),
+        (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 0, 0, 7, 0, 0, 0, 1]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
@@ -900,6 +914,18 @@ test "RDATA ending between fields is rejected" {
     assert (try unpack(one_answer(EUI48,[0u8, 0u8, 0x5eu8, 0u8]).view_of())).is_err()
     assert (try unpack(one_answer(NID,[0u8, 5u8, 0u8, 0x14u8]).view_of())).is_err()
     assert (try unpack(one_answer(X25,[5u8, 0x31u8]).view_of())).is_err()
+    let inside: Vec<(u16, Vec<u8>)> = [
+        (APL, [0, 1, 24]), (APL, [0, 1, 24, 2, 0xc0]), (HIP, [1, 2, 0, 1, 0xaa]), (IPSECKEY, [1, 1, 2, 10, 0]),
+        (AMTRELAY, [1, 2, 0x20, 1]), (TKEY, [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0, 1, 0xaa]),
+        (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 1, 0xaa]), (TSIG, [0, 0, 0, 0, 0, 0, 1, 1, 44, 0, 0, 0, 7, 0, 0, 0, 2, 0]),
+    ]
+    for (code, rdata) in inside { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
+    // What miekg's APL and AMTRELAY unpack refuse, and Blood with it.
+    let refused: Vec<(u16, Vec<u8>)> = [
+        (APL, [0, 3, 0, 0]), (APL, [0, 1, 33, 0]), (APL, [0, 2, 129, 0]), (APL, [0, 1, 32, 5, 1, 2, 3, 4, 5]),
+        (APL, [0, 1, 24, 3, 0xc0, 0, 0]), (AMTRELAY, [1, 0x81, 1, 2, 3, 4]), (AMTRELAY, [1, 0x83, 0]),
+    ]
+    for (code, rdata) in refused { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
 }
 
 priv fn loc(size: u8, horiz_pre: u8, vert_pre: u8, latitude: u32, longitude: u32, altitude: u32) -> RR {
@@ -1256,6 +1282,115 @@ test "the remaining simple miekg types pack, unpack and print as miekg does" {
     for _ in 0..256u64 { long.push(0x61) }
     assert (try Msg { id: 0, answer: [ex_rr(.X25(long.clone()))] }.pack()).is_err()
     assert (try Msg { id: 0, answer: [ex_rr(.Gpos { longitude: [], latitude: long.clone(), altitude: [] })] }.pack()).is_err()
+}
+
+priv fn v4(bits: u32) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_bits(bits)) }
+priv fn v6(s: str) -> std.sys.IpAddr { .V6(ip6(s)) }
+priv fn ipsec(gateway: Gateway) -> Data {
+    .Ipseckey(Ipseckey { precedence: 10, algorithm: 2, gateway: gateway.clone(), public_key: str_bytes("0123456789abcdefg") })
+}
+priv fn tsig_owner(data: Data) -> RR { RR { name: "key.example.com.", class: ANY, ttl: 0, data: data.clone() } }
+
+test "gateway hosts and TKEY and TSIG algorithms print as stored, HIP servers escaped" {
+    // Strings from miekg's String() on the same hand-built values.
+    let key: Vec<u8> = [1, 2, 3]
+    let rrs = [
+        ex_rr(.Ipseckey(Ipseckey { precedence: 10, algorithm: 2, gateway: .Host("gw host"), public_key: key.clone() })),
+        ex_rr(.Amtrelay { precedence: 1, discovery: false, gateway: .Host("Relay\\.x") }),
+        ex_rr(.Hip(Hip { algorithm: 2, hit: [0xab], public_key: key.clone(), servers: ["a b"] })),
+        ex_rr(.Tkey(Tkey { algorithm: "Gss Tsig", inception: 0, expiration: 0, mode: 3, error: 0, key: [], other: [] })),
+        tsig_owner(.Tsig(Tsig { algorithm: "hmac sha256", time_signed: 0, fudge: 300, mac: [], orig_id: 0, error: 0, other: [] })),
+    ]
+    let want = [
+        "example.com.\t300\tIN\tIPSECKEY\t10 3 2 gw host AQID",
+        "example.com.\t300\tIN\tAMTRELAY\t1 0 3 Relay\\.x",
+        "example.com.\t300\tIN\tHIP\t2 ab AQID a\\ b",
+        ";example.com.\t300\tIN\tTKEY\t Gss Tsig 19700101000000 19700101000000 3 0 0  0 ",
+        "\n;; TSIG PSEUDOSECTION:\n; key.example.com.\t0\tCLASS255\tTSIG\t hmac sha256 19700101000000 300 0  0 0 0 ",
+    ]
+    for i in 0..want.len() { assert rrs[i].to_string() == want[i] }
+}
+
+test "APL, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY and TSIG pack, unpack and print as miekg does" {
+    let key = str_bytes("0123456789abcdefg")
+    let mac = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")?
+    let m = Msg { id: 0, answer: [
+        ex_rr(.Apl([
+            AplPrefix { negation: false, prefix: 24, address: v4(0xc0000200) },
+            AplPrefix { negation: true, prefix: 32, address: v6("2001:db8::") },
+            AplPrefix { negation: false, prefix: 25, address: v4(0xc0000280) },
+            AplPrefix { negation: false, prefix: 128, address: v6("::ffff:192.0.2.1") },
+            AplPrefix { negation: false, prefix: 0, address: v4(0) },
+        ])),
+        ex_rr(.Apl([])),
+        ex_rr(.Hip(Hip { algorithm: 2, hit: std.enc.hex_decode_vec("200100107b1a74df365639cc39f1d578")?, public_key: key.clone(), servers: ["rvs.example.com.", "rvs2.example.com."] })),
+        ex_rr(ipsec(.None)),
+        ex_rr(ipsec(.Ipv4(std.sys.Ipv4Addr.from_bits(0xc0000226)))),
+        ex_rr(ipsec(.Ipv6(ip6("2001:db8:0:8002::2000:1")))),
+        ex_rr(.Ipseckey(Ipseckey { precedence: 10, algorithm: 2, gateway: .Ipv6(ip6("::ffff:192.0.2.1")), public_key: [] })),
+        ex_rr(ipsec(.Host("gw.example.com."))),
+        ex_rr(.Ipseckey(Ipseckey { precedence: 1, algorithm: 3, gateway: .Other(7), public_key: [] })),
+        ex_rr(.Amtrelay { precedence: 0, discovery: false, gateway: .None }),
+        ex_rr(.Amtrelay { precedence: 10, discovery: false, gateway: .Ipv4(std.sys.Ipv4Addr.from_bits(0xcb00710f)) }),
+        ex_rr(.Amtrelay { precedence: 10, discovery: false, gateway: .Ipv6(ip6("2001:db8::15")) }),
+        ex_rr(.Amtrelay { precedence: 128, discovery: false, gateway: .Host("amtrelays.example.com.") }),
+        ex_rr(.Amtrelay { precedence: 1, discovery: true, gateway: .None }),
+        ex_rr(.Amtrelay { precedence: 1, discovery: true, gateway: .Other(4) }),
+        ex_rr(.Rkey(Dnskey { flags: 256, protocol: 3, algorithm: 8, public_key: key.clone() })),
+        ex_rr(.Tkey(Tkey { algorithm: "gss-tsig.", inception: 1700000000, expiration: 1700086400, mode: 3, error: 0, key: [0xde, 0xad, 0xbe, 0xef], other: [] })),
+        tsig_owner(.Tsig(Tsig { algorithm: "hmac-sha256.", time_signed: 1700000000, fudge: 300, mac, orig_id: 4660, error: 18, other: [0, 0, 0x65, 0x53, 0xf1, 0] })),
+        tsig_owner(.Tsig(Tsig { algorithm: "hmac-sha256.", time_signed: 0xffffffffffff, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] })),
+        RR { name: "gw.example.com.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) },
+    ] }
+    // miekg's compressed Pack. APL masks 192.0.2.128/25 to one octet and
+    // drops 0.0.0.0/0's; gateway hosts, HIP servers and the TKEY and TSIG
+    // algorithms are uncompressed, and the last owner points into IPSECKEY.
+    let wire = std.enc.hex_decode_vec("000000000000001400000000076578616d706c6503636f6d00002a00010000012c002f00011803c000020002208420010db800011904c00002800002801000000000000000000000ffffc000020100010000c00c002a00010000012c0000c00c003700010000012c004810020011200100107b1a74df365639cc39f1d578303132333435363738396162636465666703727673076578616d706c6503636f6d000472767332076578616d706c6503636f6d00c00c002d00010000012c00140a00023031323334353637383961626364656667c00c002d00010000012c00180a0102c00002263031323334353637383961626364656667c00c002d00010000012c00240a020220010db80000800200000000200000013031323334353637383961626364656667c00c002d00010000012c00130a020200000000000000000000ffffc0000201c00c002d00010000012c00240a0302026777076578616d706c6503636f6d003031323334353637383961626364656667c00c002d00010000012c0003010703c00c010400010000012c00020000c00c010400010000012c00060a01cb00710fc00c010400010000012c00120a0220010db8000000000000000000000015c00c010400010000012c0019800309616d7472656c617973076578616d706c6503636f6d00c00c010400010000012c00020180c00c010400010000012c00020184c00c003900010000012c0015010003083031323334353637383961626364656667c00c00f900010000012c001e086773732d74736967006553f10065554280000300000004deadbeef0000036b6579c00c00fa00ff0000000000430b686d61632d7368613235360000006553f100012c002000112233445566778899aabbccddeeff00112233445566778899aabbccddeeff12340012000600006553f100c24e00fa00ff00000000001d0b686d61632d73686132353600ffffffffffff00000000000000000000c154000100010000012c000401020304")?
+    assert m.pack()? == wire
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tAPL\t1:192.0.2.0/24 !2:2001:db8::/32 1:192.0.2.128/25 2:::ffff:192.0.2.1/128 1:0.0.0.0/0",
+        "example.com.\t300\tIN\tAPL\t",
+        "example.com.\t300\tIN\tHIP\t2 200100107b1a74df365639cc39f1d578 MDEyMzQ1Njc4OWFiY2RlZmc= rvs.example.com. rvs2.example.com.",
+        "example.com.\t300\tIN\tIPSECKEY\t10 0 2 . MDEyMzQ1Njc4OWFiY2RlZmc=",
+        "example.com.\t300\tIN\tIPSECKEY\t10 1 2 192.0.2.38 MDEyMzQ1Njc4OWFiY2RlZmc=",
+        "example.com.\t300\tIN\tIPSECKEY\t10 2 2 2001:db8:0:8002::2000:1 MDEyMzQ1Njc4OWFiY2RlZmc=",
+        "example.com.\t300\tIN\tIPSECKEY\t10 2 2 192.0.2.1 ",
+        "example.com.\t300\tIN\tIPSECKEY\t10 3 2 gw.example.com. MDEyMzQ1Njc4OWFiY2RlZmc=",
+        "example.com.\t300\tIN\tIPSECKEY\t1 7 3 . ",
+        "example.com.\t300\tIN\tAMTRELAY\t0 0 0 .",
+        "example.com.\t300\tIN\tAMTRELAY\t10 0 1 203.0.113.15",
+        "example.com.\t300\tIN\tAMTRELAY\t10 0 2 2001:db8::15",
+        "example.com.\t300\tIN\tAMTRELAY\t128 0 3 amtrelays.example.com.",
+        "example.com.\t300\tIN\tAMTRELAY\t1 1 0 .",
+        "example.com.\t300\tIN\tAMTRELAY\t1 1 4 .",
+        "example.com.\t300\tIN\tRKEY\t256 3 8 MDEyMzQ1Njc4OWFiY2RlZmc=",
+        ";example.com.\t300\tIN\tTKEY\t gss-tsig. 20231114221320 20231115221320 3 0 4 deadbeef 0 ",
+        "\n;; TSIG PSEUDOSECTION:\n; key.example.com.\t0\tCLASS255\tTSIG\t hmac-sha256. 20231114221320 300 32 00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF 4660 18 6 00006553f100",
+        "\n;; TSIG PSEUDOSECTION:\n; key.example.com.\t0\tCLASS255\tTSIG\t hmac-sha256. 89215561207104415 0 0  0 0 0 ",
+        "gw.example.com.\t300\tIN\tA\t1.2.3.4",
+    ]
+    for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+    // Pack refuses what miekg would pack inconsistently or truncate.
+    let bad: Vec<Data> = [
+        .Apl([AplPrefix { negation: false, prefix: 33, address: v4(0) }]),
+        .Apl([AplPrefix { negation: false, prefix: 129, address: v6("::") }]),
+        .Ipseckey(Ipseckey { precedence: 0, algorithm: 0, gateway: .Other(3), public_key: [] }),
+        .Amtrelay { precedence: 0, discovery: false, gateway: .Other(128) },
+        .Amtrelay { precedence: 0, discovery: true, gateway: .Ipv4(std.sys.Ipv4Addr.from_bits(1)) },
+        .Amtrelay { precedence: 0, discovery: true, gateway: .Host(".") },
+        .Tsig(Tsig { algorithm: ".", time_signed: 1u64 << 48, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] }),
+    ]
+    for d in bad { assert (try Msg { id: 0, answer: [ex_rr(d)] }.pack()).is_err() }
+    let long: Vec<u8> = []
+    for _ in 0..256u64 { long.push(0x61) }
+    assert (try Msg { id: 0, answer: [ex_rr(.Hip(Hip { algorithm: 0, hit: long.clone(), public_key: [], servers: [] }))] }.pack()).is_err()
+    assert time_to_string(0) == epoch_to_string(0)
+    // Address bits past the prefix print, then repack masked off.
+    let apl = unpack(one_answer(APL,[0u8, 1u8, 20u8, 3u8, 0xc0u8, 0xffu8, 0x2fu8]).view_of())?
+    assert apl.answer[0].to_string() == ".\t0\tIN\tAPL\t1:192.255.47.0/20"
+    assert apl.pack()? == one_answer(APL,[0u8, 1u8, 20u8, 3u8, 0xc0u8, 0xffu8, 0x20u8])
 }
 
 test "RRSIG times print as UTC YYYYMMDDHHMMSS, as miekg TimeToString does" {

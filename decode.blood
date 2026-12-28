@@ -262,6 +262,7 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
         }
         NSEC3PARAM => .Nsec3param(parse_nsec3param(mut r)?)
         KEY => .Key(parse_dnskey(mut r)?)
+        RKEY => .Rkey(parse_dnskey(mut r)?)
         SIG => .Sig(parse_rrsig(mut r)?)
         DLV => .Dlv(parse_ds(mut r)?)
         TA => .Ta(parse_ds(mut r)?)
@@ -350,6 +351,102 @@ priv fn parse_misc(mut r: Reader, code: u16) -> Data fails { Error } {
     }
 }
 
+// miekg unpackDataAplPrefix: family 1 or 2, a prefix that fits it, at most
+// 4 or 16 address octets with no trailing zero octet.
+priv fn parse_apl(mut r: Reader) -> AplPrefix fails { Error } {
+    let family = r.u16()?
+    let prefix = r.u8()?
+    let n = r.u8()?
+    let size: u64 = if family == 1 { 4 } else if family == 2 { 16 } else { fail .InvalidRecord }
+    let len = (n & 0x7f).to_u64()
+    if prefix.to_u64() > 8*size || len > size { fail .InvalidRecord }
+    let bytes = r.take(len)?
+    if len > 0 && bytes[len-1] == 0 { fail .InvalidRecord }
+    let o: [u8; 16] = [0; 16]
+    for i in 0..len { o[i] = bytes[i] }
+    let address: std.sys.IpAddr = if size == 4 { .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(o,0))) } else { .V6(std.sys.Ipv6Addr.from_octets(o)) }
+    AplPrefix { negation: (n & 0x80) != 0, prefix, address }
+}
+
+// miekg unpackIPSECGateway, by gateway type.
+priv fn parse_gateway(mut r: Reader, t: u8) -> Gateway fails { Error } {
+    match t {
+        0 => .None
+        1 => .Ipv4(std.sys.Ipv4Addr.from_bits(r.u32()?))
+        2 => {
+            r.need(16)?
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16 { octets[i] = r.w[r.pos+i] }
+            r.pos += 16
+            .Ipv6(std.sys.Ipv6Addr.from_octets(octets))
+        }
+        3 => .Host(r.name()?)
+        _ => .Other(t)
+    }
+}
+
+// Only called for APL, HIP, IPSECKEY, AMTRELAY, TKEY and TSIG.
+priv fn parse_special(mut r: Reader, code: u16) -> Data fails { Error } {
+    match code {
+        APL => {
+            let prefixes: Vec<AplPrefix> = []
+            while !r.done() { prefixes.push(parse_apl(mut r)?) }
+            .Apl(prefixes)
+        }
+        HIP => {
+            let hit_len = r.u8()?.to_u64()
+            let algorithm = r.u8()?
+            let key_len = r.u16()?.to_u64()
+            let hit = r.take(hit_len)?
+            let public_key = r.take(key_len)?
+            let servers: Vec<str> = []
+            while !r.done() { servers.push(r.name()?) }
+            .Hip(Hip { algorithm, hit, public_key, servers })
+        }
+        IPSECKEY => {
+            let precedence = r.u8()?
+            let t = r.u8()?
+            let algorithm = r.u8()?
+            let gateway = parse_gateway(mut r,t)?
+            .Ipseckey(Ipseckey { precedence, algorithm, gateway, public_key: r.rest()? })
+        }
+        // With the D bit set miekg reads no gateway: it then rejects the
+        // gateway octets, or keeps an empty address or host without them.
+        AMTRELAY => {
+            let precedence = r.u8()?
+            let b = r.u8()?
+            let t = b & 0x7f
+            let discovery = (b & 0x80) != 0
+            if discovery && t >= 1 && t <= 3 { fail .InvalidRecord }
+            .Amtrelay { precedence, discovery, gateway: parse_gateway(mut r,t)? }
+        }
+        TKEY => {
+            let algorithm = r.name()?
+            let inception = r.u32()?
+            let expiration = r.u32()?
+            let mode = r.u16()?
+            let error = r.u16()?
+            let n = r.u16()?.to_u64()
+            let key = r.take(n)?
+            let m = r.u16()?.to_u64()
+            .Tkey(Tkey { algorithm, inception, expiration, mode, error, key, other: r.take(m)? })
+        }
+        TSIG => {
+            let algorithm = r.name()?
+            let hi = r.u16()?.to_u64()
+            let time_signed = (hi << 32) | r.u32()?.to_u64()
+            let fudge = r.u16()?
+            let n = r.u16()?.to_u64()
+            let mac = r.take(n)?
+            let orig_id = r.u16()?
+            let error = r.u16()?
+            let m = r.u16()?.to_u64()
+            .Tsig(Tsig { algorithm, time_signed, fudge, mac, orig_id, error, other: r.take(m)? })
+        }
+        _ => fail .InvalidRecord
+    }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype`, `put_data` and `has_typed_variant`.
 priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
@@ -361,9 +458,10 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         RP | AFSDB | NAPTR => parse_named(mut r,code)?
         SVCB => .Svcb(parse_svcb(mut r)?)
         HTTPS => .Https(parse_svcb(mut r)?)
-        DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM | KEY | SIG | DLV | TA | CSYNC | ZONEMD => parse_dnssec(mut r,code)?
+        DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM | KEY | SIG | DLV | TA | CSYNC | ZONEMD | RKEY => parse_dnssec(mut r,code)?
         MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => parse_misc(mut r,code)?
         AVC | NINFO | EID | NIMLOC | DHCID => parse_misc(mut r,code)?
+        APL | HIP | IPSECKEY | AMTRELAY | TKEY | TSIG => parse_special(mut r,code)?
         NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord

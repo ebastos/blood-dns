@@ -504,7 +504,7 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             NAPTR => "0 0 \"\" \"\" \"\" ",
             CERT => "0 0 0 ",
             SVCB | HTTPS => "0 ",
-            DS | CDS | DNSKEY | CDNSKEY | KEY | DLV | TA | ZONEMD => "0 0 0 ",
+            DS | CDS | DNSKEY | CDNSKEY | KEY | DLV | TA | ZONEMD | RKEY => "0 0 0 ",
             CSYNC => "0 0",
             RRSIG | SIG => "None 0 0 0 19700101000000 19700101000000 0  ",
             NSEC3 => "0 0 0 - ",
@@ -518,14 +518,20 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             EUI64 => "00-00-00-00-00-00-00-00",
             UINFO => "\"\"",
             GPOS => "  ",
+            HIP => "0  ",
+            IPSECKEY => "0 0 0 . ",
+            AMTRELAY => "0 0 0 .",
+            TKEY => " 19700101000000 19700101000000 0 0 0  0 ",
+            TSIG => " 19700101000000 0 0  0 0 0 ",
             _ => "",
         })
         .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
         .Afsdb { subtype, hostname } => out.push_str("$subtype ${sprint_name(hostname)}")
         .Naptr(n) => push_naptr(mut out,n)
         .Svcb(s) | .Https(s) => push_svcb(mut out,s)
-        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => push_dnssec(mut out,data)
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } | .Rkey(_) => push_dnssec(mut out,data)
         .Mb(_) | .Md(_) | .Mf(_) | .Mg(_) | .Mr(_) | .Minfo { .. } | .Nsapptr(_) | .Talink { .. } | .Kx { .. } | .Px { .. } | .Rt { .. } | .Lp { .. } | .L32 { .. } | .L64 { .. } | .Nid { .. } | .Eui48(_) | .Eui64(_) | .Uid(_) | .Gid(_) | .X25(_) | .Uinfo(_) | .Gpos { .. } | .Avc(_) | .Ninfo(_) | .Eid(_) | .Nimloc(_) | .Dhcid(_) => push_misc(mut out,data)
+        .Apl(_) | .Hip(_) | .Ipseckey(_) | .Amtrelay { .. } | .Tkey(_) | .Tsig(_) => push_special(mut out,data)
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
         .Cert { .. } | .Loc(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.
@@ -557,8 +563,13 @@ pub fn RR.to_string(rr: RR) -> str {
             push_header(mut out,rr,class_to_string(rr.class),"NULL")
             if (try std.text.from_utf8(bytes)) is .Ok(s) { out.push_str(s) } else { push_generic(mut out,bytes.view_of()) }
         }
+        // miekg prints TKEY as a comment and TSIG as a pseudo-section, each
+        // with a space after the header.
         _ => {
-            push_header(mut out,rr,class_to_string(rr.class),type_to_string(rr.rtype()))
+            let t = rr.rtype()
+            if t == TSIG { out.push_str("\n;; TSIG PSEUDOSECTION:\n; ") } else if t == TKEY { out.push_byte(';') }
+            push_header(mut out,rr,class_to_string(rr.class),type_to_string(t))
+            if t == TSIG || t == TKEY { out.push_byte(' ') }
             push_rdata(mut out,rr.data)
         }
     }

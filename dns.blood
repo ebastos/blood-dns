@@ -131,6 +131,18 @@ pub enum Data {
     Eid { endpoint: Vec<u8> },
     Nimloc { locator: Vec<u8> },
     Dhcid { digest: Vec<u8> },
+    /// APL, HIP, IPSECKEY, AMTRELAY, TKEY and TSIG (see special.blood).
+    Apl { prefixes: Vec<AplPrefix> },
+    Hip { value: Hip },
+    Ipseckey { value: Ipseckey },
+    /// `discovery` is the D bit. miekg reads no gateway when it is set, so
+    /// with D only `None` and `Other` gateways pack.
+    Amtrelay { precedence: u8, discovery: bool, gateway: Gateway },
+    /// RKEY shares the DNSKEY layout.
+    Rkey { value: Dnskey },
+    /// TKEY and TSIG meta-records. Wire and presentation only.
+    Tkey { value: Tkey },
+    Tsig { value: Tsig },
     Unknown { code: u16, bytes: Vec<u8> },
     /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
     /// deletes send and miekg accepts for every type. Only for codes
@@ -161,8 +173,9 @@ pub fn RR.rtype(rr: RR) -> u16 {
         .Naptr(_) => NAPTR
         .Svcb(_) => SVCB
         .Https(_) => HTTPS
-        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => dnssec_type(rr.data)
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } | .Rkey(_) => dnssec_type(rr.data)
         .Mb(_) | .Md(_) | .Mf(_) | .Mg(_) | .Mr(_) | .Minfo { .. } | .Nsapptr(_) | .Talink { .. } | .Kx { .. } | .Px { .. } | .Rt { .. } | .Lp { .. } | .L32 { .. } | .L64 { .. } | .Nid { .. } | .Eui48(_) | .Eui64(_) | .Uid(_) | .Gid(_) | .X25(_) | .Uinfo(_) | .Gpos { .. } | .Avc(_) | .Ninfo(_) | .Eid(_) | .Nimloc(_) | .Dhcid(_) => misc_type(rr.data)
+        .Apl(_) | .Hip(_) | .Ipseckey(_) | .Amtrelay { .. } | .Tkey(_) | .Tsig(_) => special_type(rr.data)
         .Unknown { code, .. } | .Empty { code } => code
     }
 }
@@ -184,6 +197,7 @@ priv fn dnssec_type(data: Data) -> u16 {
         .Ta(_) => TA
         .Csync { .. } => CSYNC
         .Zonemd { .. } => ZONEMD
+        .Rkey(_) => RKEY
         // Only `RR.rtype`'s DNSSEC arm calls this, with the variants above.
         _ => 0
     }
@@ -236,6 +250,7 @@ pub fn has_typed_variant(code: u16) -> bool {
         KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
         MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => true
         AVC | NINFO | EID | NIMLOC | DHCID => true
+        APL | HIP | IPSECKEY | AMTRELAY | RKEY | TKEY | TSIG => true
         _ => false
     }
 }
@@ -250,6 +265,7 @@ pub fn has_empty_form(code: u16) -> bool {
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => true
         KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
         MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => true
+        HIP | IPSECKEY | AMTRELAY | RKEY | TKEY | TSIG => true
         _ => false
     }
 }
@@ -272,6 +288,7 @@ pub fn empty_data(code: u16) -> Data {
         EID => .Eid([])
         NIMLOC => .Nimloc([])
         DHCID => .Dhcid([])
+        APL => .Apl([])
         _ => .Unknown { code, bytes: [] }
     }
 }

@@ -561,7 +561,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(41) {
+		switch r.Intn(43) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -660,6 +660,8 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			return &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: 1, Hash: 1, Digest: hex.EncodeToString([]byte(text(48)))}
 		case 37, 38, 39:
 			return miscRR(r, hdr, pick, func() string { return text(r.Intn(40)) }, func(n int) []byte { return []byte(text(n)) }, true)
+		case 40, 41:
+			return specialRR(r, hdr, pick, func(n int) []byte { return []byte(text(n)) }, true)
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -854,7 +856,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(51) {
+		switch r.Intn(55) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -896,7 +898,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				dns.TypeDLV, dns.TypeTA, dns.TypeCSYNC, dns.TypeZONEMD, dns.TypeMB, dns.TypeMD, dns.TypeMF,
 				dns.TypeMG, dns.TypeMR, dns.TypeMINFO, dns.TypeNSAPPTR, dns.TypeTALINK, dns.TypeKX, dns.TypePX,
 				dns.TypeRT, dns.TypeLP, dns.TypeL32, dns.TypeL64, dns.TypeNID, dns.TypeEUI48, dns.TypeEUI64,
-				dns.TypeUID, dns.TypeGID, dns.TypeX25, dns.TypeUINFO, dns.TypeGPOS}
+				dns.TypeUID, dns.TypeGID, dns.TypeX25, dns.TypeUINFO, dns.TypeGPOS, dns.TypeHIP, dns.TypeIPSECKEY,
+				dns.TypeAMTRELAY, dns.TypeRKEY, dns.TypeTKEY}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -1042,6 +1045,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				Digest: hex.EncodeToString(randBytes([]int{0, 1, 48, 64, 200}[r.Intn(5)], ""))}
 		case 44, 45, 46, 47, 48, 49:
 			return miscRR(r, hdr, name, txt, func(n int) []byte { return randBytes(n, "") }, false)
+		case 50, 51, 52, 53:
+			return specialRR(r, hdr, name, func(n int) []byte { return randBytes(n, "") }, false)
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1181,7 +1186,8 @@ var emptyForm = map[uint16]bool{
 	dns.TypeMG: true, dns.TypeMR: true, dns.TypeMINFO: true, dns.TypeNSAPPTR: true, dns.TypeTALINK: true,
 	dns.TypeKX: true, dns.TypePX: true, dns.TypeRT: true, dns.TypeLP: true, dns.TypeL32: true, dns.TypeL64: true,
 	dns.TypeNID: true, dns.TypeEUI48: true, dns.TypeEUI64: true, dns.TypeUID: true, dns.TypeGID: true,
-	dns.TypeX25: true, dns.TypeUINFO: true, dns.TypeGPOS: true,
+	dns.TypeX25: true, dns.TypeUINFO: true, dns.TypeGPOS: true, dns.TypeHIP: true, dns.TypeIPSECKEY: true,
+	dns.TypeAMTRELAY: true, dns.TypeRKEY: true, dns.TypeTKEY: true, dns.TypeTSIG: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
@@ -1505,13 +1511,10 @@ func TestSVCBRejectionParity(t *testing.T) {
 	t.Logf("%d frames: %d rejected by both, %d accepted by both", len(frames), rejected, accepted)
 }
 
-// typeBitmap is a sorted, duplicate-free type list as miekg's packDataNsec
-// needs: window 0 types, window boundaries, the top of the range and
-// arbitrary codes, empty a fifth of the time.
-// miscRR returns one of the remaining simple types miekg types (see
+// miscRR returns one of the remaining simple types miekg defines (see
 // misc.blood). With lenExact set it avoids what miekg's Len overcounts:
-// a DHCID digest that is not a multiple of 3 octets (str is expected to
-// give strings without escapes then).
+// a DHCID digest that is not a multiple of 3 octets. Callers with lenExact
+// pass escape-free str.
 func miscRR(r *rand.Rand, hdr func(uint16) dns.RR_Header, name func() string, str func() string, blob func(int) []byte, lenExact bool) dns.RR {
 	pref := func() uint16 { return []uint16{0, 1, 10, 65535, uint16(r.Intn(65536))}[r.Intn(5)] }
 	switch r.Intn(27) {
@@ -1575,6 +1578,96 @@ func miscRR(r *rand.Rand, hdr func(uint16) dns.RR_Header, name func() string, st
 	return &dns.DHCID{Hdr: hdr(dns.TypeDHCID), Digest: base64.StdEncoding.EncodeToString(blob(n))}
 }
 
+// specialRR returns an APL, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY or TSIG
+// (see special.blood). With lenExact set it avoids what miekg's Len
+// overcounts: base64 fields that are not a multiple of 3 octets, APL
+// addresses whose masked octets end in zero, and gateway hosts that are
+// not a plain name.
+func specialRR(r *rand.Rand, hdr func(uint16) dns.RR_Header, name func() string, blob func(int) []byte, lenExact bool) dns.RR {
+	b64 := func() string {
+		n := r.Intn(40)
+		if lenExact {
+			n -= n % 3
+		}
+		return base64.StdEncoding.EncodeToString(blob(n))
+	}
+	v6 := func() net.IP {
+		if r.Intn(4) == 0 {
+			return append(net.IP{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255}, blob(4)...)
+		}
+		return net.IP(blob(16))
+	}
+	host := name
+	if lenExact {
+		host = func() string { return "gw.example.org." }
+	}
+	gateway := func(t uint8) (net.IP, string) {
+		switch t {
+		case 1:
+			return net.IP(blob(4)), ""
+		case 2:
+			return v6(), ""
+		case 3:
+			return nil, host()
+		}
+		return nil, ""
+	}
+	u8 := func() uint8 { return uint8(r.Intn(256)) }
+	u16 := func() uint16 { return uint16(r.Intn(65536)) }
+	switch r.Intn(7) {
+	case 0:
+		var ps []dns.APLPrefix
+		for n := r.Intn(4); n > 0; n-- {
+			ip := net.IP(blob(4))
+			if r.Intn(2) == 0 {
+				ip = v6()
+			}
+			bits := r.Intn(8*len(ip) + 1)
+			if lenExact {
+				bits -= bits % 8
+				for i := range ip {
+					ip[i] |= 1
+				}
+			}
+			ps = append(ps, dns.APLPrefix{Negation: r.Intn(2) == 0, Network: net.IPNet{IP: ip, Mask: net.CIDRMask(bits, 8*len(ip))}})
+		}
+		return &dns.APL{Hdr: hdr(dns.TypeAPL), Prefixes: ps}
+	case 1:
+		hit := blob(r.Intn(20))
+		key := b64()
+		k, _ := base64.StdEncoding.DecodeString(key)
+		var servers []string
+		for n := r.Intn(3); n > 0; n-- {
+			servers = append(servers, name())
+		}
+		return &dns.HIP{Hdr: hdr(dns.TypeHIP), HitLength: uint8(len(hit)), PublicKeyAlgorithm: u8(), PublicKeyLength: uint16(len(k)),
+			Hit: hex.EncodeToString(hit), PublicKey: key, RendezvousServers: servers}
+	case 2:
+		t := []uint8{0, 1, 2, 3, uint8(4 + r.Intn(252))}[r.Intn(5)]
+		addr, h := gateway(t)
+		return &dns.IPSECKEY{Hdr: hdr(dns.TypeIPSECKEY), Precedence: u8(), GatewayType: t, Algorithm: u8(), GatewayAddr: addr, GatewayHost: h, PublicKey: b64()}
+	case 3:
+		t := []uint8{0, 1, 2, 3, uint8(4 + r.Intn(124))}[r.Intn(5)]
+		addr, h := gateway(t)
+		if (t == 0 || t > 3) && r.Intn(3) == 0 {
+			t |= 0x80 // miekg reads no gateway with the D bit set
+		}
+		return &dns.AMTRELAY{Hdr: hdr(dns.TypeAMTRELAY), Precedence: u8(), GatewayType: t, GatewayAddr: addr, GatewayHost: h}
+	case 4:
+		return &dns.RKEY{Hdr: hdr(dns.TypeRKEY), Flags: u16(), Protocol: u8(), Algorithm: u8(), PublicKey: b64()}
+	case 5:
+		key, other := blob(r.Intn(20)), blob([]int{0, 6}[r.Intn(2)])
+		return &dns.TKEY{Hdr: hdr(dns.TypeTKEY), Algorithm: name(), Inception: r.Uint32(), Expiration: r.Uint32(), Mode: u16(), Error: u16(),
+			KeySize: uint16(len(key)), Key: hex.EncodeToString(key), OtherLen: uint16(len(other)), OtherData: hex.EncodeToString(other)}
+	}
+	mac, other := blob([]int{0, 16, 32, 64}[r.Intn(4)]), blob([]int{0, 6}[r.Intn(2)])
+	return &dns.TSIG{Hdr: hdr(dns.TypeTSIG), Algorithm: name(), TimeSigned: r.Uint64() >> 16, Fudge: u16(), MACSize: uint16(len(mac)),
+		MAC: hex.EncodeToString(mac), OrigId: u16(), Error: u16(), OtherLen: uint16(len(other)), OtherData: hex.EncodeToString(other)}
+}
+
+// typeBitmap is a sorted, duplicate-free type list as miekg's packDataNsec
+// needs: window 0 types, window boundaries, the top of the range and
+// arbitrary codes, empty a fifth of the time.
 func typeBitmap(r *rand.Rand) []uint16 {
 	if r.Intn(5) == 0 {
 		return nil
@@ -1649,6 +1742,41 @@ func TestDNSSECRejectionParity(t *testing.T) {
 		{dns.TypeGPOS, "01310132", true}, {dns.TypeGPOS, "0131013201", false},
 		{dns.TypeAVC, "", false}, {dns.TypeAVC, "02", false}, {dns.TypeAVC, "0161", false}, {dns.TypeAVC, "016100", false},
 		{dns.TypeNINFO, "05", false}, {dns.TypeEID, "ab", false}, {dns.TypeNIMLOC, "00ff", false}, {dns.TypeDHCID, "000201", false},
+		// APL, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY and TSIG (special.blood).
+		{dns.TypeAPL, "", false}, {dns.TypeAPL, "00011803c00002", false}, {dns.TypeAPL, "00011003c00002", false},
+		{dns.TypeAPL, "00011883c00002", false}, {dns.TypeAPL, "000108030a0b0c", false}, {dns.TypeAPL, "00011403c0ff2f", false}, {dns.TypeAPL, "00021503200100ff", false}, {dns.TypeAPL, "00010000", false},
+		{dns.TypeAPL, "0002801000000000000000000000ffffc0000201", false}, {dns.TypeAPL, "000220040db8ab00", false},
+		{dns.TypeAPL, "0002200420010db800011803c00002", false}, {dns.TypeAPL, "000118", false}, {dns.TypeAPL, "00011802c0", false},
+		{dns.TypeAPL, "00030000", false}, {dns.TypeAPL, "00012100", false}, {dns.TypeAPL, "00028100", false},
+		{dns.TypeAPL, "000120050102030405", false}, {dns.TypeAPL, "00011803c00000", false}, {dns.TypeAPL, "0002000100", false},
+		{dns.TypeHIP, "01", true}, {dns.TypeHIP, "0102", true}, {dns.TypeHIP, "01020000", true}, {dns.TypeHIP, "00020001", true},
+		{dns.TypeHIP, "00020000", false}, {dns.TypeHIP, "01020000aa", false}, {dns.TypeHIP, "01020001aabb00", false},
+		{dns.TypeHIP, "01020000aa0377777700", false}, {dns.TypeHIP, "01020001aa", false}, {dns.TypeHIP, "000200", false},
+		{dns.TypeIPSECKEY, "01", true}, {dns.TypeIPSECKEY, "0101", true}, {dns.TypeIPSECKEY, "010102", true},
+		{dns.TypeIPSECKEY, "010302", true}, {dns.TypeIPSECKEY, "010002", false}, {dns.TypeIPSECKEY, "010402abcd", false},
+		{dns.TypeIPSECKEY, "0101020a000001", false}, {dns.TypeIPSECKEY, "0101020a0000", false}, {dns.TypeIPSECKEY, "0103020000", false},
+		{dns.TypeIPSECKEY, "01020200000000000000000000ffffc0000201", false}, {dns.TypeIPSECKEY, "010202200100", false},
+		{dns.TypeIPSECKEY, "0103020377777700ff", false}, {dns.TypeIPSECKEY, "010302c00c", false},
+		{dns.TypeAMTRELAY, "01", true}, {dns.TypeAMTRELAY, "0102", true}, {dns.TypeAMTRELAY, "0181", true}, {dns.TypeAMTRELAY, "0183", true},
+		{dns.TypeAMTRELAY, "0100", false}, {dns.TypeAMTRELAY, "0180", false}, {dns.TypeAMTRELAY, "0184", false}, {dns.TypeAMTRELAY, "01ff", false},
+		{dns.TypeAMTRELAY, "0101c0000201", false}, {dns.TypeAMTRELAY, "010300", false}, {dns.TypeAMTRELAY, "01030000", false},
+		{dns.TypeAMTRELAY, "0181c0000201", false}, {dns.TypeAMTRELAY, "018300", false}, {dns.TypeAMTRELAY, "01022001", false},
+		{dns.TypeAMTRELAY, "010000", false}, {dns.TypeAMTRELAY, "0184ab", false},
+		{dns.TypeRKEY, "0100", true}, {dns.TypeRKEY, "010003", true}, {dns.TypeRKEY, "01000308aabb", false}, {dns.TypeRKEY, "01", false},
+		{dns.TypeTKEY, "00", true}, {dns.TypeTKEY, "0000000001", true}, {dns.TypeTKEY, "000000000100000002", true},
+		{dns.TypeTKEY, "0000000001000000020003", true}, {dns.TypeTKEY, "00000000010000000200030000", true},
+		{dns.TypeTKEY, "000000000100000002000300000000", true}, {dns.TypeTKEY, "000000000100000002000300000001", true},
+		{dns.TypeTKEY, "0000000001000000020003000000000001", true}, {dns.TypeTKEY, "000000000100000002000300000001aa", false},
+		{dns.TypeTKEY, "000000000100000002000300000001aa0000", false}, {dns.TypeTKEY, "000000000100000002000300120001aa0001bb", false},
+		{dns.TypeTKEY, "0000000001000000020003000000000000", false}, {dns.TypeTKEY, "00000000010000000200030000000000000a", false},
+		{dns.TypeTKEY, "000000", false},
+		{dns.TypeTSIG, "00", true}, {dns.TypeTSIG, "00000000000001", true}, {dns.TypeTSIG, "00000000000001012c", true},
+		{dns.TypeTSIG, "00000000000001012c0000", true}, {dns.TypeTSIG, "00000000000001012c00000007", true},
+		{dns.TypeTSIG, "00000000000001012c000000070000", true}, {dns.TypeTSIG, "00000000000001012c0000000700000001", true},
+		{dns.TypeTSIG, "00000000000001012c0001aa", false}, {dns.TypeTSIG, "00000000000001012c0000000700000002bb", false},
+		{dns.TypeTSIG, "00000000000001012c0001aa000700000000", false}, {dns.TypeTSIG, "00ffffffffffff00000000000000000000", false},
+		{dns.TypeTSIG, "0b686d61632d73686132353600006553f100012c0002abcd123400120006000000000000", false},
+		{dns.TypeTSIG, "00000000000001012c000000070000000000", false}, {dns.TypeTSIG, "000000", false},
 	}
 	for _, b := range bitmaps {
 		cases = append(cases, rcase{dns.TypeNSEC, "00" + b, false}, rcase{dns.TypeNSEC3, "010000000000" + b, false},
