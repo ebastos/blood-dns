@@ -720,7 +720,15 @@ func escapeBytes(raw []byte, label bool) string {
 // presentCorpus covers every record type Blood models, all EDNS0 options
 // miekg prints specially, odd header bits, UPDATE and unnamed opcodes and
 // rcodes, binary names and IPv6 zero runs.
-func presentCorpus(r *rand.Rand) [][]byte {
+// Each frame keeps the raw EDNS0 options it was built with: miekg's repack
+// of parsed options normalizes them (LLQ cut to 18 bytes, SUBNET address
+// re-encoded) while Blood keeps option bytes as received.
+type presentFrame struct {
+	wire    []byte
+	options []dns.EDNS0
+}
+
+func presentCorpus(r *rand.Rand) []presentFrame {
 	pool := []string{".", "example.org.", "WWW.Example.org.", "x\\.y.example.org.", "_sip._tcp.example.org."}
 	randBytes := func(n int, alphabet string) []byte {
 		b := make([]byte, n)
@@ -767,7 +775,7 @@ func presentCorpus(r *rand.Rand) [][]byte {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(13) {
+		switch r.Intn(16) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -797,6 +805,19 @@ func presentCorpus(r *rand.Rand) [][]byte {
 			// exercise sprintTxtOctet's escape handling.
 			return &dns.CAA{Hdr: hdr(dns.TypeCAA), Flag: uint8(r.Intn(256)), Tag: escapeBytes(randBytes(1+r.Intn(6), "issuewild\"\\"), false),
 				Value: string(randBytes(r.Intn(16), "ab;\\.0129 \"\x01\xfe"))}
+		case 11, 12:
+			// RDLENGTH 0, as in RFC 2136 deletes: miekg's ANY struct packs
+			// only the header and keeps the type.
+			codes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeNS, dns.TypeCNAME, dns.TypePTR, dns.TypeDNAME,
+				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250))}
+			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
+		case 13:
+			// CAA with only the flag byte, or a flag and a tag.
+			rdata := []byte{byte(r.Intn(256))}
+			if r.Intn(2) == 0 {
+				rdata = append(rdata, 5, 'i', 's', 's', 'u', 'e')
+			}
+			return &dns.RFC3597{Hdr: hdr(dns.TypeCAA), Rdata: hex.EncodeToString(rdata)}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -837,7 +858,7 @@ func presentCorpus(r *rand.Rand) [][]byte {
 		}
 		return &dns.EDNS0_LOCAL{Code: code, Data: data}
 	}
-	var out [][]byte
+	var out []presentFrame
 	for len(out) < 400 {
 		m := new(dns.Msg)
 		m.Id = uint16(r.Intn(65536))
@@ -852,6 +873,15 @@ func presentCorpus(r *rand.Rand) [][]byte {
 		for _, sec := range []*[]dns.RR{&m.Answer, &m.Ns, &m.Extra} {
 			for n := r.Intn(5); n > 0; n-- {
 				*sec = append(*sec, record())
+			}
+		}
+		if m.Opcode == dns.OpcodeUpdate && r.Intn(2) == 0 {
+			// RFC 2136 deletes: class ANY (an RRset, or all RRsets with
+			// type ANY) or NONE, TTL 0, no RDATA.
+			codes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, dns.TypeANY, dns.TypeANY}
+			for n := 1 + r.Intn(3); n > 0; n-- {
+				h := dns.RR_Header{Name: name(), Rrtype: codes[r.Intn(len(codes))], Class: []uint16{dns.ClassANY, dns.ClassNONE}[r.Intn(2)]}
+				m.Ns = append(m.Ns, &dns.ANY{Hdr: h})
 			}
 		}
 		if r.Intn(3) > 0 {
@@ -872,9 +902,84 @@ func presentCorpus(r *rand.Rand) [][]byte {
 		if err != nil {
 			continue
 		}
-		out = append(out, wire)
+		if r.Intn(8) == 0 {
+			// miekg's Unpack ignores bytes after the last record.
+			wire = append(wire, randBytes(1+r.Intn(5), "")...)
+		}
+		var options []dns.EDNS0
+		if opt := m.IsEdns0(); opt != nil {
+			options = opt.Option
+		}
+		out = append(out, presentFrame{wire, options})
 	}
 	return out
+}
+
+// unescapeString undoes miekg's unpackString escaping (\X and \DDD).
+func unescapeString(s string) []byte {
+	var out []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			out = append(out, s[i])
+			continue
+		}
+		if i+3 < len(s) && isDigits(s[i+1:i+4]) {
+			n, _ := strconv.Atoi(s[i+1 : i+4])
+			out = append(out, byte(n))
+			i += 3
+		} else {
+			out = append(out, s[i+1])
+			i++
+		}
+	}
+	return out
+}
+
+func isDigits(s string) bool {
+	for _, c := range []byte(s) {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// emptyForm lists the types Blood decodes as Data.Empty when RDLENGTH is 0.
+var emptyForm = map[uint16]bool{
+	dns.TypeA: true, dns.TypeAAAA: true, dns.TypeNS: true, dns.TypeCNAME: true, dns.TypePTR: true,
+	dns.TypeDNAME: true, dns.TypeMX: true, dns.TypeSOA: true, dns.TypeSRV: true, dns.TypeCAA: true,
+	dns.TypeANY: true,
+}
+
+// expectRepack is the uncompressed wire Blood should repack m as: miekg's
+// own Pack, except that a record that arrived with RDLENGTH 0 stays empty
+// (miekg writes the zero values of MX, SOA, SRV and CAA fields instead).
+// It reports how many records arrived empty.
+func expectRepack(m *dns.Msg, options []dns.EDNS0) ([]byte, int, error) {
+	c := m.Copy()
+	if opt := c.IsEdns0(); opt != nil {
+		opt.Option = options
+	}
+	empty := 0
+	for _, sec := range [][]dns.RR{c.Answer, c.Ns, c.Extra} {
+		for i, rr := range sec {
+			if h := rr.Header(); h.Rdlength == 0 && h.Rrtype != dns.TypeOPT {
+				empty++
+				if emptyForm[h.Rrtype] {
+					sec[i] = &dns.ANY{Hdr: *h}
+				}
+			} else if caa, ok := rr.(*dns.CAA); ok {
+				// miekg keeps the value raw on unpack but reads escapes in
+				// it on pack; Blood writes the bytes as received.
+				tag := unescapeString(caa.Tag)
+				rdata := append([]byte{caa.Flag, byte(len(tag))}, tag...)
+				sec[i] = &dns.RFC3597{Hdr: *h, Rdata: hex.EncodeToString(append(rdata, caa.Value...))}
+			}
+		}
+	}
+	c.Compress = false
+	wire, err := c.Pack()
+	return wire, empty, err
 }
 
 // expectLocalText applies Blood's documented rule to an unpacked message:
@@ -907,9 +1012,9 @@ func expectLocalText(m *dns.Msg) bool {
 func TestPresentationFormat(t *testing.T) {
 	frames := presentCorpus(rand.New(rand.NewSource(11)))
 	var in bytes.Buffer
-	for _, f := range frames {
-		in.Write([]byte{byte(len(f) >> 8), byte(len(f))})
-		in.Write(f)
+	for _, pf := range frames {
+		in.Write([]byte{byte(len(pf.wire) >> 8), byte(len(pf.wire))})
+		in.Write(pf.wire)
 	}
 	cmd := oracle(t, "present")
 	cmd.Stdin = &in
@@ -921,13 +1026,26 @@ func TestPresentationFormat(t *testing.T) {
 	if len(rows) != len(frames) {
 		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
 	}
-	compared, records, skipped, localText := 0, 0, 0, 0
-	for i, f := range frames {
+	compared, records, skipped, localText, emptyRecords, deletes := 0, 0, 0, 0, 0, 0
+	for i, pf := range frames {
+		f := pf.wire
 		var m dns.Msg
 		if err := m.Unpack(f); err != nil {
 			skipped++
 			t.Errorf("frame %d: miekg refused %x: %v", i, f, err)
 			continue
+		}
+		wantWire, n, err := expectRepack(&m, pf.options)
+		if err != nil {
+			t.Fatalf("frame %d: miekg repack: %v", i, err)
+		}
+		emptyRecords += n
+		if m.Opcode == dns.OpcodeUpdate {
+			for _, rr := range m.Ns {
+				if h := rr.Header(); h.Rdlength == 0 && (h.Class == dns.ClassANY || h.Class == dns.ClassNONE) {
+					deletes++
+				}
+			}
 		}
 		if expectLocalText(&m) {
 			localText++
@@ -937,6 +1055,10 @@ func TestPresentationFormat(t *testing.T) {
 			continue
 		}
 		fields := strings.Split(rows[i], "\t")
+		if got := fields[0]; got != hex.EncodeToString(wantWire) {
+			t.Errorf("frame %d repack\n want %x\n  got %s", i, wantWire, got)
+		}
+		fields = fields[1:]
 		want := []string{m.String()}
 		for _, sec := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
 			for _, rr := range sec {
@@ -956,9 +1078,9 @@ func TestPresentationFormat(t *testing.T) {
 		compared++
 		records += len(want) - 1
 	}
-	t.Logf("%d frames: %d compared (%d records), %d with non-UTF-8 ESU/EDE text, %d refused by miekg",
-		len(frames), compared, records, localText, skipped)
-	if skipped != 0 || compared < 300 || localText == 0 {
-		t.Fatalf("corpus too weak: %d compared, %d non-UTF-8 text, %d refused", compared, localText, skipped)
+	t.Logf("%d frames: %d compared (%d records, %d with empty RDATA, %d UPDATE deletes), %d with non-UTF-8 ESU/EDE text, %d refused by miekg",
+		len(frames), compared, records, emptyRecords, deletes, localText, skipped)
+	if skipped != 0 || compared < 300 || localText == 0 || emptyRecords < 100 || deletes < 20 {
+		t.Fatalf("corpus too weak: %d compared, %d empty RDATA, %d deletes, %d non-UTF-8 text, %d refused", compared, emptyRecords, deletes, localText, skipped)
 	}
 }

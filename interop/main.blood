@@ -136,8 +136,9 @@ priv fn truncate_row(wire: [u8], size: u64, mut out: std.bytes.Bytes) fails { dn
 }
 
 // Stdin: frames of a 2-byte length and a message. Per frame, writes the hex
+// of the uncompressed repack ("packerr <kind>" if packing fails), a tab, the hex
 // of `Msg.to_string()`, then a tab and the hex of `RR.to_string()` for each
-// answer, authority and additional record; or "err <kind>".
+// answer, authority and additional record; or "err <kind>" if unpack fails.
 priv fn present() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
     let raw = std.sys.Stdio.read_all_bytes(16777216)?
     let w = raw.view_of()
@@ -149,6 +150,14 @@ priv fn present() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
         if pos+n > w.len() { fail .ShortPacket }
         match try dns.unpack(w[pos..pos+n]) {
             .Ok(m) => {
+                match try m.pack(false) {
+                    .Ok(wire) => for b in wire { out.push_hex(b.to_u64(),2,.Lower) }
+                    .Err(e) => {
+                        out.push_str("packerr ")
+                        out.push_str(error_kind(e))
+                    }
+                }
+                out.push_byte('\t')
                 push_text_hex(mut out,m.to_string())
                 for rr in m.answer { out.push_byte('\t'); push_text_hex(mut out,rr.to_string()) }
                 for rr in m.authority { out.push_byte('\t'); push_text_hex(mut out,rr.to_string()) }

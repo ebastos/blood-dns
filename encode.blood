@@ -105,6 +105,8 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,target,.Forbidden)?
         }
         .Soa(soa) => put_soa(mut e,soa)?
+        // No RDATA. Other codes have one canonical empty form already.
+        .Empty { code } => if !has_empty_form(code) { fail .InvalidRecord }
     }
 }
 
@@ -124,7 +126,8 @@ priv fn put_flat(mut b: std.bytes.Bytes, data: Data) fails { Error } {
 
 priv fn put_unknown(mut b: std.bytes.Bytes, code: u16, bytes: Vec<u8>) fails { Error } {
     // A typed variant exists; opaque bytes would bypass its validation.
-    if has_typed_variant(code) { fail .InvalidRecord }
+    // ANY has no RDATA: use `Empty`.
+    if has_typed_variant(code) || code == ANY { fail .InvalidRecord }
     b.push_bytes(bytes.view_of())
 }
 

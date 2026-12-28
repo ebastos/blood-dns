@@ -69,7 +69,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   size, like miekg `Msg.Len`, and is not capped at 64 KiB. `msg.clone()` is a
   deep copy (miekg `Msg.Copy`).
   The codec checks bounds, RDLENGTH and the 63-octet label and 255-octet
-  name limits, and rejects reserved label types and trailing bytes. A
+  name limits, and rejects reserved label types. Bytes after the last
+  record are ignored, as in miekg's `Unpack`. A
   compression pointer must lead strictly backwards and the name it reaches
   must end before it, with at most 126 pointers per name (miekg's cap; miekg
   also follows forward pointers). Decoded names use miekg's escapes: `\.`,
@@ -97,9 +98,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   text that is not UTF-8 also prints as `LOCAL OPT`, where miekg prints the
   raw bytes (a Blood `str` must be UTF-8). The pseudo-section is the first
   OPT; unpack allows only one. Not covered, because `unpack` rejects
-  messages miekg accepts and prints: zero-length RDATA for typed records
-  (to be fixed next), more than one OPT, OPT outside the additional section,
-  trailing bytes after the last record, and a CAA tag that is not UTF-8.
+  messages miekg accepts and prints: more than one OPT, OPT outside the
+  additional section, and a CAA tag that is not UTF-8.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -112,6 +112,20 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types:
   A, AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA and OPT. Unknown
   RDATA is opaque; only re-emit it if it contains no packet-relative pointers.
+  A record with RDLENGTH 0, which miekg accepts for every type (RFC 2136
+  deletes send them), decodes as `.Empty { code }` for A, AAAA, NS, CNAME,
+  PTR, DNAME, MX, SOA, SRV, CAA and ANY, packs back with no RDATA, and
+  prints as miekg prints its zero-valued struct (`MX\t0 `,
+  `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's ANY struct
+  ("delete all RRsets" records), and RDATA on it is an error. An
+  RRset delete is `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`.
+  Empty TXT, OPT and unknown types stay `Txt([])`, `Opt([])` and `Unknown`
+  with no bytes, and packing `Empty` for those codes fails. miekg itself
+  repacks empty MX, SOA, SRV and CAA with zero-valued fields (2, 20, 6 and 2
+  octets); Blood keeps them empty. `dns.empty_data(code)` returns the
+  canonical empty value for any type, the one `unpack` gives for RDLENGTH 0.
+  A CAA with only the flag byte decodes with an empty tag and value and,
+  like miekg, repacks as 2 octets (flag, 0).
 - `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
   `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
   OPT and adding one (`set_edns()` defaults) for extended rcodes such as

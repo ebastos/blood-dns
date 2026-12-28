@@ -674,3 +674,89 @@ test "a bad option length and non-UTF-8 EDE text print as LOCAL OPT" {
     let opt = RR { name: ".", class: 512, ttl: 0, data: .Opt(options) }
     assert opt.to_string() == "\n;; OPT PSEUDOSECTION:\n; EDNS: version 0; flags:; udp: 512\n; LOCAL OPT: 15:0x0001ff\n; LOCAL OPT: 2:0x010203"
 }
+
+// One answer record of type `code`, class IN, TTL 0, owner "." and `rdata`.
+priv fn one_answer(code: u16, rdata: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_u16_be(code)
+    b.push_bytes([0u8, 1u8, 0u8, 0u8, 0u8, 0u8])
+    b.push_u16_be(rdata.len().to_u16())
+    b.push_bytes(rdata)
+    b.into_vec()
+}
+
+test "RDLENGTH 0 decodes as Empty, packs back unchanged and prints like miekg" {
+    // miekg RR.String() of each record unpacked with no RDATA.
+    let cases: Vec<(u16, str)> = [
+        (A, "A\t"), (AAAA, "AAAA\t"), (NS, "NS\t"), (CNAME, "CNAME\t"), (PTR, "PTR\t"), (DNAME, "DNAME\t"),
+        (MX, "MX\t0 "), (SOA, "SOA\t  0 0 0 0 0"), (SRV, "SRV\t0 0 0 "), (CAA, "CAA\t0  \"\""),
+    ]
+    for c in cases {
+        let (code, text) = c
+        let wire = one_answer(code,[])
+        let m = unpack(wire.view_of())?
+        assert m.answer[0].data == .Empty { code }
+        assert m.answer[0].to_string() == ".\t0\tIN\t$text"
+        assert m.pack(false)? == wire && m.pack()? == wire
+    }
+    // Types with a natural empty value keep it.
+    assert unpack(one_answer(TXT,[]).view_of())?.answer[0].data == .Txt([])
+    assert unpack(one_answer(65280,[]).view_of())?.answer[0].data == .Unknown { code: 65280, bytes: [] }
+}
+
+test "Empty is only for types without a natural empty value" {
+    for code in [TXT, OPT, 65280u16] {
+        let m = Msg.query(1,".",A)
+        m.answer.push(RR { name: ".", data: .Empty { code } })
+        assert (try m.pack()).is_err()
+    }
+}
+
+test "an RFC 2136 RRset delete packs like miekg RemoveRRset" {
+    let m = Msg { id: 0xa4f5, flags: 0, question: [Question { name: "example.org.", qtype: SOA }] }
+    m.set_opcode(UPDATE)
+    m.authority.push(RR { name: "a.example.org.", class: ANY, data: .Empty { code: A } })
+    // miekg: SetUpdate("example.org.") then RemoveRRset of an A record.
+    let want = std.enc.hex_decode_vec("a4f528000001000000010000076578616d706c65036f726700000600010161076578616d706c65036f726700000100ff000000000000")?
+    // miekg packs without compression unless Compress is set.
+    assert m.pack(false)? == want
+    assert m.authority[0].to_string() == "a.example.org.\t0\tCLASS255\tA\t"
+}
+
+test "CAA with only the flag byte decodes as miekg does" {
+    let m = unpack(one_answer(CAA,[128u8]).view_of())?
+    assert m.answer[0].data == .Caa { flags: 128, tag: "", value: [] }
+    assert m.answer[0].to_string() == ".\t0\tIN\tCAA\t128  \"\""
+    // Like miekg, repacking writes the empty tag's length byte.
+    assert m.pack()? == one_answer(CAA,[128u8, 0u8])
+}
+
+test "bytes after the last record are ignored, as miekg does" {
+    let wire = one_answer(A,[192u8, 0u8, 2u8, 1u8])
+    let m = unpack(wire.view_of())?
+    wire.push_bytes([9u8, 9u8, 9u8])
+    assert unpack(wire.view_of())? == m
+}
+
+test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, HINFO, TSIG, 65280]
+    for code in codes {
+        assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
+    }
+    assert empty_data(MX) == .Empty { code: MX } && empty_data(TXT) == .Txt([])
+    assert empty_data(OPT) == .Opt([]) && empty_data(HINFO) == .Unknown { code: HINFO, bytes: [] }
+    // Each packs with no RDATA.
+    let m = Msg.query(1,".",A)
+    for code in codes { m.answer.push(RR { name: ".", class: ANY, data: empty_data(code) }) }
+    assert unpack(m.pack()?.view_of())? == m
+}
+
+test "type ANY is always empty, as miekg's ANY struct is" {
+    let m = unpack(one_answer(ANY,[]).view_of())?
+    assert m.answer[0].data == .Empty { code: ANY } && m.answer[0].to_string() == ".\t0\tIN\tANY\t"
+    assert (try unpack(one_answer(ANY,[1u8]).view_of())).is_err()
+    let q = Msg.query(1,".",A)
+    q.answer.push(RR { name: ".", data: .Unknown { code: ANY, bytes: [] } })
+    assert (try q.pack()).is_err()
+}

@@ -38,6 +38,11 @@ pub enum Data {
     Caa { flags: u8, tag: str, value: Vec<u8> },
     Opt { options: Vec<EdnsOption> },
     Unknown { code: u16, bytes: Vec<u8> },
+    /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
+    /// deletes send and miekg accepts for every type. Only for codes
+    /// `has_empty_form` accepts: empty TXT and OPT are `Txt([])` and
+    /// `Opt([])`, and other types are `Unknown` with no bytes.
+    Empty { code: u16 },
 }
 
 @derive(Eq)
@@ -55,7 +60,7 @@ pub fn RR.rtype(rr: RR) -> u16 {
         .Mx { .. } => MX
         .Srv { .. } => SRV
         .Soa(_) => SOA
-        .Unknown { code, .. } => code
+        .Unknown { code, .. } | .Empty { code } => code
     }
 }
 
@@ -85,6 +90,29 @@ pub fn has_typed_variant(code: u16) -> bool {
     match code {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | TXT | SRV | CAA | OPT => true
         _ => false
+    }
+}
+
+/// True for the codes whose RDATA, when absent, decodes as `Empty`: typed
+/// codes with no natural empty value, and ANY (255), which like miekg's ANY
+/// struct never has RDATA (an RFC 2136 "delete all RRsets" record).
+pub fn has_empty_form(code: u16) -> bool {
+    match code {
+        A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | SRV | CAA | ANY => true
+        _ => false
+    }
+}
+
+/// The canonical value of a record of type `code` with no RDATA, the one
+/// `unpack` gives for RDLENGTH 0: `Empty` where `has_empty_form`, else
+/// `Txt([])`, `Opt([])` or `Unknown` with no bytes. Use it to build RFC 2136
+/// deletes: `RR { name, class: ANY, data: empty_data(A) }`.
+pub fn empty_data(code: u16) -> Data {
+    if has_empty_form(code) { return .Empty { code } }
+    match code {
+        TXT => .Txt([])
+        OPT => .Opt([])
+        _ => .Unknown { code, bytes: [] }
     }
 }
 

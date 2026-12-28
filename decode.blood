@@ -71,6 +71,8 @@ priv fn parse_opt(mut r: Reader) -> Data fails { Error } {
 
 priv fn parse_caa(mut r: Reader) -> Data fails { Error } {
     let flags = r.u8()?
+    // miekg stops after the flag byte if nothing follows.
+    if r.done() { return .Caa { flags, tag: "", value: [] } }
     let n = r.u8()?.to_u64()
     let tag = std.text.from_utf8(r.take(n)?) ?? fail .InvalidRecord
     .Caa { flags, tag, value: r.rest()? }
@@ -107,6 +109,8 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         MX => parse_mx(mut r)?
         SRV => parse_srv(mut r)?
         SOA => parse_soa(mut r)?
+        // miekg's ANY struct has no fields, so RDATA there is an error.
+        ANY => fail .InvalidRecord
         _ => .Unknown { code, bytes: r.rest()? }
     }
 }
@@ -142,7 +146,8 @@ priv fn parse_rr(mut r: Reader) -> RR fails { Error } {
     let end = r.pos+size
     // Keep earlier bytes addressable by pointers without borrowing the next RR.
     let rdata = Reader { w: r.w[0..end], pos: r.pos }
-    let data = parse_data(mut rdata,code)?
+    // miekg accepts RDLENGTH 0 for every type (noRdata).
+    let data: Data = if size == 0 && has_empty_form(code) { .Empty { code } } else { parse_data(mut rdata,code)? }
     if rdata.pos != end { fail .InvalidRecord }
     r.pos = end
     RR { name, class, ttl, data }
@@ -178,7 +183,7 @@ pub fn unpack(w: [u8]) -> Msg fails { Error } {
     let answer = section(mut r,an)?
     let authority = section(mut r,ns)?
     let additional = section(mut r,ar)?
-    if !r.done() { fail .InvalidMessage }
+    // Bytes after the last record are ignored, as miekg's Unpack does.
     let m = Msg { id, flags, question, answer, authority, additional }
     validate_edns(m)?
     m

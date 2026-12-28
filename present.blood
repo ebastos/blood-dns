@@ -364,6 +364,14 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             out.push_byte(' ')
             txt_octet(mut out,value.view_of())
         }
+        // miekg prints the zero value of its typed struct.
+        .Empty { code } => out.push_str(match code {
+            MX => "0 ",
+            SOA => "  0 0 0 0 0",
+            SRV => "0 0 0 ",
+            CAA => "0  \"\"",
+            _ => "",
+        })
         // Unreachable: RR.to_string prints these two itself.
         .Opt(_) | .Unknown { .. } => ()
     }
