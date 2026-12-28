@@ -164,6 +164,12 @@ priv const ALGORITHM_NAMES: [(u16, str); 16] = [
     (252, "INDIRECT"), (253, "PRIVATEDNS"), (254, "PRIVATEOID"),
 ]
 
+// miekg CertTypeToString (RFC 4398).
+priv const CERT_TYPE_NAMES: [(u16, str); 10] = [
+    (1, "PKIX"), (2, "SPKI"), (3, "PGP"), (4, "IPIX"), (5, "ISPKI"), (6, "IPGP"),
+    (7, "ACPKIX"), (8, "IACPKIX"), (253, "URI"), (254, "OID"),
+]
+
 // miekg HashToString, used for both DHU and N3U.
 priv const HASH_NAMES: [(u16, str); 5] = [
     (1, "SHA1"), (2, "SHA256"), (3, "GOST94"), (4, "SHA384"), (5, "SHA512"),
@@ -353,6 +359,76 @@ priv fn push_split_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
     if bytes.len() >= 512 && bytes.len() % 512 == 0 { out.push_byte(' ') }
 }
 
+// Go "%02d".
+priv fn push_pad2(mut out: std.bytes.Bytes, v: u32) {
+    if v < 10 { out.push_byte('0') }
+    out.push_str("$v")
+}
+
+// One LOC.String coordinate: "dd mm s.sss H " from thousandths of an arc
+// second offset by 2^31. Exactly 2^31 is `neg`, as in miekg.
+priv fn push_coord(mut out: std.bytes.Bytes, v: u32, pos: str, neg: str) {
+    let half: u32 = 0x80000000
+    let x = if v > half { v-half } else { half-v }
+    push_pad2(mut out,x / 3600000)
+    out.push_byte(' ')
+    push_pad2(mut out,x % 3600000 / 60000)
+    let ms = x % 60000
+    out.push_str(" ${ms / 1000}.")
+    let frac = ms % 1000
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_str("$frac ${if v > half { pos } else { neg }} ")
+}
+
+// miekg cmToM: mantissa and power-of-ten exponent, in centimetres.
+priv fn push_cm(mut out: std.bytes.Bytes, x: u8) {
+    let m = (x >> 4).to_u32()
+    let e = x & 15
+    if e < 2 {
+        out.push_str("0.")
+        push_pad2(mut out,if e == 1 { m*10 } else { m })
+    } else {
+        out.push_str("$m")
+        for _ in 2..e.to_u64() { out.push_byte('0') }
+    }
+    out.push_byte('m')
+}
+
+// miekg LOC.String; the version is not shown.
+priv fn push_loc(mut out: std.bytes.Bytes, l: Loc) {
+    push_coord(mut out,l.latitude,"N","S")
+    push_coord(mut out,l.longitude,"E","W")
+    // Metres with "%.2f", or "%.0f" when whole.
+    let cm = l.altitude.to_i64() - 10000000
+    if l.altitude % 100 != 0 {
+        let a = if cm < 0 { -cm } else { cm }
+        out.push_str("${if cm < 0 { "-" } else { "" }}${a / 100}.")
+        push_pad2(mut out,(a % 100).to_u32())
+        out.push_str("m ")
+    } else {
+        out.push_str("${cm / 100}m ")
+    }
+    push_cm(mut out,l.size)
+    out.push_byte(' ')
+    push_cm(mut out,l.horiz_pre)
+    out.push_byte(' ')
+    push_cm(mut out,l.vert_pre)
+}
+
+// miekg NAPTR.String: the strings quoted as unpackString escapes them, and
+// the replacement as stored (no sprintName).
+priv fn push_naptr(mut out: std.bytes.Bytes, n: Naptr) {
+    out.push_str("${n.order} ${n.preference}")
+    for s in [n.flags.clone(),n.service.clone(),n.regexp.clone()] {
+        out.push_str(" \"")
+        for b in s { txt_byte(mut out,b) }
+        out.push_byte('"')
+    }
+    out.push_byte(' ')
+    out.push_str(n.replacement)
+}
+
 // The `blob_type` records.
 priv fn push_blob(mut out: std.bytes.Bytes, data: Data) {
     match data {
@@ -375,6 +451,14 @@ priv fn push_blob(mut out: std.bytes.Bytes, data: Data) {
             txt_octet(mut out,target.view_of())
         }
         .Spf(chunks) => push_chunks(mut out,chunks)
+        .Cert { cert_type, key_tag, algorithm, certificate } => {
+            out.push_str(name_of(CERT_TYPE_NAMES,cert_type) ?? "$cert_type")
+            out.push_str(" $key_tag ")
+            out.push_str(name_of(ALGORITHM_NAMES,algorithm.to_u16()) ?? "$algorithm")
+            out.push_byte(' ')
+            out.push_str(std.enc.base64_str(certificate.view_of(),.Standard))
+        }
+        .Loc(l) => push_loc(mut out,l)
         // NULL is printed by RR.to_string.
         _ => ()
     }
@@ -405,6 +489,7 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             txt_octet(mut out,value.view_of())
         }
         // miekg prints the zero value of its typed struct.
+        .Empty { code: LOC } => push_loc(mut out,Loc { version: 0, size: 0, horiz_pre: 0, vert_pre: 0, latitude: 0, longitude: 0, altitude: 0 })
         .Empty { code } => out.push_str(match code {
             MX => "0 ",
             SOA => "  0 0 0 0 0",
@@ -416,11 +501,15 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             SSHFP => "0 0 ",
             TLSA | SMIMEA => "0 0 0 ",
             URI => "0 0 \"\"",
+            NAPTR => "0 0 \"\" \"\" \"\" ",
+            CERT => "0 0 0 ",
             _ => "",
         })
         .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
         .Afsdb { subtype, hostname } => out.push_str("$subtype ${sprint_name(hostname)}")
+        .Naptr(n) => push_naptr(mut out,n)
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
+        .Cert { .. } | .Loc(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.
         .Opt(_) | .Unknown { .. } => ()
     }

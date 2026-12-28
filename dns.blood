@@ -28,7 +28,23 @@ pub struct Tlsa {
     pub usage: u8, pub selector: u8, pub matching_type: u8, pub certificate: Vec<u8>,
 }
 
-/// TXT, SPF and HINFO strings, NULL data, URI targets and unrecognized RDATA
+/// NAPTR RDATA (RFC 3403). The three strings are binary.
+@derive(Eq)
+pub struct Naptr {
+    pub order: u16, pub preference: u16, pub flags: Vec<u8>, pub service: Vec<u8>,
+    pub regexp: Vec<u8>, pub replacement: str,
+}
+
+/// LOC RDATA (RFC 1876) in wire units: sizes and precisions in the
+/// mantissa/exponent byte form, latitude and longitude in thousandths of an
+/// arc second offset by 2^31, altitude in centimetres above -100000 m.
+@derive(Copy, Eq)
+pub struct Loc {
+    pub version: u8, pub size: u8, pub horiz_pre: u8, pub vert_pre: u8,
+    pub latitude: u32, pub longitude: u32, pub altitude: u32,
+}
+
+/// TXT, SPF, HINFO and NAPTR strings, NULL data, URI targets and unrecognized RDATA
 /// are binary, not necessarily UTF-8.
 @derive(Eq)
 pub enum Data {
@@ -55,6 +71,9 @@ pub enum Data {
     /// The target is raw octets, decoded and printed like a CAA value.
     Uri { priority: u16, weight: u16, target: Vec<u8> },
     Spf { chunks: Vec<Vec<u8>> },
+    Naptr { value: Naptr },
+    Cert { cert_type: u16, key_tag: u16, algorithm: u8, certificate: Vec<u8> },
+    Loc { value: Loc },
     Unknown { code: u16, bytes: Vec<u8> },
     /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
     /// deletes send and miekg accepts for every type. Only for codes
@@ -76,12 +95,13 @@ pub fn RR.rtype(rr: RR) -> u16 {
     match rr.data {
         .Ns(_) | .Cname(_) | .Ptr(_) | .Dname(_) => name_type(rr.data)
         .A(_) | .Aaaa(_) | .Txt(_) | .Caa { .. } | .Opt(_) => flat_type(rr.data)
-        .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => blob_type(rr.data)
+        .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) | .Cert { .. } | .Loc(_) => blob_type(rr.data)
         .Mx { .. } => MX
         .Srv { .. } => SRV
         .Soa(_) => SOA
         .Rp { .. } => RP
         .Afsdb { .. } => AFSDB
+        .Naptr(_) => NAPTR
         .Unknown { code, .. } | .Empty { code } => code
     }
 }
@@ -117,6 +137,8 @@ priv fn blob_type(data: Data) -> u16 {
         .Smimea(_) => SMIMEA
         .Openpgpkey(_) => OPENPGPKEY
         .Uri { .. } => URI
+        .Cert { .. } => CERT
+        .Loc(_) => LOC
         _ => SPF
     }
 }
@@ -126,6 +148,7 @@ pub fn has_typed_variant(code: u16) -> bool {
     match code {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | TXT | SRV | CAA | OPT => true
         NULL | HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF => true
+        NAPTR | CERT | LOC => true
         _ => false
     }
 }
@@ -136,7 +159,7 @@ pub fn has_typed_variant(code: u16) -> bool {
 pub fn has_empty_form(code: u16) -> bool {
     match code {
         A | AAAA | NS | CNAME | PTR | DNAME | MX | SOA | SRV | CAA | ANY => true
-        HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI => true
+        HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI | NAPTR | CERT | LOC => true
         _ => false
     }
 }

@@ -65,26 +65,26 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 - `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
   disable compression and `dns.unpack(packet.view_of())` to parse it. As in
   miekg, names that may not be compressed (SRV and DNAME targets) can still
-  be pointed to by later names. `msg.len(compress)` is the exact packed
-  size, like miekg `Msg.Len`, and is not capped at 64 KiB. miekg's `Len`
-  overcounts an OPENPGPKEY key whose length is not a multiple of 3 octets
-  (it uses the base64 decoded-length bound), so its `Truncate` can drop a
-  record Blood keeps. `msg.clone()` is a
-  deep copy (miekg `Msg.Copy`).
-  The codec checks bounds, RDLENGTH and the 63-octet label and 255-octet
-  name limits, and rejects reserved label types. Bytes after the last
-  record are ignored, as in miekg's `Unpack`. A
-  compression pointer must lead strictly backwards and the name it reaches
-  must end before it, with at most 126 pointers per name (miekg's cap; miekg
-  also follows forward pointers). Decoded names use miekg's escapes: `\.`,
-  `\ `, `\"`, `\\` and the other specials, `\DDD` for other bytes outside
-  printable ASCII. Packing accepts `\X` and `\DDD` (at most 255). It is
-  stricter than miekg here: a backslash followed by one or two digits (`\1x`,
-  `\12`) and `\256` and above are errors, where miekg takes the digits
-  literally or wraps the value modulo 256. Escaped output changed with this
-  release: a space is now `\ ` rather than `\032` (`a\032b.` normalizes to
-  `a\ b.`), and `"`, `'`, `@`, `;`, `(`, `)` are escaped too. TCP length
-  framing is handled separately.
+  be pointed to by later names. `msg.len(compress)` is the exact packed size,
+  like miekg `Msg.Len`, and is not capped at 64 KiB. miekg's `Len` overcounts
+  an OPENPGPKEY key or CERT certificate whose length is not a multiple of 3
+  octets (it uses the base64 decoded-length bound) and TXT, SPF, HINFO, NAPTR
+  strings and CAA tags with escapes (it counts the escaped text), so its
+  `Truncate` can drop a record Blood keeps. `msg.clone()` is a deep copy
+  (miekg `Msg.Copy`). The codec checks bounds, RDLENGTH and the 63-octet
+  label and 255-octet name limits, and rejects reserved label types. Bytes
+  after the last record are ignored, as in miekg's `Unpack`. A compression
+  pointer must lead strictly backwards and the name it reaches must end
+  before it, with at most 126 pointers per name (miekg's cap; miekg also
+  follows forward pointers). Decoded names use miekg's escapes: `\.`, `\ `,
+  `\"`, `\\` and the other specials, `\DDD` for other bytes outside printable
+  ASCII. Packing accepts `\X` and `\DDD` (at most 255). It is stricter than
+  miekg here: a backslash followed by one or two digits (`\1x`, `\12`) and
+  `\256` and above are errors, where miekg takes the digits literally or
+  wraps the value modulo 256. Escaped output changed with this release: a
+  space is now `\ ` rather than `\032` (`a\032b.` normalizes to `a\ b.`), and
+  `"`, `'`, `@`, `;`, `(`, `)` are escaped too. TCP length framing is handled
+  separately.
 - `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
   per RRset, with a 512-octet floor, and returns whether to pack compressed:
   false if the message already fits uncompressed, which leaves it
@@ -100,10 +100,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   `LOCAL OPT`; miekg rejects such a message. Known divergence: EDE or ESU
   text that is not UTF-8 also prints as `LOCAL OPT`, where miekg prints the
   raw bytes (a Blood `str` must be UTF-8); likewise NULL data that is not
-  UTF-8 prints in RFC 3597 form after miekg's `;` comment prefix. The pseudo-section is the first
-  OPT; unpack allows only one. Not covered, because `unpack` rejects
-  messages miekg accepts and prints: more than one OPT, OPT outside the
-  additional section, and a CAA tag that is not UTF-8.
+  UTF-8 prints in RFC 3597 form after miekg's `;` comment prefix. The
+  pseudo-section is the first OPT; unpack allows only one. Not covered,
+  because `unpack` rejects messages miekg accepts and prints: more than one
+  OPT, OPT outside the additional section, and a CAA tag that is not UTF-8.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -113,34 +113,35 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
   `is_domain_name`, which returns the label count or `.None`.
 - `msg.question`, `answer`, `authority` and `additional` are ordered vectors.
-  Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types:
-  A, AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA, OPT, NULL, HINFO,
-  RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI and SPF. As in miekg, RP
-  and AFSDB names are packed uncompressed but later names may point into
-  them, and a URI target is raw octets like a CAA value. Known divergence:
-  miekg's repack reads escapes in a CAA value or URI target (so `\065`
-  becomes `A`); Blood repacks the octets as received. Unknown
-  RDATA is opaque; only re-emit it if it contains no packet-relative pointers.
-  A record with RDLENGTH 0, which miekg accepts for every type (RFC 2136
-  deletes send them), decodes as `.Empty { code }` for A, AAAA, NS, CNAME,
-  PTR, DNAME, MX, SOA, SRV, CAA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI
-  and ANY, packs back with no RDATA, and
-  prints as miekg prints its zero-valued struct (`MX\t0 `,
-  `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's ANY struct
-  ("delete all RRsets" records), and RDATA on it is an error. An
+  Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types: A,
+  AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA, OPT, NULL, HINFO, RP,
+  AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT and LOC (in
+  wire units: `dns.Loc` keeps the encoded size, precision, coordinate and
+  altitude values). As in miekg, RP and AFSDB names and the NAPTR replacement
+  are packed uncompressed but later names may point into them, and a URI
+  target is raw octets like a CAA value. Known divergence: miekg's repack
+  reads escapes in a CAA value or URI target (so `\065` becomes `A`); Blood
+  repacks the octets as received. Unknown RDATA is opaque; only re-emit it if
+  it contains no packet-relative pointers. A record with RDLENGTH 0, which
+  miekg accepts for every type (RFC 2136 deletes send them), decodes as
+  `.Empty { code }` for A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, CAA,
+  HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI, NAPTR, CERT, LOC and ANY, packs
+  back with no RDATA, and prints as miekg prints its zero-valued struct
+  (`MX\t0 `, `SOA\t  0 0 0 0 0`). Type ANY never has RDATA, as with miekg's
+  ANY struct ("delete all RRsets" records), and RDATA on it is an error. An
   RRset delete is `RR { name, class: dns.ANY, data: dns.empty_data(dns.A) }`.
   Empty TXT, SPF, OPT, NULL, OPENPGPKEY and unknown types stay `Txt([])`,
   `Spf([])`, `Opt([])`, `Null([])`, `Openpgpkey([])` and `Unknown` with no
   bytes, and packing `Empty` for those codes fails. miekg itself repacks the
   other empty typed records with zero-valued fields (MX as 2 octets, SOA as
-  20); Blood keeps them empty. `dns.empty_data(code)` returns the
-  canonical empty value for any type, the one `unpack` gives for RDLENGTH 0.
-  A CAA with only the flag byte decodes with an empty tag and value and,
-  like miekg, repacks as 2 octets (flag, 0). Known divergence: RDATA that
-  ends between two fields of MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA,
-  SMIMEA or URI (say an AFSDB with only its subtype, or an RP with only the
-  mailbox) is an error, where
-  miekg keeps the fields read so far and zeroes the rest.
+  20); Blood keeps them empty. `dns.empty_data(code)` returns the canonical
+  empty value for any type, the one `unpack` gives for RDLENGTH 0. A CAA with
+  only the flag byte decodes with an empty tag and value and, like miekg,
+  repacks as 2 octets (flag, 0). Known divergence: RDATA that ends between
+  two fields of MX, SRV, SOA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, URI,
+  NAPTR, CERT or LOC (say an AFSDB with only its subtype, or an RP with only
+  the mailbox) is an error, where miekg keeps the fields read so far and
+  zeroes the rest.
 - `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
   `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
   OPT and adding one (`set_edns()` defaults) for extended rcodes such as

@@ -40,6 +40,12 @@ priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
 
 priv fn Reader.rest(mut r: Reader) -> Vec<u8> fails { Error } { r.take(r.w.len()-r.pos)? }
 priv fn Reader.done(r: Reader) -> bool { r.pos >= r.w.len() }
+// A character-string: a length octet and that many octets.
+priv fn Reader.chars(mut r: Reader) -> Vec<u8> fails { Error } {
+    let n = r.u8()?.to_u64()
+    r.take(n)?
+}
+
 priv fn Reader.name(mut r: Reader) -> str fails { Error } { read_name(r.w,mut r.pos)? }
 
 priv fn parse_aaaa(mut r: Reader) -> Data fails { Error } {
@@ -103,10 +109,8 @@ priv fn parse_srv(mut r: Reader) -> Data fails { Error } {
 }
 
 priv fn parse_hinfo(mut r: Reader) -> Data fails { Error } {
-    let n = r.u8()?.to_u64()
-    let cpu = r.take(n)?
-    let m = r.u8()?.to_u64()
-    .Hinfo { cpu, os: r.take(m)? }
+    let cpu = r.chars()?
+    .Hinfo { cpu, os: r.chars()? }
 }
 
 priv fn parse_sshfp(mut r: Reader) -> Data fails { Error } {
@@ -128,8 +132,35 @@ priv fn parse_uri(mut r: Reader) -> Data fails { Error } {
     .Uri { priority, weight, target: r.rest()? }
 }
 
-// Only called for RP and AFSDB.
+priv fn parse_naptr(mut r: Reader) -> Data fails { Error } {
+    let order = r.u16()?
+    let preference = r.u16()?
+    let flags = r.chars()?
+    let service = r.chars()?
+    let regexp = r.chars()?
+    .Naptr(Naptr { order, preference, flags, service, regexp, replacement: r.name()? })
+}
+
+priv fn parse_cert(mut r: Reader) -> Data fails { Error } {
+    let cert_type = r.u16()?
+    let key_tag = r.u16()?
+    let algorithm = r.u8()?
+    .Cert { cert_type, key_tag, algorithm, certificate: r.rest()? }
+}
+
+priv fn parse_loc(mut r: Reader) -> Data fails { Error } {
+    let version = r.u8()?
+    let size = r.u8()?
+    let horiz_pre = r.u8()?
+    let vert_pre = r.u8()?
+    let latitude = r.u32()?
+    let longitude = r.u32()?
+    .Loc(Loc { version, size, horiz_pre, vert_pre, latitude, longitude, altitude: r.u32()? })
+}
+
+// Only called for RP, AFSDB and NAPTR.
 priv fn parse_named(mut r: Reader, code: u16) -> Data fails { Error } {
+    if code == NAPTR { return parse_naptr(mut r)? }
     if code == RP {
         let mbox = r.name()?
         return .Rp { mbox, txt: r.name()? }
@@ -148,6 +179,8 @@ priv fn parse_blob(mut r: Reader, code: u16) -> Data fails { Error } {
         SMIMEA => .Smimea(parse_tlsa(mut r)?)
         OPENPGPKEY => .Openpgpkey(r.rest()?)
         URI => parse_uri(mut r)?
+        CERT => parse_cert(mut r)?
+        LOC => parse_loc(mut r)?
         _ => .Spf(parse_chunks(mut r)?)
     }
 }
@@ -160,8 +193,8 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         MX => parse_mx(mut r)?
         SRV => parse_srv(mut r)?
         SOA => parse_soa(mut r)?
-        RP | AFSDB => parse_named(mut r,code)?
-        NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF => parse_blob(mut r,code)?
+        RP | AFSDB | NAPTR => parse_named(mut r,code)?
+        NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord
         _ => .Unknown { code, bytes: r.rest()? }

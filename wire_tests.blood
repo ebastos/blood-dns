@@ -740,12 +740,12 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
     assert empty_data(MX) == .Empty { code: MX } && empty_data(TXT) == .Txt([])
-    assert empty_data(OPT) == .Opt([]) && empty_data(NAPTR) == .Unknown { code: NAPTR, bytes: [] }
+    assert empty_data(OPT) == .Opt([]) && empty_data(TSIG) == .Unknown { code: TSIG, bytes: [] }
     assert empty_data(HINFO) == .Empty { code: HINFO } && empty_data(SPF) == .Spf([])
     assert empty_data(NULL) == .Null([]) && empty_data(OPENPGPKEY) == .Openpgpkey([])
     // Each packs with no RDATA.
@@ -835,6 +835,8 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (AFSDB, ".\t0\tIN\tAFSDB\t0 "), (SSHFP, ".\t0\tIN\tSSHFP\t0 0 "), (TLSA, ".\t0\tIN\tTLSA\t0 0 0 "),
         (SMIMEA, ".\t0\tIN\tSMIMEA\t0 0 0 "), (OPENPGPKEY, ".\t0\tIN\tOPENPGPKEY\t"),
         (URI, ".\t0\tIN\tURI\t0 0 \"\""), (SPF, ".\t0\tIN\tSPF\t"),
+        (NAPTR, ".\t0\tIN\tNAPTR\t0 0 \"\" \"\" \"\" "), (CERT, ".\t0\tIN\tCERT\t0 0 0 "),
+        (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
         let m = unpack(one_answer(code,[]).view_of())?
@@ -853,10 +855,75 @@ test "RDATA ending between fields is rejected" {
         (MX, [0, 1]), (SRV, [0, 1]), (SRV, [0, 1, 0, 2]), (SRV, [0, 1, 0, 2, 0, 3]),
         (SOA, [0]), (SOA, [0, 0]), (SOA, [0, 0, 0, 0, 0, 1]), (HINFO, [1, 65]), (RP, [0]),
         (AFSDB, [0, 1]), (SSHFP, [1]), (TLSA, [3]), (TLSA, [3, 1]), (SMIMEA, [3]),
-        (SMIMEA, [3, 1]), (URI, [0, 1]),
+        (SMIMEA, [3, 1]), (URI, [0, 1]), (NAPTR, [0, 1]), (NAPTR, [0, 1, 0, 2, 1, 65]),
+        (CERT, [0, 1]), (CERT, [0, 1, 0, 2]), (LOC, [0]), (LOC, [0, 1, 2, 3, 0, 0, 0, 0]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
     assert (try unpack(one_answer(URI,[0u8, 1u8, 0u8]).view_of())).is_err()
     assert (try unpack(one_answer(SPF,[5u8, 65u8]).view_of())).is_err()
+}
+
+priv fn loc(size: u8, horiz_pre: u8, vert_pre: u8, latitude: u32, longitude: u32, altitude: u32) -> RR {
+    ex_rr(.Loc(Loc { version: 0, size, horiz_pre, vert_pre, latitude, longitude, altitude }))
+}
+
+test "LOC prints and packs as miekg does" {
+    let head = "example.com.\t300\tIN\tLOC\t"
+    let half: u32 = 0x80000000
+    let a = loc(0x12,0x16,0x13,half+3600000*52+60000*22+23456,half-(3600000*4+60000*53+1000),10001234)
+    assert a.to_string() == "${head}52 22 23.456 N 04 53 1.000 W 12.34m 1m 10000m 10m"
+    let m = Msg { id: 1, answer: [a] }
+    let rdata = std.enc.hex_decode_vec("001216138b3cf1e07ef3bc3800989b52")?
+    assert m.pack()?.view_of()[m.pack()?.len()-16..] == rdata.view_of()
+    assert unpack(m.pack()?.view_of())? == m
+    // Exactly 2^31 is S/W; a 15 exponent gives 13 zeros; "0.%02d" below e=2.
+    let b = ex_rr(.Loc(Loc { version: 7, size: 0xff, horiz_pre: 0x01, vert_pre: 0xf0, latitude: half, longitude: 0xffffffff, altitude: 9999950 }))
+    assert b.to_string() == "${head}00 00 0.000 S 596 31 23.647 E -0.50m 150000000000000m 0.00m 0.15m"
+    assert loc(0x9f,0x02,0x00,half+1,half+1,10000000).to_string() == "${head}00 00 0.001 N 00 00 0.001 E 0m 90000000000000m 0m 0.00m"
+    assert loc(0,0,0,0,0,0xffffffff).to_string() == "${head}596 31 23.648 S 596 31 23.648 W 42849672.95m 0.00m 0.00m 0.00m"
+}
+
+test "CERT prints type and algorithm mnemonics as miekg does" {
+    let head = "example.com.\t300\tIN\tCERT\t"
+    let a = ex_rr(.Cert { cert_type: 1, key_tag: 12345, algorithm: 8, certificate: [1, 2, 3, 255] })
+    assert a.to_string() == "${head}PKIX 12345 RSASHA256 AQID/w=="
+    assert ex_rr(.Cert { cert_type: 9, key_tag: 1, algorithm: 200, certificate: [] }).to_string() == "${head}9 1 200 "
+    assert ex_rr(.Cert { cert_type: 254, key_tag: 1, algorithm: 253, certificate: [0] }).to_string() == "${head}OID 1 PRIVATEDNS AA=="
+    let m = Msg { id: 1, answer: [a] }
+    let w = m.pack()?
+    assert w.view_of()[w.len()-9..] == std.enc.hex_decode_vec("0001303908010203ff")?.view_of()
+    assert unpack(w.view_of())? == m
+}
+
+test "NAPTR prints and packs as miekg does, replacement uncompressed" {
+    let head = "example.com.\t300\tIN\tNAPTR\t"
+    let a = ex_rr(.Naptr(Naptr { order: 100, preference: 10, flags: str_bytes("u"), service: str_bytes("E2U+sip"),
+        regexp: str_bytes("!^.*$!sip:info@example.com\\!\""), replacement: "." }))
+    assert a.to_string() == "${head}100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com\\\\!\\\"\" ."
+    let b = ex_rr(.Naptr(Naptr { order: 1, preference: 2, flags: str_bytes("s"), service: str_bytes("SIP+D2U"),
+        regexp: [], replacement: "_sip._udp.example.com." }))
+    assert b.to_string() == "${head}1 2 \"s\" \"SIP+D2U\" \"\" _sip._udp.example.com."
+    let m = Msg { id: 1, answer: [b] }
+    let w = m.pack()?
+    let want = std.enc.hex_decode_vec("000100020173075349502b44325500045f736970045f756470076578616d706c6503636f6d00")?
+    assert w.view_of()[w.len()-want.len()..] == want.view_of()
+    assert unpack(w.view_of())? == m
+}
+
+test "a 17-octet LOC is rejected, as miekg rejects it" {
+    let rdata: Vec<u8> = [0, 0x12, 0x16, 0x13, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0x98, 0x96, 0x80]
+    assert unpack(one_answer(LOC,rdata.view_of()).view_of())?.answer[0].rtype() == LOC
+    rdata.push(0)
+    assert (try unpack(one_answer(LOC,rdata.view_of()).view_of())).is_err()
+}
+
+test "a NAPTR replacement given as a pointer decodes, and repacks uncompressed" {
+    // Owner example.com. at offset 12; the replacement is the pointer c00c.
+    let w = std.enc.hex_decode_vec("000180000000000100000000076578616d706c6503636f6d000023000100000000000a0001000201750000c00c")?
+    let m = unpack(w.view_of())?
+    assert m.answer[0].to_string() == "example.com.\t0\tIN\tNAPTR\t1 2 \"u\" \"\" \"\" example.com."
+    // miekg's compressed Pack of the same message.
+    let want = std.enc.hex_decode_vec("000180000000000100000000076578616d706c6503636f6d00002300010000000000150001000201750000076578616d706c6503636f6d00")?
+    assert m.pack()? == want
 }

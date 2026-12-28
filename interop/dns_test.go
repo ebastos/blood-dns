@@ -559,7 +559,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(22) {
+		switch r.Intn(25) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -604,6 +604,15 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			// miekg's Len counts base64 DecodedLen, exact only for multiples
 			// of 3 octets (see README); Blood's len is always exact.
 			return &dns.OPENPGPKEY{Hdr: hdr(dns.TypeOPENPGPKEY), PublicKey: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(27))))}
+		case 21:
+			return &dns.NAPTR{Hdr: hdr(dns.TypeNAPTR), Order: 100, Preference: 10, Flags: text(r.Intn(4)), Service: text(r.Intn(30)),
+				Regexp: text(r.Intn(60)), Replacement: pick()}
+		case 22:
+			// A multiple of 3 octets, as for OPENPGPKEY.
+			return &dns.CERT{Hdr: hdr(dns.TypeCERT), Type: 1, KeyTag: uint16(r.Intn(65536)), Algorithm: 8,
+				Certificate: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(100))))}
+		case 23:
+			return &dns.LOC{Hdr: hdr(dns.TypeLOC), Size: 0x12, HorizPre: 0x16, VertPre: 0x13, Latitude: r.Uint32(), Longitude: r.Uint32(), Altitude: r.Uint32()}
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -798,7 +807,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(26) {
+		switch r.Intn(29) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -834,7 +843,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			codes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeNS, dns.TypeCNAME, dns.TypePTR, dns.TypeDNAME,
 				dns.TypeMX, dns.TypeSOA, dns.TypeSRV, dns.TypeCAA, dns.TypeTXT, uint16(65280 + r.Intn(250)),
 				dns.TypeNULL, dns.TypeHINFO, dns.TypeRP, dns.TypeAFSDB, dns.TypeSSHFP, dns.TypeTLSA,
-				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF}
+				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -883,6 +892,34 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				chunks = append(chunks, txt())
 			}
 			return &dns.SPF{Hdr: hdr(dns.TypeSPF), Txt: chunks}
+		case 24:
+			return &dns.NAPTR{Hdr: hdr(dns.TypeNAPTR), Order: uint16(r.Intn(65536)), Preference: uint16(r.Intn(65536)),
+				Flags: txt(), Service: txt(), Regexp: txt(), Replacement: name()}
+		case 25:
+			certTypes := []uint16{1, 2, 3, 4, 5, 6, 7, 8, 9, 253, 254, 255, uint16(r.Intn(65536))}
+			return &dns.CERT{Hdr: hdr(dns.TypeCERT), Type: certTypes[r.Intn(len(certTypes))], KeyTag: uint16(r.Intn(65536)),
+				Algorithm: uint8(r.Intn(256)), Certificate: base64.StdEncoding.EncodeToString(randBytes(r.Intn(40), ""))}
+		case 26:
+			// Coordinates near the 2^31 origin and the altitude's whole-metre
+			// and negative cases, as well as arbitrary values.
+			coord := func() uint32 {
+				switch r.Intn(4) {
+				case 0:
+					return 1<<31 + uint32(r.Intn(5)) - 2
+				case 1:
+					return uint32(r.Intn(3)) * 0x7fffffff
+				}
+				return r.Uint32()
+			}
+			alt := r.Uint32()
+			switch r.Intn(4) {
+			case 0:
+				alt = 10000000 + uint32(r.Intn(20001)) - 10000
+			case 1:
+				alt = uint32(r.Intn(2000)) * 100 * uint32(r.Intn(2)*10000+1)
+			}
+			return &dns.LOC{Hdr: hdr(dns.TypeLOC), Version: uint8(r.Intn(256)), Size: uint8(r.Intn(256)), HorizPre: uint8(r.Intn(256)),
+				VertPre: uint8(r.Intn(256)), Latitude: coord(), Longitude: coord(), Altitude: alt}
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1014,7 +1051,8 @@ var emptyForm = map[uint16]bool{
 	dns.TypeA: true, dns.TypeAAAA: true, dns.TypeNS: true, dns.TypeCNAME: true, dns.TypePTR: true,
 	dns.TypeDNAME: true, dns.TypeMX: true, dns.TypeSOA: true, dns.TypeSRV: true, dns.TypeCAA: true,
 	dns.TypeANY: true, dns.TypeHINFO: true, dns.TypeRP: true, dns.TypeAFSDB: true, dns.TypeSSHFP: true,
-	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true,
+	dns.TypeTLSA: true, dns.TypeSMIMEA: true, dns.TypeURI: true, dns.TypeNAPTR: true, dns.TypeCERT: true,
+	dns.TypeLOC: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's

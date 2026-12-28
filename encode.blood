@@ -95,6 +95,24 @@ priv fn put_tlsa(mut b: std.bytes.Bytes, t: Tlsa) {
     b.push_bytes(t.certificate.view_of())
 }
 
+priv fn put_loc(mut b: std.bytes.Bytes, l: Loc) {
+    b.push_byte(l.version)
+    b.push_byte(l.size)
+    b.push_byte(l.horiz_pre)
+    b.push_byte(l.vert_pre)
+    b.push_u32_be(l.latitude)
+    b.push_u32_be(l.longitude)
+    b.push_u32_be(l.altitude)
+}
+
+// miekg packs the replacement uncompressed.
+priv fn put_naptr(mut e: Encoder, n: Naptr) fails { Error } {
+    e.buf.push_u16_be(n.order)
+    e.buf.push_u16_be(n.preference)
+    put_chunks(mut e.buf,[n.flags.clone(),n.service.clone(),n.regexp.clone()])?
+    write_name(mut e,n.replacement,.Forbidden)?
+}
+
 // The `blob_type` records: RDATA with no domain names.
 priv fn put_blob(mut b: std.bytes.Bytes, data: Data) fails { Error } {
     match data {
@@ -112,6 +130,13 @@ priv fn put_blob(mut b: std.bytes.Bytes, data: Data) fails { Error } {
             b.push_bytes(target.view_of())
         }
         .Spf(chunks) => put_chunks(mut b,chunks)?
+        .Cert { cert_type, key_tag, algorithm, certificate } => {
+            b.push_u16_be(cert_type)
+            b.push_u16_be(key_tag)
+            b.push_byte(algorithm)
+            b.push_bytes(certificate.view_of())
+        }
+        .Loc(l) => put_loc(mut b,l)
         _ => fail .InvalidRecord
     }
 }
@@ -142,7 +167,9 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
             e.buf.push_u16_be(subtype)
             write_name(mut e,hostname,.Forbidden)?
         }
+        .Naptr(n) => put_naptr(mut e,n)?
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => put_blob(mut e.buf,data)?
+        .Cert { .. } | .Loc(_) => put_blob(mut e.buf,data)?
         // No RDATA. Other codes have one canonical empty form already.
         .Empty { code } => if !has_empty_form(code) { fail .InvalidRecord }
     }
