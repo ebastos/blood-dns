@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"math/rand"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -318,5 +321,226 @@ func TestSetReply(t *testing.T) {
 		if err != nil || !bytes.Equal(actual, want) {
 			t.Fatalf("%s: want %x got %x (%v)", name, want, actual, err)
 		}
+	}
+}
+
+// queryWire is a header with qd questions followed by body.
+func queryWire(qd int, body []byte) []byte {
+	return append([]byte{0, 1, 0, 0, 0, byte(qd), 0, 0, 0, 0, 0, 0}, body...)
+}
+
+// pointerChain ends with a question that follows pairs+1 backward pointers
+// to the root; earlier questions carry the pointers as binary label data.
+// Each label holds up to 31 pairs (62 octets) and each carrier question up
+// to 4 labels, so every carrier stays a valid name. The first pointer leads
+// to offset 4, QDCOUNT's high byte, which is zero (qd < 256) and so reads
+// as the root name. Each later pair points at the pair before it.
+func pointerChain(pairs int) []byte {
+	var body []byte
+	qd, prev := 1, 4 // offset 4 is QDCOUNT's zero high byte
+	for pairs > 0 {
+		for labels := 0; pairs > 0 && labels < 4; labels++ {
+			n := min(pairs, 31)
+			body = append(body, byte(n*2))
+			for i := 0; i < n; i++ {
+				at := 12 + len(body)
+				body = append(body, 0xC0|byte(prev>>8), byte(prev))
+				prev = at
+			}
+			pairs -= n
+		}
+		body = append(body, 0, 0, 1, 0, 1)
+		qd++
+	}
+	body = append(body, 0xC0|byte(prev>>8), byte(prev), 0, 1, 0, 1)
+	return queryWire(qd, body)
+}
+
+// bloodStricter reports whether miekg's walk of a question name takes a
+// path Blood refuses: a pointer that is not strictly backwards, or labels
+// after a jump that run into the pointer. Blood lowers a ceiling to each
+// pointer it follows, which makes loops impossible; miekg only counts
+// pointers. Both cap a name at 126 pointers.
+func bloodStricter(msg []byte) bool {
+	off := 12
+	for q := 0; q < int(msg[5]); q++ {
+		at, ceiling, jumped, hops := off, len(msg), false, 0
+		for at < len(msg) && hops <= 126 {
+			c := int(msg[at])
+			if c == 0 {
+				at++
+				break
+			}
+			if c&0xC0 == 0xC0 {
+				if at+2 > ceiling {
+					return true
+				}
+				target := (c&0x3F)<<8 | int(msg[at+1])
+				if target >= at {
+					return true
+				}
+				if !jumped {
+					off, jumped = at+2, true
+				}
+				at, ceiling, hops = target, at, hops+1
+				continue
+			}
+			if c&0xC0 == 0 && at+1+c > ceiling {
+				return true
+			}
+			at += 1 + c
+		}
+		if !jumped {
+			off = at
+		}
+		off += 4
+	}
+	return false
+}
+
+// fuzzSeed drives the random frames; override with DNS_FUZZ_SEED=<n>.
+var fuzzSeed int64 = 57
+
+func TestNameWireFuzz(t *testing.T) {
+	label := func(bs ...byte) []byte { return append([]byte{byte(len(bs))}, bs...) }
+	l63 := bytes.Repeat([]byte{'a'}, 63)
+	long := func(last int) []byte {
+		var b []byte
+		for i := 0; i < 3; i++ {
+			b = append(b, label(l63...)...)
+		}
+		return append(append(b, label(l63[:last]...)...), 0, 0, 1, 0, 1)
+	}
+	binary := make([]byte, 0, 256)
+	for i := 0; i < 256; i++ {
+		binary = append(binary, byte(i))
+	}
+	// Every byte value, split over two questions to stay within 255 octets.
+	special := append(label(binary[:63]...), label(binary[63:126]...)...)
+	special = append(special, 0, 0, 1, 0, 1)
+	special = append(special, label(binary[126:189]...)...)
+	special = append(special, label(binary[189:252]...)...)
+	special = append(special, label(binary[252:]...)...)
+	frames := [][]byte{
+		pointerChain(125), pointerChain(126), pointerChain(1),
+		queryWire(1, []byte{0xC0, 12, 0, 1, 0, 1}),                   // self loop
+		queryWire(1, []byte{0xC0, 14, 0xC0, 12, 0, 1, 0, 1}),         // forward then back
+		queryWire(1, []byte{1, 'a', 0xC0, 0, 0, 1, 0, 1}),            // into the header
+		queryWire(1, []byte{1, 'a', 0x40, 1, 'b', 0, 0, 0, 1, 0, 1}), // reserved 0x40
+		queryWire(1, []byte{1, 'a', 0x80, 1, 'b', 0, 0, 0, 1, 0, 1}), // reserved 0x80
+		queryWire(2, append(special, 0, 0, 1, 0, 1)),
+		queryWire(1, append(label('A', '.', ' ', '"', '\\', '@'), 0, 0, 1, 0, 1)),
+		queryWire(1, long(61)), queryWire(1, long(62)),
+		queryWire(2, append(append(label('x', 'Y'), 0, 0, 1, 0, 1), 1, 'z', 0xC0, 12, 0, 1, 0, 1)),
+	}
+	seed := fuzzSeed
+	if v := os.Getenv("DNS_FUZZ_SEED"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			t.Fatalf("DNS_FUZZ_SEED: %v", err)
+		}
+		seed = n
+	}
+	t.Logf("seed %d", seed)
+	r := rand.New(rand.NewSource(seed))
+	for len(frames) < 600 {
+		qd := 1 + r.Intn(3)
+		var body []byte
+		for q := 0; q < qd; q++ {
+			for tokens := r.Intn(5); tokens >= 0; tokens-- {
+				switch k := r.Intn(12); {
+				case k < 7:
+					n := 1 + r.Intn(63) // a zero length would end the name early
+					if r.Intn(10) == 0 {
+						n = 64 + r.Intn(8) // reserved length byte
+					}
+					bs := make([]byte, n)
+					for i := range bs {
+						if r.Intn(2) == 0 {
+							bs[i] = byte(r.Intn(256))
+						} else {
+							bs[i] = "a.Z\\\" ';@()-"[r.Intn(12)]
+						}
+					}
+					body = append(body, label(bs...)...)
+				case k < 11:
+					target := r.Intn(12 + len(body) + 4)
+					body = append(body, 0xC0|byte(target>>8), byte(target))
+					goto end
+				default:
+					body = append(body, byte(0x40+r.Intn(0x80)))
+				}
+			}
+			body = append(body, 0)
+		end:
+			body = append(body, 0, 1, 0, 1)
+		}
+		frames = append(frames, queryWire(qd, body))
+	}
+
+	var in bytes.Buffer
+	for _, f := range frames {
+		in.Write([]byte{byte(len(f) >> 8), byte(len(f))})
+		in.Write(f)
+	}
+	cmd := oracle(t, "names-wire")
+	cmd.Stdin = &in
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("names-wire: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(frames) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
+	}
+	// Boundaries both sides must agree on, whatever the shared comparison says.
+	for i, accept := range map[int]bool{0: true, 1: false, 3: false, 6: false, 7: false, 8: true, 10: true, 11: false} {
+		if strings.HasPrefix(rows[i], "err") == accept {
+			t.Errorf("frame %d: accept=%v, got %q", i, accept, rows[i])
+		}
+	}
+	accepted, stricter := 0, 0
+	for i, f := range frames {
+		want := "err"
+		var m dns.Msg
+		if m.Unpack(f) == nil {
+			var b strings.Builder
+			for _, q := range m.Question {
+				b.WriteString(q.Name + "\t")
+			}
+			repack, err := m.Pack()
+			if err != nil {
+				t.Fatalf("frame %d: miekg repack: %v", i, err)
+			}
+			b.WriteString(hex.EncodeToString(repack))
+			want = b.String()
+		}
+		got := rows[i]
+		blood := !strings.HasPrefix(got, "err")
+		predicted := want != "err" && bloodStricter(f)
+		if predicted && blood {
+			t.Errorf("frame %d %x: bloodStricter predicts rejection, Blood accepted %q", i, f, got)
+			continue
+		}
+		if predicted && got == "err BadPointer" {
+			stricter++
+			continue
+		}
+		if !blood && want == "err" {
+			continue
+		}
+		if got != want {
+			t.Errorf("frame %d %x\n want %q\n  got %q", i, f, want, got)
+		}
+		if want != "err" {
+			accepted++
+		}
+	}
+	t.Logf("%d frames: %d accepted by both, %d rejected only by Blood's pointer rule", len(frames), accepted, stricter)
+	if stricter*10 > len(frames) {
+		t.Errorf("%d of %d frames rejected only by Blood's pointer rule (over 10%%)", stricter, len(frames))
+	}
+	if accepted < 100 {
+		t.Fatalf("fuzz corpus too weak: only %d accepted", accepted)
 	}
 }

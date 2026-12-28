@@ -1,15 +1,23 @@
 namespace dns
 
-// Presentation form uses a final dot and decimal escapes for non-printable octets.
+// miekg `isDomainNameLabelSpecial`: bytes written as a backslash and the byte.
+priv fn label_special(c: u8) -> bool {
+    c == '.' || c == ' ' || c == '\'' || c == '@' || c == ';' || c == '(' || c == ')' || c == '"' || c == '\\'
+}
+
+// Presentation form as miekg `UnpackDomainName` writes it: specials as `\X`,
+// bytes outside printable ASCII (space to tilde) as `\DDD`, a final dot.
 priv fn label_text(bytes: [u8], mut out: std.bytes.Bytes) {
     for c in bytes {
-        if c < 33 || c > 126 {
+        if label_special(c) {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c < 32 || c > 126 {
             out.push_byte('\\')
             out.push_byte('0' + c/100)
             out.push_byte('0' + c/10%10)
             out.push_byte('0' + c%10)
         } else {
-            if c == '.' || c == '\\' { out.push_byte('\\') }
             out.push_byte(c)
         }
     }
@@ -99,12 +107,25 @@ priv struct NameCursor {
     at: u64, ceiling: u64, jumps: u64 = 0, expanded: u64 = 1,
 }
 
+// miekg `maxCompressionPointers`: (255+1)/2 - 2.
+priv const MAX_POINTERS: u64 = 126
+
 // A pointer must lead to a prior part of the message. Lower the ceiling on
-// every jump so a label cannot advance back into a pointer cycle.
+// every jump so a label cannot advance back into a pointer cycle. This is
+// stricter than miekg, which also follows forward pointers and relies on the
+// pointer count alone; both cap a name at 126 pointers.
+//
+// Reading past the ceiling is ShortPacket only at the end of the message.
+// Inside it, the ceiling came from a pointer, so the error is BadPointer:
+// every rejection caused by the pointer rule reports that kind.
+priv fn past_ceiling(w: [u8], end: u64) -> Error {
+    if end > w.len() { .ShortPacket } else { .BadPointer }
+}
+
 priv fn jump(w: [u8], mut c: NameCursor, mut pos: u64) fails { Error } {
-    if c.at+2 > c.ceiling { fail .ShortPacket }
+    if c.at+2 > c.ceiling { fail past_ceiling(w,c.at+2) }
     let target = (std.bytes.load_u16_be(w,c.at) & 0x3fff).to_u64()
-    if target >= c.at || c.jumps >= 128 { fail .BadPointer }
+    if target >= c.at || c.jumps >= MAX_POINTERS { fail .BadPointer }
     if c.jumps == 0 { pos = c.at+2 }
     c.jumps += 1
     c.ceiling = c.at
@@ -114,7 +135,7 @@ priv fn jump(w: [u8], mut c: NameCursor, mut pos: u64) fails { Error } {
 priv fn read_label(w: [u8], mut c: NameCursor, n: u64, mut out: std.bytes.Bytes) fails { Error } {
     c.expanded += n+1
     if n > 63 || c.expanded > 255 { fail .InvalidName }
-    if c.at+n > c.ceiling { fail .ShortPacket }
+    if c.at+n > c.ceiling { fail past_ceiling(w,c.at+n) }
     label_text(w[c.at..c.at+n],mut out)
     c.at += n
 }
@@ -123,7 +144,7 @@ priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
     let c = NameCursor { at: pos, ceiling: w.len() }
     let out = std.bytes.Bytes.new()
     loop {
-        if c.at >= c.ceiling { fail .ShortPacket }
+        if c.at >= c.ceiling { fail past_ceiling(w,c.at+1) }
         let n = w[c.at].to_u64()
         if n >= 192 {
             jump(w,mut c,mut pos)?

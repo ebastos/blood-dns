@@ -64,8 +64,19 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   caller-built message. The latter preserves your ID and flags.
 - `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
   disable compression and `dns.unpack(packet.view_of())` to parse it.
-  The codec checks bounds, RDLENGTH, pointer direction and expanded name
-  length. It rejects trailing bytes. TCP length framing is handled separately.
+  The codec checks bounds, RDLENGTH and the 63-octet label and 255-octet
+  name limits, and rejects reserved label types and trailing bytes. A
+  compression pointer must lead strictly backwards and the name it reaches
+  must end before it, with at most 126 pointers per name (miekg's cap; miekg
+  also follows forward pointers). Decoded names use miekg's escapes: `\.`,
+  `\ `, `\"`, `\\` and the other specials, `\DDD` for other bytes outside
+  printable ASCII. Packing accepts `\X` and `\DDD` (at most 255). It is
+  stricter than miekg here: a backslash followed by one or two digits (`\1x`,
+  `\12`) and `\256` and above are errors, where miekg takes the digits
+  literally or wraps the value modulo 256. Escaped output changed with this
+  release: a space is now `\ ` rather than `\032` (`a\032b.` normalizes to
+  `a\ b.`), and `"`, `'`, `@`, `;`, `(`, `)` are escaped too. TCP length
+  framing is handled separately.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

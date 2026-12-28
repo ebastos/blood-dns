@@ -57,6 +57,47 @@ priv fn set_reply() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error }
     std.sys.Stdio.write_out(m.pack()?.view_of())?
 }
 
+priv fn error_kind(e: dns.Error) -> str {
+    match e {
+        .ShortPacket => "ShortPacket", .InvalidName => "InvalidName",
+        .BadPointer => "BadPointer", .InvalidRecord => "InvalidRecord",
+        .InvalidMessage => "InvalidMessage", .TooLarge => "TooLarge",
+        .Timeout => "Timeout", .Mismatch => "Mismatch", .Truncated => "Truncated",
+        .InvalidTimeout => "InvalidTimeout", .RandomUnavailable => "RandomUnavailable",
+    }
+}
+
+// Stdin: frames of a 2-byte big-endian length and a message. Per frame,
+// writes "err <kind>", or the question names and the uncompressed repack in
+// hex, tab-separated (presentation names escape tabs, so they cannot clash).
+priv fn names_wire() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(16777216)?
+    let w = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos+2 <= w.len() {
+        let n = std.bytes.load_u16_be(w,pos).to_u64()
+        pos += 2
+        if pos+n > w.len() { fail .ShortPacket }
+        match try dns.unpack(w[pos..pos+n]) {
+            .Ok(m) => {
+                for q in m.question {
+                    out.push_str(q.name)
+                    out.push_byte('\t')
+                }
+                for b in m.pack(false)? { out.push_hex(b.to_u64(),2,.Lower) }
+            }
+            .Err(e) => {
+                out.push_str("err ")
+                out.push_str(error_kind(e))
+            }
+        }
+        out.push_byte('\n')
+        pos += n
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
 
 // One "a<TAB>b" pair per line in, one tab-separated row of helper results out.
@@ -80,6 +121,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
         if mode == "names" { names()?; return }
+        if mode == "names-wire" { names_wire()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

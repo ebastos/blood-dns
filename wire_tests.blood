@@ -320,3 +320,111 @@ test "set_question and set_reply follow miekg" {
     assert r.id == 3 && r.opcode() == QUERY && r.question.len() == 1 && r.question[0] == q.question[0]
     assert (r.flags & (RD | CD)) == 0
 }
+
+// Header with `qd` questions, then `body`.
+priv fn query_wire(qd: u16, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(1)
+    b.push_u16_be(0)
+    b.push_u16_be(qd)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(0)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+// A final question that follows `pairs`+1 backward pointers to the root.
+// Earlier questions carry the pointer pairs as binary label data: up to 31
+// pairs (62 octets) per label and 4 labels per question, so each carrier is
+// a valid name. The first pair points at offset 4, QDCOUNT's high byte,
+// which is zero while there are fewer than 256 questions and so reads as
+// the root. Each later pair points at the one before it.
+priv fn pointer_chain(pairs: u64) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let questions: u16 = 1
+    let prev: u64 = 4
+    let left = pairs
+    while left > 0 {
+        let labels: u64 = 0
+        while left > 0 && labels < 4 {
+            let n = std.num.min(left,31)
+            body.push_byte((n*2).to_u8())
+            for _ in 0..n {
+                let at = 12+body.len()
+                body.push_u16_be(0xc000 | prev.to_u16())
+                prev = at
+            }
+            left -= n
+            labels += 1
+        }
+        body.push_byte(0)
+        body.push_u16_be(A)
+        body.push_u16_be(IN)
+        questions += 1
+    }
+    body.push_u16_be(0xc000 | prev.to_u16())
+    body.push_u16_be(A)
+    body.push_u16_be(IN)
+    query_wire(questions,body.view_of())
+}
+
+test "pointer chains are capped at miekg's 126 compression pointers" {
+    let ok = unpack(pointer_chain(125).view_of())?
+    assert ok.question[ok.question.len()-1].name == "."
+    assert (try unpack(pointer_chain(126).view_of())).is_err()
+}
+
+test "reserved label types and over-long names are rejected on unpack" {
+    let tail: Vec<u8> = [0,0,1,0,1]
+    for tag in [0x40u8, 0x80, 0xbf] {
+        let body: Vec<u8> = [1,97,tag,1,97]
+        body.append_copy(tail)
+        assert (try unpack(query_wire(1,body.view_of()).view_of())).is_err()
+    }
+    // Four labels of 63 octets are 257 octets on the wire; 63,63,63,61 is 255.
+    for last in [61u64, 62] {
+        let b = std.bytes.Bytes.new()
+        for k in 0..4 {
+            let n: u64 = if k == 3 { last } else { 63 }
+            b.push_byte(n.to_u8())
+            for _ in 0..n { b.push_byte(97) }
+        }
+        b.push_bytes(tail.view_of())
+        let r = try unpack(query_wire(1,b.view_of()).view_of())
+        assert r.is_ok() == (last == 61)
+    }
+}
+
+test "binary labels render with miekg escapes and pack back to the same bytes" {
+    let b = std.bytes.Bytes.new()
+    let label: Vec<u8> = [46,32,39,64,59,40,41,34,92,0,9,31,126,127,200,255,65,122]
+    b.push_byte(label.len().to_u8())
+    b.push_bytes(label.view_of())
+    b.push_bytes([3u8,99,111,109,0,0,1,0,1])
+    let wire = query_wire(1,b.view_of())
+    let m = unpack(wire.view_of())?
+    assert m.question[0].name == "\\.\\ \\'\\@\\;\\(\\)\\\"\\\\\\000\\009\\031~\\127\\200\\255Az.com."
+    assert m.pack(false)? == wire
+    assert normalize_name("a\\032b.\\\"q\\\".")? == "a\\ b.\\\"q\\\"."
+    assert normalize_name("\\065\\.x.")? == "A\\.x."
+    assert (try normalize_name("\\256.")).is_err() && (try normalize_name("a\\")).is_err()
+}
+
+priv fn unpack_error(w: [u8]) -> str {
+    match try unpack(w) {
+        .Ok(_) => "ok",
+        .Err(.BadPointer) => "BadPointer",
+        .Err(.ShortPacket) => "ShortPacket",
+        .Err(_) => "other",
+    }
+}
+
+test "pointer-rule rejections report BadPointer, truncation ShortPacket" {
+    // Forward pointer, then labels after a jump that run into the pointer.
+    assert unpack_error(query_wire(1,[0xc0u8, 14, 0xc0, 12, 0, 1, 0, 1]).view_of()) == "BadPointer"
+    assert unpack_error(query_wire(1,[1u8, 'a', 0xc0, 12, 0, 1, 0, 1]).view_of()) == "BadPointer"
+    // A label or pointer cut off by the end of the message.
+    assert unpack_error(query_wire(1,[3u8, 'a']).view_of()) == "ShortPacket"
+    assert unpack_error(query_wire(1,[1u8, 'a', 0xc0]).view_of()) == "ShortPacket"
+}
