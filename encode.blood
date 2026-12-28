@@ -11,20 +11,25 @@ priv struct Encoder {
 @derive(Copy, Eq)
 priv enum Compression { Allowed, Forbidden }
 
+// Like miekg packDomainName: every suffix is looked up, and a suffix not yet
+// seen is recorded for later pointers even when this name may not be
+// compressed itself (RFC 3597 RDATA), so later names can point into it.
 priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error } {
     let raw = name_bytes(name)?
     let w = raw.view_of()
     let i: u64 = 0
     while w[i] != 0 {
-        if e.compress && mode == .Allowed {
+        if e.compress {
             let cursor = i
             let key = read_name(w,mut cursor)?
-            if e.suffixes.lookup(key) is .Some(offset) {
-                e.buf.push_u16_be(0xc000 | offset)
-                return
+            match e.suffixes.lookup(key) {
+                .Some(offset) => if mode == .Allowed {
+                    e.buf.push_u16_be(0xc000 | offset)
+                    return
+                }
+                // Pointers carry 14 bits of offset.
+                .None => if e.buf.len() < 16384 { e.suffixes.insert(key,e.buf.len().to_u16()) }
             }
-            // Pointers carry 14 bits of offset.
-            if e.buf.len() < 16384 { e.suffixes.insert(key,e.buf.len().to_u16()) }
         }
         let end = i+1+w[i].to_u64()
         e.buf.push_bytes(w[i..end])
@@ -123,24 +128,21 @@ priv fn put_unknown(mut b: std.bytes.Bytes, code: u16, bytes: Vec<u8>) fails { E
     b.push_bytes(bytes.view_of())
 }
 
-priv fn put_section(mut e: Encoder, records: Vec<RR>) fails { Error } {
-    for rr in records {
-        write_name(mut e,rr.name,.Allowed)?
-        e.buf.push_u16_be(rr.rtype())
-        e.buf.push_u16_be(rr.class)
-        e.buf.push_u32_be(rr.ttl)
-        let start = e.buf.len()
-        e.buf.push_u16_be(0)
-        put_data(mut e,rr.data)?
-        let size = checked16(e.buf.len()-start-2)?
-        e.buf.set(start,(size >> 8).to_u8())
-        e.buf.set(start+1,(size & 255).to_u8())
-    }
+priv fn put_record(mut e: Encoder, rr: RR) fails { Error } {
+    write_name(mut e,rr.name,.Allowed)?
+    e.buf.push_u16_be(rr.rtype())
+    e.buf.push_u16_be(rr.class)
+    e.buf.push_u32_be(rr.ttl)
+    let start = e.buf.len()
+    e.buf.push_u16_be(0)
+    put_data(mut e,rr.data)?
+    let size = checked16(e.buf.len()-start-2)?
+    e.buf.set(start,(size >> 8).to_u8())
+    e.buf.set(start+1,(size & 255).to_u8())
 }
 
-/// Size is checked once at the end: a message over 64 KiB also implies an
-/// oversized RDATA, so per-field checks would only fail earlier.
-pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
+// Header and question section; record counts come from `m`.
+priv fn encode_head(m: Msg, compress: bool) -> Encoder fails { Error } {
     validate_edns(m)?
     let e = Encoder { buf: std.bytes.Bytes.new(), compress, suffixes: Map.new() }
     e.buf.push_u16_be(m.id)
@@ -154,9 +156,75 @@ pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
         e.buf.push_u16_be(q.qtype)
         e.buf.push_u16_be(q.qclass)
     }
-    put_section(mut e,m.answer)?
-    put_section(mut e,m.authority)?
-    put_section(mut e,m.additional)?
+    e
+}
+
+priv fn encode(m: Msg, compress: bool) -> Encoder fails { Error } {
+    let e = encode_head(m,compress)?
+    for rr in m.answer { put_record(mut e,rr)? }
+    for rr in m.authority { put_record(mut e,rr)? }
+    for rr in m.additional { put_record(mut e,rr)? }
+    e
+}
+
+/// Size is checked once at the end: a message over 64 KiB also implies an
+/// oversized RDATA, so per-field checks would only fail earlier.
+pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
+    let e = encode(m,compress)?
     if e.buf.len() > 65535 { fail .TooLarge }
     std.bytes.Bytes.into_vec(move e.buf)
+}
+
+/// Exact length of `m.pack(compress)`, like miekg `Msg.Len`. It fails where
+/// packing fails on the contents, including a single RDATA over 65535
+/// octets; only the total message size is not capped at 64 KiB.
+pub fn Msg.len(m: Msg, compress: bool = true) -> u64 fails { Error } {
+    encode(m,compress)?.buf.len()
+}
+
+// miekg truncateLoop: add records while they fit. The buffer then ends at or
+// past `budget`, so later sections add nothing.
+priv fn fit(mut e: Encoder, records: Vec<RR>, budget: u64) -> u64 fails { Error } {
+    if e.buf.len() >= budget { return 0 }
+    for i in 0..records.len() {
+        put_record(mut e,records[i])?
+        if e.buf.len() > budget { return i }
+        if e.buf.len() == budget { return i+1 }
+    }
+    records.len()
+}
+
+/// Port of miekg `Msg.Truncate`: drop records so the packed reply fits in
+/// `size` octets (at least 512, RFC 6891). Returns whether to pack it
+/// compressed: false when it already fits uncompressed, which leaves it
+/// untouched. Otherwise records are kept in order, per record rather than
+/// per RRset, while they fit compressed; the first that does not fit ends
+/// the message. OPT is kept (its uncompressed size is reserved) and moved to
+/// the end of the additional section. TC is set if any record in any section
+/// was dropped and never cleared. A message ending in TSIG is left alone.
+pub fn Msg.truncate(mut m: Msg, size: u64) -> bool fails { Error } {
+    let last = m.additional.len()
+    if last > 0 && m.additional[last-1].rtype() == TSIG { return true }
+    let budget = std.num.max(size,512)
+    if m.len(false)? <= budget { return false }
+    let opt: Option<RR> = .None
+    if m.opt_index() is .Some(i) {
+        let rr = m.additional.remove(i) ?? fail .InvalidRecord
+        let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+        put_record(mut e,rr)?
+        budget = if e.buf.len() > budget { 0 } else { budget-e.buf.len() }
+        opt = .Some(rr)
+    }
+    let e = encode_head(m,true)?
+    let answers = fit(mut e,m.answer,budget)?
+    let authority = fit(mut e,m.authority,budget)?
+    let additional = fit(mut e,m.additional,budget)?
+    if answers < m.answer.len() || authority < m.authority.len() || additional < m.additional.len() {
+        m.flags = m.flags | TC
+    }
+    m.answer.truncate(answers)
+    m.authority.truncate(authority)
+    m.additional.truncate(additional)
+    if opt is .Some(rr) { m.additional.push(rr) }
+    true
 }

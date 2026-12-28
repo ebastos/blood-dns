@@ -428,3 +428,130 @@ test "pointer-rule rejections report BadPointer, truncation ShortPacket" {
     assert unpack_error(query_wire(1,[3u8, 'a']).view_of()) == "ShortPacket"
     assert unpack_error(query_wire(1,[1u8, 'a', 0xc0]).view_of()) == "ShortPacket"
 }
+
+priv fn a_reply(count: u64) -> Msg {
+    let r = Msg.reply(Msg.query(5,"example.org.",A),NOERROR)
+    for i in 0..count {
+        r.answer.push(RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000200 | (i % 256).to_u32())) })
+    }
+    r
+}
+
+test "len is the exact packed size and does not stop at 64 KiB" {
+    let r = a_reply(40)
+    r.authority.push(RR { name: "example.org.", data: .Srv { priority: 1, weight: 2, port: 3, target: "sip.example.org." } })
+    assert r.len()? == r.pack()?.len() && r.len(false)? == r.pack(false)?.len()
+    assert r.len()? < r.len(false)?
+    let big = Msg { id: 1 }
+    let chunk: Vec<u8> = Vec.filled(255,65)
+    for _ in 0..300 { big.answer.push(RR { name: ".", data: .Txt([chunk.clone()]) }) }
+    assert big.len()? == 12+300*(1+10+256)
+    assert (try big.pack()).is_err()
+}
+
+test "names after an SRV target may point into it, as in miekg" {
+    let r = Msg { id: 1 }
+    r.answer.push(RR { name: ".", data: .Srv { priority: 0, weight: 0, port: 0, target: "sip.example.org." } })
+    r.answer.push(RR { name: "example.org.", data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+    let w = r.pack()?
+    // The second owner name is a pointer to "example.org." inside the target.
+    let at: u64 = 12+1+10+6+17
+    assert w[at] == 0xc0 && w[at+1] == 33u8
+    assert unpack(w.view_of())? == r
+}
+
+test "clone is a deep copy (miekg Msg.Copy)" {
+    let r = a_reply(2)
+    let c = r.clone()
+    c.answer[0].name = "other.example."
+    c.question[0].qtype = MX
+    assert r.answer[0].name == "example.org." && r.question[0].qtype == A && c != r
+}
+
+test "truncate leaves a message that fits uncompressed untouched" {
+    let r = a_reply(3)
+    let before = r.clone()
+    assert !r.truncate(0)?
+    assert r == before && !r.truncated()
+}
+
+test "truncate keeps whole records in order, sets TC and moves OPT last" {
+    let r = a_reply(60)
+    r.additional.push(RR { name: ".", class: 1232, data: .Opt([EdnsOption { code: 10, data: [1,2,3,4,5,6,7,8] }]) })
+    r.additional.push(RR { name: "ns.example.org.", data: .A(std.sys.Ipv4Addr.from_bits(0xc0000209)) })
+    let opt = r.additional[0].clone()
+    // Header and question 29, each compressed A record 16, OPT 11+12.
+    let fits = (512-23-29)/16
+    assert r.truncate(100)?
+    assert r.truncated() && r.answer.len() == fits && r.answer[0].name == "example.org."
+    assert r.additional == [opt] && r.len()? <= 512
+    // A budget met exactly keeps that record and nothing after it.
+    let s = a_reply(60)
+    assert s.truncate(29+16*31)? && s.answer.len() == 31 && s.truncated()
+    assert s.len()? == 29+16*31
+}
+
+test "truncate drops additional records and leaves TSIG messages alone" {
+    let r = a_reply(10)
+    let names: Vec<str> = ["a.example.org.", "b.example.org.", "c.example.org."]
+    for name in names {
+        r.additional.push(RR { name: name.clone(), data: .Txt([Vec.filled(200,66)]) })
+    }
+    assert r.truncate(512)? && r.truncated() && r.answer.len() == 10 && r.additional.len() == 1
+    let t = a_reply(60)
+    t.additional.push(RR { name: "key.", class: 255, data: .Unknown { code: TSIG, bytes: [0] } })
+    let before = t.clone()
+    assert t.truncate(512)? && t == before
+}
+
+test "an SRV target is written in full even when its suffix was seen" {
+    let r = Msg { id: 1 }
+    r.answer.push(RR { name: "example.org.", data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+    r.answer.push(RR { name: ".", data: .Srv { priority: 0, weight: 0, port: 0, target: "sip.example.org." } })
+    let w = r.pack()?
+    // Header 12, A record 13+10+4, SRV owner 1, fixed 10, SRV fields 6.
+    let at: u64 = 12+27+1+10+6
+    assert w[at] == 3u8 && w[at+4] == 7u8 && w.len() == at+17
+    assert unpack(w.view_of())? == r
+}
+
+// 63,63,63,61 octet labels: a 255-octet name on the wire.
+priv fn longest_name() -> str {
+    let b = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = [63, 63, 63, 61]
+    for n in sizes {
+        for _ in 0..n { b.push_byte('a') }
+        b.push_byte('.')
+    }
+    b.to_str() ?? ""
+}
+
+test "udp_reply keeps the answers that fit and sets TC" {
+    let q = Msg.query(5,"example.org.",A)
+    let r = a_reply(60)
+    let wire = udp_reply(q,r)?
+    let small = unpack(wire.view_of())?
+    // Header and question 29, each compressed A record 16.
+    assert wire.len() <= 512 && small.truncated() && small.answer.len() == (512-29)/16
+    assert small.answer[0] == r.answer[0] && small.answer[29] == r.answer[29]
+}
+
+test "udp_reply sends a reply that fits uncompressed without compression" {
+    let q = Msg.query(5,"example.org.",A)
+    let r = a_reply(3)
+    let wire = udp_reply(q,r)?
+    assert wire == r.pack(false)? && wire.len() > r.pack()?.len()
+    assert !unpack(wire.view_of())?.truncated()
+}
+
+test "udp_reply fails TooLarge when the question and OPT alone overflow" {
+    let q = Msg.query(5,longest_name(),A)
+    let r = Msg.reply(q,NOERROR)
+    r.additional.push(RR { name: ".", class: 1232, data: .Opt([EdnsOption { code: 65001, data: Vec.filled(300,0) }]) })
+    // 12+255+4 for the question and 11+304 for OPT exceed 512.
+    let too_large = match try udp_reply(q,r) {
+        .Err(.TooLarge) => true,
+        _ => false,
+    }
+    assert too_large
+}

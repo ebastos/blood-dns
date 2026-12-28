@@ -544,3 +544,156 @@ func TestNameWireFuzz(t *testing.T) {
 		t.Fatalf("fuzz corpus too weak: only %d accepted", accepted)
 	}
 }
+
+// truncCorpus builds replies over the record types Blood models, with names
+// sharing suffixes and case variants so compression has work to do. Some
+// carry OPT (not always last, so Truncate must move it) or end in TSIG.
+func truncCorpus(r *rand.Rand) []*dns.Msg {
+	names := []string{"example.org.", "www.example.org.", "WWW.Example.org.", "a.b.example.org.",
+		"mail.example.net.", "x\\.y.example.org.", "_sip._tcp.example.org.", "ns1.example.net."}
+	pick := func() string { return names[r.Intn(len(names))] }
+	hdr := func(t uint16) dns.RR_Header {
+		return dns.RR_Header{Name: pick(), Rrtype: t, Class: dns.ClassINET, Ttl: uint32(r.Intn(4000))}
+	}
+	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
+	record := func() dns.RR {
+		switch r.Intn(12) {
+		case 0:
+			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
+		case 1:
+			return &dns.AAAA{Hdr: hdr(dns.TypeAAAA), AAAA: net.ParseIP(fmt.Sprintf("2001:db8::%x", r.Intn(65536)))}
+		case 2:
+			return &dns.NS{Hdr: hdr(dns.TypeNS), Ns: pick()}
+		case 3:
+			return &dns.CNAME{Hdr: hdr(dns.TypeCNAME), Target: pick()}
+		case 4:
+			return &dns.MX{Hdr: hdr(dns.TypeMX), Preference: uint16(r.Intn(50)), Mx: pick()}
+		case 5:
+			return &dns.TXT{Hdr: hdr(dns.TypeTXT), Txt: []string{text(1 + r.Intn(200)), text(r.Intn(60))}}
+		case 6:
+			return &dns.SRV{Hdr: hdr(dns.TypeSRV), Priority: 1, Weight: 2, Port: 5060, Target: pick()}
+		case 7:
+			return &dns.DNAME{Hdr: hdr(dns.TypeDNAME), Target: pick()}
+		case 8:
+			return &dns.SOA{Hdr: hdr(dns.TypeSOA), Ns: pick(), Mbox: pick(), Serial: 1, Refresh: 2, Retry: 3, Expire: 4, Minttl: 5}
+		case 9:
+			return &dns.PTR{Hdr: hdr(dns.TypePTR), Ptr: pick()}
+		case 10:
+			return &dns.CAA{Hdr: hdr(dns.TypeCAA), Tag: "issue", Value: text(1 + r.Intn(40))}
+		default:
+			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
+		}
+	}
+	var out []*dns.Msg
+	for len(out) < 120 {
+		m := new(dns.Msg)
+		m.SetQuestion(pick(), dns.TypeANY)
+		m.Response, m.Authoritative = true, r.Intn(2) == 0
+		m.Truncated = r.Intn(10) == 0
+		for _, sec := range []*[]dns.RR{&m.Answer, &m.Ns, &m.Extra} {
+			for n := r.Intn(25); n > 0; n-- {
+				*sec = append(*sec, record())
+			}
+		}
+		if r.Intn(3) > 0 {
+			opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+			opt.SetUDPSize(uint16(512 + r.Intn(4000)))
+			opt.SetDo(r.Intn(2) == 0)
+			if r.Intn(2) == 0 {
+				opt.Option = append(opt.Option, &dns.EDNS0_LOCAL{Code: 65001, Data: []byte(text(r.Intn(300)))})
+			}
+			at := r.Intn(len(m.Extra) + 1)
+			m.Extra = append(m.Extra[:at], append([]dns.RR{opt}, m.Extra[at:]...)...)
+			if r.Intn(4) == 0 {
+				m.Rcode = dns.RcodeBadCookie
+			}
+		}
+		if r.Intn(15) == 0 {
+			m.Extra = append(m.Extra, &dns.TSIG{Hdr: dns.RR_Header{Name: "key.", Rrtype: dns.TypeTSIG, Class: dns.ClassANY},
+				Algorithm: dns.HmacSHA256, TimeSigned: 1, Fudge: 300, MACSize: 4, MAC: "01020304", OrigId: m.Id})
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func TestTruncateAndLen(t *testing.T) {
+	type frame struct {
+		wire []byte
+		size int
+	}
+	var frames []frame
+	for _, m := range truncCorpus(rand.New(rand.NewSource(7))) {
+		m.Compress = false
+		wire, err := m.Pack()
+		if err != nil {
+			t.Fatalf("corpus pack: %v", err)
+		}
+		m.Compress = true
+		short := m.Len()
+		sizes := []int{0, 511, 512, 513, short - 1, short, short + 1, len(wire) - 1, len(wire), len(wire) + 1}
+		for s := 520; s < len(wire); s += 97 {
+			sizes = append(sizes, s)
+		}
+		for _, s := range sizes {
+			if s >= 0 && s < 65536 {
+				frames = append(frames, frame{wire, s})
+			}
+		}
+	}
+	var in bytes.Buffer
+	for _, f := range frames {
+		in.Write([]byte{byte(f.size >> 8), byte(f.size), byte(len(f.wire) >> 8), byte(len(f.wire))})
+		in.Write(f.wire)
+	}
+	cmd := oracle(t, "truncate")
+	cmd.Stdin = &in
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("truncate: %s: %v", out, err)
+	}
+	rows := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(rows) != len(frames) {
+		t.Fatalf("want %d rows got %d; oracle output:\n%s", len(frames), len(rows), out)
+	}
+	cut, tc, kept := 0, 0, 0
+	for i, f := range frames {
+		var m dns.Msg
+		if err := m.Unpack(f.wire); err != nil {
+			t.Fatalf("frame %d: unpack: %v", i, err)
+		}
+		m.Compress = true
+		long, short := m.Copy(), m.Copy()
+		long.Compress = false
+		packed, err := short.Pack()
+		if err != nil || len(packed) != short.Len() {
+			t.Fatalf("frame %d: miekg Len %d != len(Pack) %d (%v)", i, short.Len(), len(packed), err)
+		}
+		m.Truncate(f.size)
+		after, err := m.Pack()
+		if err != nil {
+			t.Fatalf("frame %d: miekg pack after Truncate: %v", i, err)
+		}
+		compress := "0"
+		if m.Compress {
+			compress = "1"
+		}
+		want := fmt.Sprintf("%d %d %s %x", short.Len(), long.Len(), compress, after)
+		if rows[i] != want {
+			t.Errorf("frame %d size %d\n want %.200s\n  got %.200s", i, f.size, want, rows[i])
+		}
+		if len(m.Answer)+len(m.Ns)+len(m.Extra) < len(short.Answer)+len(short.Ns)+len(short.Extra) {
+			cut++
+		}
+		if m.Truncated && !short.Truncated {
+			tc++
+		}
+		if !m.Compress {
+			kept++
+		}
+	}
+	t.Logf("%d frames: %d truncated, %d gained TC, %d fit uncompressed", len(frames), cut, tc, kept)
+	if cut < len(frames)/4 || kept < len(frames)/20 {
+		t.Fatalf("corpus too weak: %d truncated, %d untouched of %d", cut, kept, len(frames))
+	}
+}

@@ -1,21 +1,21 @@
 namespace dns
 
-/// Return a question-only truncated response if the full answer exceeds the
-/// requester's advertised UDP payload or the server's configured ceiling.
+/// Pack `response` to fit the requester's advertised UDP payload (512
+/// without OPT) and the server's ceiling, truncating it like miekg
+/// `Msg.Truncate`: records that do not fit are dropped and TC is set, while
+/// OPT, with the extended rcode bits and EDNS parameters, is kept.
 pub fn udp_reply(request: Msg, response: Msg, max_size: u16 = 1232) -> Vec<u8> fails { Error } {
     if !matches(request,response) { fail .Mismatch }
     let limit: u16 = match request.opt_index() {
         .Some(i) => std.num.max(512,std.num.min(max_size,request.additional[i].class))
         .None => 512
     }
-    let packet = response.pack()?
-    if packet.len() <= limit.to_u64() { return packet }
-    let small = Msg { id: response.id, flags: response.flags | TC, question: response.question.clone() }
-    // Keep OPT: it carries the extended rcode bits and the EDNS parameters.
-    if response.opt_index() is .Some(i) { small.additional.push(response.additional[i].clone()) }
-    let truncated = small.pack()?
-    if truncated.len() > limit.to_u64() { fail .TooLarge }
-    truncated
+    let reply = response.clone()
+    let compress = reply.truncate(limit.to_u64())?
+    let packet = reply.pack(compress)?
+    // Still too big: the question alone overflows, or a TSIG reply.
+    if packet.len() > limit.to_u64() { fail .TooLarge }
+    packet
 }
 
 // Shared by both transports: decode, reject responses, run the handler and

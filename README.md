@@ -63,7 +63,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   `client.lookup` for a random ID, or `client.exchange(addr, msg)` for a
   caller-built message. The latter preserves your ID and flags.
 - `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
-  disable compression and `dns.unpack(packet.view_of())` to parse it.
+  disable compression and `dns.unpack(packet.view_of())` to parse it. As in
+  miekg, names that may not be compressed (SRV and DNAME targets) can still
+  be pointed to by later names. `msg.len(compress)` is the exact packed
+  size, like miekg `Msg.Len`, and is not capped at 64 KiB. `msg.clone()` is a
+  deep copy (miekg `Msg.Copy`).
   The codec checks bounds, RDLENGTH and the 63-octet label and 255-octet
   name limits, and rejects reserved label types and trailing bytes. A
   compression pointer must lead strictly backwards and the name it reaches
@@ -77,6 +81,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   release: a space is now `\ ` rather than `\032` (`a\032b.` normalizes to
   `a\ b.`), and `"`, `'`, `@`, `;`, `(`, `)` are escaped too. TCP length
   framing is handled separately.
+- `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
+  per RRset, with a 512-octet floor, and returns whether to pack compressed:
+  false if the message already fits uncompressed, which leaves it
+  unchanged. Otherwise it keeps records in order while they fit compressed
+  and stops at the first that does not. OPT is kept and moved last, TC is
+  set if any record (additional included) was dropped, and a message ending
+  in TSIG is left alone.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -110,7 +121,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
   framed request on an accepted socket, leaving it nonblocking. The caller
   owns socket lifetime, request loops, concurrency and policy. The UDP
-  helper returns a truncated question-only reply when the answer is too big.
+  helper truncates to the requester's payload size (512 without OPT, capped
+  by the server's `max_size`) with `truncate`: it keeps the records that
+  fit, sets TC if any were dropped, keeps OPT, and sends a reply that fits
+  uncompressed without compression. It fails with `TooLarge` if the header,
+  question and OPT alone exceed the limit.
   See [the test server](interop/main.blood).
 
 ## Verification

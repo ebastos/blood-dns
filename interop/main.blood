@@ -98,6 +98,43 @@ priv fn names_wire() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error 
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// Stdin: frames of a 2-byte size, a 2-byte length and a message. Per frame,
+// writes "<len compressed> <len uncompressed> <compress 0|1> <hex>", the hex
+// being the message after `truncate(size)` packed as it advises, or
+// "err <kind>".
+priv fn truncate() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(16777216)?
+    let w = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos+4 <= w.len() {
+        let size = std.bytes.load_u16_be(w,pos).to_u64()
+        let n = std.bytes.load_u16_be(w,pos+2).to_u64()
+        pos += 4
+        if pos+n > w.len() { fail .ShortPacket }
+        match try truncate_row(w[pos..pos+n],size,mut out) {
+            .Ok(_) => ()
+            .Err(e) => {
+                out.push_str("err ")
+                out.push_str(error_kind(e))
+            }
+        }
+        out.push_byte('\n')
+        pos += n
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn truncate_row(wire: [u8], size: u64, mut out: std.bytes.Bytes) fails { dns.Error } {
+    let m = dns.unpack(wire)?
+    let row = std.bytes.Bytes.new()
+    row.push_str("${m.len(true)?} ${m.len(false)?} ")
+    let compress = m.truncate(size)?
+    row.push_str(if compress { "1 " } else { "0 " })
+    for b in m.pack(compress)? { row.push_hex(b.to_u64(),2,.Lower) }
+    out.push_bytes(row.view_of())
+}
+
 priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
 
 // One "a<TAB>b" pair per line in, one tab-separated row of helper results out.
@@ -122,6 +159,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
         if mode == "wire" { round_trip()?; return }
         if mode == "names" { names()?; return }
         if mode == "names-wire" { names_wire()?; return }
+        if mode == "truncate" { truncate()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
