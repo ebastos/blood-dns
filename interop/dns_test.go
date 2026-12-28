@@ -561,7 +561,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 	}
 	text := func(n int) string { return strings.Repeat(string(rune('a'+r.Intn(26))), n) }
 	record := func() dns.RR {
-		switch r.Intn(38) {
+		switch r.Intn(41) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IPv4(192, 0, 2, byte(r.Intn(256))).To4()}
 		case 1:
@@ -658,6 +658,8 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			return &dns.CSYNC{Hdr: hdr(dns.TypeCSYNC), Serial: r.Uint32(), Flags: 3, TypeBitMap: []uint16{dns.TypeA, dns.TypeNS, uint16(1000 + r.Intn(64000))}}
 		case 36:
 			return &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: 1, Hash: 1, Digest: hex.EncodeToString([]byte(text(48)))}
+		case 37, 38, 39:
+			return miscRR(r, hdr, pick, func() string { return text(r.Intn(40)) }, func(n int) []byte { return []byte(text(n)) }, true)
 		default:
 			return &dns.RFC3597{Hdr: hdr(65280), Rdata: hex.EncodeToString([]byte(text(r.Intn(30))))}
 		}
@@ -852,7 +854,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 	}
 	txt := func() string { return escapeBytes(randBytes(r.Intn(20), ""), false) }
 	record := func() dns.RR {
-		switch r.Intn(45) {
+		switch r.Intn(51) {
 		case 0:
 			return &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -891,7 +893,10 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 				dns.TypeSMIMEA, dns.TypeOPENPGPKEY, dns.TypeURI, dns.TypeSPF, dns.TypeNAPTR, dns.TypeCERT, dns.TypeLOC,
 				dns.TypeSVCB, dns.TypeHTTPS, dns.TypeDS, dns.TypeCDS, dns.TypeDNSKEY, dns.TypeCDNSKEY,
 				dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeKEY, dns.TypeSIG,
-				dns.TypeDLV, dns.TypeTA, dns.TypeCSYNC, dns.TypeZONEMD}
+				dns.TypeDLV, dns.TypeTA, dns.TypeCSYNC, dns.TypeZONEMD, dns.TypeMB, dns.TypeMD, dns.TypeMF,
+				dns.TypeMG, dns.TypeMR, dns.TypeMINFO, dns.TypeNSAPPTR, dns.TypeTALINK, dns.TypeKX, dns.TypePX,
+				dns.TypeRT, dns.TypeLP, dns.TypeL32, dns.TypeL64, dns.TypeNID, dns.TypeEUI48, dns.TypeEUI64,
+				dns.TypeUID, dns.TypeGID, dns.TypeX25, dns.TypeUINFO, dns.TypeGPOS}
 			return &dns.ANY{Hdr: hdr(codes[r.Intn(len(codes))])}
 		case 13:
 			// CAA with only the flag byte, or a flag and a tag.
@@ -1018,7 +1023,7 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 			return &dns.KEY{DNSKEY: dns.DNSKEY{Hdr: hdr(dns.TypeKEY), Flags: uint16(r.Intn(65536)), Protocol: uint8(r.Intn(256)),
 				Algorithm: uint8(r.Intn(256)), PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(70), ""))}}
 		case 39:
-			// SIG(0) has type covered 0 and times a few minutes apart.
+			// SIG(0) often has type covered 0, and times a few minutes apart.
 			inc := r.Uint32()
 			return &dns.SIG{RRSIG: dns.RRSIG{Hdr: hdr(dns.TypeSIG), TypeCovered: uint16(r.Intn(2) * r.Intn(65536)), Algorithm: uint8(r.Intn(256)),
 				Labels: uint8(r.Intn(256)), OrigTtl: r.Uint32(), Expiration: inc + uint32(r.Intn(600)), Inception: inc,
@@ -1035,6 +1040,8 @@ func presentCorpus(r *rand.Rand) []presentFrame {
 		case 42, 43:
 			return &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: uint8(r.Intn(256)), Hash: uint8(r.Intn(256)),
 				Digest: hex.EncodeToString(randBytes([]int{0, 1, 48, 64, 200}[r.Intn(5)], ""))}
+		case 44, 45, 46, 47, 48, 49:
+			return miscRR(r, hdr, name, txt, func(n int) []byte { return randBytes(n, "") }, false)
 		default:
 			return &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(250))), Rdata: hex.EncodeToString(randBytes(r.Intn(12), ""))}
 		}
@@ -1170,7 +1177,11 @@ var emptyForm = map[uint16]bool{
 	dns.TypeLOC: true, dns.TypeSVCB: true, dns.TypeHTTPS: true, dns.TypeDS: true, dns.TypeCDS: true,
 	dns.TypeDNSKEY: true, dns.TypeCDNSKEY: true, dns.TypeRRSIG: true, dns.TypeNSEC: true, dns.TypeNSEC3: true,
 	dns.TypeNSEC3PARAM: true, dns.TypeKEY: true, dns.TypeSIG: true, dns.TypeDLV: true, dns.TypeTA: true,
-	dns.TypeCSYNC: true, dns.TypeZONEMD: true,
+	dns.TypeCSYNC: true, dns.TypeZONEMD: true, dns.TypeMB: true, dns.TypeMD: true, dns.TypeMF: true,
+	dns.TypeMG: true, dns.TypeMR: true, dns.TypeMINFO: true, dns.TypeNSAPPTR: true, dns.TypeTALINK: true,
+	dns.TypeKX: true, dns.TypePX: true, dns.TypeRT: true, dns.TypeLP: true, dns.TypeL32: true, dns.TypeL64: true,
+	dns.TypeNID: true, dns.TypeEUI48: true, dns.TypeEUI64: true, dns.TypeUID: true, dns.TypeGID: true,
+	dns.TypeX25: true, dns.TypeUINFO: true, dns.TypeGPOS: true,
 }
 
 // expectRepack is the uncompressed wire Blood should repack m as: miekg's
@@ -1497,6 +1508,73 @@ func TestSVCBRejectionParity(t *testing.T) {
 // typeBitmap is a sorted, duplicate-free type list as miekg's packDataNsec
 // needs: window 0 types, window boundaries, the top of the range and
 // arbitrary codes, empty a fifth of the time.
+// miscRR returns one of the remaining simple types miekg types (see
+// misc.blood). With lenExact set it avoids what miekg's Len overcounts:
+// a DHCID digest that is not a multiple of 3 octets (str is expected to
+// give strings without escapes then).
+func miscRR(r *rand.Rand, hdr func(uint16) dns.RR_Header, name func() string, str func() string, blob func(int) []byte, lenExact bool) dns.RR {
+	pref := func() uint16 { return []uint16{0, 1, 10, 65535, uint16(r.Intn(65536))}[r.Intn(5)] }
+	switch r.Intn(27) {
+	case 0:
+		return &dns.MB{Hdr: hdr(dns.TypeMB), Mb: name()}
+	case 1:
+		return &dns.MD{Hdr: hdr(dns.TypeMD), Md: name()}
+	case 2:
+		return &dns.MF{Hdr: hdr(dns.TypeMF), Mf: name()}
+	case 3:
+		return &dns.MG{Hdr: hdr(dns.TypeMG), Mg: name()}
+	case 4:
+		return &dns.MR{Hdr: hdr(dns.TypeMR), Mr: name()}
+	case 5:
+		return &dns.MINFO{Hdr: hdr(dns.TypeMINFO), Rmail: name(), Email: name()}
+	case 6:
+		return &dns.NSAPPTR{Hdr: hdr(dns.TypeNSAPPTR), Ptr: name()}
+	case 7:
+		return &dns.TALINK{Hdr: hdr(dns.TypeTALINK), PreviousName: name(), NextName: name()}
+	case 8:
+		return &dns.KX{Hdr: hdr(dns.TypeKX), Preference: pref(), Exchanger: name()}
+	case 9:
+		return &dns.PX{Hdr: hdr(dns.TypePX), Preference: pref(), Map822: name(), Mapx400: name()}
+	case 10:
+		return &dns.RT{Hdr: hdr(dns.TypeRT), Preference: pref(), Host: name()}
+	case 11:
+		return &dns.LP{Hdr: hdr(dns.TypeLP), Preference: pref(), Fqdn: name()}
+	case 12:
+		return &dns.L32{Hdr: hdr(dns.TypeL32), Preference: pref(), Locator32: net.IP(blob(4))}
+	case 13:
+		return &dns.L64{Hdr: hdr(dns.TypeL64), Preference: pref(), Locator64: r.Uint64()}
+	case 14:
+		return &dns.NID{Hdr: hdr(dns.TypeNID), Preference: pref(), NodeID: r.Uint64()}
+	case 15:
+		return &dns.EUI48{Hdr: hdr(dns.TypeEUI48), Address: r.Uint64() >> 16}
+	case 16:
+		return &dns.EUI64{Hdr: hdr(dns.TypeEUI64), Address: r.Uint64()}
+	case 17:
+		return &dns.UID{Hdr: hdr(dns.TypeUID), Uid: r.Uint32()}
+	case 18:
+		return &dns.GID{Hdr: hdr(dns.TypeGID), Gid: r.Uint32()}
+	case 19:
+		return &dns.X25{Hdr: hdr(dns.TypeX25), PSDNAddress: str()}
+	case 20:
+		return &dns.UINFO{Hdr: hdr(dns.TypeUINFO), Uinfo: str()}
+	case 21:
+		return &dns.GPOS{Hdr: hdr(dns.TypeGPOS), Longitude: str(), Latitude: str(), Altitude: str()}
+	case 22:
+		return &dns.AVC{Hdr: hdr(dns.TypeAVC), Txt: []string{str(), str()}[:1+r.Intn(2)]}
+	case 23:
+		return &dns.NINFO{Hdr: hdr(dns.TypeNINFO), ZSData: []string{str()}}
+	case 24:
+		return &dns.EID{Hdr: hdr(dns.TypeEID), Endpoint: hex.EncodeToString(blob(r.Intn(20)))}
+	case 25:
+		return &dns.NIMLOC{Hdr: hdr(dns.TypeNIMLOC), Locator: hex.EncodeToString(blob(r.Intn(20)))}
+	}
+	n := r.Intn(40)
+	if lenExact {
+		n -= n % 3
+	}
+	return &dns.DHCID{Hdr: hdr(dns.TypeDHCID), Digest: base64.StdEncoding.EncodeToString(blob(n))}
+}
+
 func typeBitmap(r *rand.Rand) []uint16 {
 	if r.Intn(5) == 0 {
 		return nil
@@ -1552,6 +1630,25 @@ func TestDNSSECRejectionParity(t *testing.T) {
 		{dns.TypeCSYNC, "00", false}, {dns.TypeCSYNC, "00000001", true}, {dns.TypeCSYNC, "0000000100", false},
 		{dns.TypeZONEMD, "000000", false}, {dns.TypeZONEMD, "00000001", true}, {dns.TypeZONEMD, "0000000101", true},
 		{dns.TypeZONEMD, "000000010101", false}, {dns.TypeZONEMD, "000000010101abcd", false},
+		{dns.TypeKEY, "02", false}, {dns.TypeDLV, "00", false}, {dns.TypeTA, "00", false},
+		// The other typed RRs (misc.blood).
+		{dns.TypeMB, "01", false}, {dns.TypeMB, "00", false}, {dns.TypeMB, "0000", false},
+		{dns.TypeMINFO, "00", true}, {dns.TypeMINFO, "0000", false}, {dns.TypeTALINK, "00", true},
+		{dns.TypeKX, "00", false}, {dns.TypeKX, "000a", true}, {dns.TypeKX, "000a00", false},
+		{dns.TypePX, "000a", true}, {dns.TypePX, "000a00", true}, {dns.TypePX, "000a0000", false},
+		{dns.TypeRT, "0001", true}, {dns.TypeLP, "0002", true}, {dns.TypeLP, "000200", false},
+		{dns.TypeL32, "0003", true}, {dns.TypeL32, "00030a", false}, {dns.TypeL32, "00030a010203", false},
+		{dns.TypeL64, "0004", true}, {dns.TypeL64, "000420010db8", false}, {dns.TypeL64, "000420010db81140abcd", false},
+		{dns.TypeNID, "0005", true}, {dns.TypeNID, "00050014", false}, {dns.TypeNID, "000500144fffff20ee6400", false},
+		{dns.TypeEUI48, "00005e00", false}, {dns.TypeEUI48, "00005e0053ab", false}, {dns.TypeEUI48, "00005e0053ab00", false},
+		{dns.TypeEUI64, "00005e0053ab", false}, {dns.TypeEUI64, "00005eef10000042", false},
+		{dns.TypeUID, "01", false}, {dns.TypeGID, "00000001", false}, {dns.TypeGID, "0000000100", false},
+		{dns.TypeX25, "05", false}, {dns.TypeX25, "0531", false}, {dns.TypeX25, "00", false}, {dns.TypeX25, "0131", false},
+		{dns.TypeX25, "013100", false}, {dns.TypeUINFO, "02ff22", false}, {dns.TypeUINFO, "0300", false},
+		{dns.TypeGPOS, "00", true}, {dns.TypeGPOS, "0000", true}, {dns.TypeGPOS, "000000", false},
+		{dns.TypeGPOS, "01310132", true}, {dns.TypeGPOS, "0131013201", false},
+		{dns.TypeAVC, "", false}, {dns.TypeAVC, "02", false}, {dns.TypeAVC, "0161", false}, {dns.TypeAVC, "016100", false},
+		{dns.TypeNINFO, "05", false}, {dns.TypeEID, "ab", false}, {dns.TypeNIMLOC, "00ff", false}, {dns.TypeDHCID, "000201", false},
 	}
 	for _, b := range bitmaps {
 		cases = append(cases, rcase{dns.TypeNSEC, "00" + b, false}, rcase{dns.TypeNSEC3, "010000000000" + b, false},

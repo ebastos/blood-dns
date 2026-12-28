@@ -1,0 +1,169 @@
+namespace dns
+
+// The remaining simple types miekg types: the RFC 1035 mailbox records,
+// the name-bearing KX, PX, RT, LP, TALINK and NSAP-PTR, the ILNP locators
+// (RFC 6742), EUI48/EUI64 (RFC 7043), UID/GID/UINFO, X25, GPOS (RFC 1712),
+// the TXT-like AVC and NINFO, and the opaque EID, NIMLOC and DHCID. Wire and
+// presentation follow miekg types.go and zmsg.go.
+
+// Only `RR.rtype`'s arm for these variants calls this.
+priv fn misc_type(data: Data) -> u16 {
+    match data {
+        .Mb(_) => MB
+        .Md(_) => MD
+        .Mf(_) => MF
+        .Mg(_) => MG
+        .Mr(_) => MR
+        .Minfo { .. } => MINFO
+        .Nsapptr(_) => NSAPPTR
+        .Talink { .. } => TALINK
+        .Kx { .. } => KX
+        .Px { .. } => PX
+        .Rt { .. } => RT
+        .Lp { .. } => LP
+        .L32 { .. } => L32
+        .L64 { .. } => L64
+        .Nid { .. } => NID
+        .Eui48(_) => EUI48
+        .Eui64(_) => EUI64
+        .Uid(_) => UID
+        .Gid(_) => GID
+        .X25(_) => X25
+        .Uinfo(_) => UINFO
+        .Gpos { .. } => GPOS
+        .Avc(_) => AVC
+        .Ninfo(_) => NINFO
+        .Eid(_) => EID
+        .Nimloc(_) => NIMLOC
+        .Dhcid(_) => DHCID
+        _ => 0
+    }
+}
+
+// MB, MD, MF, MG, MR and MINFO names may be compressed (RFC 1035 types);
+// the others are packed uncompressed, as miekg packs them.
+priv fn put_misc(mut e: Encoder, data: Data) fails { Error } {
+    match data {
+        .Mb(name) | .Md(name) | .Mf(name) | .Mg(name) | .Mr(name) => write_name(mut e,name,.Allowed)?
+        .Minfo { rmail, email } => {
+            write_name(mut e,rmail,.Allowed)?
+            write_name(mut e,email,.Allowed)?
+        }
+        .Nsapptr(name) => write_name(mut e,name,.Forbidden)?
+        .Talink { previous, next } => {
+            write_name(mut e,previous,.Forbidden)?
+            write_name(mut e,next,.Forbidden)?
+        }
+        .Kx { preference, exchanger } => {
+            e.buf.push_u16_be(preference)
+            write_name(mut e,exchanger,.Forbidden)?
+        }
+        .Px { preference, map822, mapx400 } => {
+            e.buf.push_u16_be(preference)
+            write_name(mut e,map822,.Forbidden)?
+            write_name(mut e,mapx400,.Forbidden)?
+        }
+        .Rt { preference, host } => {
+            e.buf.push_u16_be(preference)
+            write_name(mut e,host,.Forbidden)?
+        }
+        .Lp { preference, fqdn } => {
+            e.buf.push_u16_be(preference)
+            write_name(mut e,fqdn,.Forbidden)?
+        }
+        .L32 { preference, locator } => {
+            e.buf.push_u16_be(preference)
+            e.buf.push_u32_be(locator.bits())
+        }
+        .L64 { preference, locator } => {
+            e.buf.push_u16_be(preference)
+            put_u64(mut e.buf,locator)
+        }
+        .Nid { preference, node_id } => {
+            e.buf.push_u16_be(preference)
+            put_u64(mut e.buf,node_id)
+        }
+        // miekg's packUint48 drops the high 16 bits; Blood refuses them.
+        .Eui48(address) => {
+            if address >> 48 != 0 { fail .InvalidRecord }
+            e.buf.push_u16_be((address >> 32).to_u16())
+            e.buf.push_u32_be((address & 0xffffffff).to_u32())
+        }
+        .Eui64(address) => put_u64(mut e.buf,address)
+        .Uid(value) | .Gid(value) => e.buf.push_u32_be(value)
+        .X25(s) | .Uinfo(s) => put_chunks(mut e.buf,[s.clone()])?
+        .Gpos { longitude, latitude, altitude } => put_chunks(mut e.buf,[longitude.clone(),latitude.clone(),altitude.clone()])?
+        .Avc(chunks) | .Ninfo(chunks) => put_chunks(mut e.buf,chunks)?
+        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => e.buf.push_bytes(bytes.view_of())
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn put_u64(mut b: std.bytes.Bytes, x: u64) {
+    b.push_u32_be((x >> 32).to_u32())
+    b.push_u32_be((x & 0xffffffff).to_u32())
+}
+
+// --- present ---
+
+// miekg unpackString text, unquoted (X25, GPOS): `"` and `\` escaped,
+// bytes outside printable ASCII as \DDD, spaces as they are.
+priv fn push_bare(mut out: std.bytes.Bytes, s: Vec<u8>) {
+    for b in s { txt_byte(mut out,b) }
+}
+
+// miekg L64 and NID: 16 hex digits in four groups of 4.
+priv fn push_locator64(mut out: std.bytes.Bytes, x: u64, case: std.enc.Case) {
+    for i in 0..4u64 {
+        if i > 0 { out.push_byte(':') }
+        out.push_hex((x >> (48-16*i).to_u8()) & 0xffff,4,case)
+    }
+}
+
+// miekg euiToString: lower-case hex octets joined by `-`.
+priv fn push_eui(mut out: std.bytes.Bytes, x: u64, octets: u64) {
+    for i in 0..octets {
+        if i > 0 { out.push_byte('-') }
+        out.push_hex((x >> (8*(octets-1-i)).to_u8()) & 255,2,.Lower)
+    }
+}
+
+priv fn push_misc(mut out: std.bytes.Bytes, data: Data) {
+    match data {
+        .Mb(name) | .Md(name) | .Mf(name) | .Mg(name) | .Mr(name) | .Nsapptr(name) => out.push_str(sprint_name(name))
+        .Minfo { rmail, email } => out.push_str("${sprint_name(rmail)} ${sprint_name(email)}")
+        .Talink { previous, next } => out.push_str("${sprint_name(previous)} ${sprint_name(next)}")
+        .Kx { preference, exchanger } => out.push_str("$preference ${sprint_name(exchanger)}")
+        .Px { preference, map822, mapx400 } => out.push_str("$preference ${sprint_name(map822)} ${sprint_name(mapx400)}")
+        .Rt { preference, host } => out.push_str("$preference ${sprint_name(host)}")
+        .Lp { preference, fqdn } => out.push_str("$preference ${sprint_name(fqdn)}")
+        .L32 { preference, locator } => {
+            out.push_str("$preference ")
+            push_ipv4(mut out,locator.bits())
+        }
+        .L64 { preference, locator } => {
+            out.push_str("$preference ")
+            push_locator64(mut out,locator,.Upper)
+        }
+        .Nid { preference, node_id } => {
+            out.push_str("$preference ")
+            push_locator64(mut out,node_id,.Lower)
+        }
+        .Eui48(address) => push_eui(mut out,address,6)
+        .Eui64(address) => push_eui(mut out,address,8)
+        .Uid(value) | .Gid(value) => out.push_str("$value")
+        .X25(s) => push_bare(mut out,s)
+        .Uinfo(s) => push_chunks(mut out,[s.clone()])
+        .Gpos { longitude, latitude, altitude } => {
+            push_bare(mut out,longitude)
+            out.push_byte(' ')
+            push_bare(mut out,latitude)
+            out.push_byte(' ')
+            push_bare(mut out,altitude)
+        }
+        .Avc(chunks) | .Ninfo(chunks) => push_chunks(mut out,chunks)
+        .Eid(bytes) | .Nimloc(bytes) => for b in bytes { out.push_hex(b.to_u64(),2,.Upper) }
+        .Dhcid(bytes) => out.push_str(std.enc.base64_str(bytes.view_of(),.Standard))
+        _ => ()
+    }
+}

@@ -96,6 +96,41 @@ pub enum Data {
     Csync { serial: u32, flags: u16, types: Vec<u16> },
     /// ZONEMD (RFC 8976). The digest prints in lower-case hex, as miekg's.
     Zonemd { serial: u32, scheme: u8, hash: u8, digest: Vec<u8> },
+    /// RFC 1035 mailbox records (see misc.blood); their names may be
+    /// compressed.
+    Mb { name: str },
+    Md { name: str },
+    Mf { name: str },
+    Mg { name: str },
+    Mr { name: str },
+    Minfo { rmail: str, email: str },
+    /// Names packed uncompressed, as miekg packs them.
+    Nsapptr { name: str },
+    Talink { previous: str, next: str },
+    Kx { preference: u16, exchanger: str },
+    Px { preference: u16, map822: str, mapx400: str },
+    Rt { preference: u16, host: str },
+    Lp { preference: u16, fqdn: str },
+    /// ILNP locators and node IDs (RFC 6742).
+    L32 { preference: u16, locator: std.sys.Ipv4Addr },
+    L64 { preference: u16, locator: u64 },
+    Nid { preference: u16, node_id: u64 },
+    /// EUI48 keeps its 48 bits in the low end of `address`.
+    Eui48 { address: u64 },
+    Eui64 { address: u64 },
+    Uid { value: u32 },
+    Gid { value: u32 },
+    /// One character-string each; GPOS has three (RFC 1712).
+    X25 { address: Vec<u8> },
+    Uinfo { text: Vec<u8> },
+    Gpos { longitude: Vec<u8>, latitude: Vec<u8>, altitude: Vec<u8> },
+    /// Character-strings, like TXT.
+    Avc { chunks: Vec<Vec<u8>> },
+    Ninfo { chunks: Vec<Vec<u8>> },
+    /// Opaque octets: EID and NIMLOC print in hex, DHCID in base64.
+    Eid { endpoint: Vec<u8> },
+    Nimloc { locator: Vec<u8> },
+    Dhcid { digest: Vec<u8> },
     Unknown { code: u16, bytes: Vec<u8> },
     /// A record of a typed `code` with no RDATA (RDLENGTH 0), as RFC 2136
     /// deletes send and miekg accepts for every type. Only for codes
@@ -127,6 +162,7 @@ pub fn RR.rtype(rr: RR) -> u16 {
         .Svcb(_) => SVCB
         .Https(_) => HTTPS
         .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => dnssec_type(rr.data)
+        .Mb(_) | .Md(_) | .Mf(_) | .Mg(_) | .Mr(_) | .Minfo { .. } | .Nsapptr(_) | .Talink { .. } | .Kx { .. } | .Px { .. } | .Rt { .. } | .Lp { .. } | .L32 { .. } | .L64 { .. } | .Nid { .. } | .Eui48(_) | .Eui64(_) | .Uid(_) | .Gid(_) | .X25(_) | .Uinfo(_) | .Gpos { .. } | .Avc(_) | .Ninfo(_) | .Eid(_) | .Nimloc(_) | .Dhcid(_) => misc_type(rr.data)
         .Unknown { code, .. } | .Empty { code } => code
     }
 }
@@ -198,6 +234,8 @@ pub fn has_typed_variant(code: u16) -> bool {
         NAPTR | CERT | LOC | SVCB | HTTPS => true
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => true
         KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
+        MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => true
+        AVC | NINFO | EID | NIMLOC | DHCID => true
         _ => false
     }
 }
@@ -211,6 +249,7 @@ pub fn has_empty_form(code: u16) -> bool {
         HINFO | RP | AFSDB | SSHFP | TLSA | SMIMEA | URI | NAPTR | CERT | LOC | SVCB | HTTPS => true
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM => true
         KEY | SIG | DLV | TA | CSYNC | ZONEMD => true
+        MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => true
         _ => false
     }
 }
@@ -228,6 +267,11 @@ pub fn empty_data(code: u16) -> Data {
         SPF => .Spf([])
         NULL => .Null([])
         OPENPGPKEY => .Openpgpkey([])
+        AVC => .Avc([])
+        NINFO => .Ninfo([])
+        EID => .Eid([])
+        NIMLOC => .Nimloc([])
+        DHCID => .Dhcid([])
         _ => .Unknown { code, bytes: [] }
     }
 }

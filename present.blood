@@ -509,6 +509,15 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
             RRSIG | SIG => "None 0 0 0 19700101000000 19700101000000 0  ",
             NSEC3 => "0 0 0 - ",
             NSEC3PARAM => "0 0 0 -",
+            MINFO | TALINK => " ",
+            KX | RT | LP => "0 ",
+            PX => "0  ",
+            L32 | UID | GID => "0",
+            L64 | NID => "0 0000:0000:0000:0000",
+            EUI48 => "00-00-00-00-00-00",
+            EUI64 => "00-00-00-00-00-00-00-00",
+            UINFO => "\"\"",
+            GPOS => "  ",
             _ => "",
         })
         .Rp { mbox, txt } => out.push_str("${sprint_name(mbox)} ${sprint_name(txt)}")
@@ -516,6 +525,7 @@ priv fn push_rdata(mut out: std.bytes.Bytes, data: Data) {
         .Naptr(n) => push_naptr(mut out,n)
         .Svcb(s) | .Https(s) => push_svcb(mut out,s)
         .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } => push_dnssec(mut out,data)
+        .Mb(_) | .Md(_) | .Mf(_) | .Mg(_) | .Mr(_) | .Minfo { .. } | .Nsapptr(_) | .Talink { .. } | .Kx { .. } | .Px { .. } | .Rt { .. } | .Lp { .. } | .L32 { .. } | .L64 { .. } | .Nid { .. } | .Eui48(_) | .Eui64(_) | .Uid(_) | .Gid(_) | .X25(_) | .Uinfo(_) | .Gpos { .. } | .Avc(_) | .Ninfo(_) | .Eid(_) | .Nimloc(_) | .Dhcid(_) => push_misc(mut out,data)
         .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) => push_blob(mut out,data)
         .Cert { .. } | .Loc(_) => push_blob(mut out,data)
         // Unreachable: RR.to_string prints these two itself.

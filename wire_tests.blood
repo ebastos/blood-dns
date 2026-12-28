@@ -740,7 +740,7 @@ test "bytes after the last record are ignored, as miekg does" {
 }
 
 test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
-    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, TSIG, 65280]
+    let codes: Vec<u16> = [A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, TXT, SRV, CAA, ANY, NULL, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY, URI, SPF, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, KEY, SIG, DLV, TA, CSYNC, ZONEMD, MB, MD, MF, MG, MR, MINFO, NSAPPTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID, GID, X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC, DHCID, TSIG, 65280]
     for code in codes {
         assert unpack(one_answer(code,[]).view_of())?.answer[0].data == empty_data(code)
     }
@@ -748,6 +748,8 @@ test "empty_data is what unpack gives for RDLENGTH 0, for every type" {
     assert empty_data(OPT) == .Opt([]) && empty_data(TSIG) == .Unknown { code: TSIG, bytes: [] }
     assert empty_data(HINFO) == .Empty { code: HINFO } && empty_data(SPF) == .Spf([])
     assert empty_data(NULL) == .Null([]) && empty_data(OPENPGPKEY) == .Openpgpkey([])
+    assert empty_data(AVC) == .Avc([]) && empty_data(NINFO) == .Ninfo([]) && empty_data(EID) == .Eid([])
+    assert empty_data(NIMLOC) == .Nimloc([]) && empty_data(DHCID) == .Dhcid([]) && empty_data(MB) == .Empty { code: MB }
     // Each packs with no RDATA.
     let m = Msg.query(1,".",A)
     for code in codes { m.answer.push(RR { name: ".", class: ANY, data: empty_data(code) }) }
@@ -844,6 +846,16 @@ test "empty RDATA of the simple types prints miekg's zero values" {
         (KEY, ".\t0\tIN\tKEY\t0 0 0 "), (DLV, ".\t0\tIN\tDLV\t0 0 0 "), (TA, ".\t0\tIN\tTA\t0 0 0 "),
         (SIG, ".\t0\tIN\tSIG\tNone 0 0 0 19700101000000 19700101000000 0  "),
         (CSYNC, ".\t0\tIN\tCSYNC\t0 0"), (ZONEMD, ".\t0\tIN\tZONEMD\t0 0 0 "),
+        (MB, ".\t0\tIN\tMB\t"), (MD, ".\t0\tIN\tMD\t"), (MF, ".\t0\tIN\tMF\t"), (MG, ".\t0\tIN\tMG\t"),
+        (MR, ".\t0\tIN\tMR\t"), (MINFO, ".\t0\tIN\tMINFO\t "), (NSAPPTR, ".\t0\tIN\tNSAP-PTR\t"),
+        (TALINK, ".\t0\tIN\tTALINK\t "), (KX, ".\t0\tIN\tKX\t0 "), (PX, ".\t0\tIN\tPX\t0  "),
+        (RT, ".\t0\tIN\tRT\t0 "), (LP, ".\t0\tIN\tLP\t0 "), (L32, ".\t0\tIN\tL32\t0"),
+        (L64, ".\t0\tIN\tL64\t0 0000:0000:0000:0000"), (NID, ".\t0\tIN\tNID\t0 0000:0000:0000:0000"),
+        (EUI48, ".\t0\tIN\tEUI48\t00-00-00-00-00-00"), (EUI64, ".\t0\tIN\tEUI64\t00-00-00-00-00-00-00-00"),
+        (UID, ".\t0\tIN\tUID\t0"), (GID, ".\t0\tIN\tGID\t0"), (X25, ".\t0\tIN\tX25\t"),
+        (UINFO, ".\t0\tIN\tUINFO\t\"\""), (GPOS, ".\t0\tIN\tGPOS\t  "),
+        (AVC, ".\t0\tIN\tAVC\t"), (NINFO, ".\t0\tIN\tNINFO\t"), (EID, ".\t0\tIN\tEID\t"),
+        (NIMLOC, ".\t0\tIN\tNIMLOC\t"), (DHCID, ".\t0\tIN\tDHCID\t"),
         (LOC, ".\t0\tIN\tLOC\t596 31 23.648 S 596 31 23.648 W -100000m 0.00m 0.00m 0.00m"),
     ]
     for (code, s) in want {
@@ -875,6 +887,8 @@ test "RDATA ending between fields is rejected" {
         (NSEC3PARAM, [1, 0, 0, 10, 4]), (KEY, [2, 0]), (KEY, [2, 0, 3]), (SIG, [0, 0]),
         (SIG, [0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 16, 146]), (DLV, [0, 1]), (TA, [0, 1, 8]),
         (CSYNC, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1]), (ZONEMD, [0, 0, 0, 1, 1]),
+        (MINFO, [0]), (TALINK, [0]), (KX, [0, 10]), (PX, [0, 10]), (PX, [0, 10, 0]), (RT, [0, 1]),
+        (LP, [0, 2]), (L32, [0, 3]), (L64, [0, 4]), (NID, [0, 5]), (GPOS, [0]), (GPOS, [0, 0]),
     ]
     for (code, rdata) in cut { assert (try unpack(one_answer(code,rdata.view_of()).view_of())).is_err() }
     // Truncated inside a field: miekg rejects these too.
@@ -882,6 +896,10 @@ test "RDATA ending between fields is rejected" {
     assert (try unpack(one_answer(SPF,[5u8, 65u8]).view_of())).is_err()
     assert (try unpack(one_answer(NSEC3,[1u8, 0u8, 0u8, 10u8, 2u8, 0xaau8]).view_of())).is_err()
     assert (try unpack(one_answer(NSEC3PARAM,[1u8, 0u8, 0u8, 10u8, 2u8, 0xaau8]).view_of())).is_err()
+    assert (try unpack(one_answer(L32,[0u8, 3u8, 10u8]).view_of())).is_err()
+    assert (try unpack(one_answer(EUI48,[0u8, 0u8, 0x5eu8, 0u8]).view_of())).is_err()
+    assert (try unpack(one_answer(NID,[0u8, 5u8, 0u8, 0x14u8]).view_of())).is_err()
+    assert (try unpack(one_answer(X25,[5u8, 0x31u8]).view_of())).is_err()
 }
 
 priv fn loc(size: u8, horiz_pre: u8, vert_pre: u8, latitude: u32, longitude: u32, altitude: u32) -> RR {
@@ -1158,6 +1176,86 @@ test "KEY, SIG, DLV, TA, CSYNC and ZONEMD pack, unpack and print as miekg does" 
     assert (try unpack(one_answer(CSYNC,[0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]).view_of())).is_err()
     assert (try unpack(one_answer(CSYNC,[0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8, 1u8, 64u8, 0u8, 1u8, 64u8]).view_of())).is_err()
     assert (try Msg { id: 0, answer: [ex_rr(.Csync { serial: 1, flags: 0, types: [8, 1] })] }.pack()).is_err()
+}
+
+test "the remaining simple miekg types pack, unpack and print as miekg does" {
+    let dhcid = std.enc.hex_decode_vec("000201636fc0b8271c82825bb1ac5c41cf5351aa69b4febd94e8f17cdb95000da48c40")?
+    let m = Msg { id: 0, answer: [
+        ex_rr(.Mb("mail.example.com.")),
+        ex_rr(.Md("mail.example.com.")),
+        ex_rr(.Mf("a.mail.example.com.")),
+        ex_rr(.Mg("x.example.com.")),
+        ex_rr(.Mr("example.com.")),
+        ex_rr(.Minfo { rmail: "r.example.com.", email: "e.example.com." }),
+        ex_rr(.Nsapptr("nsap.example.com.")),
+        ex_rr(.Talink { previous: "p.example.com.", next: "n.example.com." }),
+        ex_rr(.Kx { preference: 10, exchanger: "kx.example.com." }),
+        ex_rr(.Px { preference: 65535, map822: "a.b.", mapx400: "c.d." }),
+        ex_rr(.Rt { preference: 1, host: "rt.example.com." }),
+        ex_rr(.Lp { preference: 2, fqdn: "lp.example.com." }),
+        ex_rr(.L32 { preference: 3, locator: std.sys.Ipv4Addr.from_bits(0x0a010203) }),
+        ex_rr(.L64 { preference: 4, locator: 0x20010db81140abcd }),
+        ex_rr(.Nid { preference: 5, node_id: 0x00144fffff20ee64 }),
+        ex_rr(.Eui48(0x00005e0053ab)),
+        ex_rr(.Eui64(0x00005eef10000042)),
+        ex_rr(.Uid(0xffffffff)),
+        ex_rr(.Gid(0)),
+        ex_rr(.X25(str_bytes("311061700956"))),
+        ex_rr(.Uinfo(str_bytes("a \"b"))),
+        ex_rr(.Gpos { longitude: str_bytes("-32.6882"), latitude: str_bytes("116.8652"), altitude: str_bytes("10.0") }),
+        ex_rr(.X25([0x61, 0x20, 0x62, 0x22, 0xff])),
+        ex_rr(.Avc([str_bytes("app-name:WOLFGANG|app-class:OAM"), []])),
+        ex_rr(.Ninfo([str_bytes("zs")])),
+        ex_rr(.Eid([0xab, 0xcd, 0xef])),
+        ex_rr(.Nimloc([0x00, 0xff])),
+        ex_rr(.Dhcid(dhcid)),
+        RR { name: "kx.example.com.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) },
+    ] }
+    // miekg's compressed Pack: MB, MD, MF, MG, MR and MINFO names are
+    // compressed, the others are not, and the last owner points into KX.
+    let wire = std.enc.hex_decode_vec("000000000000001d00000000076578616d706c6503636f6d00000700010000012c0007046d61696cc00cc00c000300010000012c0002c023c00c000400010000012c00040161c023c00c000800010000012c00040178c00cc00c000900010000012c0002c00cc00c000e00010000012c00080172c00c0165c00cc00c001700010000012c0012046e736170076578616d706c6503636f6d00c00c003a00010000012c001e0170076578616d706c6503636f6d00016e076578616d706c6503636f6d00c00c002400010000012c0012000a026b78076578616d706c6503636f6d00c00c001a00010000012c000cffff01610162000163016400c00c001500010000012c00120001027274076578616d706c6503636f6d00c00c006b00010000012c00120002026c70076578616d706c6503636f6d00c00c006900010000012c000600030a010203c00c006a00010000012c000a000420010db81140abcdc00c006800010000012c000a000500144fffff20ee64c00c006c00010000012c000600005e0053abc00c006d00010000012c000800005eef10000042c00c006500010000012c0004ffffffffc00c006600010000012c000400000000c00c001300010000012c000d0c333131303631373030393536c00c006400010000012c00050461202262c00c001b00010000012c0017082d33322e36383832083131362e383635320431302e30c00c001300010000012c00060561206222ffc00c010200010000012c00211f6170702d6e616d653a574f4c4647414e477c6170702d636c6173733a4f414d00c00c003800010000012c0003027a73c00c001f00010000012c0003abcdefc00c002000010000012c000200ffc00c003100010000012c0023000201636fc0b8271c82825bb1ac5c41cf5351aa69b4febd94e8f17cdb95000da48c40c0d0000100010000012c000401020304")?
+    assert m.pack()? == wire
+    assert m.len()? == wire.len()
+    assert unpack(wire.view_of())? == m
+    let want: Vec<str> = [
+        "example.com.\t300\tIN\tMB\tmail.example.com.",
+        "example.com.\t300\tIN\tMD\tmail.example.com.",
+        "example.com.\t300\tIN\tMF\ta.mail.example.com.",
+        "example.com.\t300\tIN\tMG\tx.example.com.",
+        "example.com.\t300\tIN\tMR\texample.com.",
+        "example.com.\t300\tIN\tMINFO\tr.example.com. e.example.com.",
+        "example.com.\t300\tIN\tNSAP-PTR\tnsap.example.com.",
+        "example.com.\t300\tIN\tTALINK\tp.example.com. n.example.com.",
+        "example.com.\t300\tIN\tKX\t10 kx.example.com.",
+        "example.com.\t300\tIN\tPX\t65535 a.b. c.d.",
+        "example.com.\t300\tIN\tRT\t1 rt.example.com.",
+        "example.com.\t300\tIN\tLP\t2 lp.example.com.",
+        "example.com.\t300\tIN\tL32\t3 10.1.2.3",
+        "example.com.\t300\tIN\tL64\t4 2001:0DB8:1140:ABCD",
+        "example.com.\t300\tIN\tNID\t5 0014:4fff:ff20:ee64",
+        "example.com.\t300\tIN\tEUI48\t00-00-5e-00-53-ab",
+        "example.com.\t300\tIN\tEUI64\t00-00-5e-ef-10-00-00-42",
+        "example.com.\t300\tIN\tUID\t4294967295",
+        "example.com.\t300\tIN\tGID\t0",
+        "example.com.\t300\tIN\tX25\t311061700956",
+        "example.com.\t300\tIN\tUINFO\t\"a \\\"b\"",
+        "example.com.\t300\tIN\tGPOS\t-32.6882 116.8652 10.0",
+        "example.com.\t300\tIN\tX25\ta b\\\"\\255",
+        "example.com.\t300\tIN\tAVC\t\"app-name:WOLFGANG|app-class:OAM\" \"\"",
+        "example.com.\t300\tIN\tNINFO\t\"zs\"",
+        "example.com.\t300\tIN\tEID\tABCDEF",
+        "example.com.\t300\tIN\tNIMLOC\t00FF",
+        "example.com.\t300\tIN\tDHCID\tAAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=",
+        "kx.example.com.\t300\tIN\tA\t1.2.3.4",
+    ]
+    for i in 0..want.len() { assert m.answer[i].to_string() == want[i] }
+    // miekg's packUint48 drops the high bits; Blood refuses them.
+    assert (try Msg { id: 0, answer: [ex_rr(.Eui48(1u64 << 48))] }.pack()).is_err()
+    // Character-strings over 255 octets do not pack.
+    let long: Vec<u8> = []
+    for _ in 0..256u64 { long.push(0x61) }
+    assert (try Msg { id: 0, answer: [ex_rr(.X25(long.clone()))] }.pack()).is_err()
+    assert (try Msg { id: 0, answer: [ex_rr(.Gpos { longitude: [], latitude: long.clone(), altitude: [] })] }.pack()).is_err()
 }
 
 test "RRSIG times print as UTC YYYYMMDDHHMMSS, as miekg TimeToString does" {

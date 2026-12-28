@@ -46,6 +46,11 @@ priv fn Reader.chars(mut r: Reader) -> Vec<u8> fails { Error } {
     r.take(n)?
 }
 
+priv fn Reader.u64(mut r: Reader) -> u64 fails { Error } {
+    let hi = r.u32()?.to_u64()
+    (hi << 32) | r.u32()?.to_u64()
+}
+
 priv fn Reader.name(mut r: Reader) -> str fails { Error } { read_name(r.w,mut r.pos)? }
 
 priv fn parse_aaaa(mut r: Reader) -> Data fails { Error } {
@@ -276,6 +281,75 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
     }
 }
 
+// Only `parse_data`'s arm for these codes calls this (see misc.blood).
+priv fn parse_misc(mut r: Reader, code: u16) -> Data fails { Error } {
+    match code {
+        MB => .Mb(r.name()?)
+        MD => .Md(r.name()?)
+        MF => .Mf(r.name()?)
+        MG => .Mg(r.name()?)
+        MR => .Mr(r.name()?)
+        NSAPPTR => .Nsapptr(r.name()?)
+        MINFO => {
+            let rmail = r.name()?
+            .Minfo { rmail, email: r.name()? }
+        }
+        TALINK => {
+            let previous = r.name()?
+            .Talink { previous, next: r.name()? }
+        }
+        KX => {
+            let preference = r.u16()?
+            .Kx { preference, exchanger: r.name()? }
+        }
+        PX => {
+            let preference = r.u16()?
+            let map822 = r.name()?
+            .Px { preference, map822, mapx400: r.name()? }
+        }
+        RT => {
+            let preference = r.u16()?
+            .Rt { preference, host: r.name()? }
+        }
+        LP => {
+            let preference = r.u16()?
+            .Lp { preference, fqdn: r.name()? }
+        }
+        L32 => {
+            let preference = r.u16()?
+            .L32 { preference, locator: std.sys.Ipv4Addr.from_bits(r.u32()?) }
+        }
+        L64 => {
+            let preference = r.u16()?
+            .L64 { preference, locator: r.u64()? }
+        }
+        NID => {
+            let preference = r.u16()?
+            .Nid { preference, node_id: r.u64()? }
+        }
+        EUI48 => {
+            let hi = r.u16()?.to_u64()
+            .Eui48((hi << 32) | r.u32()?.to_u64())
+        }
+        EUI64 => .Eui64(r.u64()?)
+        UID => .Uid(r.u32()?)
+        GID => .Gid(r.u32()?)
+        X25 => .X25(r.chars()?)
+        UINFO => .Uinfo(r.chars()?)
+        GPOS => {
+            let longitude = r.chars()?
+            let latitude = r.chars()?
+            .Gpos { longitude, latitude, altitude: r.chars()? }
+        }
+        AVC => .Avc(parse_chunks(mut r)?)
+        NINFO => .Ninfo(parse_chunks(mut r)?)
+        EID => .Eid(r.rest()?)
+        NIMLOC => .Nimloc(r.rest()?)
+        DHCID => .Dhcid(r.rest()?)
+        _ => fail .InvalidRecord
+    }
+}
+
 // Grouped by RDATA shape, matching `RR.rtype`, `put_data` and `has_typed_variant`.
 priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
@@ -288,6 +362,8 @@ priv fn parse_data(mut r: Reader, code: u16) -> Data fails { Error } {
         SVCB => .Svcb(parse_svcb(mut r)?)
         HTTPS => .Https(parse_svcb(mut r)?)
         DS | CDS | DNSKEY | CDNSKEY | RRSIG | NSEC | NSEC3 | NSEC3PARAM | KEY | SIG | DLV | TA | CSYNC | ZONEMD => parse_dnssec(mut r,code)?
+        MB | MD | MF | MG | MR | MINFO | NSAPPTR | TALINK | KX | PX | RT | LP | L32 | L64 | NID | EUI48 | EUI64 | UID | GID | X25 | UINFO | GPOS => parse_misc(mut r,code)?
+        AVC | NINFO | EID | NIMLOC | DHCID => parse_misc(mut r,code)?
         NULL | HINFO | SSHFP | TLSA | SMIMEA | OPENPGPKEY | URI | SPF | CERT | LOC => parse_blob(mut r,code)?
         // miekg's ANY struct has no fields, so RDATA there is an error.
         ANY => fail .InvalidRecord
