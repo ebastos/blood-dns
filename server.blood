@@ -11,6 +11,8 @@ pub fn udp_reply(request: Msg, response: Msg, max_size: u16 = 1232) -> Vec<u8> f
     let packet = response.pack()?
     if packet.len() <= limit.to_u64() { return packet }
     let small = Msg { id: response.id, flags: response.flags | TC, question: response.question.clone() }
+    // Keep OPT: it carries the extended rcode bits and the EDNS parameters.
+    if response.opt_index() is .Some(i) { small.additional.push(response.additional[i].clone()) }
     let truncated = small.pack()?
     if truncated.len() > limit.to_u64() { fail .TooLarge }
     truncated

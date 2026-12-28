@@ -215,3 +215,108 @@ func TestNameHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestExtendedRcode(t *testing.T) {
+	for _, rcode := range []int{dns.RcodeSuccess, dns.RcodeRefused, dns.RcodeBadSig, dns.RcodeBadCookie, 0xFFF} {
+		// miekg to Blood: Pack splits the rcode into header and OPT bits.
+		msg := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+		msg.Response = true
+		msg.SetEdns0(1232, true)
+		msg.Rcode = rcode
+		wire, err := msg.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := oracle(t, "wire")
+		cmd.Stdin = bytes.NewReader(wire)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Equal(out, wire) {
+			t.Fatalf("rcode %d round trip: want %x got %x (%v)", rcode, wire, out, err)
+		}
+
+		// Blood to miekg: Msg.reply adds OPT only for an extended rcode, as
+		// SetRcode plus the SetEdns0 that miekg's Pack would demand.
+		query := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+		query.CheckingDisabled = true
+		qwire, err := query.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd = oracle(t, "reply", strconv.Itoa(rcode))
+		cmd.Stdin = bytes.NewReader(qwire)
+		out, err = cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("reply %d: %s: %v", rcode, out, err)
+		}
+		want := new(dns.Msg).SetRcode(query, rcode)
+		if rcode > 0xF {
+			want.SetEdns0(1232, false)
+		}
+		wantWire, err := want.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got dns.Msg
+		if err := got.Unpack(out); err != nil || got.Rcode != rcode || !bytes.Equal(out, wantWire) {
+			t.Fatalf("reply %d: want %x got %x rcode %d (%v)", rcode, wantWire, out, got.Rcode, err)
+		}
+	}
+}
+
+func TestSetReply(t *testing.T) {
+	receiver := func() *dns.Msg {
+		m := new(dns.Msg).SetQuestion("receiver.example.", dns.TypeMX)
+		m.Id = 99
+		m.RecursionDesired, m.CheckingDisabled, m.Authoritative = true, true, true
+		rr, err := dns.NewRR("receiver.example. 60 IN MX 10 mx.receiver.example.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Answer = append(m.Answer, rr)
+		m.SetEdns0(1232, true)
+		m.Rcode = dns.RcodeBadCookie
+		return m
+	}
+	query := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+	query.Id = 7
+	query.RecursionDesired, query.CheckingDisabled = false, false
+	notify := new(dns.Msg).SetNotify("example.org.")
+	notify.Id = 8
+	empty := new(dns.Msg)
+	empty.Id = 9
+	empty.Opcode = dns.OpcodeUpdate
+	cdQuery := new(dns.Msg).SetQuestion("example.net.", dns.TypeAAAA)
+	cdQuery.Id = 10
+	cdQuery.CheckingDisabled = true
+	for name, request := range map[string]*dns.Msg{"query": query, "notify": notify, "empty": empty, "cd": cdQuery} {
+		reqWire, err := request.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		recvWire, err := receiver().Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := append([]byte{byte(len(reqWire) >> 8), byte(len(reqWire))}, reqWire...)
+		cmd := oracle(t, "set-reply")
+		cmd.Stdin = bytes.NewReader(append(in, recvWire...))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %s: %v", name, out, err)
+		}
+		want, err := receiver().SetReply(request).Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Blood compresses; compare uncompressed repacks.
+		var got dns.Msg
+		if err := got.Unpack(out); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got.Compress = false
+		actual, err := got.Pack()
+		if err != nil || !bytes.Equal(actual, want) {
+			t.Fatalf("%s: want %x got %x (%v)", name, want, actual, err)
+		}
+	}
+}

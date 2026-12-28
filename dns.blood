@@ -103,10 +103,41 @@ pub fn Msg.query(id: u16, name: str, qtype: u16) -> Msg {
     Msg { id, flags: RD, question: [Question { name: fqdn, qtype }] }
 }
 
-/// Echo the ID, question, opcode, RD and CD of a request.
-pub fn Msg.reply(request: Msg, rcode: u16) -> Msg {
+/// Echo the ID, question, opcode, RD and CD of a request. An extended rcode
+/// (above 15) adds an OPT record via `set_rcode`; above 0xfff is a contract trap.
+pub fn Msg.reply(request: Msg, rcode: u16) -> Msg requires rcode <= 0xfff {
     let copied = request.flags & (OPCODE_MASK | RD | CD)
-    Msg { id: request.id, flags: QR | copied | (rcode & RCODE_MASK), question: request.question.clone() }
+    let m = Msg { id: request.id, flags: QR | copied, question: request.question.clone() }
+    m.set_rcode(rcode)
+    m
+}
+
+/// miekg `SetQuestion`, minus the random ID: set RD and a single IN question.
+/// The name is stored as given; use `Msg.query` for an absolute name and ID.
+pub fn Msg.set_question(mut m: Msg, name: str, qtype: u16) {
+    m.flags = m.flags | RD
+    m.question = [Question { name: name.clone(), qtype }]
+}
+
+/// miekg `SetReply`: become a NOERROR response to `request`, keeping this
+/// message's records. Copies ID and opcode and sets QR. For QUERY it also
+/// copies RD and CD; otherwise this message's RD and CD stay as they are. The
+/// question becomes the request's first one, if it has any. Clears the
+/// extended rcode bits of an existing OPT.
+pub fn Msg.set_reply(mut m: Msg, request: Msg) {
+    m.id = request.id
+    m.flags = (m.flags & (0xffff ^ OPCODE_MASK)) | QR | (request.flags & OPCODE_MASK)
+    if request.opcode() == QUERY {
+        m.flags = (m.flags & (0xffff ^ (RD | CD))) | (request.flags & (RD | CD))
+    }
+    if !request.question.is_empty() { m.question = [request.question[0].clone()] }
+    m.set_rcode(NOERROR)
+}
+
+pub fn Msg.opcode(m: Msg) -> u16 { (m.flags & OPCODE_MASK) >> 11 }
+
+pub fn Msg.set_opcode(mut m: Msg, opcode: u16) requires opcode <= 15 {
+    m.flags = (m.flags & (0xffff ^ OPCODE_MASK)) | (opcode << 11)
 }
 
 pub fn Msg.is_response(m: Msg) -> bool { (m.flags & QR) != 0 }
@@ -120,6 +151,7 @@ pub fn Msg.opt_index(m: Msg) -> Option<u64> {
     .None
 }
 
+/// The full 12-bit rcode: header bits plus the OPT extended bits.
 pub fn Msg.rcode(m: Msg) -> u16 {
     let low = m.flags & RCODE_MASK
     match m.opt_index() {
@@ -128,7 +160,18 @@ pub fn Msg.rcode(m: Msg) -> u16 {
     }
 }
 
-pub fn Msg.set_edns(mut m: Msg, size: u16, dnssec_ok: bool) {
+/// Set the low 4 bits in the header and the upper 8 in OPT, as miekg's Pack
+/// does from `Msg.Rcode`. An extended rcode adds OPT (`set_edns()` defaults)
+/// when missing; a plain rcode clears the extended bits of an existing OPT.
+pub fn Msg.set_rcode(mut m: Msg, rcode: u16) requires rcode <= 0xfff {
+    m.flags = (m.flags & (0xffff ^ RCODE_MASK)) | (rcode & RCODE_MASK)
+    if rcode > RCODE_MASK && m.opt_index().is_none() { m.set_edns() }
+    if m.opt_index() is .Some(i) {
+        m.additional[i].ttl = (m.additional[i].ttl & 0x00ffffff) | ((rcode >> 4).to_u32() << 24)
+    }
+}
+
+pub fn Msg.set_edns(mut m: Msg, size: u16 = 1232, dnssec_ok: bool = false) {
     let bit: u32 = if dnssec_ok { DO } else { 0 }
     match m.opt_index() {
         .Some(i) => {

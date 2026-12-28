@@ -37,6 +37,26 @@ priv fn print_reply(result: dns.Exchange) needs { std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("$transport:${result.message.rcode()}:$ips")?
 }
 
+// Answer the query on stdin with Msg.reply and the rcode given as argument 1.
+priv fn reply(rcode: u16) needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(65535)?
+    let query = dns.unpack(raw.view_of())?
+    std.sys.Stdio.write_out(dns.Msg.reply(query,rcode).pack()?.view_of())?
+}
+
+// Stdin: a 2-byte big-endian length, the request, then the receiver message.
+// Writes the receiver after receiver.set_reply(request).
+priv fn set_reply() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(65535)?
+    if raw.len() < 2 { fail .ShortPacket }
+    let n = std.bytes.load_u16_be(raw.view_of(),0).to_u64()
+    if raw.len() < 2+n { fail .ShortPacket }
+    let request = dns.unpack(raw.view_of()[2..2+n])?
+    let m = dns.unpack(raw.view_of()[2+n..raw.len()])?
+    m.set_reply(request)
+    std.sys.Stdio.write_out(m.pack()?.view_of())?
+}
+
 priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
 
 // One "a<TAB>b" pair per line in, one tab-separated row of helper results out.
@@ -60,6 +80,12 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
         if mode == "names" { names()?; return }
+        if mode == "set-reply" { set_reply()?; return }
+        if mode == "reply" {
+            let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
+            reply(std.num.min(code,0xfff).to_u16())?
+            return
+        }
         if mode == "serve-udp" || mode == "serve-tcp" { server(mode == "serve-tcp")?; return }
         let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
         let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 2000 } }

@@ -241,3 +241,82 @@ test "reverse_addr matches miekg for IPv4-mapped IPv6" {
     assert reverse_addr(std.sys.IpAddr.parse("::ffff:192.0.2.1")?) == "1.2.0.192.in-addr.arpa."
     assert reverse_addr(std.sys.IpAddr.parse("::1")?) == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa."
 }
+
+test "opcode accessors shift through OPCODE_MASK and keep other flags" {
+    let m = Msg.query(7,"example.org",SOA)
+    assert m.opcode() == QUERY
+    m.set_opcode(NOTIFY)
+    assert m.opcode() == NOTIFY && m.flags == (RD | 0x2000)
+    m.set_opcode(15)
+    assert m.opcode() == 15 && (m.flags & RD) != 0
+    m.set_opcode(QUERY)
+    assert m.flags == RD
+    assert unpack(m.pack()?.view_of())?.opcode() == QUERY
+}
+
+test "set_rcode splits extended rcodes between the header and OPT" {
+    let m = Msg.reply(Msg.query(9,"example.org",A),NOERROR)
+    assert m.additional.is_empty()
+    m.set_rcode(SERVFAIL)
+    assert m.rcode() == SERVFAIL && m.additional.is_empty()
+    m.set_rcode(BADCOOKIE)
+    assert m.rcode() == BADCOOKIE && (m.flags & RCODE_MASK) == 7
+    assert m.additional.len() == 1 && m.additional[0].class == 1232 && m.additional[0].ttl == 0x01000000
+    m.set_edns(4096,true)
+    m.set_rcode(4095)
+    assert m.rcode() == 4095 && m.additional[0].ttl == (0xff000000 | DO) && m.additional.len() == 1
+    let back = unpack(m.pack()?.view_of())?
+    assert back.rcode() == 4095 && back == m
+    // A plain rcode clears the extended bits but keeps OPT and DO.
+    m.set_rcode(REFUSED)
+    assert m.rcode() == REFUSED && m.additional[0].ttl == DO
+    let cleared = unpack(m.pack()?.view_of())?
+    assert cleared == m && cleared.rcode() == REFUSED && cleared.additional[0].ttl == DO
+}
+
+test "reply carries extended rcodes instead of masking them" {
+    let q = Msg.query(10,"example.org",A)
+    let r = Msg.reply(q,BADCOOKIE)
+    assert r.rcode() == BADCOOKIE && r.opt_index() == .Some(0u64)
+    assert unpack(r.pack()?.view_of())?.rcode() == BADCOOKIE
+    assert Msg.reply(q,NXDOMAIN).additional.is_empty()
+    // A truncated UDP reply keeps OPT so the extended rcode survives.
+    let chunk: Vec<u8> = Vec.filled(240,65)
+    r.answer.push(RR { name: "example.org.", data: .Txt([chunk.clone(),chunk.clone(),chunk]) })
+    r.set_edns(1400,true)
+    r.additional[0].data = .Opt([EdnsOption { code: 10, data: [1,2,3,4,5,6,7,8] }])
+    let small = unpack(udp_reply(q,r)?.view_of())?
+    assert small.truncated() && small.answer.is_empty() && small.rcode() == BADCOOKIE
+    assert small.additional.len() == 1 && small.additional[0] == r.additional[0]
+    assert small.additional[0].class == 1400 && (small.additional[0].ttl & DO) != 0
+}
+
+test "set_question and set_reply follow miekg" {
+    let q = Msg { id: 77 }
+    q.set_question("example.org",MX)
+    assert q.flags == RD && q.question == [Question { name: "example.org", qtype: MX }]
+    q.flags = q.flags | CD
+    q.question.push(Question { name: "second.", qtype: A })
+    let r = Msg { id: 1, flags: AA | TC }
+    r.answer.push(RR { name: "example.org.", data: .Mx { preference: 1, exchange: "mx." } })
+    r.set_edns()
+    r.set_rcode(BADSIG)
+    r.set_reply(q)
+    assert r.id == 77 && r.flags == (QR | AA | TC | RD | CD) && r.rcode() == NOERROR
+    assert r.question.len() == 1 && r.question[0] == q.question[0] && r.answer.len() == 1
+    // RD and CD are copied only for QUERY; otherwise the receiver keeps its own.
+    let plain = Msg { id: 2 }
+    plain.set_reply(q)
+    assert (plain.flags & (RD | CD)) == (RD | CD)
+    q.set_opcode(NOTIFY)
+    plain.set_reply(q)
+    assert plain.opcode() == NOTIFY && (plain.flags & (RD | CD)) == (RD | CD)
+    let bare = Msg { id: 4 }
+    bare.set_reply(q)
+    assert (bare.flags & (RD | CD)) == 0
+    // A request without a question leaves the receiver's question alone.
+    let empty = Msg { id: 3 }
+    r.set_reply(empty)
+    assert r.id == 3 && r.opcode() == QUERY && r.question.len() == 1 && r.question[0] == q.question[0]
+    assert (r.flags & (RD | CD)) == 0
+}

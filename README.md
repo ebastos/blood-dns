@@ -78,7 +78,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types:
   A, AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA and OPT. Unknown
   RDATA is opaque; only re-emit it if it contains no packet-relative pointers.
-- `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO.
+- `msg.opcode()`/`msg.set_opcode(op)` read and write the header opcode.
+  `msg.set_rcode(rcode)` takes a 12-bit rcode, putting the upper 8 bits in
+  OPT and adding one (`set_edns()` defaults) for extended rcodes such as
+  `dns.BADCOOKIE`. `msg.set_question(name, qtype)` and `msg.set_reply(req)`
+  follow miekg's `SetQuestion` (without the random ID) and `SetReply`.
+  `set_rcode`, `Msg.reply` and `set_opcode` trap on out-of-range codes
+  (rcode above 0xfff, opcode above 15) rather than failing.
+- `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
+  defaults are 1232 and false.
   EDNS option codes and payloads are preserved. DO requests records; it
   does not validate DNSSEC. `msg.rcode()` includes the extended RCODE.
 - `dns.Client {}` defaults to UDP with a 2-second budget. A matching TC
