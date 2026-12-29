@@ -392,14 +392,29 @@ test "the TSIG divergences from miekg the README lists" {
     let esc = Msg.query(1,"example.org.",A)
     esc.set_tsig("k\\1x.",HMAC_SHA256,300,1)
     assert tsig_sign_outcome(esc,TSIG_TEST_SECRET,[],false,1) == "unpack Error.InvalidName"
-    // A count past the end of the message (miekg stops there, finds no
-    // TSIG and gives `.KeyAlg`).
-    let more = w.clone()
-    more[7] += 1
-    assert tsig_outcome(more.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "unpack Error.ShortPacket"
     // A TSIG whose RDATA ends before its other-data length (miekg zeroes
     // the missing fields).
     let short = w[0..w.len() - 2].to_vec()
     short[w.len() - 62] -= 2
     assert tsig_outcome(short.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "unpack Error.ShortPacket"
+}
+
+test "tsig records counted past the end of the message as miekg" {
+    let w = tsig_wire(TSIG_TEST_TIME)?
+    // miekg stops at the end, reads an empty record for each one left,
+    // finds no TSIG and verifies an empty one: `.KeyAlg`.
+    let more = w.clone()
+    more[7] += 1
+    assert tsig_outcome(more.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad key algorithm"
+    // An answer count of 1, the message cut after the question: the
+    // additional count still has nothing to read.
+    let q = Msg.query(1,"example.org.",A).pack()?
+    q[7] = 1
+    q[11] = 1
+    assert tsig_outcome(q.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad key algorithm"
+    // A record counted after a TSIG that is the last octets is still
+    // `.NotLast` (README), where miekg fails the MAC on the count.
+    let extra = w.clone()
+    extra[11] += 1
+    assert tsig_outcome(extra.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
 }

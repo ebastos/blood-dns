@@ -28,11 +28,67 @@ test "compression preserves sections, binary chunks, EDNS and opaque records" {
     assert m.addresses().len() == 2
 }
 
-test "every incomplete prefix is rejected rather than returning a partial message" {
-    let w = fixture()?.pack()?
-    for i in 0..w.len() {
-        assert (try unpack(w.view_of()[0..i])).is_err()
+// `m` with only its first `k` records, across the sections in order.
+priv fn first_records(m: Msg, k: u64) -> Msg {
+    let out = Msg { id: m.id, flags: m.flags, question: m.question.clone() }
+    let n: u64 = 0
+    for rr in m.answer { if n < k { out.answer.push(rr.clone()) }; n += 1 }
+    for rr in m.authority { if n < k { out.authority.push(rr.clone()) }; n += 1 }
+    for rr in m.additional { if n < k { out.additional.push(rr.clone()) }; n += 1 }
+    out
+}
+
+test "a prefix unpacks only where miekg stops: the header, the question or a record" {
+    let m = fixture()?
+    let w = m.pack()?
+    let q = m.question[0].clone()
+    // Where miekg's Unpack takes a prefix, and what it gives.
+    let want: Map<u64, Msg> = Map.new()
+    want.insert(12,Msg { id: m.id, flags: m.flags })
+    want.insert(25,Msg { id: m.id, flags: m.flags, question: [Question { name: q.name.clone(), qtype: 0, qclass: 0 }] })
+    want.insert(27,Msg { id: m.id, flags: m.flags, question: [Question { name: q.name.clone(), qtype: q.qtype, qclass: 0 }] })
+    want.insert(28,Msg { id: m.id, flags: m.flags, question: [Question { name: q.name.clone(), qtype: q.qtype, qclass: 0 }] })
+    let records = m.answer.len()+m.authority.len()+m.additional.len()
+    for k in 0..records+1 {
+        let part = first_records(m,k)
+        want.insert(part.pack()?.len(),part)
     }
+    assert want.len() == 5+records
+    for i in 0..w.len()+1 {
+        let got = try unpack(w.view_of()[0..i])
+        match want.lookup(i) {
+            .Some(part) => assert got is .Ok(x) && x == part
+            .None => assert got.is_err()
+        }
+    }
+}
+
+test "counts over the records present keep what is there" {
+    let m = fixture()?
+    let w = m.pack()?
+    // One more question than present fails: its name is missing.
+    let qd = w.clone()
+    qd[5] = 2
+    assert (try unpack(qd.view_of()[0..29])).is_err()
+    // A header alone, whatever its counts.
+    let h = w[0..12].to_vec()
+    h[5] = 9
+    assert unpack(h.view_of())? == Msg { id: m.id, flags: m.flags }
+    // More records counted than present, in each section that is last.
+    let rr = RR { name: "example.org.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    for at in [7u64, 9, 11] {
+        let one = Msg.query(1,"example.org.",A)
+        if at == 7 { one.answer.push(rr.clone()) }
+        if at == 9 { one.authority.push(rr.clone()) }
+        if at == 11 { one.additional.push(rr.clone()) }
+        let more = one.pack()?
+        more[at] += 3
+        // And the sections after it, counted, are empty.
+        for later in [9u64, 11] { if later > at { more[later] = 2 } }
+        assert unpack(more.view_of())? == one
+    }
+    // A question cut inside its type fails.
+    assert (try unpack(w.view_of()[0..26])).is_err()
 }
 
 test "name pointers cannot cycle or jump forward and reserved tags are not labels" {

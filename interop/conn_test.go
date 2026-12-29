@@ -238,12 +238,14 @@ func connCorpus(r *rand.Rand, s *connServers, n int) []*connCase {
 			size = r.Intn(max)
 		}
 		switch k := r.Intn(40); {
-		case i < 8:
-			// Edge cases for the "unpack stricter" bucket: a header-only
-			// reply that counts a question (as 9.9.9.9 sends REFUSED), a
-			// question cut after its name or its type, and an answer
-			// counted but missing.
-			c.kind = "lenient"
+		case i < 16:
+			// Replies shorter than their header counts, which miekg's
+			// Unpack takes in part: a header only that counts a
+			// question (as 9.9.9.9 sends REFUSED), a question cut after
+			// its name, inside or after its type, or inside its class,
+			// an answer counted but missing, and a question counted
+			// but missing (an error).
+			c.kind = "short counts"
 			c.net = []string{"udp", "tcp"}[i%2]
 			m := new(dns.Msg).SetReply(q)
 			m.Compress = false
@@ -251,35 +253,45 @@ func connCorpus(r *rand.Rand, s *connServers, n int) []*connCase {
 			if err != nil {
 				panic(err)
 			}
+			end := 12 + len(dns.Fqdn(q.Question[0].Name)) + 1 + 4 // after the question
+			w = w[:end]
 			switch i / 2 {
 			case 0:
 				w = w[:12]
 			case 1:
-				w = w[:len(w)-4]
+				w = w[:end-4]
 			case 2:
-				w = w[:len(w)-2]
-			default:
+				w = w[:end-3]
+			case 3:
+				w = w[:end-2]
+			case 4:
+				w = w[:end-1]
+			case 5:
 				w[7] = 1
+			case 6:
+				w[5] = 2
+			default:
+				w[7], w[9], w[11] = 3, 2, 1
 			}
 			c.reply = w
-		case i < 16:
+		case i < 24:
 			// Edges of the UDP buffer and the header: replies of exactly
 			// 512, 1232 and 513 octets, and 11 octets.
 			c.kind = "edge"
 			c.net = []string{"udp", "tcp"}[i%2]
 			switch i {
-			case 8, 9:
+			case 16, 17:
 				c.reply = make([]byte, 11)
 				binary.BigEndian.PutUint16(c.reply, id)
-			case 10:
+			case 18:
 				c.net, c.udpSize, c.reply = "udp", 0, connExact(q, 512)
-			case 11:
+			case 19:
 				c.net, c.udpSize, c.reply = "udp", 1232, connExact(q, 1232)
-			case 12:
+			case 20:
 				c.net, c.udpSize, c.reply = "udp", 511, connExact(q, 512)
-			case 13:
+			case 21:
 				c.net, c.udpSize, c.reply = "udp", 512, connExact(q, 513)
-			case 14:
+			case 22:
 				// Cut to the buffer, a whole message.
 				c.net, c.udpSize, c.reply = "udp", 0, append(connExact(q, 512), make([]byte, 88)...)
 			default:
@@ -413,34 +425,6 @@ func (c *connCase) received() []byte {
 	return c.reply
 }
 
-// miekgLenient reports whether miekg's Unpack takes p only by reading less
-// than its header says: a message of only a header with nonzero counts, a
-// question cut after its name or type, or fewer records than counted, the
-// rest cut (miekg then drops the section, or ends where a record makes no
-// progress).
-func miekgLenient(p []byte) bool {
-	m := new(dns.Msg)
-	if len(p) < 12 || m.Unpack(p) != nil {
-		return false
-	}
-	var counts [4]uint16
-	for i := range counts {
-		counts[i] = binary.BigEndian.Uint16(p[4+2*i:])
-	}
-	if counts != [4]uint16{uint16(len(m.Question)), uint16(len(m.Answer)), uint16(len(m.Ns)), uint16(len(m.Extra))} {
-		return true
-	}
-	off := 12
-	for range m.Question {
-		_, next, err := dns.UnpackDomainName(p, off)
-		if err != nil || next+4 > len(p) {
-			return true
-		}
-		off = next + 4
-	}
-	return false
-}
-
 func TestConn(t *testing.T) { testConn(t, 82) }
 
 func testConn(t *testing.T, seed int64) {
@@ -473,24 +457,6 @@ func testConn(t *testing.T, seed int64) {
 	if len(rows) != len(cases) {
 		t.Fatalf("%d rows for %d cases", len(rows), len(cases))
 	}
-	// Blood's unpack of each message as the client got it, for the
-	// "unpack stricter" bucket.
-	var frames bytes.Buffer
-	for _, c := range cases {
-		p := c.received()
-		frames.Write(binary.BigEndian.AppendUint16(nil, uint16(len(p))))
-		frames.Write(p)
-	}
-	cmd = oracle(t, "names-wire")
-	cmd.Stdin = &frames
-	out, err = cmd.Output()
-	if err != nil {
-		t.Fatalf("oracle names-wire: %v", err)
-	}
-	unpacked := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-	if len(unpacked) != len(cases) {
-		t.Fatalf("%d names-wire rows for %d cases", len(unpacked), len(cases))
-	}
 	counts := map[string]int{}
 	for i, c := range cases {
 		got, want := rows[i], wants[i]
@@ -502,10 +468,6 @@ func testConn(t *testing.T, seed int64) {
 		case want == "refused" || want == "dial refused":
 			// std's text for ECONNREFUSED.
 			ok = got == strings.Replace(want, "refused", "io Connection refused", 1)
-		case strings.HasPrefix(want, "ok ") && strings.HasPrefix(got, "unpack ") && unpacked[i] == "err "+strings.TrimPrefix(got, "unpack ") && miekgLenient(c.received()):
-			// Blood's unpack fails a message miekg's takes in part
-			// (README): the same octets fail the same way outside a Conn.
-			ok, want = true, "unpack stricter"
 		}
 		if qs := s.queries[c.query.Id]; c.raw != nil && strings.HasPrefix(want, "ok ") && (len(qs) != 2 || !bytes.Equal(qs[0], qs[1])) {
 			// The raw listener read miekg's query, then Blood's.

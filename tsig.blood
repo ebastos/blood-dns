@@ -300,13 +300,15 @@ pub fn Msg.tsig_generate(m: Msg, key: TsigKey, request_mac: [u8], timers_only: b
 /// `key`, and returns it. As miekg's `stripTsig` does: `.NoSig` if there
 /// are no additional records, `.Auth` if the rcode is NOTAUTH, then the
 /// message is decoded up to the first TSIG record of the additional
-/// section (a `dns.Error` if it does not decode). Stricter than miekg:
-/// `.NotLast` (RFC 8945 sections 5.1 and 5.2, FORMERR) unless it is the
-/// last additional record and nothing follows it, so the record returned
-/// is the one checked and every octet of `msg` is under the MAC. miekg
-/// cuts the message at that record wherever it is; records after it
-/// still fail there, as the additional count less one it MACs is then
-/// not the signer's, but octets after it are ignored and verify.
+/// section (a `dns.Error` if it does not decode; as in miekg, records
+/// counted past the end of the message are none, so none is a TSIG).
+/// Stricter than miekg: `.NotLast` (RFC 8945 sections 5.1 and 5.2,
+/// FORMERR) unless it is the last additional record and nothing follows
+/// it, so the record returned is the one checked and every octet of
+/// `msg` is under the MAC. miekg cuts the message at that record
+/// wherever it is; records after it still fail there, as the additional
+/// count less one it MACs is then not the signer's, but octets after it
+/// are ignored and verify.
 /// (`unpack` still ignores octets after the last record; a message whose
 /// TSIG has some is not taken as signed.) The record is cut off, the
 /// additional count less one and the ID the original ID. No TSIG record
@@ -354,6 +356,9 @@ pub fn tsig_verify_with(msg: [u8], request_mac: [u8], timers_only: bool, now: u6
     let found: Option<RR> = .None
     for i in 0..ar.to_u64() {
         at = r.pos
+        // At the end of the message miekg reads an empty record for each
+        // one left, none a TSIG.
+        if r.pos == msg.len() { break }
         let rr = parse_rr(mut r)?
         if rr.rtype() == TSIG {
             // Unlike miekg, the TSIG must be the last record and the

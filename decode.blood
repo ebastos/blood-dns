@@ -507,23 +507,36 @@ priv fn parse_rr(mut r: Reader) -> RR fails { Error } {
     RR { name, class, ttl, data }
 }
 
+// Up to `count` records. As miekg's `unpackRRslice` does, it stops at
+// the end of the message: a count over the records present is not an
+// error (a record cut short still is).
 priv fn section(mut r: Reader, count: u16) -> Vec<RR> fails { Error } {
     let out: Vec<RR> = []
-    for _ in 0..count.to_u64() { out.push(parse_rr(mut r)?) }
+    for _ in 0..count.to_u64() {
+        if r.pos == r.w.len() { break }
+        out.push(parse_rr(mut r)?)
+    }
     out
 }
 
+// `count` questions, as miekg's `unpackQuestion` reads them: one that
+// ends after its name has type and class 0, after its type class 0, and
+// one octet of class is dropped (class 0). A missing name is an error.
 priv fn questions(mut r: Reader, count: u16) -> Vec<Question> fails { Error } {
     let out: Vec<Question> = []
     for _ in 0..count.to_u64() {
         let name = r.name()?
-        let qtype = r.u16()?
-        let qclass = r.u16()?
+        let qtype: u16 = if r.pos == r.w.len() { 0 } else { r.u16()? }
+        let qclass: u16 = if r.pos+2 <= r.w.len() { r.u16()? } else { r.pos = r.w.len(); 0 }
         out.push(Question { name, qtype, qclass })
     }
     out
 }
 
+/// miekg `Msg.Unpack`: the message `w`. Octets after the last record
+/// are ignored, and counts over what `w` holds keep what is there (see
+/// `questions` and `section`), as in miekg. Over 65535 octets is
+/// `.TooLarge`.
 pub fn unpack(w: [u8]) -> Msg fails { Error } {
     if w.len() > 65535 { fail .TooLarge }
     let r = Reader { w, pos: 0 }
@@ -533,6 +546,9 @@ pub fn unpack(w: [u8]) -> Msg fails { Error } {
     let an = r.u16()?
     let ns = r.u16()?
     let ar = r.u16()?
+    // A header alone is a message with no sections, whatever its counts,
+    // as in miekg (9.9.9.9 sends REFUSED so).
+    if r.pos == w.len() { return Msg { id, flags } }
     let question = questions(mut r,qd)?
     let answer = section(mut r,an)?
     let authority = section(mut r,ns)?

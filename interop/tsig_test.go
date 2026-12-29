@@ -517,8 +517,9 @@ func tamperTsig(r *rand.Rand, c tsigVerifyCase) tsigVerifyCase {
 }
 
 // endsEarly is whether miekg's Unpack takes the message with fewer
-// questions or records than its header counts: it stops at the end of
-// the message.
+// questions or records than its header counts, as it stops at the end of
+// the message. Blood's unpack does too; it is used for SIG(0) verify,
+// whose walk of the message still fails there (sig0VerifyBucket).
 func endsEarly(w []byte) bool {
 	m := new(dns.Msg)
 	if len(w) < 12 || m.Unpack(w) != nil {
@@ -618,12 +619,6 @@ func tsigVerifyBucket(c tsigVerifyCase, signed []byte, got string) string {
 	}
 	if got != "unpack ShortPacket" && got != "unpack InvalidRecord" {
 		return ""
-	}
-	if c.want == dns.ErrKeyAlg.Error() && endsEarly(c.msg) {
-		// Blood's decoder fails on a message that ends before its
-		// header counts do (README); miekg's stops there, takes an
-		// empty record for each missing one and so finds no TSIG.
-		return "message ends early"
 	}
 	if c.tamper == "tsig bit" {
 		if start, _, _, _, ok := tsigLayout(signed); ok && start <= len(c.msg) && partialRecord(c.msg, start) {

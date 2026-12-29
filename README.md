@@ -61,7 +61,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 
 - `dns.Msg.query(id, name, qtype)` creates a recursive IN query. Use
   `client.lookup` for a random ID, or `client.exchange(addr, msg)` for a
-  caller-built message. The latter preserves your ID and flags.
+  caller-built message. The latter preserves your ID and flags. A reply
+  must match the request's ID, opcode and question: a header-only reply
+  (as 9.9.9.9 sends REFUSED) is `Mismatch` over TCP and ignored over UDP,
+  where miekg's `Client` returns it, matching by ID alone.
 - `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
   disable compression and `dns.unpack(packet.view_of())` to parse it. As in
   miekg, names that may not be compressed (SRV and DNAME targets) can still
@@ -80,8 +83,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   deep copy (miekg `Msg.Copy`). The codec checks bounds, RDLENGTH and the
   63-octet label and 255-octet name limits, and rejects reserved label types.
   Bytes after the last record are ignored, as in miekg's `Unpack`. A
-  message that ends before its header counts do is an error (stricter than
-  miekg, whose `Unpack` stops at the end with fewer records). A
+  message that ends before its header counts do keeps what is there, as
+  miekg's does: a header alone has no sections, a question cut after its
+  name or type has type or class 0 (one octet of class is dropped), and
+  a section stops at the end with fewer records. A missing question
+  name, a cut type and a record cut short are errors. A
   compression pointer must lead strictly backwards and the name it reaches
   must end before it, with at most 126 pointers per name (miekg's cap; miekg
   also follows forward pointers). Decoded names use miekg's escapes: `\.`,
@@ -451,12 +457,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   after it are ignored and verify; `unpack` still ignores octets after
   the last record); an empty secret (`TsigKey.new([])`,
   `from_base64("")`) is `.EmptyKey`, where miekg signs with it and so
-  anyone can forge its MACs. A TSIG ending between fields, a
-  message ending before its counts and a name with a refused escape are
-  errors (above). Interop: `TestTsigSign` compares random stubs, keys
-  and messages with miekg's wire and MAC, and `TestTsigVerify` checks
-  miekg- and Blood-signed messages, tampered, both ways. SHA-224 is
-  ported (std has none) and checked against FIPS 180 and RFC 4231.
+  anyone can forge its MACs. A TSIG ending between fields and a name
+  with a refused escape are errors (above). Records counted past the end
+  of the message are none, so none is a TSIG and verify fails `.KeyAlg`,
+  as in miekg.
+  Interop: `TestTsigSign` compares random stubs, keys and messages with
+  miekg's wire and MAC, and `TestTsigVerify` checks miekg- and
+  Blood-signed messages, tampered, both ways. SHA-224 is ported (std has
+  none) and checked against FIPS 180 and RFC 4231.
 - TSIG keys can come from a `dns.TsigProvider` service (miekg's
   `TsigProvider`): `generate(rr,data)` and `verify(rr,data)` get the TSIG
   record, so a server or transfer can pick the key by the record's owner
@@ -528,7 +536,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   compressed signer name is accepted as in miekg; it is not exploitable,
   as the signature must still verify with the key the name must own.
   - The message must decode and end in a SIG (`no signature found`);
-    miekg takes the record from the caller.
+    miekg takes the record from the caller. A message that ends before
+    its counts do has no SIG and fails to decode, where miekg's walk
+    gives `no signature found` or `overflowing unpacking signed
+    message`.
   - A KEY of another algorithm than the SIG's is `bad key`; miekg
     hashes by the SIG's and verifies by the KEY's.
   - miekg drops the high octet of ARCOUNT less one, so it cannot verify
@@ -763,13 +774,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     go over UDP and TCP to a miekg server on 127.0.0.1 and to a raw TCP
     listener for broken framing. The replies are of many sizes and
     `udp_size`s, cut, short, random or TSIG-signed. There are also
-    queries with TSIG, silent servers (deadlines) and closed ports.
-    Unpack errors differ in kind and text.
-  - Blood's `unpack` is stricter than miekg's, which takes a message only
-    in part. Examples are a header-only reply that counts a question (as
-    9.9.9.9 sends REFUSED), a question cut after its name or type, and
-    fewer records than counted. `TestConn` accepts these only when the
-    same octets fail the same way in Blood's `unpack` outside a `Conn`.
+    queries with TSIG, silent servers (deadlines) and closed ports, and
+    replies shorter than their counts. Unpack errors differ in kind and
+    text.
 - `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
   handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
   framed request on an accepted socket, leaving it nonblocking. The caller
@@ -778,8 +785,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   by the server's `max_size`) with `truncate`: it keeps the records that
   fit, sets TC if any were dropped, keeps OPT, and sends a reply that fits
   uncompressed without compression. It fails with `TooLarge` if the header,
-  question and OPT alone exceed the limit.
-  See [the test server](interop/main.blood).
+  question and OPT alone exceed the limit. A request that unpacks only in
+  part (a header alone, say, as `unpack` takes it) reaches the handler; a
+  miekg-style `MsgAcceptFunc` filter comes with the server work (PLAN
+  item 7). See [the test server](interop/main.blood).
 
 ## Verification
 
