@@ -34,7 +34,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Sign and verify RRSIG for RSA/SHA-256/512, ECDSA P-256/P-384 and Ed25519. This depends on what Blood's stdlib offers for crypto; check first and record any gap.
    - Key generation and private-key file read/write (BIND format).
    - Scope note: signing, key generation and private-key files are Ed25519 only. RSA and ECDSA verify, but signing them waits for constant-time std primitives. Until then `sign`, `generate` and reading their BIND files return "dns: unsupported algorithm for signing".
-   - NSEC/NSEC3 hashing and denial-of-existence checks.
+   - NSEC/NSEC3 hashing and denial-of-existence checks: miekg's `HashName`, `NSEC3.Cover` and `NSEC3.Match`, an opt-in RFC 9276 iteration cap, and (beyond miekg) RFC 4034 canonical order with NSEC cover and match.
 
 5. Transaction security
    - TSIG sign/verify (HMAC-SHA1/224/256/384/512) for client, server and multi-message transfers.

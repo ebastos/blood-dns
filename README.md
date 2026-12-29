@@ -365,6 +365,40 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     rune and leave such a token.
   - With an Ed25519 key, miekg's RSA and ECDSA algorithms fail in Go's
     signers (or sign Ed25519ph for RSASHA512); Blood fails as above.
+- Denial of existence: `dns.hash_name(name,SHA1,iterations,salt)` ports
+  miekg's `HashName` (RFC 5155 section 5: upper-case base32hex, `.None`
+  where miekg gives ""), and `rr.nsec3_cover(name)` and
+  `rr.nsec3_match(name)` its `NSEC3.Cover` and `NSEC3.Match`, quirks
+  included. `nsec3_cover` is miekg-compatible and NOT safe for
+  validation: the owner's own hash counts as covered, except when
+  owner > next, so an existing name's own NSEC3 "denies" it; a name that
+  does not hash compares as the empty text; nothing is capped or checked.
+  Validators use `rr.nsec3_cover_checked(name,max)` and
+  `nsec3_match_checked`: RFC 5155 section 8.3's strict interval (the
+  owner's hash never covered), and `.None`, RFC 9276's insecure answer,
+  above `max` iterations (`dns.NSEC3_RFC9276_ITERATIONS` is RFC 9276's
+  0), for another algorithm, an owner label that is not a base32hex SHA-1
+  hash, a next hash not of 20 octets, or a name that does not hash.
+  miekg has no NSEC equivalents: `dns.canonical_compare(a,b)` is RFC 4034
+  section 6.1's order (a `std.Ordering`, `Error.InvalidName` if a name
+  does not pack), and `rr.nsec_cover(name)` and `rr.nsec_match(name)` use
+  it (RFC 4035 section 5.4; the last record wraps round to the apex;
+  nothing below a delegation or DNAME owner, per RFC 6840 section 4.1).
+  None of these knows the zone: the caller checks that the owner is in
+  the RRSIG signer's zone and that the name is below the signer. They
+  are checked against the RFC 5155 Appendix A and B.1 hashes and RFC
+  4034's example order. Interop: `TestNSEC3` compares random names,
+  owners, salts and iteration counts with miekg, and the checked pair
+  with the RFC 5155 interval over the hash octets; `TestNSEC` builds
+  random zones with delegations and DNAMEs, sorts their NSEC chains and
+  expects each name covered by its predecessor only, outside cuts.
+  Known divergences:
+  - A name with an escape the packer refuses (`\1x`, `\256`) does not
+    hash, where miekg hashes it; a name of 256 octets does not hash,
+    where miekg panics.
+  - NSEC3 records hold the next hash as octets, so a lower-case next hash
+    in zone text compares as upper case; miekg keeps the text, and covers
+    names it should not.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

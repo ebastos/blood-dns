@@ -616,6 +616,59 @@ priv fn generate() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoErr
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn opt_bit(b: Option<bool>) -> str {
+    match b { .Some(v) => bit(v), .None => "none" }
+}
+
+// NSEC3 hashing and denial. One line per case: the hex name, the hash
+// algorithm, the iterations, the hex salt, the hex owner, the hex next
+// hashed owner and an iteration cap. Out: hash_name ("none" for
+// `.None`), nsec3_cover, nsec3_match and the checked pair under the cap.
+priv fn nsec3() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 7 { fail std.Malformed { at: 0 } }
+        let name = hex_text(f[0])?
+        let hash = std.num.parse_u64(f[1])?.to_u8()
+        let iterations = std.num.parse_u64(f[2])?.to_u16()
+        let salt = std.enc.hex_decode_vec(f[3])?
+        let n = dns.Nsec3 { hash, flags: 0, iterations, salt: salt.clone(), next_hashed: std.enc.hex_decode_vec(f[5])?, types: [] }
+        let rr = dns.RR { name: hex_text(f[4])?, ttl: 0, data: .Nsec3(n) }
+        let cap = std.num.parse_u64(f[6])?.to_u16()
+        out.push_str(dns.hash_name(name,hash,iterations,salt.view_of()) ?? "none")
+        out.push_str("\t${bit(rr.nsec3_cover(name))}\t${bit(rr.nsec3_match(name))}")
+        out.push_str("\t${opt_bit(rr.nsec3_cover_checked(name,cap))}\t${opt_bit(rr.nsec3_match_checked(name,cap))}\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// NSEC denial and the canonical order. One line per case: the hex owner,
+// the hex next name, the type codes (comma-separated), the hex name and
+// another hex name. Out: nsec_cover, nsec_match and canonical_compare of
+// the name and the other ("<", "=", ">" or "error").
+priv fn nsec() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 5 { fail std.Malformed { at: 0 } }
+        let types: Vec<u16> = []
+        if !f[2].is_empty() {
+            for t in f[2].split(",") { types.push(std.num.parse_u64(t)?.to_u16()) }
+        }
+        let rr = dns.RR { name: hex_text(f[0])?, ttl: 0, data: .Nsec { next: hex_text(f[1])?, types } }
+        let name = hex_text(f[3])?
+        let o: Option<std.Ordering> = try dns.canonical_compare(name,hex_text(f[4])?)
+        let order = match o { .Some(.Less) => "<", .Some(.Equal) => "=", .Some(.Greater) => ">", .None => "error" }
+        out.push_str("${bit(rr.nsec_cover(name))}\t${bit(rr.nsec_match(name))}\t$order\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -632,6 +685,8 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "sign" { sign()?; return }
         if mode == "privkey" { private_key()?; return }
         if mode == "generate" { generate()?; return }
+        if mode == "nsec3" { nsec3()?; return }
+        if mode == "nsec" { nsec()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

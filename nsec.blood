@@ -1,0 +1,245 @@
+namespace dns
+
+// Authenticated denial of existence: the NSEC3 owner hash (miekg nsecx.go
+// `HashName`), whether an NSEC3 record covers or matches a name (miekg
+// `NSEC3.Cover` and `NSEC3.Match`), and for NSEC, which miekg leaves out,
+// the canonical name order of RFC 4034 section 6.1 and cover and match
+// over it.
+
+/// The NSEC3 iteration count RFC 9276 section 3.1 requires of zones: 0
+/// (the hash is applied once). Section 3.2 lets a validator treat a
+/// higher count as insecure; pass this to `nsec3_cover_checked` and
+/// `nsec3_match_checked` to do so.
+pub const NSEC3_RFC9276_ITERATIONS: u16 = 0
+
+/// miekg `HashName`: the NSEC3 hash of the name `name` (RFC 5155 section
+/// 5), in upper-case base32hex without padding, as an NSEC3 owner label
+/// spells it. `hash` must be `SHA1`, the one NSEC3 algorithm; the name is
+/// lower-cased (Go's `strings.ToLower`, simple Unicode case mapping),
+/// packed and hashed with `salt` once and then `iterations` more times.
+/// `.None` where miekg gives "": another algorithm, a name that is not
+/// absolute or does not pack. As in miekg the empty name packs to no
+/// octets and hashes the salt alone. `iterations` is not capped; it is up
+/// to 65535 SHA-1 rounds.
+pub fn hash_name(name: str, hash: u8, iterations: u16, salt: [u8]) -> Option<str> {
+    if hash != SHA1 { return .None }
+    let wire = nsec3_name_wire(std.text.lower(name)) ?? return .None
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(wire.view_of())
+    buf.push_bytes(salt)
+    let digest = std.crypto.sha1(buf.view_of())
+    for _ in 0..iterations.to_u64() {
+        buf.clear()
+        buf.push_bytes(digest[..])
+        buf.push_bytes(salt)
+        digest = std.crypto.sha1(buf.view_of())
+    }
+    .Some(std.enc.base32_str(digest[..],.HexNoPad))
+}
+
+// The octets miekg's `PackDomainName` gives `s` in HashName: none for the
+// empty name, `.None` for a name that is not absolute or does not pack
+// (Blood's packer, which refuses `\1x` and `\256`; see README), and for a
+// name of exactly 256 octets, where miekg panics.
+priv fn nsec3_name_wire(s: str) -> Option<std.bytes.Bytes> {
+    if s.is_empty() { return .Some(std.bytes.Bytes.new()) }
+    if !is_fqdn(s) { return .None }
+    (try name_bytes(s)).ok()
+}
+
+// The NSEC3 RDATA of `rr`, if it is one.
+priv fn nsec3_of(rr: RR) -> Option<Nsec3> {
+    match rr.data {
+        .Nsec3(n) => .Some(n.clone())
+        _ => .None
+    }
+}
+
+// miekg's split of an NSEC3 owner, upper-cased: the hash label and the
+// zone after it, `.None` for an owner of fewer than two labels.
+priv fn nsec3_owner(owner: str) -> Option<(str, str)> {
+    let o = std.text.upper(owner)
+    let idx = label_starts(o)
+    if idx.len() < 2 { return .None }
+    .Some((o[0..idx[1] - 1].clone(), o[idx[1]..o.len()].clone()))
+}
+
+priv fn bytes_less(a: str, b: str) -> bool { std.bytes.cmp(std.bytes.of_str(a).view_of(),std.bytes.of_str(b).view_of()) == .Less }
+
+/// miekg `NSEC3.Cover`: whether the NSEC3 record `rr` covers `name`, that
+/// is the hash of `name` falls between the owner's hash label and the next
+/// hashed owner, in miekg's order (the text of the upper-case base32hex,
+/// wrapping round when owner > next). `name` must be in the owner's zone
+/// (miekg `IsSubDomain`, without case); `false` if it is not, if `rr` is
+/// not NSEC3 or its owner has a single label.
+///
+/// This is miekg-compatible and NOT safe for validation: as in miekg, the
+/// owner's own hash counts as covered, except when owner > next, so the
+/// NSEC3 record of a name that exists "covers" it; a record whose owner
+/// hash equals its next hash covers every name but its own; a name that
+/// does not hash (another algorithm, a name the packer refuses) is
+/// compared as the empty text, so it can be covered; nothing caps the
+/// iterations or checks the owner label. A validator uses
+/// `nsec3_cover_checked`, and checks itself that the owner's zone is the
+/// RRSIG signer's and that `name` is below it.
+pub fn RR.nsec3_cover(rr: RR, name: str) -> bool {
+    let n = nsec3_of(rr) ?? return false
+    let name_hash = hash_name(name,n.hash,n.iterations,n.salt.view_of()) ?? ""
+    let (owner_hash, owner_zone) = nsec3_owner(rr.name) ?? return false
+    if !is_sub_domain(owner_zone,std.text.upper(name)) { return false }
+    let next_hash = std.enc.base32_str(n.next_hashed.view_of(),.HexNoPad)
+    if owner_hash == next_hash && name_hash != owner_hash { return true }
+    if bytes_less(next_hash,owner_hash) {
+        if bytes_less(owner_hash,name_hash) { return true }
+        return bytes_less(name_hash,next_hash)
+    }
+    if bytes_less(name_hash,owner_hash) { return false }
+    bytes_less(name_hash,next_hash)
+}
+
+/// miekg `NSEC3.Match`: whether the owner's hash label of the NSEC3 record
+/// `rr` is the hash of `name`, `name` being in the owner's zone. `false`
+/// as for `nsec3_cover`. As in miekg, a name that does not hash matches an
+/// owner whose hash label is empty (`.example.` does not parse, but an
+/// owner such as `\..example.` is not checked).
+/// miekg-compatible, not for validation: see `nsec3_cover` and
+/// `nsec3_match_checked`.
+pub fn RR.nsec3_match(rr: RR, name: str) -> bool {
+    let n = nsec3_of(rr) ?? return false
+    let name_hash = hash_name(name,n.hash,n.iterations,n.salt.view_of()) ?? ""
+    let (owner_hash, owner_zone) = nsec3_owner(rr.name) ?? return false
+    if !is_sub_domain(owner_zone,std.text.upper(name)) { return false }
+    owner_hash == name_hash
+}
+
+// Whether `rr` is an NSEC3 record a validator capped at `max_iterations`
+// can use for `name`: SHA-1, at most `max_iterations` iterations, an owner
+// whose first label is a SHA-1 hash in base32hex (32 characters, either
+// case) with a zone after it, a next hash of 20 octets, and `name` hashes.
+priv fn nsec3_usable(rr: RR, name: str, max_iterations: u16) -> bool {
+    let n = nsec3_of(rr) ?? return false
+    if n.iterations > max_iterations || n.next_hashed.len() != 20 { return false }
+    let (owner_hash, _) = nsec3_owner(rr.name) ?? return false
+    if owner_hash.len() != 32 { return false }
+    let decoded: Option<Vec<u8>> = try std.enc.base32_decode_vec(std.bytes.of_str(owner_hash).view_of(),.HexNoPad)
+    if decoded.is_none() { return false }
+    hash_name(name,n.hash,0,[]).is_some()
+}
+
+/// `nsec3_cover` for a validator. `.None` (no proof either way, RFC 9276
+/// section 3.2's insecure answer) when `rr` is not NSEC3, has more than
+/// `max_iterations` iterations, its algorithm is not `SHA1`, its owner's
+/// first label is not a base32hex SHA-1 hash or it has no zone after it,
+/// its next hash is not 20 octets, or `name` does not hash. Otherwise
+/// whether the hash of `name` is strictly between the owner's hash and the
+/// next hash (RFC 5155 section 8.3), wrapping round when owner > next (the
+/// chain's last record): unlike `nsec3_cover`, the owner's own hash is
+/// never covered. Use `NSEC3_RFC9276_ITERATIONS` for RFC 9276's limit;
+/// 65535 removes it. As for `nsec3_cover`, `name` must be in the owner's
+/// zone; the caller checks that the zone is the RRSIG signer's and that
+/// `name` is below it.
+pub fn RR.nsec3_cover_checked(rr: RR, name: str, max_iterations: u16) -> Option<bool> {
+    if !nsec3_usable(rr,name,max_iterations) { return .None }
+    let n = nsec3_of(rr) ?? return .None
+    let name_hash = hash_name(name,n.hash,n.iterations,n.salt.view_of()) ?? return .None
+    let (owner_hash, _) = nsec3_owner(rr.name) ?? return .None
+    .Some(name_hash != owner_hash && rr.nsec3_cover(name))
+}
+
+/// `nsec3_match` for a validator, `.None` as for `nsec3_cover_checked`.
+pub fn RR.nsec3_match_checked(rr: RR, name: str, max_iterations: u16) -> Option<bool> {
+    if !nsec3_usable(rr,name,max_iterations) { return .None }
+    .Some(rr.nsec3_match(name))
+}
+
+// The labels of `s` (made absolute) right to left, as octets with ASCII
+// letters lower-cased: the RFC 4034 section 6.1 form.
+priv fn canonical_labels(s: str) -> Vec<Vec<u8>> fails { Error } {
+    let wire = name_bytes(fqdn(s))?
+    let w = wire.view_of()
+    let labels: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while w[at] != 0 {
+        let n = w[at].to_u64()
+        let label: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { label.push(lower(w[at + 1 + i])) }
+        labels.push(label)
+        at += 1 + n
+    }
+    labels.reverse()
+    labels
+}
+
+// The canonical order of label lists from `canonical_labels`.
+priv fn labels_cmp(a: [Vec<u8>], b: [Vec<u8>]) -> std.Ordering {
+    let n = std.num.min(a.len(),b.len())
+    for i in 0..n {
+        let c = std.bytes.cmp(a[i].view_of(),b[i].view_of())
+        if c != .Equal { return c }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+// Whether label list `child` is strictly below `parent`.
+priv fn labels_below(parent: [Vec<u8>], child: [Vec<u8>]) -> bool {
+    if child.len() <= parent.len() { return false }
+    for i in 0..parent.len() {
+        if std.bytes.cmp(parent[i].view_of(),child[i].view_of()) != .Equal { return false }
+    }
+    true
+}
+
+/// The canonical order of two names (RFC 4034 section 6.1): label by
+/// label from the right, each as octets with ASCII letters lower-cased
+/// and escapes decoded, a label sorting before any it is a prefix of and
+/// a name before the names below it. Names are made absolute first;
+/// `Error.InvalidName` for a name that does not pack. miekg has no such
+/// function.
+pub fn canonical_compare(a: str, b: str) -> std.Ordering fails { Error } {
+    labels_cmp(canonical_labels(a)?.view_of(),canonical_labels(b)?.view_of())
+}
+
+/// Whether the NSEC record `rr` covers `name` (RFC 4035 section 5.4):
+/// `name` sorts strictly between the owner and the next name in the
+/// canonical order, or, for the last record of the chain (the next name,
+/// the apex, not after the owner), after the owner and below the apex.
+/// Not if `name` is below an owner that is a delegation (NS without SOA in
+/// its type bitmap) or has a DNAME, which proves nothing below it (RFC 6840
+/// section 4.1). `false` if `rr` is not NSEC or a name does not pack. miekg
+/// has no NSEC cover. The record alone does not say which zone it is in:
+/// the caller checks that its owner is in the RRSIG signer's zone and that
+/// `name` is below the signer, as RFC 4035 section 5.4 requires.
+pub fn RR.nsec_cover(rr: RR, name: str) -> bool {
+    let (next, types) = match rr.data {
+        .Nsec { next, types } => (next.clone(), types.clone())
+        _ => return false
+    }
+    let covered: Option<bool> = try {
+        let o = canonical_labels(rr.name)?
+        let x = canonical_labels(next)?
+        let q = canonical_labels(name)?
+        let after_owner = labels_cmp(o.view_of(),q.view_of()) == .Less
+        let inside = if labels_cmp(o.view_of(),x.view_of()) == .Less {
+            labels_cmp(q.view_of(),x.view_of()) == .Less
+        } else {
+            labels_below(x.view_of(),q.view_of())
+        }
+        let cut = types.contains(DNAME) || (types.contains(NS) && !types.contains(SOA))
+        after_owner && inside && !(cut && labels_below(o.view_of(),q.view_of()))
+    }
+    covered ?? false
+}
+
+/// Whether the owner of the NSEC record `rr` is `name` in the canonical
+/// order (equal but for ASCII case and escapes). `false` if `rr` is not
+/// NSEC or a name does not pack.
+pub fn RR.nsec_match(rr: RR, name: str) -> bool {
+    match rr.data {
+        .Nsec { .. } => {}
+        _ => return false
+    }
+    let eq: Option<bool> = try { canonical_compare(rr.name,name)? == .Equal }
+    eq ?? false
+}

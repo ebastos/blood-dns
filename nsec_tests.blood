@@ -1,0 +1,254 @@
+namespace dns
+
+// RFC 5155 Appendix A: the example zone's salt, and its hashes.
+
+priv const A_SALT: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+
+priv fn h12(name: str) -> str { hash_name(name,SHA1,12,A_SALT[..]) ?? "none" }
+
+// An NSEC3 record of the example zone: owner hash, next hash, its types.
+priv fn ex_nsec3(owner: str, next: str, types: Vec<u16>) -> RR fails { std.Malformed } {
+    let n = Nsec3 { hash: 1, flags: 1, iterations: 12, salt: [0xaa, 0xbb, 0xcc, 0xdd], next_hashed: std.enc.base32_decode_vec(std.bytes.of_str(std.text.upper(next)).view_of(),.HexNoPad)?, types: types.clone() }
+    RR { name: "$owner.example.", ttl: 3600, data: .Nsec3(n) }
+}
+
+priv fn nsec(owner: str, next: str, types: Vec<u16>) -> RR { RR { name: owner.clone(), ttl: 3600, data: .Nsec { next: next.clone(), types: types.clone() } } }
+
+priv fn order(a: str, b: str) -> str {
+    let o: Option<std.Ordering> = try canonical_compare(a,b)
+    match o { .Some(.Less) => "<", .Some(.Equal) => "=", .Some(.Greater) => ">", .None => "error" }
+}
+
+test "hash_name gives the RFC 5155 Appendix A hashes" {
+    assert h12("example.") == "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM"
+    assert h12("a.example.") == "35MTHGPGCU1QG68FAB165KLNSNK3DPVL"
+    assert h12("ai.example.") == "GJEQE526PLBF1G8MKLP59ENFD789NJGI"
+    assert h12("ns1.example.") == "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR"
+    assert h12("ns2.example.") == "Q04JKCEVQVMU85R014C7DKBA38O0JI5R"
+    assert h12("w.example.") == "K8UDEMVP1J2F7EG6JEBPS17VP3N8I58H"
+    assert h12("*.w.example.") == "R53BQ7CC2UVMUBFU5OCMM6PERS9TK9EN"
+    assert h12("x.w.example.") == "B4UM86EGHHDS6NEA196SMVMLO4ORS995"
+    assert h12("y.w.example.") == "JI6NEOAEPV8B5O6K4EV33ABHA8HT9FGC"
+    assert h12("x.y.w.example.") == "2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S"
+    assert h12("xx.example.") == "T644EBQK9BIBCNA874GIVR6JOJ62MLHV"
+    assert h12("2t7b4g4vsa5smi47k61mv5bv1a22bojr.example.") == "KOHAR7MBB8DC2CE8A9QVL8HON4K53UHI"
+    // Appendix B.1's next closer name and wildcard.
+    assert h12("c.x.w.example.") == "0VA5BPR2OU0VK0LBQEELJRI88LAIPSFH"
+    assert h12("*.x.w.example.") == "92PQNEEGTAUE7PJATC3L3QNK738C6V5M"
+}
+
+test "hash_name lower-cases, and fails where miekg gives nothing" {
+    assert h12("X.W.Example.") == h12("x.w.example.")
+    // Go's strings.ToLower: simple Unicode case mapping, before packing.
+    assert h12("\u{c4}.example.") == h12("\u{e4}.example.")
+    assert (hash_name("example.",SHA1,0,[]) ?? "") == "3MSEV9USMD4BR9S97V51R2TDVMR9IQO1"
+    // The empty name packs to no octets: SHA-1 of the empty salt.
+    assert (hash_name("",SHA1,0,[]) ?? "") == "R8SQ7RIUDD5GQCILNVNPAO0OI2NTG1O9"
+    assert hash_name("example",SHA1,0,[]).is_none()
+    assert hash_name("a..example.",SHA1,0,[]).is_none()
+    assert hash_name("example.",2,0,[]).is_none()
+    assert hash_name("example.",0,0,[]).is_none()
+    assert hash_name("\\256.example.",SHA1,0,[]).is_none()
+    // The same octets spelled with an escape hash the same.
+    assert h12("\\097.example.") == h12("a.example.")
+    assert h12("A.example.") == h12("a.example.")
+    assert h12(".") != h12("")
+    assert hash_name("example.",SHA1,65535,[]).is_some()
+}
+
+test "nsec3_cover and nsec3_match follow RFC 5155 Appendix B.1" {
+    // Covers the next closer name c.x.w.example.
+    let c = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","2t7b4g4vsa5smi47k61mv5bv1a22bojr",[MX,DNSKEY,NS,SOA,NSEC3PARAM,RRSIG])?
+    assert c.nsec3_cover("c.x.w.example.")
+    assert !c.nsec3_match("c.x.w.example.")
+    assert c.nsec3_match("example.")
+    assert c.nsec3_match("EXAMPLE.")
+    // miekg counts the owner's own hash as covered, except for the last
+    // record of the chain.
+    assert c.nsec3_cover("example.")
+    assert !c.nsec3_cover("x.w.example.")
+    // The closest encloser x.w.example. matches.
+    let m = ex_nsec3("b4um86eghhds6nea196smvmlo4ors995","gjeqe526plbf1g8mklp59enfd789njgi",[MX,RRSIG])?
+    assert m.nsec3_match("x.w.example.")
+    assert m.nsec3_cover("x.w.example.")
+    // The wildcard *.x.w.example. is covered.
+    let w = ex_nsec3("35mthgpgcu1qg68fab165klnsnk3dpvl","b4um86eghhds6nea196smvmlo4ors995",[NS,DS,RRSIG])?
+    assert w.nsec3_cover("*.x.w.example.")
+    assert !w.nsec3_match("*.x.w.example.")
+    // A hash before the owner's is not covered.
+    assert !m.nsec3_cover("a.example.")
+    assert bytes_less(h12("a.example."),"B4UM86EGHHDS6NEA196SMVMLO4ORS995")
+    // The same hash label in another zone does not match.
+    let other = RR { name: "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.org.", ttl: 3600, data: c.data.clone() }
+    assert !other.nsec3_match("example.")
+    assert other.nsec3_match("org.") == (h12("org.") == "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM")
+    // Names outside the owner's zone are neither.
+    assert !c.nsec3_cover("c.x.w.example.org.")
+    assert !m.nsec3_match("x.w.example.org.")
+    // The chain's last record wraps round to its first.
+    let last = ex_nsec3("t644ebqk9bibcna874givr6joj62mlhv","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",[A,HINFO,AAAA,RRSIG])?
+    assert last.nsec3_cover("a.c.x.w.example.") == bytes_less("T644EBQK9BIBCNA874GIVR6JOJ62MLHV",h12("a.c.x.w.example.")) || bytes_less(h12("a.c.x.w.example."),"0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM")
+    // In the last record the owner's own hash is not covered.
+    assert !last.nsec3_cover("xx.example.")
+    assert last.nsec3_match("xx.example.")
+    assert last.nsec3_cover("ab.example.") == (bytes_less("T644EBQK9BIBCNA874GIVR6JOJ62MLHV",h12("ab.example.")) || bytes_less(h12("ab.example."),"0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM"))
+}
+
+test "nsec3_cover keeps miekg's edge cases" {
+    // Owner hash equal to the next hash: every other name is covered.
+    let one = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",[])?
+    assert one.nsec3_cover("a.example.")
+    assert !one.nsec3_cover("example.")
+    // A name that does not hash is the empty text: covered here. A
+    // relative name is outside the zone.
+    assert one.nsec3_cover("\\256.example.")
+    assert !one.nsec3_match("\\256.example.")
+    assert !one.nsec3_cover("relative.example")
+    // Not NSEC3, or an owner of one label.
+    assert !nsec("a.example.","b.example.",[]).nsec3_cover("a.example.")
+    assert !RR { name: "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.", data: one.data.clone() }.nsec3_cover("a.")
+}
+
+test "the checked NSEC3 helpers apply an iteration cap" {
+    let c = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","2t7b4g4vsa5smi47k61mv5bv1a22bojr",[])?
+    assert c.nsec3_cover_checked("c.x.w.example.",NSEC3_RFC9276_ITERATIONS).is_none()
+    assert c.nsec3_cover_checked("c.x.w.example.",11).is_none()
+    assert c.nsec3_cover_checked("c.x.w.example.",12) == .Some(true)
+    assert c.nsec3_match_checked("example.",150) == .Some(true)
+    assert c.nsec3_match_checked("a.example.",65535) == .Some(false)
+    // A name that does not hash, another algorithm, another type: none.
+    let one = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",[])?
+    assert one.nsec3_cover_checked("\\256.example.",65535).is_none()
+    assert one.nsec3_match_checked("\\256.example.",65535).is_none()
+    let n2 = match c.data { .Nsec3(n) => n.clone(), _ => fail std.Malformed { at: 0 } }
+    n2.hash = 2
+    assert RR { name: c.name.clone(), data: .Nsec3(n2) }.nsec3_cover_checked("c.x.w.example.",65535).is_none()
+    assert nsec("a.","b.",[]).nsec3_match_checked("a.",65535).is_none()
+    let zero = Nsec3 { hash: 1, flags: 0, iterations: 0, salt: [], next_hashed: [0xffu8; 20].to_vec(), types: [] }
+    let z = RR { name: "${hash_name("example.",SHA1,0,[]) ?? ""}.example.", data: .Nsec3(zero) }
+    assert z.nsec3_match_checked("example.",NSEC3_RFC9276_ITERATIONS) == .Some(true)
+}
+
+test "nsec3_cover_checked never covers the owner's own hash" {
+    // RFC 5155 section 8.3: strictly between owner and next. miekg's
+    // Cover takes the owner's hash, so an existing name's own NSEC3
+    // would deny it.
+    let m = ex_nsec3("b4um86eghhds6nea196smvmlo4ors995","gjeqe526plbf1g8mklp59enfd789njgi",[MX,RRSIG])?
+    assert m.nsec3_cover("x.w.example.")
+    assert m.nsec3_cover_checked("x.w.example.",12) == .Some(false)
+    assert m.nsec3_match_checked("x.w.example.",12) == .Some(true)
+    // The next hash itself is not covered either; between them is.
+    assert m.nsec3_cover_checked("ai.example.",12) == .Some(false)
+    let w = ex_nsec3("35mthgpgcu1qg68fab165klnsnk3dpvl","b4um86eghhds6nea196smvmlo4ors995",[NS,DS,RRSIG])?
+    assert w.nsec3_cover_checked("*.x.w.example.",12) == .Some(true)
+    assert w.nsec3_cover_checked("a.example.",12) == .Some(false)
+    // The last record, owner > next: wraps round, the owner excluded.
+    let last = ex_nsec3("t644ebqk9bibcna874givr6joj62mlhv","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",[A,HINFO,AAAA,RRSIG])?
+    assert last.nsec3_cover_checked("xx.example.",12) == .Some(false)
+    assert last.nsec3_cover_checked("example.",12) == .Some(false)
+    // A chain of one record covers every name but its own.
+    let one = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom",[])?
+    assert one.nsec3_cover_checked("example.",12) == .Some(false)
+    assert one.nsec3_cover_checked("a.example.",12) == .Some(true)
+    // Outside the owner's zone: no.
+    assert w.nsec3_cover_checked("*.x.w.example.org.",12) == .Some(false)
+}
+
+test "the checked NSEC3 helpers refuse a malformed record" {
+    let c = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","2t7b4g4vsa5smi47k61mv5bv1a22bojr",[])?
+    assert c.nsec3_cover_checked("c.x.w.example.",12) == .Some(true)
+    // An owner label that is not a base32hex SHA-1 hash.
+    for o in ["zz.example.","0p9mhaveqvm6t7vbl5lop2u3t2rp3to.example.","0p9mhaveqvm6t7vbl5lop2u3t2rp3tomm.example.","0p9mhaveqvm6t7vbl5lop2u3t2rp3toz.example.","\\..example.","0p9mhaveqvm6t7vbl5lop2u3t2rp3tom."] {
+        let bad = RR { name: o.clone(), ttl: 3600, data: c.data.clone() }
+        assert bad.nsec3_cover_checked("c.x.w.example.",12).is_none()
+        assert bad.nsec3_match_checked("example.",12).is_none()
+    }
+    // An upper-case owner is the same hash.
+    let up = RR { name: "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM.example.", ttl: 3600, data: c.data.clone() }
+    assert up.nsec3_match_checked("example.",12) == .Some(true)
+    // A next hash of other than 20 octets.
+    for len in [0u64, 19, 21] {
+        let n = match c.data { .Nsec3(n) => n.clone(), _ => fail std.Malformed { at: 0 } }
+        n.next_hashed = [0x11u8; 21][0..len].to_vec()
+        let bad = RR { name: c.name.clone(), ttl: 3600, data: .Nsec3(n) }
+        assert bad.nsec3_cover_checked("c.x.w.example.",12).is_none()
+        assert bad.nsec3_match_checked("example.",12).is_none()
+    }
+}
+
+test "a lower-case next hash in zone text compares as upper case" {
+    let lo = new_rr("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example. 3600 IN NSEC3 1 1 12 aabbccdd 2t7b4g4vsa5smi47k61mv5bv1a22bojr MX NS SOA")? ?? fail std.Malformed { at: 0 }
+    let up = new_rr("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example. 3600 IN NSEC3 1 1 12 aabbccdd 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR MX NS SOA")? ?? fail std.Malformed { at: 0 }
+    assert lo.data == up.data
+    assert lo.nsec3_cover("c.x.w.example.")
+    // x.y.w.example. hashes to 2VPTU5..., after 2T7B4G...: not covered.
+    // miekg keeps the next hash as typed and compares "2VPT" < "2t7b",
+    // so it says covered.
+    assert !lo.nsec3_cover("x.y.w.example.")
+    assert lo.nsec3_cover_checked("x.y.w.example.",12) == .Some(false)
+}
+
+test "canonical_compare follows RFC 4034 section 6.1" {
+    // The section's example, in order.
+    let names: Vec<str> = ["example.","a.example.","yljkjljk.a.example.","Z.a.example.","zABC.a.EXAMPLE.","z.example.","\\001.z.example.","*.z.example.","\\200.z.example."]
+    for i in 0..names.len() {
+        for j in 0..names.len() {
+            let want = if i < j { "<" } else if i == j { "=" } else { ">" }
+            assert order(names[i],names[j]) == want
+        }
+    }
+    assert order("A.example","a.example.") == "="
+    assert order("\\065.example.","a.example.") == "="
+    // `\.a` is one label, `.a`, before `a`; `a\.` is one label too.
+    assert order("\\.a.example.","a.example.") == "<"
+    assert order("a\\..example.","a.example.") == ">"
+    assert order("a\\..example.","b.a.example.") == ">"
+    assert order(".","a.") == "<"
+    assert order("","a.") == "<"
+    assert order("a\\000.","a.") == ">"
+    assert order("\\[.","Z.") == "<"
+    assert order("a..","a.") == "error"
+    assert order("a.","\\256.") == "error"
+}
+
+test "nsec_cover and nsec_match use the canonical order" {
+    let n = nsec("b.example.","d.example.",[A,RRSIG,NSEC])
+    assert n.nsec_cover("c.example.")
+    assert n.nsec_cover("a.b.example.")
+    assert n.nsec_cover("C.EXAMPLE")
+    assert !n.nsec_cover("b.example.")
+    assert !n.nsec_cover("d.example.")
+    assert !n.nsec_cover("a.example.")
+    assert !n.nsec_cover("e.example.")
+    assert !n.nsec_cover("c.example.org.")
+    assert !n.nsec_cover("a..")
+    assert n.nsec_match("B.Example")
+    assert n.nsec_match("\\098.example.")
+    assert !n.nsec_match("c.example.")
+    // The last record: its next name is the apex.
+    let last = nsec("y.example.","example.",[A,RRSIG,NSEC])
+    assert last.nsec_cover("z.example.")
+    assert last.nsec_cover("a.y.example.")
+    assert !last.nsec_cover("example.")
+    assert !last.nsec_cover("a.example.")
+    assert !last.nsec_cover("z.org.")
+    assert !last.nsec_cover("zz.")
+    // A zone of the apex alone covers every name below it.
+    let apex = nsec("example.","example.",[SOA,NS,RRSIG,NSEC])
+    assert apex.nsec_cover("a.example.")
+    assert !apex.nsec_cover("example.")
+    assert !apex.nsec_cover("org.")
+    // A delegation or DNAME proves nothing below its owner.
+    let cut = nsec("b.example.","d.example.",[NS,RRSIG,NSEC])
+    assert !cut.nsec_cover("a.b.example.")
+    assert cut.nsec_cover("c.example.")
+    let dname = nsec("b.example.","d.example.",[DNAME,RRSIG,NSEC])
+    assert !dname.nsec_cover("a.b.example.")
+    // The apex has NS and SOA: names below it in the chain stay covered.
+    let top = nsec("example.","b.example.",[NS,SOA,RRSIG,NSEC])
+    assert top.nsec_cover("a.example.")
+    // Not NSEC.
+    let c = ex_nsec3("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom","2t7b4g4vsa5smi47k61mv5bv1a22bojr",[])?
+    assert !c.nsec_cover("a.example.")
+    assert !c.nsec_match(c.name)
+}
