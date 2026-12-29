@@ -88,7 +88,7 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			}
 			return dns.LOC_EQUATOR - uint32(r.Intn(max*3600000+1))
 		}
-		switch r.Intn(38) {
+		switch r.Intn(44) {
 		case 0:
 			rr = &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -236,6 +236,134 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			rr = &dns.CSYNC{Hdr: hdr(dns.TypeCSYNC), Serial: r.Uint32(), Flags: u16(), TypeBitMap: typeList(r)}
 		case 37:
 			rr = &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: u8(), Hash: u8(), Digest: hex.EncodeToString(randBytes(r.Intn(64), ""))}
+		case 38:
+			switch r.Intn(8) {
+			case 0:
+				rr = &dns.MB{Hdr: hdr(dns.TypeMB), Mb: name()}
+			case 1:
+				rr = &dns.MD{Hdr: hdr(dns.TypeMD), Md: name()}
+			case 2:
+				rr = &dns.MF{Hdr: hdr(dns.TypeMF), Mf: name()}
+			case 3:
+				rr = &dns.MG{Hdr: hdr(dns.TypeMG), Mg: name()}
+			case 4:
+				rr = &dns.MR{Hdr: hdr(dns.TypeMR), Mr: name()}
+			case 5:
+				rr = &dns.NSAPPTR{Hdr: hdr(dns.TypeNSAPPTR), Ptr: name()}
+			case 6:
+				rr = &dns.MINFO{Hdr: hdr(dns.TypeMINFO), Rmail: name(), Email: name()}
+			default:
+				rr = &dns.TALINK{Hdr: hdr(dns.TypeTALINK), PreviousName: name(), NextName: name()}
+			}
+		case 39:
+			switch r.Intn(4) {
+			case 0:
+				rr = &dns.KX{Hdr: hdr(dns.TypeKX), Preference: u16(), Exchanger: name()}
+			case 1:
+				rr = &dns.RT{Hdr: hdr(dns.TypeRT), Preference: u16(), Host: name()}
+			case 2:
+				rr = &dns.LP{Hdr: hdr(dns.TypeLP), Preference: u16(), Fqdn: name()}
+			default:
+				rr = &dns.PX{Hdr: hdr(dns.TypePX), Preference: u16(), Map822: name(), Mapx400: name()}
+			}
+		case 40:
+			switch r.Intn(7) {
+			case 0:
+				rr = &dns.L32{Hdr: hdr(dns.TypeL32), Preference: u16(), Locator32: net.IP(randBytes(4, ""))}
+			case 1:
+				rr = &dns.L64{Hdr: hdr(dns.TypeL64), Preference: u16(), Locator64: r.Uint64()}
+			case 2:
+				rr = &dns.NID{Hdr: hdr(dns.TypeNID), Preference: u16(), NodeID: r.Uint64()}
+			case 3:
+				rr = &dns.EUI48{Hdr: hdr(dns.TypeEUI48), Address: r.Uint64() >> 16}
+			case 4:
+				rr = &dns.EUI64{Hdr: hdr(dns.TypeEUI64), Address: r.Uint64()}
+			case 5:
+				rr = &dns.UID{Hdr: hdr(dns.TypeUID), Uid: r.Uint32()}
+			default:
+				rr = &dns.GID{Hdr: hdr(dns.TypeGID), Gid: r.Uint32()}
+			}
+		case 41:
+			float := func() string {
+				return strconv.FormatFloat((r.Float64()-0.5)*float64(r.Intn(1000)), 'f', r.Intn(6), 64)
+			}
+			switch r.Intn(6) {
+			case 0:
+				// One token: blanks and quotes escaped.
+				rr = &dns.X25{Hdr: hdr(dns.TypeX25), PSDNAddress: escapeBytes(randBytes(1+r.Intn(15), "0123456789a\\\"\x01\xff"), true)}
+			case 1:
+				rr = &dns.UINFO{Hdr: hdr(dns.TypeUINFO), Uinfo: str(30)}
+			case 2:
+				rr = &dns.GPOS{Hdr: hdr(dns.TypeGPOS), Longitude: float(), Latitude: float(), Altitude: float()}
+			case 3:
+				rr = &dns.EID{Hdr: hdr(dns.TypeEID), Endpoint: strings.ToUpper(hex.EncodeToString(randBytes(1+r.Intn(20), "")))}
+			case 4:
+				rr = &dns.NIMLOC{Hdr: hdr(dns.TypeNIMLOC), Locator: strings.ToUpper(hex.EncodeToString(randBytes(1+r.Intn(20), "")))}
+			default:
+				rr = &dns.DHCID{Hdr: hdr(dns.TypeDHCID), Digest: base64.StdEncoding.EncodeToString(randBytes(1+r.Intn(40), ""))}
+			}
+		case 42:
+			if r.Intn(2) == 0 {
+				apl := &dns.APL{Hdr: hdr(dns.TypeAPL)}
+				for n := 1 + r.Intn(3); n > 0; n-- {
+					var ip net.IP
+					if r.Intn(2) == 0 {
+						ip = net.IP(randBytes(4, ""))
+					} else {
+						ip = v6()
+					}
+					bits := 8 * len(ip)
+					mask := net.CIDRMask(r.Intn(bits+1), bits)
+					apl.Prefixes = append(apl.Prefixes, dns.APLPrefix{Negation: r.Intn(2) == 0, Network: net.IPNet{IP: ip.Mask(mask), Mask: mask}})
+				}
+				rr = apl
+			} else {
+				hit := randBytes(1+r.Intn(20), "")
+				key := randBytes(1+r.Intn(40), "")
+				hip := &dns.HIP{Hdr: hdr(dns.TypeHIP), PublicKeyAlgorithm: u8(), HitLength: uint8(len(hit)), Hit: hex.EncodeToString(hit),
+					PublicKeyLength: uint16(len(key)), PublicKey: base64.StdEncoding.EncodeToString(key)}
+				for n := r.Intn(3); n > 0; n-- {
+					hip.RendezvousServers = append(hip.RendezvousServers, name())
+				}
+				rr = hip
+			}
+		case 43:
+			gateway := func(t uint8) (net.IP, string) {
+				switch t {
+				case 1:
+					return net.IP(randBytes(4, "")), ""
+				case 2:
+					ip := v6()
+					if ip.To4() != nil {
+						ip[0] = 0x20
+					}
+					return ip, ""
+				case 3:
+					return nil, name()
+				}
+				return nil, ""
+			}
+			types := []uint8{0, 1, 2, 3, 0, 1, 2, 3, 4, 200}
+			switch r.Intn(3) {
+			case 0:
+				k := &dns.IPSECKEY{Hdr: hdr(dns.TypeIPSECKEY), Precedence: u8(), GatewayType: types[r.Intn(len(types))], Algorithm: u8(),
+					PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(40), ""))}
+				k.GatewayAddr, k.GatewayHost = gateway(k.GatewayType)
+				rr = k
+			case 1:
+				a := &dns.AMTRELAY{Hdr: hdr(dns.TypeAMTRELAY), Precedence: u8(), GatewayType: types[r.Intn(8)]}
+				a.GatewayAddr, a.GatewayHost = gateway(a.GatewayType)
+				if a.GatewayType == 0 && r.Intn(2) == 0 {
+					a.GatewayType = 0x80
+				}
+				rr = a
+			default:
+				// TKEY prints as a comment, so its text is built here.
+				h := hdr(dns.TypeTKEY)
+				key, other := randBytes(1+r.Intn(20), ""), randBytes(1+r.Intn(10), "")
+				out = append(out, fmt.Sprintf("%s%s %d %x %d %x", h.String(), name(), len(key), key, len(other), other))
+				continue
+			}
 		default:
 			rr = &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(255))), Rdata: hex.EncodeToString(randBytes(r.Intn(30), ""))}
 		}
@@ -445,6 +573,128 @@ var newRREdges = []string{
 	"a. LOC 52 N 4 E 0 0000000000000000000001", "a. LOC 52 N 4 E 0 123456789012345678901", "a. LOC 52 N 4 E 0 0.0 0 00.00",
 	"a. LOC 52 N 4 E 0 (1\n 2)", "a. LOC 52 N 4 E 0 1;c", "a. LOC x N 4 E 0", "a. LOC", "a. LOC 52", "a. LOC 52 N",
 	"a. LOC \\# 16 0012161300000000000000000000000000", "a. LOC \\# 16 00121613800000008000000000989680",
+	"a. MB mb.example.",
+	"a. MD md",
+	"a. MF a..b",
+	"a. MG @",
+	"a. MR mr. x",
+	"a. NSAP-PTR ptr.example.",
+	"a. NSAP-PTR",
+	"a. MINFO r.example. e.example.",
+	"a. MINFO r.example.",
+	"a. TALINK p. n.",
+	"a. TALINK p.",
+	"a. KX 10 kx.example.",
+	"a. KX x kx.example.",
+	"a. KX 70000 kx.",
+	"a. RT 0 host.",
+	"a. RT 1",
+	"a. LP 10 l64.example.",
+	"a. PX 10 map822. mapx400.",
+	"a. PX 10 map822.",
+	"a. L32 10 10.1.2.3",
+	"a. L32 10 ::ffff:10.1.2.3",
+	"a. L32 10 2001:db8::1",
+	"a. L32 10 10.1.2",
+	"a. L64 10 2001:0DB8:1140:1000",
+	"a. L64 10 2001:0DB8:1140",
+	"a. L64 10 2001-0DB8:1140:1000",
+	"a. L64 10 2001:0DB8:1140:10000",
+	"a. NID 10 0014:4fff:ff20:ee64",
+	"a. NID 10 zz14:4fff:ff20:ee64",
+	"a. EUI48 00-00-5e-00-53-2a",
+	"a. EUI48 00-00-5e-00-53",
+	"a. EUI48 00-00-5e-00-53-zz",
+	"a. EUI48 00:00:5e:00:53:2a",
+	"a. EUI64 00-00-5e-ef-10-00-00-2a",
+	"a. EUI64 00-00-5e-ef-10-00-00-zz",
+	"a. EUI64 00-00-5e-ef-10-00-00",
+	"a. UID 10",
+	"a. UID 4294967296",
+	"a. GID x",
+	"a. X25 311061700956",
+	"a. X25 \"311 061\"",
+	"a. X25 31106\\0657",
+	"a. UINFO \"hello world\"",
+	"a. UINFO \"a\" \"b\"",
+	"a. GPOS -32.6882 116.8652 10.0",
+	"a. GPOS -32.6882 116.8652",
+	"a. GPOS x 116.8652 10.0",
+	"a. GPOS 1e5 0x10 inf",
+	"a. EID 3600AAFF",
+	"a. EID 3600 AAFF",
+	"a. EID 36z0",
+	"a. NIMLOC 3600AAFF",
+	"a. DHCID AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=",
+	"a. DHCID AAIB Y2/A",
+	"a. DHCID AAI",
+	"a. APL 1:192.168.32.0/21 !1:192.168.38.0/28",
+	"a. APL 1:224.0.0.0/4 2:FF00:0:0:0:0:0:0:0/8",
+	"a. APL 2:::ffff:1.2.3.0/120",
+	"a. APL 1:::ffff:1.2.3.0/120",
+	"a. APL 2:1.2.3.0/24",
+	"a. APL 1:1.2.3.4/24",
+	"a. APL 3:1.2.3.0/24",
+	"a. APL x:1.2.3.0/24",
+	"a. APL :1.2.3.0/24",
+	"a. APL !:1.2.3.0/24",
+	"a. APL 70000x:1.2.3.0/24",
+	"a. APL 6553x:1.2.3.0/24",
+	"a. APL 1.2.3.0/24",
+	"a. APL 1:1.2.3.0",
+	"a. APL 1:1.2.3.0/33",
+	"a. APL 1:1.2.3.0/024",
+	"a. APL 1:1.2.3.0/+24",
+	"a. APL 2:fe80::%eth0/64",
+	"a. APL 1:01.2.3.0/24",
+	"a. APL \"1:1.2.3.0/24\"",
+	"a. APL 1:0.0.0.0/0",
+	"a. APL 1:1.2.3.0/99999999",
+	"a. APL é:1.2.3.0/24",
+	"a. HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQb1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D rvs.example.com.",
+	"a. HIP 2 200100107b1a74df365639cc39f1d578 AwEAAQ== a. b",
+	"a. HIP 2 2001 AwEAAQ==",
+	"a. HIP 2 200 AwEAAQ==",
+	"a. HIP 2 20zz AwEAAQ==",
+	"a. HIP 2 2001 AwEAAQ=",
+	"a. HIP 2 2001",
+	"a. HIP 2 2001 AwEAAQ== \"x\"",
+	"a. HIP 300 2001 AwEAAQ==",
+	"a. IPSECKEY 10 1 2 192.0.2.38 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
+	"a. IPSECKEY 10 0 2 . AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
+	"a. IPSECKEY 10 0 2 x AQ==",
+	"a. IPSECKEY 10 1 2 ::ffff:1.2.3.4 AQ==",
+	"a. IPSECKEY 10 2 2 ::ffff:1.2.3.4 AQ==",
+	"a. IPSECKEY 10 2 2 2001:db8::1 AQ==",
+	"a. IPSECKEY 10 1 2 2001:db8::1 AQ==",
+	"a. IPSECKEY 10 2 2 x AQ==",
+	"a. IPSECKEY 10 3 2 gw.example. AQ==",
+	"a. IPSECKEY 10 3 2 gw AQ==",
+	"a. IPSECKEY 10 3 2 a..b AQ==",
+	"a. IPSECKEY 10 7 2 whatever AQ==",
+	"a. IPSECKEY 10 1 2 1.2.3.4",
+	"a. IPSECKEY 10 1 2 1.2.3.4 AQ=",
+	"a. IPSECKEY 10 1 2 1.2.3.4 AQ== AQ==",
+	"a. AMTRELAY 10 0 1 203.0.113.15",
+	"a. AMTRELAY 10 1 0 .",
+	"a. AMTRELAY 10 1 1 203.0.113.15",
+	"a. AMTRELAY 10 0 2 2001:db8::15",
+	"a. AMTRELAY 128 1 3 amtrelays.example.com.",
+	"a. AMTRELAY 10 2 1 1.2.3.4",
+	"a. AMTRELAY 10 0 129 1.2.3.4",
+	"a. AMTRELAY 10 0 128 .",
+	"a. AMTRELAY 10 0 5 junk",
+	"a. AMTRELAY 10 0 1 1.2.3.4 x",
+	"a. TKEY hmac-md5.sig-alg.reg.int. 2 abcd 0 \"\"",
+	"a. TKEY hmac-md5.sig-alg.reg.int. 2 abcd 1 ef trailing junk",
+	"a. TKEY hmac. 1 abcd 0 ef",
+	"a. TKEY hmac 2 abcd 1 ef",
+	"a. TKEY hmac. 300 abcd 1 ef",
+	"a. TKEY hmac. 2 abcg 1 ef",
+	"a. TKEY \"x\" 2 abcd 1 ef",
+	"a. TKEY hmac. 2 abcd 1",
+	"a. NULL 00",
+	"a. TSIG x",
 }
 
 // mutate applies a few random edits to s.
@@ -611,11 +861,14 @@ func oversized(rr dns.RR) bool {
 	return err == nil && len(b) > 255
 }
 
-// canonicalNsec3 is rr, an NSEC3 or NSEC3PARAM, with its salt and next
-// hashed owner as Blood prints them: decoded and encoded again in upper
-// case, which drops a final base32 group too short for an octet.
-func canonicalNsec3(rr dns.RR) dns.RR {
+// canonicalText is rr as Blood prints it when there is no wire to unpack:
+// the owner and AMTRELAY and IPSECKEY gateway hosts with canonical escapes,
+// TKEY hex in lower case, and an NSEC3 or NSEC3PARAM salt and next hashed
+// owner decoded and encoded again in upper case, which drops a final
+// base32 group too short for an octet.
+func canonicalText(rr dns.RR) dns.RR {
 	m := dns.Copy(rr)
+	m.Header().Name = canonicalName(m.Header().Name)
 	upper := func(salt *string) {
 		if b, err := hex.DecodeString(*salt); err == nil && len(b) > 0 {
 			*salt = strings.ToUpper(hex.EncodeToString(b))
@@ -630,8 +883,109 @@ func canonicalNsec3(rr dns.RR) dns.RR {
 		}
 	case *dns.NSEC3PARAM:
 		upper(&r.Salt)
+	case *dns.AMTRELAY:
+		r.GatewayHost = canonicalName(r.GatewayHost)
+	case *dns.IPSECKEY:
+		r.GatewayHost = canonicalName(r.GatewayHost)
+	case *dns.TKEY:
+		r.Key, r.OtherData = strings.ToLower(r.Key), strings.ToLower(r.OtherData)
 	}
 	return m
+}
+
+// canonicalName is name with canonical escapes, as packing and unpacking
+// it gives, or name itself when it does not pack.
+func canonicalName(name string) string {
+	buf := make([]byte, 512)
+	off, err := dns.PackDomainName(name, buf, 0, nil, false)
+	if err != nil {
+		return name
+	}
+	out, _, err := dns.UnpackDomainName(buf[:off], 0)
+	if err != nil {
+		return name
+	}
+	return out
+}
+
+// tkeyLengths is rr with the key and other-data lengths of its decoded
+// hex, when rr is a TKEY record whose hex decodes but whose lengths, as
+// written in its text, are not those. Else nil.
+func tkeyLengths(rr dns.RR) dns.RR {
+	k, ok := rr.(*dns.TKEY)
+	if !ok {
+		return nil
+	}
+	key, err := hex.DecodeString(k.Key)
+	other, err2 := hex.DecodeString(k.OtherData)
+	if err != nil || err2 != nil || (int(k.KeySize) == len(key) && int(k.OtherLen) == len(other)) {
+		return nil
+	}
+	fixed := *k
+	fixed.KeySize, fixed.OtherLen = uint16(len(key)), uint16(len(other))
+	return &fixed
+}
+
+// isTKEY says whether rr is a TKEY record.
+func isTKEY(rr dns.RR) bool {
+	_, ok := rr.(*dns.TKEY)
+	return ok
+}
+
+// tkeyAlgorithmEscape says whether rr is a TKEY record whose algorithm has
+// a name escape Blood's packer refuses.
+func tkeyAlgorithmEscape(rr dns.RR) bool {
+	k, ok := rr.(*dns.TKEY)
+	return ok && badNameEscape(k.Algorithm)
+}
+
+// isIPv6 says whether s is an IPv6 address that is not IPv4-mapped.
+func isIPv6(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && ip.To4() == nil
+}
+
+// tkeyRelative says whether rr is a TKEY record with a relative algorithm
+// name, which miekg's parse keeps as written.
+func tkeyRelative(rr dns.RR) bool {
+	k, ok := rr.(*dns.TKEY)
+	return ok && !dns.IsFqdn(k.Algorithm)
+}
+
+// tkeyDecodeError is the error decoding rr's TKEY key, or else its other
+// data, as hex, or "" when both decode.
+func tkeyDecodeError(rr dns.RR) string {
+	k := rr.(*dns.TKEY)
+	if _, err := hex.DecodeString(k.Key); err != nil {
+		return err.Error()
+	}
+	if _, err := hex.DecodeString(k.OtherData); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// isASCII says whether s is all ASCII.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// l32IPv6 says whether rr is an L32 record with an IPv6 locator.
+func l32IPv6(rr dns.RR) bool {
+	l, ok := rr.(*dns.L32)
+	return ok && l.Locator32 != nil && l.Locator32.To4() == nil
+}
+
+// amtrelayDiscovery says whether rr is an AMTRELAY record with the D bit
+// and an address or host gateway, which miekg packs without the gateway.
+func amtrelayDiscovery(rr dns.RR) bool {
+	a, ok := rr.(*dns.AMTRELAY)
+	return ok && a.GatewayType&0x80 != 0 && a.GatewayType&0x7f >= 1 && a.GatewayType&0x7f <= 3
 }
 
 // nameField is a domain name in a record and the error for a bad one.
@@ -641,7 +995,11 @@ type nameField struct{ name, message string }
 var nameMessages = map[string]bool{"bad owner name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
 	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true,
 	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true, "bad SVCB Target": true,
-	"bad RRSIG SignerName": true, "bad NSEC NextDomain": true}
+	"bad RRSIG SignerName": true, "bad NSEC NextDomain": true, "bad MB Mb": true, "bad MD Md": true, "bad MF Mf": true,
+	"bad MG Mg": true, "bad MR Mr": true, "bad NSAP-PTR Ptr": true, "bad MINFO Rmail": true, "bad MINFO Email": true,
+	"bad TALINK PreviousName": true, "bad TALINK NextName": true, "bad KX Exchanger": true, "bad RT Host": true, "bad LP Fqdn": true,
+	"bad PX Map822": true, "bad PX Mapx400": true, "bad HIP RendezvousServers": true, "IPSECKEY invalid gateway host": true,
+	"AMTRELAY invalid gateway host": true}
 
 // rrNames is the owner and the domain names in the RDATA, as miekg holds
 // them, each with the error Blood gives for it.
@@ -678,6 +1036,42 @@ func rrNames(rr dns.RR) []nameField {
 		names = append(names, nameField{x.SignerName, "bad RRSIG SignerName"})
 	case *dns.NSEC:
 		names = append(names, nameField{x.NextDomain, "bad NSEC NextDomain"})
+	case *dns.MB:
+		names = append(names, nameField{x.Mb, "bad MB Mb"})
+	case *dns.MD:
+		names = append(names, nameField{x.Md, "bad MD Md"})
+	case *dns.MF:
+		names = append(names, nameField{x.Mf, "bad MF Mf"})
+	case *dns.MG:
+		names = append(names, nameField{x.Mg, "bad MG Mg"})
+	case *dns.MR:
+		names = append(names, nameField{x.Mr, "bad MR Mr"})
+	case *dns.NSAPPTR:
+		names = append(names, nameField{x.Ptr, "bad NSAP-PTR Ptr"})
+	case *dns.MINFO:
+		names = append(names, nameField{x.Rmail, "bad MINFO Rmail"}, nameField{x.Email, "bad MINFO Email"})
+	case *dns.TALINK:
+		names = append(names, nameField{x.PreviousName, "bad TALINK PreviousName"}, nameField{x.NextName, "bad TALINK NextName"})
+	case *dns.KX:
+		names = append(names, nameField{x.Exchanger, "bad KX Exchanger"})
+	case *dns.RT:
+		names = append(names, nameField{x.Host, "bad RT Host"})
+	case *dns.LP:
+		names = append(names, nameField{x.Fqdn, "bad LP Fqdn"})
+	case *dns.PX:
+		names = append(names, nameField{x.Map822, "bad PX Map822"}, nameField{x.Mapx400, "bad PX Mapx400"})
+	case *dns.HIP:
+		for _, s := range x.RendezvousServers {
+			names = append(names, nameField{s, "bad HIP RendezvousServers"})
+		}
+	case *dns.IPSECKEY:
+		if x.GatewayType == dns.IPSECGatewayHost {
+			names = append(names, nameField{x.GatewayHost, "IPSECKEY invalid gateway host"})
+		}
+	case *dns.AMTRELAY:
+		if x.GatewayType&0x7f == dns.AMTRELAYHost {
+			names = append(names, nameField{x.GatewayHost, "AMTRELAY invalid gateway host"})
+		}
 	}
 	return names
 }
@@ -912,6 +1306,16 @@ func TestNewRR(t *testing.T) {
 					// miekg reports its unpack error for typed RFC 3597 data,
 					// at the same token.
 					counts["unpack message"]++
+				case bMsg == "bad L32 Locator" && isIPv6(bTok) && (gLine > bLine || gLine == bLine && gCol >= bCol):
+					// Blood refuses an IPv6 locator (a README divergence)
+					// before miekg's later error.
+					counts["L32 IPv6"]++
+				case strings.HasPrefix(bMsg, "failed to parse APL family: strconv.ParseUint: parsing ") && !isASCII(c) &&
+					bTok == gTok && bLine == gLine && bCol == gCol:
+					// Go quotes a non-ASCII family with strconv.Quote, which
+					// keeps printable Unicode; Blood escapes all non-ASCII (a
+					// README divergence).
+					counts["APL family not ASCII"]++
 				case nameMessages[bMsg] && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && (gLine > bLine || gLine == bLine && gCol >= bCol ||
 					bMsg != "bad owner name" && strings.TrimSpace(gTok) == ""):
 					// Blood refuses the name before miekg's later error. That
@@ -939,6 +1343,13 @@ func TestNewRR(t *testing.T) {
 				counts["NSEC3 lengths"]++
 				rr = fixed
 			}
+			if fixed := tkeyLengths(rr); fixed != nil {
+				// miekg packs TKEY's key and other-data lengths as
+				// written; Blood packs the decoded ones (a README
+				// divergence).
+				counts["TKEY lengths"]++
+				rr = fixed
+			}
 			want, perr := packAnswer(rr)
 			if f[0] == "err" {
 				caa, isCAA := rr.(*dns.CAA)
@@ -954,8 +1365,16 @@ func TestNewRR(t *testing.T) {
 					// miekg keeps hex and base64 as text and fails to pack
 					// it with the same error.
 					counts["decoded early"]++
+				case decodeError(bMsg) && isTKEY(rr) && tkeyDecodeError(rr) == bMsg:
+					// As above, but miekg's pack may fail first on the
+					// algorithm name, which it keeps as written.
+					counts["decoded early"]++
 				case isCAA && !utf8.Valid(unescapeString(caa.Tag)) && (bMsg == "bad CAA Tag" || bMsg == "bad RFC3597 Rdata for CAA"):
 					counts["CAA tag not UTF-8"]++
+				case bMsg == "bad L32 Locator" && l32IPv6(rr):
+					// An IPv6 locator, which miekg packs as 0.0.0.0 (a
+					// README divergence).
+					counts["L32 IPv6"]++
 				default:
 					t.Errorf("%q: miekg parses %q, Blood refuses: %s", c, rr.String(), blood)
 				}
@@ -971,13 +1390,22 @@ func TestNewRR(t *testing.T) {
 			platform := platformFloat(c, rr, f[1])
 			switch {
 			case f[1] == want:
-			case oversized(rr) && f[1] == "packerr":
-				// A salt or next hashed owner over 255 octets: miekg
-				// packs its length wrapped, Blood refuses (a README
-				// divergence). With no wire to agree on, only the text
-				// is judged.
-				counts["over 255 octets"]++
-				if text, _ := hex.DecodeString(f[2]); string(text) != rr.String() && string(text) != canonicalNsec3(rr).String() {
+			case (oversized(rr) || amtrelayDiscovery(rr) || tkeyAlgorithmEscape(rr) && perr == nil) && f[1] == "packerr":
+				// A salt or next hashed owner over 255 octets, which
+				// miekg packs with its length wrapped, or an AMTRELAY
+				// gateway with the D bit, which miekg leaves out: Blood
+				// refuses to pack either (README divergences). With no
+				// wire to agree on, only the text is judged.
+				if oversized(rr) {
+					counts["over 255 octets"]++
+				} else if tkeyAlgorithmEscape(rr) {
+					// A TKEY algorithm is kept as written, as in miekg, and
+					// Blood's pack refuses a name escape miekg's packs.
+					counts["TKEY algorithm escape"]++
+				} else {
+					counts["AMTRELAY D gateway"]++
+				}
+				if text, _ := hex.DecodeString(f[2]); string(text) != rr.String() && string(text) != canonicalText(rr).String() {
 					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
 				}
 				counts["parsed"]++
@@ -988,6 +1416,10 @@ func TestNewRR(t *testing.T) {
 				counts["platform float"]++
 				counts["parsed"]++
 				continue
+			case tkeyRelative(rr) && perr != nil && f[1] != "packerr":
+				// miekg refuses to pack a relative TKEY algorithm name;
+				// Blood packs it as absolute, as for any name.
+				counts["TKEY relative algorithm"]++
 			case rr.Header().Rrtype == dns.TypeOPT && rr.Header().Name != "." && f[1] == "packerr":
 				// Blood packs OPT only with the root as owner.
 				counts["OPT owner"]++
@@ -1026,7 +1458,8 @@ func TestNewRR(t *testing.T) {
 			}
 			null, isNull := rr.(*dns.NULL)
 			rawNull := isNull && !utf8.ValidString(null.Data)
-			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() {
+			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() &&
+				(!tkeyRelative(rr) || string(text) != canonicalText(rr).String()) {
 				if u == nil && f[1] == "packerr" {
 					// Neither packs it (a string over 255 octets, an empty
 					// owner), so miekg's text keeps the escapes as written;
@@ -1073,7 +1506,8 @@ func TestNewRR(t *testing.T) {
 		}
 	}
 	for i := range corpus {
-		if f := strings.Split(rows[i], "\t"); f[0] != "ok" || f[3] != "same" {
+		// TKEY prints as a comment, which reads back as no record.
+		if f := strings.Split(rows[i], "\t"); f[0] != "ok" || f[3] != "same" && !strings.Contains(corpus[i], "\tTKEY\t") {
 			t.Errorf("corpus %q: %s", corpus[i], rows[i])
 		}
 	}

@@ -71,6 +71,47 @@ test "new_rr reads back the text of every record it parses" {
         RR { name: owner.clone(), data: .Nsec3param(Nsec3param { hash: 1, flags: 255, iterations: 10, salt: [0,1,254] }) },
         RR { name: owner.clone(), data: .Csync { serial: 66, flags: 3, types: [A,NS,AAAA] } },
         RR { name: owner.clone(), data: .Zonemd { serial: 2018031500, scheme: 1, hash: 1, digest: [254,190,61] } },
+        RR { name: owner.clone(), data: .Mb { name: "mb\\ x.example." } },
+        RR { name: owner.clone(), data: .Md { name: "." } },
+        RR { name: owner.clone(), data: .Mf { name: "mf.example." } },
+        RR { name: owner.clone(), data: .Mg { name: "mg.example." } },
+        RR { name: owner.clone(), data: .Mr { name: "mr.example." } },
+        RR { name: owner.clone(), data: .Minfo { rmail: "r.example.", email: "e\\.x.example." } },
+        RR { name: owner.clone(), data: .Nsapptr { name: "nsap.example." } },
+        RR { name: owner.clone(), data: .Talink { previous: ".", next: "n.example." } },
+        RR { name: owner.clone(), data: .Kx { preference: 10, exchanger: "kx.example." } },
+        RR { name: owner.clone(), data: .Px { preference: 65535, map822: "a.", mapx400: "b." } },
+        RR { name: owner.clone(), data: .Rt { preference: 0, host: "rt.example." } },
+        RR { name: owner.clone(), data: .Lp { preference: 1, fqdn: "l64.example." } },
+        RR { name: owner.clone(), data: .L32 { preference: 10, locator: std.sys.Ipv4Addr.from_bits(0x0a010203) } },
+        RR { name: owner.clone(), data: .L64 { preference: 10, locator: 0x20010db811401000 } },
+        RR { name: owner.clone(), data: .Nid { preference: 0, node_id: 0xffffffffffffffff } },
+        RR { name: owner.clone(), data: .Eui48 { address: 0x00005e00532a } },
+        RR { name: owner.clone(), data: .Eui64 { address: 0x00005eef1000002a } },
+        RR { name: owner.clone(), data: .Uid { value: 4294967295 } },
+        RR { name: owner.clone(), data: .Gid { value: 0 } },
+        RR { name: owner.clone(), data: .X25 { address: std.bytes.of_str("311061700956") } },
+        RR { name: owner.clone(), data: .Uinfo { text: std.bytes.of_str("a b\\\"c") } },
+        RR { name: owner.clone(), data: .Gpos { longitude: std.bytes.of_str("-32.6882"), latitude: std.bytes.of_str("1e5"),
+            altitude: std.bytes.of_str("10.0") } },
+        RR { name: owner.clone(), data: .Eid { endpoint: [54,0,170,255] } },
+        RR { name: owner.clone(), data: .Nimloc { locator: [1] } },
+        RR { name: owner.clone(), data: .Dhcid { digest: [0,2,1,99] } },
+        RR { name: owner.clone(), data: .Apl { prefixes: [
+            AplPrefix { negation: false, prefix: 21, address: .V4(std.sys.Ipv4Addr.from_bits(0xc0a82000)) },
+            AplPrefix { negation: true, prefix: 8, address: .V6(std.sys.Ipv6Addr.from_octets([255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])) }] } },
+        RR { name: owner.clone(), data: .Apl { prefixes: [] } },
+        RR { name: owner.clone(), data: .Hip { value: Hip { algorithm: 2, hit: [32,1,0,16], public_key: [3,1,0,1],
+            servers: ["rvs.example.", "b\\.c."] } } },
+        RR { name: owner.clone(), data: .Ipseckey { value: Ipseckey { precedence: 10, algorithm: 2,
+            gateway: .Ipv4 { ip: std.sys.Ipv4Addr.from_bits(0xc0000226) }, public_key: [1,3] } } },
+        RR { name: owner.clone(), data: .Ipseckey { value: Ipseckey { precedence: 0, algorithm: 0,
+            gateway: .Host { name: "gw.example." }, public_key: [] } } },
+        RR { name: owner.clone(), data: .Ipseckey { value: Ipseckey { precedence: 1, algorithm: 1, gateway: .None, public_key: [9] } } },
+        RR { name: owner.clone(), data: .Amtrelay { precedence: 10, discovery: false,
+            gateway: .Ipv6 { ip: std.sys.Ipv6Addr.from_octets([32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,21]) } } },
+        RR { name: owner.clone(), data: .Amtrelay { precedence: 128, discovery: true, gateway: .None } },
+        RR { name: owner.clone(), data: .Amtrelay { precedence: 0, discovery: false, gateway: .Other { gateway_type: 5 } } },
         RR { name: owner.clone(), class: NONE, data: .Unknown { code: 65400, bytes: [192,12,0,1] } },
         RR { name: owner.clone(), data: .Unknown { code: 65401, bytes: [] } },
     ]
@@ -237,6 +278,56 @@ test "new_rr DNSSEC records" {
     assert parse_error("a. ZONEMD 1 1 300 FE") == "dns: bad ZONEMD Hash Algorithm: \"300\" at line: 1:18"
 }
 
+test "new_rr misc and special records" {
+    assert parsed("a. NSAP-PTR nsap")?.data == .Nsapptr { name: "nsap." }
+    assert parsed("a. MINFO r e.")?.data == .Minfo { rmail: "r.", email: "e." }
+    assert parsed("a. PX 10 @ x")?.data == .Px { preference: 10, map822: ".", mapx400: "x." }
+    // An IPv4-mapped L32 locator is the IPv4 address.
+    assert parsed("a. L32 10 ::ffff:10.1.2.3")?.data == .L32 { preference: 10, locator: std.sys.Ipv4Addr.from_bits(0x0a010203) }
+    assert parsed("a. L64 10 2001:0DB8:1140:1000")?.data == .L64 { preference: 10, locator: 0x20010db811401000 }
+    assert parsed("a. EUI48 00-00-5E-00-53-2a")?.data == .Eui48 { address: 0x00005e00532a }
+    // X25 reads its token unquoted; UINFO reads one string.
+    assert parsed("a. X25 31106\\0657")?.data == .X25 { address: std.bytes.of_str("31106A7") }
+    assert parsed("a. UINFO \"a\" \"b\"")?.data == .Uinfo { text: [97] }
+    // GPOS keeps each field as written once it reads as a float.
+    assert parsed("a. GPOS 1e5 0x1p4 inf")?.data == .Gpos { longitude: std.bytes.of_str("1e5"), latitude: std.bytes.of_str("0x1p4"),
+        altitude: std.bytes.of_str("inf") }
+    assert parsed("a. EID 3600 AAFF")?.data == .Eid { endpoint: [54,0,170,255] }
+    assert parsed("a. APL 1:192.168.32.0/21 !2:ff00::/8")?.data is .Apl { prefixes } && prefixes.len() == 2 && prefixes[1].negation
+    assert parsed("a. HIP 2 200100107B1A74DF AwEAAQ== rvs.example.")?.data is .Hip { value } &&
+        value.hit == [32,1,0,16,123,26,116,223] && value.public_key == [3,1,0,1] && value.servers == ["rvs.example."]
+    assert parsed("a. IPSECKEY 10 3 2 gw AQ==")?.data is .Ipseckey { value } && value.gateway == .Host { name: "gw." }
+    assert parsed("a. IPSECKEY 10 7 2 whatever AQ==")?.data is .Ipseckey { value } && value.gateway == .Other { gateway_type: 7 }
+    assert parsed("a. AMTRELAY 128 1 3 amtrelays.example.com.")?.data is .Amtrelay { precedence, discovery, gateway } &&
+        precedence == 128 && discovery && gateway == .Host { name: "amtrelays.example.com." }
+    // TKEY's lengths are those of the decoded hex.
+    assert parsed("a. TKEY hmac. 9 abcd 1 ef")?.data is .Tkey { value } && value.algorithm == "hmac." && value.key == [171,205] &&
+        value.other == [239]
+    assert parse_error("a. MINFO r.example.") == "dns: bad MINFO Email: \" \" at line: 1:9"
+    assert parse_error("a. KX 70000 kx.") == "dns: bad KX Pref: \"70000\" at line: 1:12"
+    assert parse_error("a. L32 10 10.1.2") == "dns: bad L32 Locator: \"10.1.2\" at line: 1:16"
+    assert parse_error("a. L64 10 2001:0DB8:1140") == "dns: bad NID/L64 NodeID/Locator64: \"2001:0DB8:1140\" at line: 1:24"
+    assert parse_error("a. EUI48 00-00-5e-00-53") == "dns: bad EUI48 Address: \"00-00-5e-00-53\" at line: 1:23"
+    assert parse_error("a. EUI64 00-00-5e-ef-10-00-00-zz") == "dns: bad EUI68 Address: \"00-00-5e-ef-10-00-00-zz\" at line: 1:32"
+    assert parse_error("a. UID 4294967296") == "dns: bad UID Uid: \"4294967296\" at line: 1:17"
+    assert parse_error("a. GPOS x 116.8652 10.0") == "dns: bad GPOS Longitude: \"x\" at line: 1:10"
+    assert parse_error("a. APL 1:1.2.3.4/24") == "dns: extra bits in APL address: \"1:1.2.3.4/24\" at line: 1:19"
+    assert parse_error("a. APL 3:1.2.3.0/24") == "dns: unrecognized APL family: \"3:1.2.3.0/24\" at line: 1:19"
+    assert parse_error("a. APL 2:1.2.3.0/24") == "dns: address mismatch with the APL family: \"2:1.2.3.0/24\" at line: 1:19"
+    assert parse_error("a. APL 1:1.2.3.0") ==
+        "dns: failed to parse APL address: invalid CIDR address: 1.2.3.0: \"1:1.2.3.0\" at line: 1:16"
+    assert parse_error("a. APL x:1.2.3.0/24") ==
+        "dns: failed to parse APL family: strconv.ParseUint: parsing \"x\": invalid syntax: \"x:1.2.3.0/24\" at line: 1:19"
+    assert parse_error("a. HIP 2 2001 AwEAAQ=") == "dns: bad HIP PublicKey: \"AwEAAQ=\" at line: 1:21"
+    assert parse_error("a. IPSECKEY 10 0 2 x AQ==") == "dns: IPSECKEY gateway type none with gateway set: \"x\" at line: 1:21"
+    assert parse_error("a. IPSECKEY 10 2 2 ::ffff:1.2.3.4 AQ==") == "dns: IPSECKEY gateway IP family mismatch: \"::ffff:1.2.3.4\" at line: 1:34"
+    assert parse_error("a. AMTRELAY 10 2 1 1.2.3.4") == "dns: bad discovery value: \"2\" at line: 1:17"
+    assert parse_error("a. AMTRELAY 10 0 3 a..b") == "dns: AMTRELAY invalid gateway host: \"a..b\" at line: 1:23"
+    assert parse_error("a. TKEY hmac. 300 abcd 1 ef") == "dns: bad TKEY key length: \"300\" at line: 1:18"
+    assert parse_error("a. TKEY hmac. 2 abcd 1") == "dns: bad TKEY otherday: \" \" at line: 1:8"
+    assert parse_error("a. NULL 00") == "dns: NULL records do not have a presentation format: \" \" at line: 1:8"
+}
+
 test "new_rr empty input, updates and the generic form" {
     assert new_rr("")?.is_none()
     assert new_rr("; only a comment\n\n")?.is_none()
@@ -306,6 +397,9 @@ test "new_rr errors Blood words its own way" {
     assert parse_error("a. NSEC3 1 1 12 aab 2VPTU5") == "dns: encoding/hex: odd length hex string: \" \" at line: 1:9"
     assert parse_error("a. NSEC3 1 1 12 - 2VPTU=") == "dns: illegal base32 data at input byte 5: \" \" at line: 1:9"
     assert parse_error("a. RRSIG A 8 2 3600 1 2 3 a. AwEAAa") == "dns: illegal base64 data at input byte 4: \" \" at line: 1:9"
-    assert parse_error("a. IN APL 1:1.2.3.4/32") == "dns: APL presentation format not supported yet: \" \" at line: 1:10"
+    assert parse_error("a. EID 36z0") == "dns: encoding/hex: invalid byte: U+007A 'z': \" \" at line: 1:7"
+    assert parse_error("a. DHCID AAI") == "dns: illegal base64 data at input byte 0: \" \" at line: 1:9"
+    // miekg packs an L32 IPv6 locator as 0.0.0.0.
+    assert parse_error("a. L32 10 2001:db8::1") == "dns: bad L32 Locator: \"2001:db8::1\" at line: 1:21"
     assert parse_error("$$TTL 300") == "dns: directives are not supported yet: \"$$TTL\" at line: 1:5"
 }

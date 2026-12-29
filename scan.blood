@@ -648,16 +648,12 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 /// keep their case but get canonical escapes (`normalize_name`), where
 /// miekg keeps them as written; an escape the packer refuses fails here.
 ///
-/// The RDATA syntax so far covers A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA,
-/// TXT, SPF, AVC, NINFO, SRV, CAA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA,
-/// OPENPGPKEY, URI, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DLV, TA,
-/// DNSKEY, CDNSKEY, KEY, RKEY, RRSIG, SIG, NSEC, NSEC3, NSEC3PARAM, CSYNC
-/// and ZONEMD, and the RFC 3597 `\# len hex` form for every type. Hex,
-/// base64 and base32hex fields are decoded here, failing with Go's error
-/// text where miekg fails at pack.
-/// Other typed types fail with "… presentation format not supported yet",
-/// and $ORIGIN, $TTL, $INCLUDE and $GENERATE with "directives are not
-/// supported yet".
+/// The RDATA syntax is miekg's for every type miekg parses from text,
+/// and the RFC 3597 `\# len hex` form for every type; OPT, NULL, TSIG
+/// and ANY have no presentation format, as in miekg. Hex, base64 and
+/// base32hex fields are decoded here, failing with Go's error text where
+/// miekg fails at pack. $ORIGIN, $TTL, $INCLUDE and $GENERATE fail with
+/// "directives are not supported yet".
 pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
     // The lexer needs a closing newline.
     let text = if !s.is_empty() && !s.ends_with("\n") { "$s\n" } else { s.clone() }

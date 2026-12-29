@@ -492,8 +492,26 @@ priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseE
         NSEC3PARAM => parse_nsec3param_text(mut c)?
         CSYNC => parse_csync_text(mut c)?
         ZONEMD => parse_zonemd_text(mut c)?
+        MB | MD | MF | MG | MR | NSAPPTR => parse_one_name_text(mut c,origin,code)?
+        MINFO | TALINK => parse_two_names_text(mut c,origin,code)?
+        KX | RT | LP | PX => parse_preference_text(mut c,origin,code)?
+        EUI48 => .Eui48(parse_eui_text(mut c,6,"bad EUI48 Address","bad EUI48 Address")?)
+        EUI64 => .Eui64(parse_eui_text(mut c,8,"bad EUI64 Address","bad EUI68 Address")?)
+        NID | L64 => parse_locator64_text(mut c,code)?
+        L32 => parse_l32_text(mut c)?
+        UID | GID => parse_id_text(mut c,code)?
+        X25 => parse_x25_text(mut c)?
+        UINFO => parse_uinfo_text(mut c)?
+        GPOS => parse_gpos_text(mut c)?
+        EID | NIMLOC | DHCID => parse_opaque_text(mut c,code)?
+        APL => parse_apl_text(mut c)?
+        HIP => parse_hip_text(mut c,origin)?
+        IPSECKEY => parse_ipseckey_text(mut c,origin)?
+        AMTRELAY => parse_amtrelay_text(mut c,origin)?
+        TKEY => parse_tkey_text(mut c)?
         OPT | ANY | NULL | TSIG => fail bad_here("${type_to_string(code)} records do not have a presentation format")
-        _ => fail bad_here("${type_to_string(code)} presentation format not supported yet")
+        // Not reached: every code has_typed_variant takes is above.
+        _ => fail bad_here("${type_to_string(code)} presentation format not supported")
     }
 }
 

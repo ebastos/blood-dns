@@ -1,0 +1,226 @@
+namespace dns
+
+// RDATA parsers for APL, HIP, IPSECKEY, AMTRELAY and TKEY (special.blood),
+// ported from miekg/dns v1.1.57 scan_rr.go. NULL, TSIG and OPT have no
+// presentation format there.
+
+// --- APL ---
+
+// The index of the first `c` in `s`.
+priv fn byte_index(s: str, c: u8) -> Option<u64> {
+    for i in 0..s.len() { if s.byte(i) == c { return .Some(i) } }
+    .None
+}
+
+// Go strconv.ParseUint(s, 10, 16)'s error, or None: a syntax error at the
+// first non-digit, a range error as soon as the value passes 65535.
+priv fn parse_uint16_error(s: str) -> Option<str> {
+    let prefix = "strconv.ParseUint: parsing ${quote_ascii(s)}: "
+    if s.is_empty() { return .Some("${prefix}invalid syntax") }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !digit(c) { return .Some("${prefix}invalid syntax") }
+        v = v*10 + (c-'0').to_u64()
+        if v > 0xffff { return .Some("${prefix}value out of range") }
+    }
+    .None
+}
+
+// Go net dtoi: the leading decimal digits, at least one, below 0xFFFFFF.
+priv fn go_dtoi(s: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && digit(s[i]) {
+        n = n*10 + (s[i]-'0').to_u64()
+        if n >= 0xffffff { return .None }
+        i += 1
+    }
+    if i == 0 { return .None }
+    .Some((n, i))
+}
+
+// Go net.ParseCIDR: the address (no zone) and prefix length, or None.
+priv fn go_parse_cidr(s: str) -> Option<(std.sys.IpAddr, u8)> {
+    let b = std.bytes.of_str(s)
+    let slash = byte_index(s,'/')?
+    let addr = std.text.from_utf8_slice(b.view_of()[0..slash]) ?? return .None
+    let ip: std.sys.IpAddr = match try std.sys.Ipv4Addr.parse(addr) {
+        .Ok(v4) => .V4(v4)
+        .Err(_) => match try std.sys.Ipv6Addr.parse(addr) {
+            .Ok(v6) => .V6(v6)
+            .Err(_) => return .None
+        }
+    }
+    let mask = b.view_of()[slash+1..b.len()]
+    let (n, used) = go_dtoi(mask)?
+    let bits: u64 = if ip is .V4(_) { 32 } else { 128 }
+    if used != mask.len() || n > bits { return .None }
+    .Some((ip, n.to_u8()))
+}
+
+// Whether the address has bits set past the first `prefix`.
+priv fn host_bits(ip: std.sys.IpAddr, prefix: u8) -> bool {
+    let o: [u8; 16] = [0; 16]
+    let size: u64 = match ip {
+        .V4(v4) => {
+            let a = v4.octets()
+            for i in 0..4 { o[i] = a[i] }
+            4
+        }
+        .V6(v6) => {
+            o = v6.octets()
+            16
+        }
+    }
+    for i in 0..size {
+        let first = 8*i
+        let keep: u64 = if prefix.to_u64() >= first+8 { 8 } else if prefix.to_u64() <= first { 0 } else { prefix.to_u64()-first }
+        let mask: u64 = 0xffu64 >> keep.to_u8()
+        if o[i].to_u64() & mask != 0 { return true }
+    }
+    false
+}
+
+// miekg APL.parse: blank-separated `[!]afi:address/prefix` items.
+priv fn parse_apl_text(mut c: Lexer) -> Data fails { ParseError } {
+    let prefixes: Vec<AplPrefix> = []
+    let any = false
+    loop {
+        let l = next_token(mut c)
+        if l.value == .Newline || l.value == .Eof { break }
+        if l.value == .Blank && any { continue }
+        if l.value != .String { fail bad("unexpected APL field",l) }
+        let b = std.bytes.of_str(l.token)
+        let colon = byte_index(l.token,':') ?? fail bad("missing colon in APL field",l)
+        let negation = colon > 0 && b.view_of()[0] == '!'
+        let family = std.text.from_utf8_slice(b.view_of()[if negation { 1 } else { 0 }..colon]) ?? ""
+        if parse_uint16_error(family) is .Some(e) { fail bad("failed to parse APL family: $e",l) }
+        let afi = parse_uint(family,0xffff) ?? 0
+        if afi != 1 && afi != 2 { fail bad("unrecognized APL family",l) }
+        let cidr = std.text.from_utf8_slice(b.view_of()[colon+1..b.len()]) ?? ""
+        let (ip, prefix) = go_parse_cidr(cidr) ?? fail bad("failed to parse APL address: invalid CIDR address: $cidr",l)
+        if host_bits(ip,prefix) { fail bad("extra bits in APL address",l) }
+        // Go keeps an IPv4-mapped IPv6 address as IPv6, so only a dotted
+        // IPv4 address is family 1.
+        if (ip is .V4(_)) != (afi == 1) { fail bad("address mismatch with the APL family",l) }
+        prefixes.push(AplPrefix { negation, prefix, address: ip })
+        any = true
+    }
+    .Apl(prefixes)
+}
+
+// --- HIP ---
+
+// miekg HIP.parse: the HIT in hex, the public key in base64 and any number
+// of rendezvous server names. The HIT is decoded once the line is read, as
+// miekg decodes it when it packs.
+priv fn parse_hip_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let algorithm = uint_field(mut c,255,"bad HIP PublicKeyAlgorithm")?.to_u8()
+    skip(mut c)
+    let h = next_token(mut c)
+    if h.token == "" || h.err { fail bad("bad HIP Hit",h) }
+    skip(mut c)
+    let k = next_token(mut c)
+    if k.token == "" || k.err { fail bad("bad HIP PublicKey",k) }
+    let public_key = base64_octets(k.token) catch { _ => fail bad("bad HIP PublicKey",k) }
+    let servers: Vec<str> = []
+    let l = next_token(mut c)
+    while l.value != .Newline && l.value != .Eof {
+        match l.value {
+            .String => match to_absolute_name(l.token,origin) {
+                .Some(name) if !l.err => servers.push(name)
+                _ => fail bad("bad HIP RendezvousServers",l)
+            }
+            .Blank => ()
+            _ => fail bad("bad HIP RendezvousServers",l)
+        }
+        let n = next_token(mut c)
+        l = n
+    }
+    .Hip(Hip { algorithm, hit: hex_octets(h.token)?, public_key, servers })
+}
+
+// --- IPSECKEY and AMTRELAY ---
+
+// miekg parseAddrHostUnion for gateway type `t`; `kind` starts its errors.
+// Types 4 and up read no gateway, so the token is ignored.
+priv fn gateway_field(l: Lex, origin: str, t: u8, kind: str) -> Gateway fails { ParseError } {
+    match t {
+        0 => {
+            if l.token != "." { fail bad("$kind gateway type none with gateway set",l) }
+            .None
+        }
+        1 | 2 => {
+            let v4 = go_parse_ipv4(l.token)
+            let v6: Option<std.sys.Ipv6Addr> = match try std.sys.Ipv6Addr.parse(l.token) {
+                .Ok(ip) => .Some(ip)
+                .Err(_) => .None
+            }
+            if v4 is .None && v6 is .None { fail bad("$kind gateway IP invalid",l) }
+            match v4 {
+                .Some(ip) if t == 1 => .Ipv4(ip)
+                .None if t == 2 => .Ipv6(v6 ?? fail bad("$kind gateway IP invalid",l))
+                _ => fail bad("$kind gateway IP family mismatch",l)
+            }
+        }
+        3 => .Host(to_absolute_name(l.token,origin) ?? fail bad("$kind invalid gateway host",l))
+        _ => .Other(t)
+    }
+}
+
+priv fn parse_ipseckey_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let precedence = uint_field(mut c,255,"bad IPSECKEY value")?.to_u8()
+    skip(mut c)
+    let t = uint_field(mut c,255,"bad IPSECKEY value")?.to_u8()
+    skip(mut c)
+    let algorithm = uint_field(mut c,255,"bad IPSECKEY value")?.to_u8()
+    skip(mut c)
+    let g = next_token(mut c)
+    if g.err { fail bad("bad IPSECKEY gateway",g) }
+    let gateway = gateway_field(g,origin,t,"IPSECKEY")?
+    skip(mut c)
+    let key = ending_to_string(mut c,"bad IPSECKEY PublicKey")?
+    slurp_remainder(mut c)?
+    .Ipseckey(Ipseckey { precedence, algorithm, gateway, public_key: base64_octets(key)? })
+}
+
+// The D bit is "0" or "1"; a type of 128 or more sets it too, as miekg
+// ORs the type into the octet that holds it.
+priv fn parse_amtrelay_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let precedence = uint_field(mut c,255,"bad AMTRELAY value")?.to_u8()
+    skip(mut c)
+    let d = next_token(mut c)
+    if d.err || (d.token != "0" && d.token != "1") { fail bad("bad discovery value",d) }
+    skip(mut c)
+    let t = uint_field(mut c,255,"bad AMTRELAY value")?.to_u8()
+    skip(mut c)
+    let g = next_token(mut c)
+    if g.err { fail bad("bad AMTRELAY gateway",g) }
+    let gateway = gateway_field(g,origin,t & 0x7f,"AMTRELAY")?
+    slurp_remainder(mut c)?
+    .Amtrelay { precedence, discovery: d.token == "1" || t >= 128, gateway }
+}
+
+// --- TKEY ---
+
+// miekg TKEY.parse: the algorithm as written, then the key and other data
+// each as a length (at most 255, which miekg packs as written; Blood packs
+// the decoded length) and one hex string. The times, mode and error are
+// zero. Like miekg, nothing after the other data is read.
+priv fn parse_tkey_text(mut c: Lexer) -> Data fails { ParseError } {
+    let a = next_token(mut c)
+    if a.value != .String { fail bad("bad TKEY algorithm",a) }
+    skip(mut c)
+    let _ = uint_field(mut c,255,"bad TKEY key length")?
+    skip(mut c)
+    let k = next_token(mut c)
+    if k.value != .String { fail bad("bad TKEY key",k) }
+    skip(mut c)
+    let _ = uint_field(mut c,255,"bad TKEY otherdata length")?
+    skip(mut c)
+    let o = next_token(mut c)
+    if o.value != .String { fail bad("bad TKEY otherday",o) }
+    let key = hex_octets(k.token)?
+    .Tkey(Tkey { algorithm: a.token, inception: 0, expiration: 0, mode: 0, error: 0, key, other: hex_octets(o.token)? })
+}

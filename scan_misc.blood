@@ -1,0 +1,188 @@
+namespace dns
+
+// RDATA parsers for the remaining simple types (misc.blood), ported from
+// miekg/dns v1.1.57 scan_rr.go and scan.go: the RFC 1035 mailbox records,
+// the name-bearing KX, PX, RT, LP, TALINK and NSAP-PTR, the ILNP locators,
+// EUI48/EUI64, UID/GID/UINFO, X25, GPOS and the opaque EID, NIMLOC and
+// DHCID.
+
+// MB, MD, MF, MG, MR and NSAP-PTR: one name.
+priv fn parse_one_name_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let message = match code {
+        MB => "bad MB Mb"
+        MD => "bad MD Md"
+        MF => "bad MF Mf"
+        MG => "bad MG Mg"
+        MR => "bad MR Mr"
+        _ => "bad NSAP-PTR Ptr"
+    }
+    let name = name_field(mut c,origin,message)?
+    slurp_remainder(mut c)?
+    match code {
+        MB => .Mb(name)
+        MD => .Md(name)
+        MF => .Mf(name)
+        MG => .Mg(name)
+        MR => .Mr(name)
+        _ => .Nsapptr(name)
+    }
+}
+
+// MINFO and TALINK: two names.
+priv fn parse_two_names_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let (first, second) = if code == MINFO { ("bad MINFO Rmail", "bad MINFO Email") } else { ("bad TALINK PreviousName", "bad TALINK NextName") }
+    let a = name_field(mut c,origin,first)?
+    skip(mut c)
+    let b = name_field(mut c,origin,second)?
+    slurp_remainder(mut c)?
+    if code == MINFO { .Minfo { rmail: a, email: b } } else { .Talink { previous: a, next: b } }
+}
+
+// KX, RT and LP: a preference and a name. PX has two names.
+priv fn parse_preference_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let t = type_to_string(code)
+    let preference = uint_field(mut c,0xffff,if code == KX { "bad KX Pref" } else { "bad $t Preference" })?.to_u16()
+    skip(mut c)
+    let data: Data = match code {
+        KX => .Kx { preference, exchanger: name_field(mut c,origin,"bad KX Exchanger")? }
+        RT => .Rt { preference, host: name_field(mut c,origin,"bad RT Host")? }
+        LP => .Lp { preference, fqdn: name_field(mut c,origin,"bad LP Fqdn")? }
+        _ => {
+            let map822 = name_field(mut c,origin,"bad PX Map822")?
+            skip(mut c)
+            .Px { preference, map822, mapx400: name_field(mut c,origin,"bad PX Mapx400")? }
+        }
+    }
+    slurp_remainder(mut c)?
+    data
+}
+
+// Go strconv.ParseUint(s, 16, 64) of the hex digits of `s`, all of them.
+priv fn hex_u64(s: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    for b in s { v = v*16 + hex_value(b)?.to_u64() }
+    .Some(v)
+}
+
+// miekg's EUI48 and EUI64: `octets` hex pairs joined by `-`, in any case.
+// A token of the wrong length or with a `-` missing fails with `message`,
+// a bad digit with `digits` (miekg's EUI64 one says EUI68).
+priv fn parse_eui_text(mut c: Lexer, octets: u64, message: str, digits: str) -> u64 fails { ParseError } {
+    let l = next_token(mut c)
+    if l.token.len() != 3*octets-1 || l.err { fail bad(message,l) }
+    let hex = std.bytes.Bytes.new()
+    for i in 0..octets {
+        if i > 0 && l.token.byte(3*i-1) != '-' { fail bad(message,l) }
+        hex.push_byte(l.token.byte(3*i))
+        hex.push_byte(l.token.byte(3*i+1))
+    }
+    let v = hex_u64(hex.view_of()) ?? fail bad(digits,l)
+    slurp_remainder(mut c)?
+    v
+}
+
+// miekg stringToNodeID: 16 hex digits in four groups of 4. Like miekg it
+// fails only when the token is shorter than 19 octets or none of the three
+// colons is in place, and ignores anything after the 19th octet. Its
+// error names the token as the file, as miekg's does.
+priv fn node_id(l: Lex) -> u64 fails { ParseError } {
+    let t = l.token
+    let e = ParseError { file: t.clone(), message: "bad NID/L64 NodeID/Locator64", token: t.clone(), line: l.line, column: l.column }
+    if t.len() < 19 { fail e }
+    if t.byte(4) != ':' && t.byte(9) != ':' && t.byte(14) != ':' { fail e }
+    let b = std.bytes.of_str(t)
+    let hex = std.bytes.Bytes.new()
+    for g in 0..4u64 { hex.push_bytes(b.view_of()[5*g..5*g+4]) }
+    hex_u64(hex.view_of()) ?? fail e
+}
+
+// NID and L64. A lexer error after a node ID that reads ends the record
+// there with a zero node ID, as miekg's parse returns its nil error.
+priv fn parse_locator64_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let preference = uint_field(mut c,0xffff,"bad ${type_to_string(code)} Preference")?.to_u16()
+    skip(mut c)
+    let l = next_token(mut c)
+    let lexer_error = l.err
+    let v = node_id(l)?
+    let value = if lexer_error { 0 } else { v }
+    if !lexer_error { slurp_remainder(mut c)? }
+    if code == NID { .Nid { preference, node_id: value } } else { .L64 { preference, locator: value } }
+}
+
+// miekg reads the locator with net.ParseIP, so an IPv4-mapped IPv6 address
+// gives its IPv4 address. Another IPv6 address, which miekg packs as
+// 0.0.0.0, is refused.
+priv fn parse_l32_text(mut c: Lexer) -> Data fails { ParseError } {
+    let preference = uint_field(mut c,0xffff,"bad L32 Preference")?.to_u16()
+    skip(mut c)
+    let l = next_token(mut c)
+    if l.err { fail bad("bad L32 Locator",l) }
+    let locator = go_parse_ipv4(l.token) ?? fail bad("bad L32 Locator",l)
+    slurp_remainder(mut c)?
+    .L32 { preference, locator }
+}
+
+// Go net.ParseIP(s).To4(): an IPv4 address, or one mapped into IPv6.
+priv fn go_parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
+    match try std.sys.Ipv4Addr.parse(s) {
+        .Ok(ip) => return .Some(ip)
+        .Err(_) => ()
+    }
+    match try std.sys.Ipv6Addr.parse(s) {
+        .Ok(ip) => {
+            let o = ip.octets()
+            if !is_v4_mapped(o[..]) { return .None }
+            .Some(std.sys.Ipv4Addr.from_bits((o[12].to_u32() << 24) | (o[13].to_u32() << 16) | (o[14].to_u32() << 8) | o[15].to_u32()))
+        }
+        .Err(_) => .None
+    }
+}
+
+// UID and GID.
+priv fn parse_id_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let value = uint_field(mut c,0xffffffff,if code == UID { "bad UID Uid" } else { "bad GID Gid" })?.to_u32()
+    slurp_remainder(mut c)?
+    if code == UID { .Uid(value) } else { .Gid(value) }
+}
+
+// The next token as written, whatever it is (a quote or the end of the
+// line too), unescaped as miekg's packString reads it.
+priv fn parse_x25_text(mut c: Lexer) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    if l.err { fail bad("bad X25 PSDNAddress",l) }
+    slurp_remainder(mut c)?
+    .X25(unescape(std.bytes.of_str(l.token).view_of()))
+}
+
+// UINFO: the first character-string; the rest are dropped, as in miekg.
+priv fn parse_uinfo_text(mut c: Lexer) -> Data fails { ParseError } {
+    let chunks = ending_to_txt_slice(mut c,"bad UINFO Uinfo")?
+    if chunks.is_empty() { return .Uinfo([]) }
+    .Uinfo(unescape(chunks[0].view_of()))
+}
+
+// One GPOS field: a token Go's ParseFloat reads, kept as written.
+priv fn gpos_field(mut c: Lexer, message: str) -> Vec<u8> fails { ParseError } {
+    let l = next_token(mut c)
+    if l.err || go_parse_float(l.token) is .None { fail bad(message,l) }
+    std.bytes.of_str(l.token).view_of().to_vec()
+}
+
+priv fn parse_gpos_text(mut c: Lexer) -> Data fails { ParseError } {
+    let longitude = gpos_field(mut c,"bad GPOS Longitude")?
+    skip(mut c)
+    let latitude = gpos_field(mut c,"bad GPOS Latitude")?
+    skip(mut c)
+    let altitude = gpos_field(mut c,"bad GPOS Altitude")?
+    slurp_remainder(mut c)?
+    .Gpos { longitude, latitude, altitude }
+}
+
+// EID and NIMLOC in hex, DHCID in base64, the rest of the line.
+priv fn parse_opaque_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    match code {
+        EID => .Eid(hex_octets(ending_to_string(mut c,"bad EID Endpoint")?)?)
+        NIMLOC => .Nimloc(hex_octets(ending_to_string(mut c,"bad NIMLOC Locator")?)?)
+        _ => .Dhcid(base64_octets(ending_to_string(mut c,"bad DHCID Digest")?)?)
+    }
+}
