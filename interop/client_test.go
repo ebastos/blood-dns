@@ -207,7 +207,13 @@ func clientCorpus(r *rand.Rand, s *clientServers, n int) []*clientCase {
 		case k < 26:
 			c.kind = "other id only"
 			c.replies = [][]byte{c.reply(r, id+1, size)}
+			// Over UDP the exchange waits out the read timeout, so keep it
+			// short; over TCP the reply fails at once, so leave room for a
+			// loaded machine.
 			c.read, c.timeout = 50, 0
+			if !udp {
+				c.read = 1000
+			}
 		case k < 28:
 			// A delayed reply, within the read timeout or past it, which
 			// Timeout overrides.
