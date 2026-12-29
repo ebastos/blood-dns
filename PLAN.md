@@ -44,7 +44,9 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Done: SIG(0) sign/verify (`RR.sig0_sign`, `sig0_verify`), reusing the DNSSEC verifiers and Ed25519 signing. The KEY lookup and the policy on which keys may sign are the caller's.
 
 6. Client parity
-   - Reusable `Conn` (`Dial`, `ReadMsg`, `WriteMsg`), TCP pipelining with ID matching, configurable UDP size, net choice (udp, tcp, tcp-tls).
+   - Done: `Conn` (`dial`, `Conn.new`, `read_msg`, `read_packet`, `write_msg`, `write`, deadlines, `udp_size`, `compress`), without TSIG secrets yet. No `Conn.Read(p)` counterpart: `read_packet` returns the message.
+   - TCP pipelining with ID matching; `Client` options (UDP size from OPT, net choice) and `ExchangeWithConn`; TSIG secrets on `Conn`.
+   - Blood's `unpack` is stricter than miekg's on messages shorter than their counts (header only, question cut after name or type, missing records); see the README.
    - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.
    - Done: `ClientConfigFromReader`/`ClientConfigFromFile` (`client_config_from_bytes`, `client_config_from_file`) and `NameList` (`ClientConfig.name_list`).
    - Context-style cancellation and per-exchange deadlines.

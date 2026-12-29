@@ -1,0 +1,269 @@
+namespace dns
+
+/// The errors of a `Conn` beyond socket errors, printed as miekg (or Go's
+/// `io` and `net`) prints them.
+@derive(Copy, Eq, Show)
+pub enum ConnError {
+    /// miekg `ErrShortRead`: a message under the 12-octet header.
+    ShortRead,
+    /// miekg's `message too large`: a write over 65535 octets.
+    MessageTooLarge,
+    /// Go's `io.EOF`: a TCP stream that ends before a length prefix, or
+    /// right after one, before any of the message.
+    Eof,
+    /// Go's `io.ErrUnexpectedEOF`: a TCP stream that ends inside a length
+    /// prefix or a message.
+    UnexpectedEof,
+    /// Go's `os.ErrDeadlineExceeded` (`i/o timeout`): a read or write past
+    /// its deadline, or a dial past its timeout.
+    Timeout,
+}
+
+pub fn ConnError.to_string(e: ConnError) -> str {
+    match e {
+        .ShortRead => "dns: short read",
+        .MessageTooLarge => "dns: message too large",
+        .Eof => "EOF",
+        .UnexpectedEof => "unexpected EOF",
+        .Timeout => "i/o timeout",
+    }
+}
+
+/// miekg's `MinMsgSize`: the UDP receive buffer when `udp_size` is not
+/// larger.
+pub const MIN_MSG_SIZE: u16 = 512
+
+/// miekg `Conn`: a connection to a DNS server. Over `.Udp` each message is
+/// a datagram on a connected socket; over `.Tcp` it has a 2-octet length
+/// prefix (RFC 1035 section 4.2.2). The socket is nonblocking; reads and
+/// writes wait for it until their deadline, and forever without one, as Go
+/// does. Close it with `close` or `close_quiet`.
+pub linear struct Conn {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    flag: std.sys.InterestFlag,
+    /// How messages are framed.
+    pub transport: Transport,
+    /// miekg `UDPSize`: the UDP receive buffer, if larger than
+    /// `MIN_MSG_SIZE`. A longer datagram is cut to it (and then mostly fails
+    /// to unpack), as Go reads it.
+    pub udp_size: u16,
+    /// miekg `Msg.Compress` for `write_msg`: whether names are packed
+    /// compressed. False by default, as in miekg.
+    pub compress: bool,
+    read_deadline: Option<u64>,
+    write_deadline: Option<u64>,
+}
+
+priv const CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// miekg's `Conn{Conn: c}`: a `Conn` over a connected socket `fd`, which
+/// it owns and makes nonblocking.
+pub fn Conn.new(move fd: std.os.Fd, transport: Transport) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let ok = (try std.sys.Net.set_nonblocking(fd,true))
+    if ok is .Err(e) { std.sys.Net.close_quiet(move fd); fail e }
+    let opened = (try std.sys.Poll.open())
+    let poller = match opened {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+    let reg = (try std.sys.Poll.register_fd(mut poller,fd.borrow(),CONN_TOKEN,std.sys.Interest.of(.Readable)))
+    if reg is .Err(e) {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    Conn { fd, poller, flag: .Readable, transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None }
+}
+
+// A dial timeout of `ms` milliseconds; `.None` for 0.
+priv fn dial_limit(ms: u32) -> Option<std.os.Timespec> {
+    if ms == 0 { return .None }
+    .Some(std.os.Timespec { sec: (ms/1000).to_i64(), nsec: (ms%1000).to_i64()*1000000 })
+}
+
+/// miekg `Dial` (and `DialTimeout`, with `timeout_ms` above 0): a
+/// connected UDP socket, or a TCP connection made within `timeout_ms` if
+/// set. A dial past it fails `.Timeout`. Unlike miekg, `addr` is an
+/// address, not a host name to look up.
+pub fn dial(transport: Transport, addr: std.sys.SocketAddr, timeout_ms: u32 = 0) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    let fd = match transport {
+        .Udp => std.sys.dial_udp(addr)?
+        .Tcp => {
+            std.sys.Net.connect(addr,dial_limit(timeout_ms)) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => fail ConnError.Timeout
+                e => fail e
+            }
+        }
+    }
+    Conn.new(move fd,transport)?
+}
+
+/// Closes the socket.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let Conn { fd, poller, .. } = move c
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close(move fd)?
+}
+
+/// Closes the socket, ignoring errors.
+pub fn Conn.close_quiet(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, poller, .. } = move c
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Go `SetDeadline`: the read and write deadline, in `std.sys.Clock.now()`
+/// nanoseconds; `.None` waits forever.
+pub fn Conn.set_deadline(mut c: Conn, deadline: Option<u64>) {
+    c.read_deadline = deadline
+    c.write_deadline = deadline
+}
+
+/// Go `SetReadDeadline`.
+pub fn Conn.set_read_deadline(mut c: Conn, deadline: Option<u64>) { c.read_deadline = deadline }
+
+/// Go `SetWriteDeadline`.
+pub fn Conn.set_write_deadline(mut c: Conn, deadline: Option<u64>) { c.write_deadline = deadline }
+
+// Fails `.Timeout` once `deadline` has passed, as Go checks it before
+// each read or write.
+priv fn check_deadline(deadline: Option<u64>) needs { std.sys.Clock } fails { ConnError } {
+    if deadline is .Some(d) {
+        if std.sys.Clock.now() >= d { fail ConnError.Timeout }
+    }
+}
+
+priv fn Conn.wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    if c.flag != flag {
+        std.sys.Poll.modify_fd(mut c.poller,c.fd.borrow(),CONN_TOKEN,std.sys.Interest.of(flag))?
+        c.flag = flag
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let limit: Option<u64> = match deadline {
+            .None => .None
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                if now >= d { fail ConnError.Timeout }
+                .Some(d-now)
+            }
+        }
+        if std.sys.Poll.wait(mut c.poller,mut events,limit)? > 0 { return }
+        events.clear()
+    }
+}
+
+/// miekg `Conn.Write`: sends `p` as one message, and returns the octets
+/// written (2 more than `p` over TCP, for the length prefix). Over 65535
+/// octets fails `.MessageTooLarge`.
+pub fn Conn.write(mut c: Conn, p: [u8]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    if p.len() > 65535 { fail ConnError.MessageTooLarge }
+    let deadline = c.write_deadline
+    check_deadline(deadline)?
+    if c.transport == .Udp {
+        loop {
+            std.sys.Net.send(c.fd,p) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Writable,deadline)?; continue }
+                e => fail e
+            }
+            return p.len()
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(2+p.len())
+    b.push_u16_be(p.len().to_u16())
+    b.push_bytes(p)
+    let pos: u64 = 0
+    while pos < b.len() {
+        let sent = std.sys.Net.send_from(c.fd,b,pos) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Writable,deadline)?; continue }
+            e => fail e
+        }
+        pos += sent
+    }
+    pos
+}
+
+// Go's `io.ReadFull` of `n` octets: `.Eof` if the stream ends before any,
+// `.UnexpectedEof` if it ends after some.
+priv fn Conn.read_full(mut c: Conn, n: u64, deadline: Option<u64>) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let count = std.sys.Net.recv_upto(c.fd,mut b,n-b.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Readable,deadline)?; continue }
+            e => fail e
+        }
+        if count == 0 {
+            if b.len() == 0 { fail ConnError.Eof }
+            fail ConnError.UnexpectedEof
+        }
+    }
+    b
+}
+
+/// miekg `Conn.ReadMsgHeader(nil)`: the next message, unparsed. Over UDP
+/// it is one datagram, cut to `udp_size` octets or `MIN_MSG_SIZE` if that
+/// is larger. Over TCP the stream must hold the whole prefixed message
+/// (`.Eof`, `.UnexpectedEof`). Under 12 octets fails `.ShortRead`.
+pub fn Conn.read_packet(mut c: Conn) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let deadline = c.read_deadline
+    check_deadline(deadline)?
+    let packet = if c.transport == .Udp {
+        // Go reads into a buffer of `size`, and a longer datagram is cut
+        // to it. std fails such a read instead, so read it whole and cut
+        // it here. 65535 octets hold any datagram: a UDP payload is at
+        // most 65507 octets over IPv4 and 65527 over IPv6 (without
+        // jumbograms, RFC 2675).
+        let size = std.num.max(c.udp_size,MIN_MSG_SIZE).to_u64()
+        let b = std.bytes.Bytes.with_capacity(65535)
+        loop {
+            let _ = std.sys.Net.recv_from(c.fd,mut b,65535) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Readable,deadline)?; continue }
+                e => fail e
+            }
+            break
+        }
+        if b.len() <= size { b } else {
+            let cut = std.bytes.Bytes.with_capacity(size)
+            cut.push_bytes(b.view_range(0,size))
+            cut
+        }
+    } else {
+        let prefix = c.read_full(2,deadline)?
+        c.read_full(std.bytes.load_u16_be(prefix.view_of(),0).to_u64(),deadline)?
+    }
+    if packet.len() < 12 { fail ConnError.ShortRead }
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+/// miekg `Conn.ReadMsg`: the next message (`read_packet`), unpacked. As
+/// this `Conn` has no TSIG secrets, a message with a TSIG record fails as
+/// miekg's `Conn` without secrets does: with the `TsigError` its check
+/// gives first, `.Secret` at the latest.
+pub fn Conn.read_msg(mut c: Conn) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let p = c.read_packet()?
+    let m = unpack(p.view_of())?
+    if m.tsig() is .Some(_) {
+        provide { dns.TsigProvider.None } { let _ = tsig_verify_with(p.view_of(),[],false,now_seconds())? }
+    }
+    m
+}
+
+/// miekg `Conn.WriteMsg`: packs `m` (compressed if `c.compress`) and
+/// writes it. As this `Conn` has no TSIG secrets, a message with a TSIG
+/// record is not sent: it fails as miekg's `Conn` without secrets does,
+/// with the `TsigError` signing gives first, `.Secret` at the latest.
+pub fn Conn.write_msg(mut c: Conn, m: Msg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    if m.tsig() is .Some(_) {
+        provide { dns.TsigProvider.None } { let _ = m.tsig_generate_with([],false,now_seconds())? }
+        fail TsigError.Secret
+    }
+    let packet = m.pack(c.compress)?
+    let _ = c.write(packet.view_of())?
+}

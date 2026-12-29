@@ -732,6 +732,44 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   - Interop: `TestClientConfig` compares 600 random resolv.conf texts
     (keywords, options, edge numbers, Unicode and invalid separators, CR
     and CRLF, lines around 64 KiB) and their name lists with miekg.
+- `dns.Conn` is miekg's `Conn`. `dns.dial(transport, addr, timeout_ms)`
+  is `Dial` (`DialTimeout` with a timeout above 0) to an address, not a
+  host name. `dns.Conn.new(fd, transport)` wraps a connected socket, as
+  `&dns.Conn{Conn: c}` does. Close it with `close` or `close_quiet`.
+  `write_msg(m)` packs uncompressed unless `compress` is set, as with
+  miekg's `Msg.Compress`. `write(p)` sends raw octets, framed with a
+  2-octet length over TCP, and fails `MessageTooLarge` over 65535
+  octets. `read_packet()` is `ReadMsgHeader(nil)` and `read_msg()` is
+  `ReadMsg`. Over UDP a datagram is cut to `udp_size`, or to
+  `MIN_MSG_SIZE` (512) if that is larger, and only the peer's datagrams
+  are read. Over TCP the stream is read as Go's `io.ReadFull` reads it:
+  `Eof` if it ends before or right after the length, `UnexpectedEof` if
+  it ends inside either. Under 12 octets is `ShortRead`. `set_deadline`,
+  `set_read_deadline` and `set_write_deadline` take
+  `std.sys.Clock.now()` nanoseconds, or `.None` to wait forever, as Go
+  does. A deadline that has passed fails `Timeout` before any read or
+  write. `dns.ConnError.to_string` gives miekg's and Go's texts.
+  - `read_msg` fails without a partial message, where miekg's `ReadMsg`
+    returns what it unpacked along with an unpack or TSIG error.
+  - There is no counterpart of `Conn.Read(p)`; `read_packet` returns the
+    message instead of filling a buffer.
+  - std fails a read of a longer datagram than asked for, so the
+    datagram is read whole and then cut, which gives Go's octets.
+  - A `Conn` has no TSIG secrets yet. As with miekg's `Conn` without
+    them, `write_msg` of a message with TSIG sends nothing, and
+    `read_msg` of one fails. Each fails with the `TsigError` that
+    signing or checking gives first, `Secret` at the latest.
+  - Interop: `TestConn` runs 400 cases against miekg's own `Conn`. They
+    go over UDP and TCP to a miekg server on 127.0.0.1 and to a raw TCP
+    listener for broken framing. The replies are of many sizes and
+    `udp_size`s, cut, short, random or TSIG-signed. There are also
+    queries with TSIG, silent servers (deadlines) and closed ports.
+    Unpack errors differ in kind and text.
+  - Blood's `unpack` is stricter than miekg's, which takes a message only
+    in part. Examples are a header-only reply that counts a question (as
+    9.9.9.9 sends REFUSED), a question cut after its name or type, and
+    fewer records than counted. `TestConn` accepts these only when the
+    same octets fail the same way in Blood's `unpack` outside a `Conn`.
 - `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
   handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
   framed request on an accepted socket, leaving it nonblocking. The caller

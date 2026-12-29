@@ -1,0 +1,254 @@
+namespace dns
+
+priv fn packet_outcome(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let p = c.read_packet() catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    "ok ${std.enc.hex_str(p.view_of())}"
+}
+
+priv fn write_outcome(mut c: Conn, p: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = c.write(p) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    "wrote $n"
+}
+
+priv fn sim_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5300) }
+
+// The server side of a TCP connection sends `script` and closes; the
+// outcomes of `reads` calls of the client's `read_packet`.
+priv fn tcp_reads(script: [u8], reads: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let l = std.sys.Net.listen(sim_addr(),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let c = dial(.Tcp,sim_addr())?
+    defer c.close_quiet()
+    let s = std.sys.Net.accept(l)?
+    std.sys.Net.send(s,script) ?? ()
+    std.sys.Net.close_quiet(move s)
+    let out: Vec<str> = []
+    for _ in 0..reads { out.push(packet_outcome(mut c)) }
+    out
+}
+
+priv fn tcp_read(script: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    tcp_reads(script,1)?[0].clone()
+}
+
+priv fn octets(n: u64, from: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(from+(i%200).to_u8()) }
+    v
+}
+
+test "conn tcp framing as io.ReadFull" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let twelve = octets(12,1)
+        let frame: Vec<u8> = [0u8,12]
+        frame.push_bytes(twelve.view_of())
+        let two = frame.clone()
+        two.push_bytes(frame.view_of())
+        let thirteen: Vec<u8> = [0u8,13]
+        thirteen.push_bytes(twelve.view_of())
+        [
+            tcp_read([])?,
+            tcp_read([0u8])?,
+            tcp_read([0u8,0])?,
+            tcp_read([0u8,3])?,
+            tcp_read([0u8,3,1,2])?,
+            tcp_read([0u8,3,1,2,3])?,
+            tcp_read(thirteen.view_of())?,
+            std.text.join(tcp_reads(two.view_of(),3)?,"|"),
+        ]
+    }
+    assert out == [
+        "EOF",
+        "unexpected EOF",
+        "dns: short read",
+        "EOF",
+        "unexpected EOF",
+        "dns: short read",
+        "unexpected EOF",
+        "ok 0102030405060708090a0b0c|ok 0102030405060708090a0b0c|EOF",
+    ]
+}
+
+// A datagram of `n` octets to a UDP `Conn` with `udp_size`.
+priv fn udp_read(n: u64, udp_size: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let server = std.sys.bind_udp(sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let c = dial(.Udp,sim_addr())?
+    defer c.close_quiet()
+    c.udp_size = udp_size
+    if c.write([7u8])? != 1 { return "wrote other than 1" }
+    let b = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(server,mut b,10)?
+    let _ = std.sys.Net.send_to(server,from.addr,octets(n,0).view_of())?
+    let r = packet_outcome(mut c)
+    if r.starts_with("ok ") { return "ok ${(r.len()-3)/2}" }
+    r
+}
+
+test "conn udp buffer is udp_size or 512" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let v: Vec<str> = [udp_read(11,0)?, udp_read(12,0)?, udp_read(600,0)?, udp_read(600,100)?, udp_read(600,512)?, udp_read(600,513)?, udp_read(600,4096)?, udp_read(5000,4096)?]
+        v
+    }
+    assert std.text.join(out,",") == "dns: short read,ok 12,ok 512,ok 512,ok 512,ok 513,ok 600,ok 4096"
+}
+
+test "conn write frames and limits" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let l = std.sys.Net.listen(sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let c = dial(.Tcp,sim_addr())?
+        defer c.close_quiet()
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        let big = write_outcome(mut c,octets(65536,0).view_of())
+        let n = c.write(octets(65535,0).view_of())?
+        let q = Msg.query(0x1234,"example.org.",A)
+        let packed = q.pack()?
+        c.write_msg(q)?
+        let b = std.bytes.Bytes.new()
+        while b.len() < 2+65535+2+packed.len() { let _ = std.sys.Net.recv_upto(s,mut b,100000)? }
+        let w = b.view_of()
+        let same = w[65539..w.len()] == packed.view_of()
+        [big, "$n", std.enc.hex_str(w[0..4]), "${std.bytes.load_u16_be(w,65537)}", "${packed.len()}", "$same"]
+    }
+    assert out == ["dns: message too large", "65537", "ffff0001", "29", "29", "true"]
+}
+
+priv fn msg_outcome(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let m = c.read_msg() catch {
+        TsigError.Secret => return TsigError.Secret.to_string()
+        Error.ShortPacket => return "unpack ShortPacket"
+        _ => ?
+    }
+    "id ${m.id} ${m.question.len()} ${m.additional.len()}"
+}
+
+// The server side of a TCP connection sends each of `frames`, prefixed;
+// the client's `read_msg` outcome for each.
+priv fn tcp_msgs(frames: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let l = std.sys.Net.listen(sim_addr(),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let c = dial(.Tcp,sim_addr())?
+    defer c.close_quiet()
+    let s = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move s)
+    let out: Vec<str> = []
+    for f in frames {
+        let b: Vec<u8> = [(f.len()/256).to_u8(),(f.len()%256).to_u8()]
+        b.push_bytes(f.view_of())
+        std.sys.Net.send(s,b.view_of())?
+        out.push(msg_outcome(mut c)?)
+    }
+    out
+}
+
+test "conn read_msg unpacks, and TSIG fails without secrets" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let q = Msg.query(7,"example.org.",A).pack()?
+        let bad = q.clone()
+        bad[5] = 2
+        tcp_msgs([q, bad, tsig_wire(TSIG_TEST_TIME)?])?
+    }
+    assert std.text.join(out,"|") == "id 7 1 0|unpack ShortPacket|dns: no secrets defined"
+}
+
+test "conn write_msg does not send TSIG without secrets" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = dial(.Udp,sim_addr())?
+        defer c.close_quiet()
+        let m = Msg.query(7,"example.org.",A)
+        m.set_tsig("testkey.","hmac-sha256.",300,0)
+        let r = "sent"
+        c.write_msg(m) catch {
+            TsigError.Secret => { r = TsigError.Secret.to_string() }
+            _ => ?
+        }
+        let v: Vec<str> = [r, "${std.sys.Net.readable(server)?}"]
+        v
+    }
+    assert std.text.join(out,"|") == "dns: no secrets defined|0"
+}
+
+test "conn deadlines fail i/o timeout" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = dial(.Udp,sim_addr())?
+        defer c.close_quiet()
+        let _ = c.write(octets(12,0).view_of())?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,100)?
+        // Nothing to read: the wait ends at the deadline.
+        c.set_read_deadline(.Some(std.sys.Clock.now()+1000000))
+        let waited = packet_outcome(mut c)
+        // A datagram waits, but a passed deadline fails first, as in Go.
+        let _ = std.sys.Net.send_to(server,from.addr,octets(12,0).view_of())?
+        c.set_deadline(.Some(std.sys.Clock.now()))
+        let passed = packet_outcome(mut c)
+        let write = write_outcome(mut c,octets(12,0).view_of())
+        c.set_deadline(.None)
+        let v: Vec<str> = [waited, passed, write, packet_outcome(mut c)]
+        v
+    }
+    assert std.text.join(out,"|") == "i/o timeout|i/o timeout|i/o timeout|ok 000102030405060708090a0b"
+}
+
+test "conn dial limit is milliseconds" {
+    assert dial_limit(0) is .None
+    let t = dial_limit(2345) ?? std.os.Timespec { sec: 0, nsec: 0 }
+    assert t.sec == 2 && t.nsec == 345000000
+}
+
+test "conn write_msg packs uncompressed unless compress" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = dial(.Udp,sim_addr())?
+        defer c.close_quiet()
+        let m = Msg.query(7,"example.org.",MX)
+        m.answer.push(parsed("example.org. 300 IN MX 10 mail.example.org.")?)
+        let sent: Vec<Vec<u8>> = []
+        for compress in [false, true] {
+            // The first write is with the default.
+            if compress { c.compress = true }
+            c.write_msg(m)?
+            let b = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(server,mut b,1000)?
+            sent.push(std.bytes.Bytes.into_vec(move b))
+        }
+        let v: Vec<bool> = [sent[0] == m.pack(false)?, sent[1] == m.pack(true)?, sent[0].len() > sent[1].len()]
+        v
+    }
+    assert out == [true, true, true]
+}
+
+test "conn over udp reads only its peer" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(5301))?
+        defer std.sys.Net.close_quiet(move other)
+        let c = dial(.Udp,sim_addr())?
+        defer c.close_quiet()
+        let _ = c.write([7u8])?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,10)?
+        // Another peer's datagram, sent first, is not read.
+        let _ = std.sys.Net.send_to(other,from.addr,octets(12,100).view_of())?
+        let _ = std.sys.Net.send_to(server,from.addr,octets(12,0).view_of())?
+        let first = packet_outcome(mut c)
+        c.set_read_deadline(.Some(std.sys.Clock.now()+1000000))
+        let v: Vec<str> = [first, packet_outcome(mut c)]
+        v
+    }
+    assert std.text.join(out,"|") == "ok 000102030405060708090a0b|i/o timeout"
+}
