@@ -442,6 +442,10 @@ priv fn verify() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed,
             dns.DnssecError.NoSig => dns.DnssecError.NoSig.to_string(),
             dns.DnssecError.Rrset => dns.DnssecError.Rrset.to_string(),
             dns.DnssecError.Sig => dns.DnssecError.Sig.to_string(),
+            dns.DnssecError.RsaVerification => dns.DnssecError.RsaVerification.to_string(),
+            dns.DnssecError.RsaEvenModulus => dns.DnssecError.RsaEvenModulus.to_string(),
+            dns.DnssecError.RsaSmallExponent => dns.DnssecError.RsaSmallExponent.to_string(),
+            dns.DnssecError.RsaEvenExponent => dns.DnssecError.RsaEvenExponent.to_string(),
             e => "pack $e",
         }
         out.push_str(res)

@@ -1,0 +1,172 @@
+namespace dns
+
+// RSA/SHA-1 and RSA/SHA-2 RRSIG verification (RFC 3110, RFC 5702): the
+// DNSKEY public key as miekg `publicKeyRSA` decodes it, then RSASSA-PKCS1-v1_5
+// verification (RFC 8017 section 8.2.2) as Go `crypto/rsa.VerifyPKCS1v15`
+// does it, on `std.bigint`. Verification only: the inputs are public, so
+// the variable-time arithmetic leaks nothing secret. Signing needs
+// constant-time arithmetic and is not offered.
+
+// An RSA public key: modulus, exponent and the modulus size in bytes.
+priv struct RsaKey { n: std.bigint.BigInt, e: u64, size: u64 }
+
+// The big-endian unsigned integer of `b`.
+priv fn bigint_of(b: [u8]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    let i = 0u64
+    // Leading bytes so that the rest is whole 8-byte words.
+    let head = b.len() % 8
+    let w = 0u64
+    while i < head {
+        w = (w << 8) | b[i].to_u64()
+        i = i + 1
+    }
+    x = std.bigint.BigInt.from_u64(w)
+    while i < b.len() {
+        w = 0
+        for j in 0..8 { w = (w << 8) | b[i + j].to_u64() }
+        x = x.shl(64).bit_or(std.bigint.BigInt.from_u64(w))
+        i = i + 8
+    }
+    x
+}
+
+// `x` as `size` big-endian bytes; `x` is under 2^(8*size).
+priv fn bytes_of(x: std.bigint.BigInt, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..size { out.push(0) }
+    let words = (size + 7) / 8
+    for j in 0..words {
+        let w = x.shr(64 * j).to_u64_wrapping()
+        for b in 0..8 {
+            let at = 8 * j + b
+            if at < size { out[size - 1 - at] = ((w >> (8 * b)) & 255).to_u8() }
+        }
+    }
+    out
+}
+
+// `base`^`e` mod `n`, left-to-right square and multiply; `base` < `n`.
+// Fails only for `n` = 0.
+priv fn modpow(base: std.bigint.BigInt, e: u64, n: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let r = std.bigint.BigInt.one()
+    let bits = 64u64
+    while bits > 0 && (e >> (bits - 1)) & 1 == 0 { bits = bits - 1 }
+    let i = bits
+    while i > 0 {
+        i = i - 1
+        r = r.mul(r).rem(n)?
+        if (e >> i) & 1 == 1 { r = r.mul(base).rem(n)? }
+    }
+    r
+}
+
+// miekg `publicKeyRSA` (RFC 3110 section 2): an exponent length byte, or a
+// zero byte and a 16-bit length, then the exponent and the modulus, both
+// big-endian. `.None` (miekg's nil, so `ErrKey`) for a key under 66 bytes,
+// an exponent length of 0 or over 4, an exponent or modulus with a leading
+// zero byte, a modulus under 64 or over 512 bytes, or an exponent over
+// 2^31-1.
+priv fn rsa_public_key(key: [u8]) -> Option<RsaKey> {
+    if key.len() < 1 + 1 + 64 { return .None }
+    let explen = key[0].to_u64()
+    let keyoff = 1u64
+    if explen == 0 {
+        explen = (key[1].to_u64() << 8) | key[2].to_u64()
+        keyoff = 3
+    }
+    if explen > 4 || explen == 0 || key[keyoff] == 0 { return .None }
+    let modoff = keyoff + explen
+    let modlen = key.len() - modoff
+    if modlen < 64 || modlen > 512 || key[modoff] == 0 { return .None }
+    let e = 0u64
+    for i in 0..explen { e = (e << 8) | key[keyoff + i].to_u64() }
+    if e > (1 << 31) - 1 { return .None }
+    let rest: Vec<u8> = Vec.new()
+    for i in modoff..key.len() { rest.push(key[i]) }
+    .Some(RsaKey { n: bigint_of(rest.view_of()), e: e, size: modlen })
+}
+
+// The DER DigestInfo prefix of the algorithm's hash (RFC 8017 section 9.2
+// note 1) and the hash of `data`, for the four RSA algorithms (miekg
+// `AlgorithmToHash`: SHA-1 for `RSASHA1` and `RSASHA1NSEC3SHA1`); `.None`
+// for any other algorithm.
+priv fn rsa_digest(algorithm: u8, data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let prefix: Vec<u8> = Vec.new()
+    let hash: Vec<u8> = Vec.new()
+    match algorithm {
+        RSASHA1 | RSASHA1NSEC3SHA1 => {
+            for b in [0x30u8,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14] { prefix.push(b) }
+            for b in std.crypto.sha1(data) { hash.push(b) }
+        }
+        RSASHA256 => {
+            for b in [0x30u8,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20] { prefix.push(b) }
+            for b in std.crypto.sha256(data) { hash.push(b) }
+        }
+        RSASHA512 => {
+            for b in [0x30u8,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40] { prefix.push(b) }
+            for b in std.crypto.sha512(data) { hash.push(b) }
+        }
+        _ => return .None
+    }
+    .Some((prefix, hash))
+}
+
+// The RSA verifier for `RSASHA1`, `RSASHA1NSEC3SHA1`, `RSASHA256` and
+// `RSASHA512` (`.Alg` for any other algorithm, which `signature_check`
+// does not pass): `.Key` where `rsa_public_key` rejects the key; then Go's
+// `crypto/rsa` public key checks, in its order (an even modulus, an
+// exponent under 2, an even exponent); then `.RsaVerification` for a
+// signature that is not the modulus size, not under the modulus, or whose
+// `signature`^e mod n is not 00 01 FF.. 00 || DigestInfo || hash, with at
+// least 8 FF bytes.
+//
+// Go's `VerifyPKCS1v15` checks the key size first: since Go 1.24 it
+// refuses a modulus under 1024 bits ("crypto/rsa: N-bit keys are
+// insecure") unless `rsa1024min=0`, the GODEBUG default for a main module
+// whose `go` line is under 1.24. That check is not ported: Blood keeps
+// miekg's RFC 3110 minimum of 64 octets (512 bits), as Go does with
+// `rsa1024min=0`. Callers that want a larger minimum check
+// `Dnskey.rsa_bits` themselves.
+priv fn rsa_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
+    let (prefix, hash) = rsa_digest(algorithm,data) ?? return .Err(.Alg)
+    let k = rsa_public_key(key) ?? return .Err(.Key)
+    if k.n.bit_and(std.bigint.BigInt.one()).is_zero() { return .Err(.RsaEvenModulus) }
+    if k.e < 2 { return .Err(.RsaSmallExponent) }
+    if k.e & 1 == 0 { return .Err(.RsaEvenExponent) }
+    if signature.len() != k.size { return .Err(.RsaVerification) }
+    let s = bigint_of(signature)
+    if s >= k.n { return .Err(.RsaVerification) }
+    let t = prefix.len() + hash.len()
+    if k.size < t + 11 { return .Err(.RsaVerification) }
+    let em: Vec<u8> = Vec.new()
+    em.push(0)
+    em.push(1)
+    for _ in 0..k.size - t - 3 { em.push(0xff) }
+    em.push(0)
+    for b in prefix { em.push(b) }
+    for b in hash { em.push(b) }
+    // `rsa_public_key` gives a modulus of 64 or more bytes, so not 0.
+    let p = try { modpow(s,k.e,k.n)? } catch { std.DivByZero => return .Err(.Key) }
+    let got = bytes_of(p,k.size)
+    if std.crypto.ct_eq(got.view_of(),em.view_of()) { .Ok(()) } else { .Err(.RsaVerification) }
+}
+
+/// The bit length of an RSA DNSKEY's modulus: `.None` unless the key's
+/// algorithm is `RSASHA1`, `RSASHA1NSEC3SHA1`, `RSASHA256` or `RSASHA512`
+/// and its public key decodes as `verify` decodes it (miekg
+/// `publicKeyRSA`). `verify` takes moduli of 64 to 512 octets, as miekg
+/// does (RFC 3110's 512 to 4096 bits, though a 64-octet modulus may have
+/// as few as 505); keys under 1024 bits are weak (RFC 8624 section 3.1,
+/// and Go since 1.24 refuses them by default), so a validator should
+/// require a minimum, for example refusing an RSA key whose `rsa_bits` is
+/// under 2048, before trusting its signatures.
+pub fn Dnskey.rsa_bits(k: Dnskey) -> Option<u64> {
+    match k.algorithm {
+        RSASHA1 | RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512 => {
+            let r = rsa_public_key(k.public_key.view_of()) ?? return .None
+            .Some(r.n.bit_len())
+        }
+        _ => .None
+    }
+}

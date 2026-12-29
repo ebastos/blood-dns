@@ -1,0 +1,190 @@
+namespace dns
+
+// RFC 5702 section 6 examples, and keys and signatures derived from the
+// section 6.1 one; expected outcomes come from miekg v1.1.57 `RRSIG.Verify`
+// (Go 1.26 crypto/rsa) on the same records, in a module whose `go 1.23`
+// line makes the GODEBUG default `rsa1024min=0`. Go checks the key size
+// before anything else, and with `rsa1024min=1` (the default from `go
+// 1.24`) every key here under 1024 bits, the section 6.1 one included,
+// would fail with "crypto/rsa: N-bit keys are insecure" instead.
+
+priv const K256: str = "AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk="
+priv const S256: str = "kRCOH6u7l0QGy9qpC9l1sLncJcOKFLJ7GhiUOibu4teYp5VE9RncriShZNz85mwlMgNEacFYK/lPtPiVYP4bwg=="
+priv const K512: str = "AwEAAdHoNTOW+et86KuJOWRDp1pndvwb6Y83nSVXXyLA3DLroROUkN6X0O6pnWnjJQujX/AyhqFDxj13tOnD9u/1kTg7cV6rklMrZDtJCQ5PCl/D7QNPsgVsMu1J2Q8gpMpztNFLpPBz1bWXjDtaR7ZQBlZ3PFY12ZTSncorffcGmhOL"
+priv const S512: str = "tsb4wnjRUDnB1BUi+t6TMTXThjVnG+eCkWqjvvjhzQL1d0YRoOe0CbxrVDYd0xDtsuJRaeUw1ep94PzEWzr0iGYgZBWm/zpq+9fOuagYJRfDqfReKBzMweOLDiNa8iP5g9vMhpuv6OPlvpXwm9Sa9ZXIbNl1MBGk0fthPgxdDLw="
+
+// The outcome of verifying the RFC 5702 `www.example.net. A 192.0.2.91`
+// RRset with `algorithm`, the base64 `key` and `signature`, the RRSIG's
+// key tag being the key's.
+priv fn rsa_outcome(algorithm: u8, key: str, signature: str) -> str fails { ParseError, std.Malformed } {
+    rsa_outcome_at("192.0.2.91",algorithm,key,signature)?
+}
+
+// `rsa_outcome` with the A record's address `a`.
+priv fn rsa_outcome_at(a: str, algorithm: u8, key: str, signature: str) -> str fails { ParseError, std.Malformed } {
+    let k = rr_of("example.net. 3600 IN DNSKEY 256 3 $algorithm $key")?
+    let tag = tag_of(k)?
+    let s = rr_of("www.example.net. 3600 IN RRSIG A $algorithm 3 3600 20300101000000 20000101000000 $tag example.net. $signature")?
+    outcome(s,k,[rr_of("www.example.net. 3600 IN A $a")?])
+}
+
+priv fn b64(b: [u8]) -> str { std.enc.base64_str(b,.Standard) }
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+// The section 6.1 key's modulus.
+priv fn mod256() -> Vec<u8> fails { std.Malformed } {
+    let k = std.enc.base64_decode_vec(K256,.Standard)?
+    let m: Vec<u8> = Vec.new()
+    for i in 4..k.len() { m.push(k[i]) }
+    m
+}
+
+// A key of the RFC 3110 `prefix` (exponent length and exponent) and `modulus`.
+priv fn key_of_parts(prefix: [u8], modulus: [u8]) -> str { b64(joined(prefix,modulus).view_of()) }
+
+test "the RFC 5702 examples verify" {
+    let k = rr_of("example.net. 3600 IN DNSKEY 256 3 8 $K256")?
+    assert tag_of(k)? == 9033
+    assert rsa_outcome(RSASHA256,K256,S256)? == "ok"
+    assert tag_of(rr_of("example.net. 3600 IN DNSKEY 256 3 10 $K512")?)? == 3740
+    assert rsa_outcome(RSASHA512,K512,S512)? == "ok"
+    // The same key and signature under another RSA algorithm hash
+    // differently; a 512-bit modulus is too short for a SHA-512 DigestInfo.
+    assert rsa_outcome(RSASHA1,K256,S256)? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA1NSEC3SHA1,K256,S256)? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA512,K256,S256)? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA256,K512,S512)? == "crypto/rsa: verification error"
+    // RSASHA1 and RSASHA1NSEC3SHA1 signatures made by miekg with the
+    // section 6.1 private key.
+    assert rsa_outcome(RSASHA1,K256,"bcBLPqTKLGDVBTM84KiWkcQDma95moW98XJPDPSuXx07rGpa3oCQ4rVdceNDJZ20lLd53HRUNH9ieBgi9IEpNg==")? == "ok"
+    assert rsa_outcome(RSASHA1NSEC3SHA1,K256,"sL/Uf2zhnnFzooqMgSFLqnMmDxD5J7KM8QBVkJ6UTZY4+8ch0Dx1iOSO7W0CUXoryi431o1Av7ansQYPdINSFQ==")? == "ok"
+    assert rsa_outcome(RSASHA256,K256,"bcBLPqTKLGDVBTM84KiWkcQDma95moW98XJPDPSuXx07rGpa3oCQ4rVdceNDJZ20lLd53HRUNH9ieBgi9IEpNg==")? == "crypto/rsa: verification error"
+}
+
+test "RSA padding needs at least 8 FF bytes (RFC 8017 section 9.2)" {
+    // A 720-bit (90-byte) key leaves room for only 4 FF bytes before a
+    // SHA-512 DigestInfo; this signature is of that encoding, made with
+    // the private key, and Go refuses it.
+    let key = "AwEAAdU32121RgdExpLrvyyqMpgLJHz49VtMaSNAlbOfCEJXmOURH8mhz7/b1eogVoibwDrxv0RhPpBfHu581p6od7epF6LO6r/EBNkgw8ePteDTMUVqDR/wNYBsCw=="
+    let sig = "IseUhGJeUG2jSrKyZS+VkpjUadcZ6zVszVA70Y04DHDupHMgPfjOKG6my8Guvvs8D6+92NpaetEyKbwlHjmXxb/eWo0l2qyzjRSpo8UztVZLVOP0rpFUphWv"
+    assert tag_of(rr_of("example.net. 3600 IN DNSKEY 256 3 10 $key")?)? == 59520
+    assert rsa_outcome(RSASHA512,key,sig)? == "crypto/rsa: verification error"
+}
+
+test "a bad RSA signature fails with Go's verification error" {
+    let s = std.enc.base64_decode_vec(S256,.Standard)?
+    let flip = s.clone()
+    flip[10] = flip[10] ^ 1
+    assert rsa_outcome(RSASHA256,K256,b64(flip.view_of()))? == "crypto/rsa: verification error"
+    let short: Vec<u8> = Vec.new()
+    for i in 1..s.len() { short.push(s[i]) }
+    assert rsa_outcome(RSASHA256,K256,b64(short.view_of()))? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA256,K256,b64(joined([0u8],s.view_of()).view_of()))? == "crypto/rsa: verification error"
+    let ff: Vec<u8> = Vec.new()
+    let zero: Vec<u8> = Vec.new()
+    for _ in 0..64 { ff.push(0xff); zero.push(0) }
+    assert rsa_outcome(RSASHA256,K256,b64(ff.view_of()))? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA256,K256,b64(zero.view_of()))? == "crypto/rsa: verification error"
+    // The signature equal to the modulus is not under it.
+    assert rsa_outcome(RSASHA256,K256,b64(mod256()?.view_of()))? == "crypto/rsa: verification error"
+    // Signatures made with the RFC 5702 section 6.1 private key: one with
+    // a leading zero byte, which must be kept, and one whose value plus the
+    // modulus still fits in 64 bytes, which must not be reduced.
+    let lead = "AI1N3JBDlyyqULFaXlzbTKPEYveFYcxoD6Hp3KXC6pn/S33W6O+x/9/Ju0hxtPWfds6Vyjybax6zkZKMeo10Og=="
+    assert rsa_outcome_at("192.0.0.161",RSASHA256,K256,lead)? == "ok"
+    assert rsa_outcome_at("192.0.0.161",RSASHA256,K256,"jU3ckEOXLKpQsVpeXNtMo8Ri94VhzGgPoencpcLqmf9Lfdbo77H/38m7SHG09Z92zpXKPJtrHrORkox6jXQ6")? == "crypto/rsa: verification error"
+    assert rsa_outcome_at("192.0.0.1",RSASHA256,K256,"Bj2TvuH8PWh4E5gJUw5GiwkFt8pX0ZbCA+O6RrEFQVUFS1JSBUYe4jBgSviCtWgk37kg9+87dTgIn5QMyo/+Gg==")? == "ok"
+    assert rsa_outcome_at("192.0.0.1",RSASHA256,K256,"x5muhZPCFYsy9T4TmFbhuSr9iHSnioclfkJ/OE2igsJMrLQxpa/BWWEWkXDyvZXivcnUu9QAvKHzP1eiFB5r8w==")? == "crypto/rsa: verification error"
+}
+
+test "RSA keys decode as miekg's publicKeyRSA does (RFC 3110)" {
+    let m = mod256()?
+    let mv = m.view_of()
+    for short in ["AA==", "AAA=", "AAAA", "AwEAAQ=="] { assert rsa_outcome(RSASHA256,short,S256)? == "dns: bad key" }
+    // The 3-byte exponent length form verifies (and keeps the key tag).
+    assert rsa_outcome(RSASHA256,key_of_parts([0u8,0,3,1,0,1],mv),S256)? == "ok"
+    assert rsa_outcome(RSASHA256,key_of_parts([0u8,0,0],mv),S256)? == "dns: bad key"
+    assert rsa_outcome(RSASHA256,key_of_parts([0u8,1,0],mv),S256)? == "dns: bad key"
+    assert rsa_outcome(RSASHA256,key_of_parts([5u8,1,0,0,0,1],mv),S256)? == "dns: bad key"
+    assert rsa_outcome(RSASHA256,key_of_parts([3u8,0,1,1],mv),S256)? == "dns: bad key"
+    // Exponents up to 2^31-1 only.
+    assert rsa_outcome(RSASHA256,key_of_parts([4u8,0x80,0,0,1],mv),S256)? == "dns: bad key"
+    assert rsa_outcome(RSASHA256,key_of_parts([4u8,0x7f,0xff,0xff,0xff],mv),S256)? == "crypto/rsa: verification error"
+    // Moduli of 64 to 512 bytes with no leading zero.
+    assert rsa_outcome(RSASHA256,key_of_parts([3u8,1,0,1],joined([0u8],mv).view_of()),S256)? == "dns: bad key"
+    let m63: Vec<u8> = Vec.new()
+    for i in 1..m.len() { m63.push(m[i]) }
+    assert rsa_outcome(RSASHA256,key_of_parts([3u8,1,0,1],m63.view_of()),S256)? == "dns: bad key"
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,3],m63.view_of()),S256)? == "dns: bad key"
+    let big: Vec<u8> = Vec.new()
+    let zero512: Vec<u8> = Vec.new()
+    big.push(0x80)
+    for _ in 0..510 { big.push(0) }
+    big.push(1)
+    for _ in 0..512 { zero512.push(0) }
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,3],big.view_of()),b64(zero512.view_of()))? == "crypto/rsa: verification error"
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,3],joined([1u8],big.view_of()).view_of()),S256)? == "dns: bad key"
+}
+
+test "RSA keys Go's crypto/rsa refuses fail with its errors" {
+    let m = mod256()?
+    let mv = m.view_of()
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,1],mv),S256)? == "crypto/rsa: public exponent too small or negative"
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,2],mv),S256)? == "crypto/rsa: public exponent is even"
+    assert rsa_outcome(RSASHA256,key_of_parts([3u8,1,0,0],mv),S256)? == "crypto/rsa: public exponent is even"
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,3],mv),S256)? == "crypto/rsa: verification error"
+    let even = m.clone()
+    even[63] = even[63] ^ 1
+    assert rsa_outcome(RSASHA256,key_of_parts([3u8,1,0,1],even.view_of()),S256)? == "crypto/rsa: public modulus is even"
+    // The modulus is checked before the exponent.
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,2],even.view_of()),S256)? == "crypto/rsa: public modulus is even"
+    assert rsa_outcome(RSASHA256,key_of_parts([1u8,1],even.view_of()),S256)? == "crypto/rsa: public modulus is even"
+}
+
+test "the RSA helpers round-trip big-endian bytes" {
+    let m = mod256()?
+    assert bytes_of(bigint_of(m.view_of()),64) == m
+    assert bytes_of(bigint_of([1u8,2,3]),5) == [0u8,0,1,2,3]
+    assert bigint_of([]).is_zero()
+    assert bigint_of([0u8,0,0,0,0,0,0,0,0,7]) == std.bigint.BigInt.from_u64(7)
+    let n = std.bigint.BigInt.from_u64(1000000007)
+    assert modpow(std.bigint.BigInt.from_u64(2),65537,n)? == std.bigint.BigInt.from_u64(2).pow(65537).rem(n)?
+    assert modpow(std.bigint.BigInt.from_u64(5),1,n)? == std.bigint.BigInt.from_u64(5)
+}
+
+priv fn bits_of(algorithm: u8, key: str) -> Option<u64> fails { ParseError, std.Malformed } {
+    key_of(rr_of("example.net. 3600 IN DNSKEY 256 3 $algorithm $key")?)?.rsa_bits()
+}
+
+test "rsa_bits is the modulus bit length of a decodable RSA key" {
+    assert bits_of(RSASHA256,K256)? == .Some(512)
+    assert bits_of(RSASHA512,K512)? == .Some(1024)
+    assert bits_of(RSASHA1,K256)? == .Some(512)
+    assert bits_of(RSASHA1NSEC3SHA1,K256)? == .Some(512)
+    let m = mod256()?
+    // The 3-byte exponent length form; a 64-octet modulus of 505 bits;
+    // the 4096-bit maximum.
+    assert bits_of(RSASHA256,key_of_parts([0u8,0,3,1,0,1],m.view_of()))? == .Some(512)
+    let low = m.clone()
+    low[0] = 1
+    assert bits_of(RSASHA256,key_of_parts([1u8,3],low.view_of()))? == .Some(505)
+    let big: Vec<u8> = Vec.new()
+    big.push(0x80)
+    for _ in 0..511 { big.push(1) }
+    assert bits_of(RSASHA256,key_of_parts([1u8,3],big.view_of()))? == .Some(4096)
+    // Keys verify rejects, and keys of other algorithms.
+    assert bits_of(RSASHA256,key_of_parts([1u8,3],joined([1u8],big.view_of()).view_of()))? == .None
+    assert bits_of(RSASHA256,key_of_parts([3u8,1,0,1],joined([0u8],m.view_of()).view_of()))? == .None
+    assert bits_of(RSASHA256,"AA==")? == .None
+    assert bits_of(ECDSAP256SHA256,K256)? == .None
+    assert bits_of(ED25519,K256)? == .None
+    assert bits_of(RSAMD5,K256)? == .None
+    // Go refuses this key (an even exponent), but it decodes.
+    assert bits_of(RSASHA256,key_of_parts([1u8,2],m.view_of()))? == .Some(512)
+}

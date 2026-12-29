@@ -28,6 +28,10 @@ priv fn outcome(sig: RR, key: RR, rrset: Vec<RR>) -> str {
         DnssecError.NoSig => DnssecError.NoSig.to_string(),
         DnssecError.Rrset => DnssecError.Rrset.to_string(),
         DnssecError.Sig => DnssecError.Sig.to_string(),
+        DnssecError.RsaVerification => DnssecError.RsaVerification.to_string(),
+        DnssecError.RsaEvenModulus => DnssecError.RsaEvenModulus.to_string(),
+        DnssecError.RsaSmallExponent => DnssecError.RsaSmallExponent.to_string(),
+        DnssecError.RsaEvenExponent => DnssecError.RsaEvenExponent.to_string(),
         e => "pack $e",
     }
 }
@@ -90,10 +94,9 @@ test "verify checks the key and the RRset as miekg does" {
     // The signed data is built first: a wildcard of no labels fails to
     // pack before the algorithm is looked at.
     assert outcome(sig_rr("IN","MX",99,0,3600,tag_of(a99)?,"example.com.",EX1_SIG)?,a99,mx) == "pack Error.InvalidName"
-    // miekg has an RSA verifier and fails this key with `bad key`; Blood
-    // has none yet.
+    // A 32-byte key is too short for RSA.
     let rsa = key_rr(257,3,8,EX1_KEY)?
-    assert outcome(sig_rr("IN","MX",8,2,3600,tag_of(rsa)?,"example.com.",EX1_SIG)?,rsa,mx) == "dns: bad algorithm"
+    assert outcome(sig_rr("IN","MX",8,2,3600,tag_of(rsa)?,"example.com.",EX1_SIG)?,rsa,mx) == "dns: bad key"
     let k = ex1_key()?
     assert outcome(ex1_sig()?,k,[]) == "dns: bad rrset"
     assert outcome(ex1_sig()?,k,[rr_of(EX_MX)?, rr_of("example.com. 3600 IN A 192.0.2.1")?]) == "dns: bad rrset"

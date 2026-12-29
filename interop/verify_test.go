@@ -2,10 +2,14 @@ package interop
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
+	crand "crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"strings"
 	"testing"
@@ -23,7 +27,8 @@ type verifyCase struct {
 	tamper string
 }
 
-// verifyOutcome is miekg's Verify error as the oracle prints it.
+// verifyOutcome is miekg's Verify error as the oracle prints it. miekg
+// passes Go's crypto/rsa errors on as they are; Blood prints the same text.
 func verifyOutcome(err error) string {
 	if err == nil {
 		return "ok"
@@ -32,6 +37,9 @@ func verifyOutcome(err error) string {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
+	}
+	if strings.HasPrefix(err.Error(), "crypto/rsa: ") {
+		return err.Error()
 	}
 	return "pack " + err.Error()
 }
@@ -73,6 +81,77 @@ func edKey(r *rand.Rand, name string) (*dns.DNSKEY, ed25519.PrivateKey) {
 	return k, priv
 }
 
+// rsaKey is an RSA private key with a modulus of bits bits (of p and q of
+// bits/2 and bits-bits/2) and exponent e, which may be one Go's
+// GenerateKey does not make (3, 2^31-1), and odd sizes.
+func rsaKey(bits int, e int) *rsa.PrivateKey {
+	be := big.NewInt(int64(e))
+	one := big.NewInt(1)
+	for {
+		p, err := crand.Prime(crand.Reader, bits/2)
+		if err != nil {
+			panic(err)
+		}
+		q, err := crand.Prime(crand.Reader, bits-bits/2)
+		if err != nil {
+			panic(err)
+		}
+		n := new(big.Int).Mul(p, q)
+		if p.Cmp(q) == 0 || n.BitLen() != bits {
+			continue
+		}
+		phi := new(big.Int).Mul(new(big.Int).Sub(p, one), new(big.Int).Sub(q, one))
+		d := new(big.Int).ModInverse(be, phi)
+		if d == nil {
+			continue
+		}
+		k := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: n, E: e}, D: d, Primes: []*big.Int{p, q}}
+		k.Precompute()
+		if k.Validate() != nil {
+			continue
+		}
+		return k
+	}
+}
+
+// rsaKeys are the RSA keys signKey signs with: miekg's 512-bit minimum to
+// the 4096-bit RFC 3110 maximum, odd sizes, and small and 4-byte
+// exponents. crypto/rand makes them, so they differ from run to run; a
+// failure prints the key.
+var rsaKeys = func() []*rsa.PrivateKey {
+	var keys []*rsa.PrivateKey
+	for _, p := range [][2]int{{512, 65537}, {513, 3}, {1024, 65537}, {1025, 1<<31 - 1}, {1536, 3}, {2048, 65537}, {2049, 17}, {4096, 65537}} {
+		keys = append(keys, rsaKey(p[0], p[1]))
+	}
+	return keys
+}()
+
+// rsaPublicKey is the RFC 3110 public key of k, now and then in the 3-byte
+// exponent length form, which RFC 3110 keeps for exponents over 255 bytes
+// and miekg reads for any.
+func rsaPublicKey(r *rand.Rand, k *rsa.PublicKey) string {
+	e := big.NewInt(int64(k.E)).Bytes()
+	b := []byte{byte(len(e))}
+	if r.Intn(8) == 0 {
+		b = []byte{0, 0, byte(len(e))}
+	}
+	b = append(append(b, e...), k.N.Bytes()...)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// signKey is a DNSKEY owned by name and its private key: Ed25519 or, about
+// half the time, RSA under one of the RSA algorithms.
+func signKey(r *rand.Rand, name string) (*dns.DNSKEY, crypto.Signer) {
+	k, ed := edKey(r, name)
+	if r.Intn(2) == 0 {
+		return k, ed
+	}
+	priv := rsaKeys[r.Intn(len(rsaKeys))]
+	k.Algorithm = []uint8{dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512}[r.Intn(4)]
+	k.PublicKey = rsaPublicKey(r, &priv.PublicKey)
+	return k, priv
+}
+
 // signerFor is the owner name or one of its ancestors, as a zone signs its
 // own records, or now and then another name.
 func signerFor(r *rand.Rand, owner string) string {
@@ -85,7 +164,7 @@ func signerFor(r *rand.Rand, owner string) string {
 
 // signedSet is an RRset built on base (copies with other TTLs, and RDATA
 // case variants under base's owner) and miekg's RRSIG over it with an
-// Ed25519 key, or nil where miekg does not sign.
+// Ed25519 or RSA key (signKey), or nil where miekg does not sign.
 func signedSet(r *rand.Rand, base dns.RR) ([]dns.RR, *dns.RRSIG, *dns.DNSKEY) {
 	rrset := []dns.RR{base}
 	for n := r.Intn(4); n > 0; n-- {
@@ -101,7 +180,7 @@ func signedSet(r *rand.Rand, base dns.RR) ([]dns.RR, *dns.RRSIG, *dns.DNSKEY) {
 		v.Header().Ttl = r.Uint32()
 		rrset = append(rrset, v)
 	}
-	k, priv := edKey(r, signerFor(r, base.Header().Name))
+	k, priv := signKey(r, signerFor(r, base.Header().Name))
 	k.Hdr.Class = base.Header().Class
 	sig := &dns.RRSIG{
 		Hdr:        dns.RR_Header{Ttl: base.Header().Ttl},
@@ -124,7 +203,7 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 			sig.KeyTag = k.KeyTag()
 		}
 	}
-	switch r.Intn(23) {
+	switch r.Intn(24) {
 	case 0:
 		b, _ := base64.StdEncoding.DecodeString(sig.Signature)
 		b[r.Intn(len(b))] ^= 1 << r.Intn(8)
@@ -163,7 +242,7 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 		retag()
 		return rrset, "flags"
 	case 9:
-		k.Algorithm = []uint8{dns.RSAMD5, dns.DSA, dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED448, 99}[r.Intn(10)]
+		k.Algorithm = []uint8{dns.RSAMD5, dns.DSA, dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384, dns.ED25519, dns.ED448, 99}[r.Intn(11)]
 		sig.Algorithm = k.Algorithm
 		retag()
 		return rrset, "algorithm"
@@ -232,6 +311,34 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 		sig.Labels = 0
 		sig.KeyTag = k.KeyTag()
 		return rrset, "algorithm and labels"
+	case 23:
+		// An RSA key Go's crypto/rsa refuses (an even modulus, an
+		// exponent of 1 or even) or miekg does not decode (an exponent
+		// over 2^31-1 or with a leading zero, a modulus with a leading
+		// zero or too short), or the largest exponent it takes.
+		if k.Algorithm == dns.ED25519 {
+			return rrset, "none"
+		}
+		b, _ := base64.StdEncoding.DecodeString(k.PublicKey)
+		explen, off := int(b[0]), 1
+		if explen == 0 {
+			explen, off = int(b[1])<<8|int(b[2]), 3
+		}
+		n := append([]byte{}, b[off+explen:]...)
+		e := [][]byte{{1}, {2}, {1, 0, 0}, {4}, {0x80, 0, 0, 0}, {0x7f, 0xff, 0xff, 0xff}, {1, 0, 1}, {0, 1, 0, 1}}[r.Intn(8)]
+		switch r.Intn(6) {
+		case 0:
+			n[len(n)-1] ^= 1
+		case 1:
+			// A leading zero, or a byte less: from a 512-bit key, a
+			// 63-byte modulus.
+			n = append([]byte{0}, n...)
+		case 2:
+			n = n[1:]
+		}
+		k.PublicKey = base64.StdEncoding.EncodeToString(append(append([]byte{byte(len(e))}, e...), n...))
+		sig.KeyTag = k.KeyTag()
+		return rrset, "RSA key"
 	}
 	return rrset, "none"
 }
@@ -275,16 +382,29 @@ func verifyCorpus(r *rand.Rand) ([]verifyCase, map[string]int) {
 		}
 		cases = append(cases, verifyCase{wire, utc, what})
 	}
-	// The RFC 8080 section 6.1 examples; miekg's RSA verifier on an
-	// Ed25519 key, which it fails with `bad key` where Blood has none; and
-	// small-order keys (the identity, canonical and not) with the identity
-	// signature R = identity, S = 0, which Go accepts and std does not.
-	for _, ex := range [][2]string{
+	// The RFC 8080 section 6 examples; the RSA verifier on an Ed25519 key,
+	// too short for RSA; small-order keys (the identity, canonical and
+	// not) with the identity signature R = identity, S = 0, which Go
+	// accepts and std does not; and the RFC 5702 section 6 examples.
+	// Then signatures with the section 6.1 private key: one with a leading
+	// zero byte, and without it; one under 2^512 - n, and plus n; and a
+	// 720-bit key's signature with only 4 FF padding bytes.
+	const rfc5702A = "www.example.net. 3600 IN A 192.0.2.91"
+	const rfc5702Key = "example.net. 3600 IN DNSKEY 256 3 8 AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk="
+	const rfc5702Sig = "www.example.net. 3600 IN RRSIG A 8 3 3600 20300101000000 20000101000000 9033 example.net. "
+	for _, ex := range [][]string{
 		{"example.com. 3600 IN DNSKEY 257 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4=", "example.com. 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 3613 example.com. oL9krJun7xfBOIWcGHi7mag5/hdZrKWw15jPGrHpjQeRAvTdszaPD+QLs3fx8A4M3e23mRZ9VrbpMngwcrqNAg=="},
 		{"example.com. 3600 IN DNSKEY 257 3 15 zPnZ/QwEe7S8C5SPz2OfS5RR40ATk2/rYnE9xHIEijs=", "example.com. 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 35217 example.com. zXQ0bkYgQTEFyfLyi9QoiY6D8ZdYo4wyUhVioYZXFdT410QPRITQSqJSnzQoSm5poJ7gD7AQR0O7KuI5k2pcBg=="},
 		{"example.com. 3600 IN DNSKEY 257 3 8 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4=", "example.com. 3600 IN RRSIG MX 8 2 3600 1440021600 1438207200 3613 example.com. oL9krJun7xfBOIWcGHi7mag5/hdZrKWw15jPGrHpjQeRAvTdszaPD+QLs3fx8A4M3e23mRZ9VrbpMngwcrqNAg=="},
 		{"example.com. 3600 IN DNSKEY 257 3 15 " + weakKeys[0], "example.com. 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 0 example.com. " + weakSig},
 		{"example.com. 3600 IN DNSKEY 257 3 15 " + weakKeys[1], "example.com. 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 0 example.com. " + weakSig},
+		{"example.net. 3600 IN DNSKEY 256 3 8 AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk=", "www.example.net. 3600 IN RRSIG A 8 3 3600 20300101000000 20000101000000 9033 example.net. kRCOH6u7l0QGy9qpC9l1sLncJcOKFLJ7GhiUOibu4teYp5VE9RncriShZNz85mwlMgNEacFYK/lPtPiVYP4bwg==", rfc5702A},
+		{rfc5702Key, rfc5702Sig + "AI1N3JBDlyyqULFaXlzbTKPEYveFYcxoD6Hp3KXC6pn/S33W6O+x/9/Ju0hxtPWfds6Vyjybax6zkZKMeo10Og==", "www.example.net. 3600 IN A 192.0.0.161"},
+		{rfc5702Key, rfc5702Sig + "jU3ckEOXLKpQsVpeXNtMo8Ri94VhzGgPoencpcLqmf9Lfdbo77H/38m7SHG09Z92zpXKPJtrHrORkox6jXQ6", "www.example.net. 3600 IN A 192.0.0.161"},
+		{rfc5702Key, rfc5702Sig + "Bj2TvuH8PWh4E5gJUw5GiwkFt8pX0ZbCA+O6RrEFQVUFS1JSBUYe4jBgSviCtWgk37kg9+87dTgIn5QMyo/+Gg==", "www.example.net. 3600 IN A 192.0.0.1"},
+		{rfc5702Key, rfc5702Sig + "x5muhZPCFYsy9T4TmFbhuSr9iHSnioclfkJ/OE2igsJMrLQxpa/BWWEWkXDyvZXivcnUu9QAvKHzP1eiFB5r8w==", "www.example.net. 3600 IN A 192.0.0.1"},
+		{"example.net. 3600 IN DNSKEY 256 3 10 AwEAAdU32121RgdExpLrvyyqMpgLJHz49VtMaSNAlbOfCEJXmOURH8mhz7/b1eogVoibwDrxv0RhPpBfHu581p6od7epF6LO6r/EBNkgw8ePteDTMUVqDR/wNYBsCw==", "www.example.net. 3600 IN RRSIG A 10 3 3600 20300101000000 20000101000000 59520 example.net. IseUhGJeUG2jSrKyZS+VkpjUadcZ6zVszVA70Y04DHDupHMgPfjOKG6my8Guvvs8D6+92NpaetEyKbwlHjmXxb/eWo0l2qyzjRSpo8UztVZLVOP0rpFUphWv", rfc5702A},
+		{"example.net. 3600 IN DNSKEY 256 3 10 AwEAAdHoNTOW+et86KuJOWRDp1pndvwb6Y83nSVXXyLA3DLroROUkN6X0O6pnWnjJQujX/AyhqFDxj13tOnD9u/1kTg7cV6rklMrZDtJCQ5PCl/D7QNPsgVsMu1J2Q8gpMpztNFLpPBz1bWXjDtaR7ZQBlZ3PFY12ZTSncorffcGmhOL", "www.example.net. 3600 IN RRSIG A 10 3 3600 20300101000000 20000101000000 3740 example.net. tsb4wnjRUDnB1BUi+t6TMTXThjVnG+eCkWqjvvjhzQL1d0YRoOe0CbxrVDYd0xDtsuJRaeUw1ep94PzEWzr0iGYgZBWm/zpq+9fOuagYJRfDqfReKBzMweOLDiNa8iP5g9vMhpuv6OPlvpXwm9Sa9ZXIbNl1MBGk0fthPgxdDLw=", rfc5702A},
 	} {
 		k, err := dns.NewRR(ex[0])
 		if err != nil {
@@ -294,7 +414,11 @@ func verifyCorpus(r *rand.Rand) ([]verifyCase, map[string]int) {
 		if err != nil {
 			panic(err)
 		}
-		mx, err := dns.NewRR("example.com. 3600 IN MX 10 mail.example.com.")
+		set := "example.com. 3600 IN MX 10 mail.example.com."
+		if len(ex) > 2 {
+			set = ex[2]
+		}
+		mx, err := dns.NewRR(set)
 		if err != nil {
 			panic(err)
 		}
@@ -383,8 +507,8 @@ func TestVerify(t *testing.T) {
 			// error is `bad rdata`, Blood's a dns.Error.
 			counts["pack"]++
 		case got == dns.ErrAlg.Error() && want != "ok" && want != got && isSignAlgorithm(k.Algorithm) && miekgEarlyChecks(sig, k, m.Answer):
-			// miekg verifies RSA and ECDSA, which Blood does not yet; the
-			// key is Ed25519's, so miekg fails it too.
+			// miekg verifies ECDSA, which Blood does not yet; the key is
+			// Ed25519's or RSA's, so miekg fails it too.
 			counts["no verifier"]++
 		case want == "ok" && got == dns.ErrSig.Error() && isWeakKey(k):
 			// std's Ed25519 rejects small-order and non-canonical keys,
@@ -422,10 +546,10 @@ func miekgEarlyChecks(sig *dns.RRSIG, k *dns.DNSKEY, rrset []dns.RR) bool {
 }
 
 // isSignAlgorithm is whether miekg has a verifier for the algorithm that
-// Blood does not have yet: RSA and ECDSA.
+// Blood does not have yet: ECDSA.
 func isSignAlgorithm(alg uint8) bool {
 	switch alg {
-	case dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512, dns.ECDSAP256SHA256, dns.ECDSAP384SHA384:
+	case dns.ECDSAP256SHA256, dns.ECDSAP384SHA384:
 		return true
 	}
 	return false

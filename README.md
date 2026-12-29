@@ -261,8 +261,25 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   printed as miekg's `bad rrset`, `bad key`, `bad algorithm` and `bad
   signature`; `no signature found` if `sig` is not an RRSIG). The signed
   data is the RRSIG RDATA without the signature and `canonical_rrset`.
-  Only Ed25519 (algorithm 15, RFC 8080) has a verifier: other algorithms
-  give `bad algorithm`, where miekg verifies RSA and ECDSA.
+  Ed25519 (algorithm 15, RFC 8080) and RSA (5, 7, 8 and 10: RSASHA1,
+  RSASHA1NSEC3SHA1, RSASHA256 and RSASHA512, RFC 3110 and RFC 5702) have
+  verifiers; other algorithms give `bad algorithm`, where miekg also
+  verifies ECDSA. An RSA key is decoded as miekg's `publicKeyRSA` does
+  (`bad key` for a key under 66 octets, an exponent length of 0 or over
+  4, a leading zero octet in the exponent or modulus, a modulus under 64
+  or over 512 octets, or an exponent over 2^31-1); the signature is then
+  checked as Go's `rsa.VerifyPKCS1v15` does, whose errors miekg passes
+  on and Blood prints the same: `crypto/rsa: public modulus is even`,
+  `public exponent too small or negative` (an exponent of 1), `public
+  exponent is even`, in that order, then `crypto/rsa: verification
+  error` for a signature that is not the modulus length, not under the
+  modulus or not the PKCS #1 v1.5 encoding of the hash. RSA verification
+  runs on `std.bigint`, in variable time (the inputs are public); a
+  4096-bit verify takes about 0.1 ms, as in Go (measured on Apple
+  M-series). There is no RSA signing. Keys of 64 octets (about 512 bits)
+  up are taken, as RFC 3110 and miekg take them; those under 1024 bits
+  are weak, so enforce a minimum with `key.rsa_bits()` (the modulus bit
+  length of an RSA `Dnskey`, `.None` for other keys).
   As in miekg, the caller checks the rest: that the RRSIG's owner is the
   RRset's, and the validity period. The label count is not checked
   against the owner: a count over the owner's is not rejected, though RFC
@@ -274,12 +291,18 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   arithmetic always gives the plain inception <= utc <= expiration, so a
   period across the 2^32 wrap is not valid; `Rrsig.valid_now()` uses the
   wall clock. Interop (`TestVerify`) signs random RRsets with miekg and
-  Ed25519 keys, tampers with most (the signature, every RRSIG and key
-  field, the RRset), signs wildcards and verifies their expansions, and
-  compares the errors and validity with miekg's. Known divergences:
+  Ed25519 or RSA keys (512 to 4096 bits, odd sizes, exponents 3 to
+  2^31-1, both RFC 3110 exponent length forms), tampers with most (the
+  signature, every RRSIG and key field, the RRset), signs wildcards and
+  verifies their expansions, and compares the errors and validity with
+  miekg's. Known divergences:
   - A wildcard of no labels fails as a `dns.Error`, not miekg's `bad
     rdata` (miekg cannot sign the root wildcard `*.` for this reason).
-  - miekg's RSA and ECDSA verifiers.
+  - miekg's ECDSA verifiers.
+  - Go 1.24 and later refuse RSA keys under 1024 bits with an error of
+    their own unless the main module's `go` line is older than 1.24 or
+    `GODEBUG=rsa1024min=0` is set; Blood keeps miekg's 512-bit minimum
+    (RFC 3110), as miekg does under the interop module's `go 1.23`.
   - std's Ed25519 verify is stricter than Go's: it rejects small-order
     public keys, in canonical and non-canonical encodings, which Go
     accepts. The identity key (`AQAA...AA=` or `7v//...38=`, y = p + 1)
@@ -470,7 +493,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, DNSSEC signing, RSA and ECDSA verification, chain
-validation, DoT or DoH.
+TSIG signing, DNSSEC signing, ECDSA verification, chain validation, DoT
+or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
