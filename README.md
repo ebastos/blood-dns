@@ -60,11 +60,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 ## API
 
 - `dns.Msg.query(id, name, qtype)` creates a recursive IN query. Use
-  `client.lookup` for a random ID, or `client.exchange(addr, msg)` for a
-  caller-built message. The latter preserves your ID and flags. A reply
-  must match the request's ID, opcode and question: a header-only reply
-  (as 9.9.9.9 sends REFUSED) is `Mismatch` over TCP and ignored over UDP,
-  where miekg's `Client` returns it, matching by ID alone.
+  `client.exchange_once(addr, msg)` for miekg's `Client.Exchange`, or the
+  Blood extras: `client.lookup` for a random ID, or
+  `client.exchange(addr, msg)` for a caller-built message. The latter
+  preserves your ID and flags. Its reply must match the request's ID,
+  opcode and question: a header-only reply (as 9.9.9.9 sends REFUSED) is
+  `Mismatch` over TCP and ignored over UDP, where miekg's `Client`
+  returns it, matching by ID alone.
 - `msg.pack()` returns a compressed wire packet. Use `msg.pack(false)` to
   disable compression and `dns.unpack(packet.view_of())` to parse it. As in
   miekg, names that may not be compressed (SRV and DNAME targets) can still
@@ -710,12 +712,41 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   are not checked, as in miekg. `dns.extended_error_code_to_string` and
   `dns.string_to_extended_error_code` use miekg's EDE names, and
   `dns.EDNS0NSID` and the like are miekg's option codes.
-- `dns.Client {}` defaults to UDP with a 2-second budget. A matching TC
-  reply retries over TCP within that same budget. Set `transport: .Tcp` or
-  `tcp_fallback: false` to override. The result includes the final transport
-  and elapsed nanoseconds. I/O and protocol errors are failures; NXDOMAIN
-  and SERVFAIL are valid responses. `addresses()` collects answer-section
-  A/AAAA records, not a validated CNAME chain.
+- `dns.Client` is miekg's `Client`. `dns.parse_net(net)` gives the
+  `transport` and `family` of miekg's `Net`: `""` or `"udp"`, `"udp4"`,
+  `"udp6"`, `"tcp"`, `"tcp4"` or `"tcp6"`; other names fail
+  `UnknownNetwork`. `udp_size` is `UDPSize`. `timeout_ms` is `Timeout`
+  and overrides `dial_timeout_ms`, `read_timeout_ms` and
+  `write_timeout_ms`; each unset timeout is 2 seconds
+  (`DNS_TIMEOUT_MS`). `client.dial(addr)` is `Client.Dial`, and
+  `client.exchange_with_conn(conn, msg)` is `ExchangeWithConn`: the UDP
+  buffer is the query's OPT size if at least 512, else `udp_size` if
+  the query has no OPT and it is at least 512. Over UDP, replies with
+  another ID are skipped; over TCP one fails `Id` (`dns: id mismatch`).
+  The question is not checked. `client.exchange_once(addr, msg)` is
+  `Exchange`: dial, exchange, close. The result's `elapsed_ns` is the
+  rtt, from before the write.
+  - An address outside the `family` fails `NoSuitableAddress`; an
+    IPv4-mapped IPv6 address is dialed as IPv4, as Go does.
+  - Not ported: `tcp-tls` (TLS is blocked, see PLAN), Go's other
+    networks (`unix`, `ip`), `Dialer`, `TLSConfig`, contexts and
+    `SingleInflight`, a no-op in v1.1.57. A `Client` has no TSIG
+    secrets yet, so a TSIG query fails `Secret` unsent.
+  - Interop: `TestClient` runs 300 cases against miekg's `Client` with
+    a miekg server on 127.0.0.1 and [::1]: every net name, mapped and
+    mismatched addresses, unknown names, `udp_size`s and OPT sizes at
+    the UDP buffer's edge, replies with other IDs or questions, delayed
+    and silent servers against each timeout, cut and TSIG replies, TSIG
+    queries and closed ports. Unpack errors differ in kind and text.
+- The Blood extras `client.exchange` and `client.lookup` use
+  `timeout_ms` (or 2 seconds if 0) as one budget for the whole exchange.
+  A matching TC reply retries over TCP within that same budget. Set
+  `transport: .Tcp` or `tcp_fallback: false` to override. They dial
+  `addr` as given and read UDP replies of up to 65535 octets, ignoring
+  `family`, `udp_size` and the other timeouts. The result includes the
+  final transport and elapsed nanoseconds. I/O and protocol errors are
+  failures; NXDOMAIN and SERVFAIL are valid responses. `addresses()`
+  collects answer-section A/AAAA records, not a validated CNAME chain.
 - resolv.conf(5) parsing is ported from miekg clientconfig.go.
   `dns.client_config_from_bytes(text)` is miekg `ClientConfigFromReader`
   and `dns.client_config_from_file(path)` is `ClientConfigFromFile`; the

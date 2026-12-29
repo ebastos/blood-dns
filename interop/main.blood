@@ -976,20 +976,61 @@ priv fn conn_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys
     "ok ${std.enc.hex_str(reply.pack(false)?.view_of())}"
 }
 
-// Conn cases, one per line (see conn_case). Out: its result, the
-// ConnError or TsigError text, "unpack" and the dns.Error kind, or "io"
-// and the std.sys.IoError kind.
-priv fn conn() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+// One Client case: the net name, the server address, udp_size,
+// timeout_ms, dial_timeout_ms, read_timeout_ms and write_timeout_ms, the
+// hex query, "once" for exchange_once or "conn" for dial and
+// exchange_with_conn, and the Conn's udp_size set after the dial (for
+// "conn"; "once" ignores it). Out: "ok" and the reply's uncompressed
+// repack in hex, then " rtt0" if the rtt is 0.
+priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    if f.len() < 10 { fail std.Malformed { at: 0 } }
+    let (transport, family) = dns.parse_net(f[0])?
+    let addr = std.sys.SocketAddr.parse(f[1])?
+    let client = dns.Client {
+        transport, family,
+        udp_size: num(f[2])?.to_u16(),
+        timeout_ms: num(f[3])?.to_u32(),
+        dial_timeout_ms: num(f[4])?.to_u32(),
+        read_timeout_ms: num(f[5])?.to_u32(),
+        write_timeout_ms: num(f[6])?.to_u32(),
+    }
+    let query = dns.unpack(std.enc.hex_decode_vec(f[7])?.view_of())?
+    let ex = if f[8] == "once" {
+        client.exchange_once(addr,query) catch {
+            std.sys.IoError { kind, .. } => return "io $kind"
+            e => fail e
+        }
+    } else {
+        let c = client.dial(addr) catch {
+            std.sys.IoError { kind, .. } => return "io $kind"
+            e => fail e
+        }
+        defer c.close_quiet()
+        c.udp_size = num(f[9])?.to_u16()
+        client.exchange_with_conn(mut c,query)?
+    }
+    let rtt = if ex.elapsed_ns == 0 { " rtt0" } else { "" }
+    "ok ${std.enc.hex_str(ex.message.pack(false)?.view_of())}$rtt"
+}
+
+// Conn cases (see conn_case), or Client cases if `client` (see
+// client_case), one per line. Out: its result, the ConnError or TsigError
+// text, "unpack" and the dns.Error kind, or "io" and the std.sys.IoError
+// kind.
+priv fn conn(client: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
-        let res = try { conn_case(line.split("\t"))? } catch {
+        let res = try { if client { client_case(line.split("\t"))? } else { conn_case(line.split("\t"))? } } catch {
             std.sys.IoError { kind, .. } => "io $kind",
             dns.ConnError.ShortRead => dns.ConnError.ShortRead.to_string(),
             dns.ConnError.MessageTooLarge => dns.ConnError.MessageTooLarge.to_string(),
             dns.ConnError.Eof => dns.ConnError.Eof.to_string(),
             dns.ConnError.UnexpectedEof => dns.ConnError.UnexpectedEof.to_string(),
             dns.ConnError.Timeout => dns.ConnError.Timeout.to_string(),
+            dns.ConnError.Id => dns.ConnError.Id.to_string(),
+            dns.ConnError.UnknownNetwork => dns.ConnError.UnknownNetwork.to_string(),
+            dns.ConnError.NoSuitableAddress => dns.ConnError.NoSuitableAddress.to_string(),
             dns.TsigError.Sig => tsig_text(.Sig),
             dns.TsigError.Time => tsig_text(.Time),
             dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
@@ -1033,7 +1074,8 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
         if mode == "clientconfig" { client_config()?; return }
-        if mode == "conn" { conn()?; return }
+        if mode == "conn" { conn(false)?; return }
+        if mode == "client" { conn(true)?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
@@ -1042,7 +1084,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         }
         if mode == "serve-udp" || mode == "serve-tcp" { server(mode == "serve-tcp")?; return }
         let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
-        let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 2000 } }
+        let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 0 } }
         let result = client.lookup(addr,mode,dns.A) catch {
             dns.Error.Timeout => { std.sys.Stdio.write_out("timeout")?; return }
             e => fail e

@@ -1,0 +1,261 @@
+namespace dns
+
+// Expected values come from miekg v1.1.57 `Client` (client.go) and Go's
+// net.Dial; the interop suite checks them against a miekg server.
+
+priv fn client_sim_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5310) }
+
+priv fn exchange_outcome(c: Client, mut conn: Conn, m: Msg) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, TsigError } {
+    let ex = c.exchange_with_conn(mut conn,m) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        ConnError.ShortRead => return ConnError.ShortRead.to_string()
+        ConnError.MessageTooLarge => return ConnError.MessageTooLarge.to_string()
+        ConnError.Eof => return ConnError.Eof.to_string()
+        ConnError.UnexpectedEof => return ConnError.UnexpectedEof.to_string()
+        ConnError.Timeout => return ConnError.Timeout.to_string()
+        ConnError.Id => return ConnError.Id.to_string()
+        ConnError.UnknownNetwork => return ConnError.UnknownNetwork.to_string()
+        ConnError.NoSuitableAddress => return ConnError.NoSuitableAddress.to_string()
+        e => fail e
+    }
+    "ok ${ex.message.id} ${ex.transport}"
+}
+
+priv fn reply_to(id: u16, name: str) -> Vec<u8> fails { Error } {
+    let r = Msg.query(id,name,A)
+    r.flags = r.flags | 0x8000
+    r.pack()?
+}
+
+test "client parse_net is Go's network names" {
+    let names: Vec<str> = ["", "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6"]
+    let out: Vec<str> = []
+    for n in names {
+        let (t, f) = parse_net(n) ?? return assert false
+        out.push("$t/$f")
+    }
+    assert std.text.join(out,",") == "Transport.Udp/Family.Any,Transport.Udp/Family.Any,Transport.Udp/Family.Ipv4,Transport.Udp/Family.Ipv6,Transport.Tcp/Family.Any,Transport.Tcp/Family.Ipv4,Transport.Tcp/Family.Ipv6"
+    let bad: Vec<str> = ["tcp-tls", "UDP", "ip", "udp46", " udp", "unix"]
+    for n in bad { assert (try parse_net(n)) is .Err(ConnError.UnknownNetwork) }
+    assert ConnError.UnknownNetwork.to_string() == "unknown network"
+    assert ConnError.NoSuitableAddress.to_string() == "no suitable address found"
+    assert ConnError.Id.to_string() == "dns: id mismatch"
+}
+
+test "client timeouts as getTimeoutForRequest" {
+    let c = Client {}
+    assert c.timeout_ms == 0 && c.udp_size == 0 && c.transport == .Udp && c.family == .Any
+    assert timeout_for(c,0) == 2000 && timeout_for(c,300) == 300
+    let d = Client { timeout_ms: 700 }
+    assert timeout_for(d,0) == 700 && timeout_for(d,300) == 700 && timeout_for(d,9000) == 700
+    assert or_default(0) == DNS_TIMEOUT_MS && or_default(1) == 1
+}
+
+test "client family as Go's address filters" {
+    let v4 = std.sys.SocketAddr.parse("127.0.0.1:53") ?? return assert false
+    let v6 = std.sys.SocketAddr.parse("[::1]:53") ?? return assert false
+    let mapped = std.sys.SocketAddr.parse("[::ffff:127.0.0.1]:53") ?? return assert false
+    let near = std.sys.SocketAddr.parse("[::fffe:127.0.0.1]:53") ?? return assert false
+    let high = std.sys.SocketAddr.parse("[1::ffff:127.0.0.1]:53") ?? return assert false
+    assert unmapped(mapped) == v4
+    assert unmapped(near) == near && unmapped(high) == high && unmapped(v6) == v6
+    assert (try family_addr(.Any,mapped)) is .Ok(a) && a == v4
+    assert (try family_addr(.Ipv4,mapped)) is .Ok(b) && b == v4
+    assert (try family_addr(.Ipv6,mapped)) is .Err(ConnError.NoSuitableAddress)
+    assert (try family_addr(.Ipv6,v4)) is .Err(ConnError.NoSuitableAddress)
+    assert (try family_addr(.Ipv4,v6)) is .Err(ConnError.NoSuitableAddress)
+    assert (try family_addr(.Ipv6,v6)) is .Ok(c) && c == v6
+    assert (try family_addr(.Any,v6)) is .Ok(d) && d == v6
+}
+
+test "client udp skips other IDs, tcp fails dns: id mismatch" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let client = Client { read_timeout_ms: 50 }
+        let server = std.sys.bind_udp(client_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let conn = client.dial(client_sim_addr())?
+        defer conn.close_quiet()
+        let _ = conn.write([7u8])?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,10)?
+        // A reply with another ID first, and a question that is not the
+        // query's: miekg checks only the ID.
+        let _ = std.sys.Net.send_to(server,from.addr,reply_to(8,"a.example.")?.view_of())?
+        let _ = std.sys.Net.send_to(server,from.addr,reply_to(9,"b.example.")?.view_of())?
+        let skipped = exchange_outcome(client,mut conn,Msg.query(9,"a.example.",A))?
+        // Only other IDs: reads until the read timeout.
+        let _ = std.sys.Net.send_to(server,from.addr,reply_to(8,"a.example.")?.view_of())?
+        let only = exchange_outcome(client,mut conn,Msg.query(10,"a.example.",A))?
+
+        let tcp = Client { transport: .Tcp }
+        let l = std.sys.Net.listen(client_sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let tc = tcp.dial(client_sim_addr())?
+        defer tc.close_quiet()
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        let frames = std.bytes.Bytes.new()
+        for id in [8u16, 9] {
+            let r = reply_to(id,"a.example.")?
+            frames.push_u16_be(r.len().to_u16())
+            frames.push_bytes(r.view_of())
+        }
+        std.sys.Net.send(s,frames.view_of())?
+        let mismatch = exchange_outcome(tcp,mut tc,Msg.query(9,"a.example.",A))?
+        let next = exchange_outcome(tcp,mut tc,Msg.query(9,"a.example.",A))?
+        let v: Vec<str> = [skipped, only, mismatch, next]
+        v
+    }
+    assert std.text.join(out,"|") == "ok 9 Transport.Udp|i/o timeout|dns: id mismatch|ok 9 Transport.Tcp"
+}
+
+// The Conn's udp_size after an exchange of `m` by `c` with the Conn's
+// udp_size set to `preset` after the dial.
+priv fn udp_size_after(c: Client, preset: u16, m: Msg) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let server = std.sys.bind_udp(client_sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let conn = c.dial(client_sim_addr())?
+    defer conn.close_quiet()
+    if conn.udp_size != c.udp_size { return 1 }
+    conn.udp_size = preset
+    // A message with two OPT records does not pack: the size is set first.
+    let _: Option<str> = try exchange_outcome(c,mut conn,m)
+    conn.udp_size
+}
+
+priv fn with_opt(size: u16) -> Msg {
+    let m = Msg.query(1,"a.example.",A)
+    m.set_edns()
+    if m.opt_index() is .Some(i) { m.additional[i].class = size }
+    m
+}
+
+test "client udp size from OPT, else udp_size" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let none = Msg.query(1,"a.example.",A)
+        let c0 = Client { read_timeout_ms: 1 }
+        let c4 = Client { read_timeout_ms: 1, udp_size: 4096 }
+        let c511 = Client { read_timeout_ms: 1, udp_size: 511 }
+        let c512 = Client { read_timeout_ms: 1, udp_size: 512 }
+        let v: Vec<u16> = [
+            udp_size_after(c0,0,none)?,
+            udp_size_after(c4,4096,none)?,
+            udp_size_after(c4,100,none)?,
+            udp_size_after(c511,100,none)?,
+            udp_size_after(c0,100,with_opt(512))?,
+            udp_size_after(c0,100,with_opt(511))?,
+            udp_size_after(c4,100,with_opt(511))?,
+            udp_size_after(c4,100,with_opt(1232))?,
+            udp_size_after(c511,0,none)?,
+            udp_size_after(c512,4096,none)?,
+            udp_size_after(c512,4096,with_opt(511))?,
+            udp_size_after(c0,4096,with_opt(512))?,
+        ]
+        v
+    }
+    let want: Vec<u16> = [0, 4096, 4096, 100, 512, 100, 100, 1232, 0, 512, 4096, 512]
+    assert "$out" == "$want"
+}
+
+test "client timeout overrides read_timeout" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(client_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let waits: Vec<u64> = []
+        let clients: Vec<Client> = [Client { read_timeout_ms: 50 }, Client { read_timeout_ms: 50, timeout_ms: 300 }, Client {}]
+        for c in clients {
+            let conn = c.dial(client_sim_addr())?
+            defer conn.close_quiet()
+            let start = std.sys.Clock.now()
+            let r = exchange_outcome(c,mut conn,Msg.query(1,"a.example.",A))?
+            if r != "i/o timeout" { return assert false }
+            waits.push((std.sys.Clock.now()-start)/1000000)
+        }
+        waits
+    }
+    let want: Vec<u64> = [50, 300, 2000]
+    assert out == want
+}
+
+priv fn dial_outcome(c: Client, addr: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Poll } {
+    let conn = c.dial(addr) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    conn.close_quiet()
+    "ok"
+}
+
+test "client dial checks family" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(client_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let v: Vec<str> = [
+            dial_outcome(Client { family: .Ipv6 },client_sim_addr()),
+            dial_outcome(Client { family: .Ipv4 },client_sim_addr()),
+            dial_outcome(Client { family: .Ipv4, transport: .Tcp },std.sys.SocketAddr.parse("[::1]:5310")?),
+        ]
+        v
+    }
+    assert std.text.join(out,"|") == "no suitable address found|ok|no suitable address found"
+}
+
+test "client udp size from the last OPT, as IsEdns0" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let c = Client { read_timeout_ms: 1 }
+        let m = with_opt(4096)
+        let last = with_opt(511)
+        m.additional.push(last.additional[0].clone())
+        let n = with_opt(511)
+        let big = with_opt(1232)
+        n.additional.push(big.additional[0].clone())
+        let v: Vec<u16> = [(last_opt(m) ?? 9).to_u16(), udp_size_after(c,100,m)?, udp_size_after(c,100,n)?]
+        v
+    }
+    let want: Vec<u16> = [1, 100, 1232]
+    assert "$out" == "$want"
+}
+
+// The milliseconds `c.dial` takes to a server whose every connect times
+// out, and its outcome.
+priv fn dial_wait(c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let r = dial_outcome(c,client_sim_addr())
+    "$r ${(std.sys.Clock.now()-start)/1000000}"
+}
+
+test "client dial timeout, which timeout_ms overrides" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { connect_timeout_one_in: 1 })
+        let l = std.sys.Net.listen(client_sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let v: Vec<str> = [
+            dial_wait(Client { transport: .Tcp, dial_timeout_ms: 70, read_timeout_ms: 500 }),
+            dial_wait(Client { transport: .Tcp, dial_timeout_ms: 70, timeout_ms: 300 }),
+            dial_wait(Client { transport: .Tcp, read_timeout_ms: 70, write_timeout_ms: 70 }),
+        ]
+        v
+    }
+    assert std.text.join(out,"|") == "i/o timeout 70|i/o timeout 300|i/o timeout 2000"
+}
+
+// The outcome of the Blood extra `exchange` by `c` with a silent server,
+// and the milliseconds it took.
+priv fn silent_exchange(c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let server = std.sys.bind_udp(client_sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let start = std.sys.Clock.now()
+    let _ = c.exchange(client_sim_addr(),Msg.query(1,"a.example.",A)) catch {
+        Error.Timeout => return "timeout ${(std.sys.Clock.now()-start)/1000000}"
+        e => fail e
+    }
+    "reply"
+}
+
+test "client exchange extra with timeout 0 waits 2000 ms" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let v: Vec<str> = [silent_exchange(Client {})?, silent_exchange(Client { timeout_ms: 150, read_timeout_ms: 50 })?]
+        v
+    }
+    assert std.text.join(out,"|") == "timeout 2000|timeout 150"
+}

@@ -1,19 +1,147 @@
 namespace dns
 
+/// How messages travel: datagrams, or a stream with length prefixes.
 @derive(Copy, Eq, Show)
 pub enum Transport { Udp, Tcp }
 
+/// The address family of a network name: `.Ipv4` for `udp4` and `tcp4`,
+/// `.Ipv6` for `udp6` and `tcp6`, and `.Any` otherwise.
+@derive(Copy, Eq, Show)
+pub enum Family { Any, Ipv4, Ipv6 }
+
+/// miekg's `dnsTimeout`: each timeout of a `Client` that is not set.
+pub const DNS_TIMEOUT_MS: u32 = 2000
+
+/// miekg `Client`. `transport` and `family` are miekg's `Net` (see
+/// `parse_net`); `udp_size` is its `UDPSize`; `timeout_ms` is its
+/// `Timeout`, which overrides `dial_timeout_ms`, `read_timeout_ms` and
+/// `write_timeout_ms`. A timeout that is 0 is `DNS_TIMEOUT_MS`.
+/// miekg's `SingleInflight` is a no-op in v1.1.57 and is not ported;
+/// neither are `tcp-tls`, `Dialer`, `TLSConfig` nor the TSIG fields
+/// (`TsigSecret`, `TsigProvider`): a query with TSIG fails `.Secret`
+/// unsent, as with a miekg `Client` without secrets. `tcp_fallback` is
+/// used only by the Blood extra `exchange`.
 @derive(Copy)
 pub struct Client {
     pub transport: Transport = .Udp,
-    pub timeout_ms: u32 = 2000,
+    pub family: Family = .Any,
+    pub udp_size: u16 = 0,
+    pub timeout_ms: u32 = 0,
+    pub dial_timeout_ms: u32 = 0,
+    pub read_timeout_ms: u32 = 0,
+    pub write_timeout_ms: u32 = 0,
     pub tcp_fallback: bool = true,
 }
 
+/// A reply and how it came: `elapsed_ns` is miekg's `rtt`.
 pub struct Exchange {
     pub message: Msg,
     pub elapsed_ns: u64,
     pub transport: Transport,
+}
+
+/// miekg's `Client.Net` names, as Go dials them: `""` and `"udp"`,
+/// `"udp4"`, `"udp6"`, `"tcp"`, `"tcp4"` and `"tcp6"`. Any other name
+/// (`"tcp-tls"` too, as TLS is not ported) fails `.UnknownNetwork`.
+pub fn parse_net(net: str) -> (Transport, Family) fails { ConnError } {
+    if net == "" || net == "udp" { return (.Udp, .Any) }
+    if net == "udp4" { return (.Udp, .Ipv4) }
+    if net == "udp6" { return (.Udp, .Ipv6) }
+    if net == "tcp" { return (.Tcp, .Any) }
+    if net == "tcp4" { return (.Tcp, .Ipv4) }
+    if net == "tcp6" { return (.Tcp, .Ipv6) }
+    fail .UnknownNetwork
+}
+
+// Go dials an IPv4-mapped IPv6 address as IPv4.
+priv fn unmapped(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if addr is .V6 { ip, port, .. } {
+        if ip.hi == 0 && (ip.lo >> 32) == 0xffff {
+            return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits((ip.lo & 0xffffffff).to_u32()),port)
+        }
+    }
+    addr
+}
+
+// The address Go dials for `addr` in `family`; one outside it fails
+// `.NoSuitableAddress`.
+priv fn family_addr(family: Family, addr: std.sys.SocketAddr) -> std.sys.SocketAddr fails { ConnError } {
+    let a = unmapped(addr)
+    match family {
+        .Any => a
+        .Ipv4 => if a.is_v4() { a } else { fail .NoSuitableAddress }
+        .Ipv6 => if a.is_v6() { a } else { fail .NoSuitableAddress }
+    }
+}
+
+// `ms`, or `DNS_TIMEOUT_MS` if it is 0.
+priv fn or_default(ms: u32) -> u32 { if ms != 0 { ms } else { DNS_TIMEOUT_MS } }
+
+// miekg's `getTimeoutForRequest`: `Timeout` if set, else the
+// operation's own timeout.
+priv fn timeout_for(c: Client, own_ms: u32) -> u32 {
+    if c.timeout_ms != 0 { c.timeout_ms } else { or_default(own_ms) }
+}
+
+/// miekg `Client.Dial`: a `Conn` to `addr` over `transport` in `family`,
+/// dialed within the dial timeout (`timeout_ms`, else `dial_timeout_ms`),
+/// with `udp_size`. An address outside `family` fails
+/// `.NoSuitableAddress`; an IPv4-mapped IPv6 address is dialed as IPv4,
+/// as Go does.
+pub fn Client.dial(c: Client, addr: std.sys.SocketAddr) -> Conn
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    let a = family_addr(c.family,addr)?
+    let conn = dial(c.transport,a,timeout_for(c,c.dial_timeout_ms))?
+    conn.udp_size = c.udp_size
+    conn
+}
+
+// miekg `IsEdns0`: the last OPT record of the additional section.
+priv fn last_opt(m: Msg) -> Option<u64> {
+    let i = m.additional.len()
+    while i > 0 {
+        i -= 1
+        if m.additional[i].data is .Opt { return .Some(i) }
+    }
+    .None
+}
+
+/// miekg `Client.ExchangeWithConn`: writes `m` on `conn` and reads the
+/// reply, each within its timeout from the start. The UDP buffer becomes
+/// the last OPT record's size if `m` has one of at least `MIN_MSG_SIZE`, or
+/// `udp_size` if `m` has none and it is that large. Over UDP, replies with
+/// another ID are skipped; over TCP one fails `.Id`. As in miekg, the
+/// question is not checked, and an unpack failure ends the exchange.
+pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    match last_opt(m) {
+        .Some(i) => {
+            let size = m.additional[i].class
+            if size >= MIN_MSG_SIZE { conn.udp_size = size }
+        }
+        .None => if c.udp_size >= MIN_MSG_SIZE { conn.udp_size = c.udp_size }
+    }
+    let t = std.sys.Clock.now()
+    conn.set_write_deadline(.Some(t+timeout_for(c,c.write_timeout_ms).to_u64()*1000000))
+    conn.set_read_deadline(.Some(t+timeout_for(c,c.read_timeout_ms).to_u64()*1000000))
+    conn.write_msg(m)?
+    let r = conn.read_msg()?
+    if conn.transport == .Udp {
+        while r.id != m.id { r = conn.read_msg()? }
+    } else if r.id != m.id {
+        fail ConnError.Id
+    }
+    Exchange { message: r, elapsed_ns: std.sys.Clock.now()-t, transport: conn.transport }
+}
+
+/// miekg `Client.Exchange`: `dial`, then `exchange_with_conn`, then close.
+/// Unlike the Blood extra `exchange`, it neither checks the question nor
+/// falls back to TCP.
+pub fn Client.exchange_once(c: Client, addr: std.sys.SocketAddr, m: Msg) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let conn = c.dial(addr)?
+    defer conn.close_quiet()
+    c.exchange_with_conn(mut conn,m)?
 }
 
 priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
@@ -153,14 +281,19 @@ priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
     }
 }
 
-/// Exchange one DNS message. Negative DNS replies are returned with their RCODE.
+/// A Blood extra: exchanges `request` with `addr` within `timeout_ms` (or
+/// `DNS_TIMEOUT_MS`) in all. Unlike `exchange_once`, a reply must match
+/// the request's ID, opcode and question (else, over TCP, `.Mismatch`),
+/// and a truncated UDP reply is retried over TCP if `tcp_fallback`.
+/// Negative DNS replies are returned with their RCODE. `family`,
+/// `udp_size` and the other timeouts are not used: `addr` is dialed as
+/// given and a UDP reply may take 65535 octets.
 pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
-    if client.timeout_ms == 0 { fail .InvalidTimeout }
     if request.is_response() { fail .InvalidMessage }
     let packet = request.pack()?
     let start = std.sys.Clock.now()
-    let deadline = start+client.timeout_ms.to_u64()*1000000
+    let deadline = start+or_default(client.timeout_ms).to_u64()*1000000
     let transport = client.transport
     let message = match transport {
         .Udp => udp_exchange(addr,request,packet.view_of(),deadline)?
@@ -173,6 +306,8 @@ pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -
     Exchange { message, elapsed_ns: std.sys.Clock.now()-start, transport }
 }
 
+/// A Blood extra: `exchange` of a query for `name` and `qtype` with a
+/// random ID.
 pub fn Client.lookup(client: Client, addr: std.sys.SocketAddr, name: str, qtype: u16) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error } {
     let random = std.sys.Random.bytes(2) ?? fail .RandomUnavailable

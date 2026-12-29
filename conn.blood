@@ -17,6 +17,15 @@ pub enum ConnError {
     /// Go's `os.ErrDeadlineExceeded` (`i/o timeout`): a read or write past
     /// its deadline, or a dial past its timeout.
     Timeout,
+    /// miekg `ErrId`: a TCP reply to `Client.exchange_with_conn` whose ID
+    /// is not the query's.
+    Id,
+    /// Go's `unknown network`: a `parse_net` name that is not one of
+    /// miekg's plain networks.
+    UnknownNetwork,
+    /// Go's `no suitable address found`: an address outside the
+    /// `Client.family` of `udp4`, `tcp4`, `udp6` or `tcp6`.
+    NoSuitableAddress,
 }
 
 pub fn ConnError.to_string(e: ConnError) -> str {
@@ -26,6 +35,9 @@ pub fn ConnError.to_string(e: ConnError) -> str {
         .Eof => "EOF",
         .UnexpectedEof => "unexpected EOF",
         .Timeout => "i/o timeout",
+        .Id => "dns: id mismatch",
+        .UnknownNetwork => "unknown network",
+        .NoSuitableAddress => "no suitable address found",
     }
 }
 
