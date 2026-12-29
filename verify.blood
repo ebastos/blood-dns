@@ -37,7 +37,8 @@ pub enum DnssecError {
     Alg,
     /// `ErrKey`: the key does not match the signature or is malformed.
     Key,
-    /// `ErrNoSig`: the record given as the signature is not an RRSIG.
+    /// `ErrNoSig`: the record given as the signature is not an RRSIG (for
+    /// SIG(0), not a SIG, or no SIG ends the message).
     NoSig,
     /// `ErrRRset`: the records are not one RRset, or not the covered one.
     Rrset,
@@ -62,6 +63,15 @@ pub enum DnssecError {
     /// Not in miekg: signing, key generation and private keys are for
     /// Ed25519 only; RSA and ECDSA wait for constant-time primitives in std.
     UnsupportedSigning,
+    /// `ErrTime`: a SIG(0) record checked outside its validity period.
+    Time,
+    /// `ErrKeyAlg`: a SIG(0) key with no verifier, or that does not decode.
+    KeyAlg,
+    /// miekg's `signer name doesn't match key name`: a SIG(0) signer that
+    /// is not the KEY's owner.
+    SignerName,
+    /// `ErrBuf`: a SIG(0)-signed message over 65535 octets.
+    Buf,
 }
 
 pub fn DnssecError.to_string(e: DnssecError) -> str {
@@ -79,6 +89,10 @@ pub fn DnssecError.to_string(e: DnssecError) -> str {
         .PrivKey => "dns: bad private key",
         .Base64 { at } => "illegal base64 data at input byte $at",
         .UnsupportedSigning => "dns: unsupported algorithm for signing",
+        .Time => "dns: bad time",
+        .KeyAlg => "dns: bad key algorithm",
+        .SignerName => "dns: signer name doesn't match key name",
+        .Buf => "dns: buffer size too small",
     }
 }
 

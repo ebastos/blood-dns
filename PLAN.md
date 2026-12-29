@@ -41,7 +41,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
      - Done: single messages (`Msg.tsig_generate`, `tsig_verify`, miekg's request MAC chaining, timers-only, fudge and BADKEY/BADSIG/BADTIME rules; SHA-224 and HMAC-SHA224 ported, HMAC-MD5 unsupported as in miekg).
      - Done: multi-message (AXFR/IXFR) chaining (`TsigStream`, miekg's laxer unsigned-message rules) and the `TsigProvider` service (`Hmac` key layer, `None` default).
      - Next: a key-by-name provider (miekg's `TsigSecret` map) with the server and `Transfer` work. It must pin the key name and algorithm of the request across a stream (and a response to its request), refusing a message signed under another key or algorithm, even one it holds.
-   - SIG(0) sign/verify, reusing the DNSSEC signers.
+   - Done: SIG(0) sign/verify (`RR.sig0_sign`, `sig0_verify`), reusing the DNSSEC verifiers and Ed25519 signing. The KEY lookup and the policy on which keys may sign are the caller's.
 
 6. Client parity
    - Reusable `Conn` (`Dial`, `ReadMsg`, `WriteMsg`), TCP pipelining with ID matching, configurable UDP size, net choice (udp, tcp, tcp-tls).

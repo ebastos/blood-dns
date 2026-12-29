@@ -35,6 +35,10 @@ priv fn outcome(sig: RR, key: RR, rrset: Vec<RR>) -> str {
         DnssecError.KeySize => DnssecError.KeySize.to_string(),
         DnssecError.PrivKey => DnssecError.PrivKey.to_string(),
         DnssecError.UnsupportedSigning => DnssecError.UnsupportedSigning.to_string(),
+        DnssecError.Time => DnssecError.Time.to_string(),
+        DnssecError.KeyAlg => DnssecError.KeyAlg.to_string(),
+        DnssecError.SignerName => DnssecError.SignerName.to_string(),
+        DnssecError.Buf => DnssecError.Buf.to_string(),
         DnssecError.Base64 { at } => DnssecError.Base64 { at }.to_string(),
         e => "pack $e",
     }

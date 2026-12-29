@@ -1,0 +1,270 @@
+namespace dns
+
+// Expected values come from miekg v1.1.57 (`SIG.Sign` and `SIG.Verify` on
+// the same inputs, with sign_tests.blood's RFC 8080 seed EX1_SEED).
+
+priv const SIG0_WIRE: str = "123401000001000000000001076578616d706c65036f7267000001000100001800ff00000000005f00000f000000000055d4fc6055b94ce00f1c074558414d504c4503636f6d0058eeffb309988dd1603133afcc23c4fc87d59d5f2ef7ea8e89ca684b14e60537a2d133db53d84270e47228e3d10b7fc0b06fa2547cd80531f80e2319533a100c"
+priv const SIG0_KEY: str = "example.com.\t3600\tIN\tKEY\t512 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4="
+// Inside the template's validity period (20150729220000 to 20150819220000).
+priv const SIG0_NOW: u64 = 1439000000
+
+priv fn sig0_template(algorithm: u8, tag: u16, signer: str, inception: u32, expiration: u32) -> RR {
+    let s = Rrsig { type_covered: 0, algorithm, labels: 0, orig_ttl: 0, expiration, inception, key_tag: tag, signer_name: signer.clone(), signature: Vec.new() }
+    RR { name: "x.", ttl: 3600, data: .Sig(s) }
+}
+
+priv fn sig0_text(e: DnssecError) -> str { e.to_string() }
+
+// The outcome of `sig0_verify_at` as text: "ok" or the error.
+priv fn sig0_outcome(msg: [u8], key: RR, now: u64) -> str {
+    try { let _ = sig0_verify_at(msg,key,now)?; "ok" } catch {
+        DnssecError.Alg => sig0_text(.Alg),
+        DnssecError.Key => sig0_text(.Key),
+        DnssecError.NoSig => sig0_text(.NoSig),
+        DnssecError.Rrset => sig0_text(.Rrset),
+        DnssecError.UnsupportedSigning => sig0_text(.UnsupportedSigning),
+        DnssecError.Time => sig0_text(.Time),
+        DnssecError.KeyAlg => sig0_text(.KeyAlg),
+        DnssecError.SignerName => sig0_text(.SignerName),
+        DnssecError.Buf => sig0_text(.Buf),
+        DnssecError.Sig => sig0_text(.Sig),
+        DnssecError.RsaVerification => sig0_text(.RsaVerification),
+        DnssecError.RsaEvenModulus => sig0_text(.RsaEvenModulus),
+        DnssecError.RsaSmallExponent => sig0_text(.RsaSmallExponent),
+        DnssecError.RsaEvenExponent => sig0_text(.RsaEvenExponent),
+        DnssecError.KeySize => sig0_text(.KeySize),
+        DnssecError.PrivKey => sig0_text(.PrivKey),
+        DnssecError.Base64 { at } => sig0_text(.Base64 { at }),
+        e => "unpack $e",
+    }
+}
+
+// The outcome of `sig0_sign` as text: the signed message in hex, or the
+// error.
+priv fn sig0_sign_outcome(sig: RR, m: Msg) -> str {
+    let r = sig.clone()
+    try {
+        let k = seed_key(EX1_SEED)?
+        defer k.wipe()
+        std.enc.hex_str(r.sig0_sign(k,m)?.view_of())
+    } catch {
+        DnssecError.Alg => sig0_text(.Alg),
+        DnssecError.Key => sig0_text(.Key),
+        DnssecError.NoSig => sig0_text(.NoSig),
+        DnssecError.Rrset => sig0_text(.Rrset),
+        DnssecError.UnsupportedSigning => sig0_text(.UnsupportedSigning),
+        DnssecError.Time => sig0_text(.Time),
+        DnssecError.KeyAlg => sig0_text(.KeyAlg),
+        DnssecError.SignerName => sig0_text(.SignerName),
+        DnssecError.Buf => sig0_text(.Buf),
+        DnssecError.Sig => sig0_text(.Sig),
+        DnssecError.RsaVerification => sig0_text(.RsaVerification),
+        DnssecError.RsaEvenModulus => sig0_text(.RsaEvenModulus),
+        DnssecError.RsaSmallExponent => sig0_text(.RsaSmallExponent),
+        DnssecError.RsaEvenExponent => sig0_text(.RsaEvenExponent),
+        DnssecError.KeySize => sig0_text(.KeySize),
+        DnssecError.PrivKey => sig0_text(.PrivKey),
+        DnssecError.Base64 { at } => sig0_text(.Base64 { at }),
+        ParseError { file, message, token, line, column } => ParseError { file, message, token, line, column }.to_string(),
+        e => "pack $e",
+    }
+}
+
+priv fn sig0_query() -> Msg { Msg { id: 4660, flags: RD, question: [Question { name: "example.org.", qtype: A }] } }
+
+test "sig0_sign gives miekg's message byte for byte and fills the SIG" {
+    let sig = sig0_template(ED25519,3868,"EXAMPLE.com.",1438207200,1440021600)
+    // The type covered, labels and original TTL are zeroed.
+    match sig.data {
+        .Sig(r) => {
+            let t = r.clone()
+            t.type_covered = MX
+            t.labels = 2
+            t.orig_ttl = 7
+            sig.data = .Sig(t)
+        }
+        _ => {}
+    }
+    let k = seed_key(EX1_SEED)?
+    defer k.wipe()
+    let w = sig.sig0_sign(k,sig0_query())?
+    assert std.enc.hex_str(w.view_of()) == SIG0_WIRE
+    assert sig.to_string() == ".\t0\tCLASS255\tSIG\tNone 15 0 0 20150819220000 20150729220000 3868 EXAMPLE.com. WO7/swmYjdFgMTOvzCPE/IfVnV8u9+qOicpoSxTmBTei0TPbU9hCcORyKOPRC3/AsG+iVHzYBTH4DiMZUzoQDA=="
+}
+
+test "sig0_verify_at checks miekg's message and returns the SIG" {
+    let w = std.enc.hex_decode_vec(SIG0_WIRE)?
+    let key = rr_of(SIG0_KEY)?
+    let got = sig0_verify_at(w.view_of(),key,SIG0_NOW)?
+    assert got.to_string() == ".\t0\tCLASS255\tSIG\tNone 15 0 0 20150819220000 20150729220000 3868 EXAMPLE.com. WO7/swmYjdFgMTOvzCPE/IfVnV8u9+qOicpoSxTmBTei0TPbU9hCcORyKOPRC3/AsG+iVHzYBTH4DiMZUzoQDA=="
+    // The validity period's ends are in it; the time is taken mod 2^32.
+    assert sig0_outcome(w.view_of(),key,1438207200) == "ok"
+    assert sig0_outcome(w.view_of(),key,1440021600) == "ok"
+    assert sig0_outcome(w.view_of(),key,1438207199) == "dns: bad time"
+    assert sig0_outcome(w.view_of(),key,1440021601) == "dns: bad time"
+    assert sig0_outcome(w.view_of(),key,SIG0_NOW + (1 << 32)) == "ok"
+}
+
+test "sig0_verify_at fails with miekg's errors in miekg's order" {
+    let w = std.enc.hex_decode_vec(SIG0_WIRE)?
+    let key = rr_of(SIG0_KEY)?
+    // Every octet of the message but the SIG's owner, class, TTL and
+    // RDLENGTH is signed.
+    for i in 0..w.len() {
+        let t = w.clone()
+        t[i] = t[i] ^ 0x01
+        let got = sig0_outcome(t.view_of(),key,SIG0_NOW)
+        let unsigned = (i >= 32 && i < 38) || i == 39
+        if unsigned { assert got == "ok" } else { assert got != "ok" }
+    }
+    // An octet after the SIG is a signature octet.
+    let longer = w.clone()
+    longer.push(0)
+    assert sig0_outcome(longer.view_of(),key,SIG0_NOW) == "dns: bad signature"
+    // Not a KEY record, a mismatched owner, an algorithm with no verifier.
+    assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY.replace("KEY","DNSKEY"))?,SIG0_NOW) == "dns: bad key"
+    assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY.replace("example.com.","example.net."))?,SIG0_NOW) == "dns: signer name doesn't match key name"
+    assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY.replace("example.com.","Example.COM."))?,SIG0_NOW) == "ok"
+    // A short Ed25519 key does not decode.
+    assert sig0_outcome(w.view_of(),rr_of("example.com. 3600 IN KEY 512 3 15 AAAA")?,SIG0_NOW) == "dns: bad key algorithm"
+    // A zero key tag, and an algorithm of 0 in the SIG and the KEY.
+    let zero = w.clone()
+    zero[56] = 0
+    zero[57] = 0
+    assert sig0_outcome(zero.view_of(),key,SIG0_NOW) == "dns: bad key"
+    let alg0 = w.clone()
+    alg0[42] = 0
+    assert sig0_outcome(alg0.view_of(),rr_of(SIG0_KEY.replace(" 3 15 "," 3 0 "))?,SIG0_NOW) == "dns: bad key"
+    // An RRSIG last is not a SIG.
+    let rrsig = w.clone()
+    rrsig[31] = 46
+    assert sig0_outcome(rrsig.view_of(),key,SIG0_NOW) == "dns: no signature found"
+    // A shorter RDLENGTH: the signature still runs to the end, and is
+    // returned whole.
+    let short = w.clone()
+    short[39] = short[39] - 1
+    match sig0_verify_at(short.view_of(),key,SIG0_NOW)?.data {
+        .Sig(s) => assert s.signature.len() == 64
+        _ => assert false
+    }
+    // No SIG last, or no additional records at all.
+    let q = sig0_query().pack(false)?
+    assert sig0_outcome(q.view_of(),key,SIG0_NOW) == "dns: no signature found"
+    let m = sig0_query()
+    m.additional.push(rr_of("a. 0 IN A 192.0.2.1")?)
+    assert sig0_outcome(m.pack(false)?.view_of(),key,SIG0_NOW) == "dns: no signature found"
+    assert sig0_outcome(w.view_of()[0..w.len()-1],key,SIG0_NOW) != "ok"
+    assert sig0_outcome(w.view_of()[0..11],key,SIG0_NOW) == "unpack Error.ShortPacket"
+}
+
+test "sig0_verify_at refuses keys miekg does not verify with" {
+    let k = seed_key(EX1_SEED)?
+    defer k.wipe()
+    for alg in [RSAMD5, DSA, RSASHA1NSEC3SHA1, 99] {
+        let sig = sig0_template(alg,3868,"example.com.",1438207200,1440021600)
+        let want = if alg == 99 { "dns: bad algorithm" } else { "dns: bad key algorithm" }
+        // SIG0_WIRE with the SIG's algorithm octet and the KEY's set to
+        // alg: the algorithm is refused before the (now stale) Ed25519
+        // signature is looked at.
+        let w = std.enc.hex_decode_vec(SIG0_WIRE)?
+        w[42] = alg
+        let key = rr_of(SIG0_KEY.replace(" 3 15 "," 3 $alg "))?
+        assert sig0_outcome(w.view_of(),key,SIG0_NOW) == want
+        let sign_want = if alg == RSASHA1NSEC3SHA1 { "dns: unsupported algorithm for signing" } else { "dns: bad algorithm" }
+        assert sig0_sign_outcome(sig,sig0_query()) == sign_want
+    }
+    // A KEY whose algorithm is not the SIG's is refused; miekg would
+    // verify by the KEY's algorithm (README).
+    let w = std.enc.hex_decode_vec(SIG0_WIRE)?
+    assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY.replace(" 3 15 "," 3 13 "))?,SIG0_NOW) == "dns: bad key"
+}
+
+test "sig0_sign fails as miekg does and fills the SIG first" {
+    let q = sig0_query()
+    assert sig0_sign_outcome(sig0_template(ED25519,0,"example.com.",0,0),q) == "dns: bad key"
+    assert sig0_sign_outcome(sig0_template(ED25519,1,"",0,0),q) == "dns: bad key"
+    assert sig0_sign_outcome(sig0_template(0,1,"example.com.",0,0),q) == "dns: bad key"
+    assert sig0_sign_outcome(rr_of("a. 0 IN A 192.0.2.1")?,q) == "dns: no signature found"
+    for alg in [RSASHA1, RSASHA1NSEC3SHA1, RSASHA256, RSASHA512, ECDSAP256SHA256, ECDSAP384SHA384] {
+        assert sig0_sign_outcome(sig0_template(alg,1,"example.com.",0,0),q) == "dns: unsupported algorithm for signing"
+    }
+    let k = seed_key(EX1_SEED)?
+    defer k.wipe()
+    let sig = sig0_template(ED448,1,"example.com.",5,6)
+    let refused = try { let _ = sig.sig0_sign(k,q)?; false } catch {
+        DnssecError.Alg => true,
+        e => fail e,
+    }
+    assert refused
+    assert sig.to_string() == ".\t0\tCLASS255\tSIG\tNone 16 0 0 19700101000006 19700101000005 1 example.com. "
+}
+
+test "sig0_sign drops a template's signature (miekg signs it in)" {
+    let s = sig0_template(ED25519,3868,"EXAMPLE.com.",1438207200,1440021600)
+    match s.data {
+        .Sig(r) => {
+            let t = r.clone()
+            t.signature = [1, 2, 3]
+            s.data = .Sig(t)
+        }
+        _ => {}
+    }
+    assert sig0_sign_outcome(s,sig0_query()) == SIG0_WIRE
+}
+
+test "sig0 covers ARCOUNT's high octet (miekg drops it)" {
+    let m = sig0_query()
+    for _ in 0..300 { m.additional.push(rr_of(". 0 IN A 0.0.0.0")?) }
+    let k = seed_key(EX1_SEED)?
+    defer k.wipe()
+    let sig = sig0_template(ED25519,3868,"example.com.",1438207200,1440021600)
+    let w = sig.sig0_sign(k,m)?
+    assert be16(w.view_of(),10) == 301
+    assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY)?,SIG0_NOW) == "ok"
+}
+
+// sig0_query padded with TXT records (owner `.`, strings of up to 255
+// octets) to `size` octets packed.
+priv fn sig0_padded(size: u64) -> Msg fails { Error } {
+    let m = sig0_query()
+    let left = size - m.pack(false)?.len()
+    while left > 0 {
+        // 11 octets of owner, type, class, TTL and RDLENGTH, then 256 per
+        // string; a record has at least one.
+        let n = std.num.min(left - 11,256 * 200)
+        let strs: Vec<Vec<u8>> = []
+        let k = n
+        while k > 0 {
+            let c = std.num.min(k,256)
+            let v: Vec<u8> = []
+            for _ in 0..c - 1 { v.push('t') }
+            strs.push(v)
+            k = k - c
+        }
+        m.additional.push(RR { name: ".", ttl: 0, data: .Txt(strs) })
+        left = left - n - 11
+    }
+    m
+}
+
+test "sig0_sign fails .Buf past 65535 octets, as miekg does" {
+    let sig = sig0_template(ED25519,3868,"example.com.",1438207200,1440021600)
+    // The SIG record is 42 octets here without its 64-octet signature,
+    // so a 65430-octet message signs to 65536.
+    let over = sig0_padded(65535 - 106 + 1)?
+    assert over.pack(false)?.len() == 65430
+    assert sig0_sign_outcome(sig,over) == "dns: buffer size too small"
+    // The signature stays in the SIG, as in miekg.
+    let r = sig.clone()
+    let k = seed_key(EX1_SEED)?
+    defer k.wipe()
+    let failed = try { let _ = r.sig0_sign(k,over)?; "" } catch {
+        DnssecError.Buf => "buf",
+        e => fail e,
+    }
+    assert failed == "buf"
+    let got = match r.data { .Sig(s) => s.signature.len(), _ => 0 }
+    assert got == 64
+    let fits = sig0_padded(65535 - 106)?
+    assert sig0_sign_outcome(sig,fits).len() == 2 * 65535
+}

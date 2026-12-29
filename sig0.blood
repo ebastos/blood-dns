@@ -1,0 +1,162 @@
+namespace dns
+
+// SIG(0) (RFC 2931), ported from miekg sig0.go: `SIG.Sign` signs a whole
+// message with a SIG record appended last; `SIG.Verify` checks one with a
+// KEY record the caller has looked up. Signing is Ed25519 only, as for
+// RRSIGs; verifying takes Ed25519, RSA and ECDSA keys.
+
+// The algorithms miekg hashes for (its `AlgorithmToHash`): others are
+// `.Alg` before any signing or checking.
+priv fn sig0_hashed(algorithm: u8) -> bool {
+    match algorithm {
+        RSAMD5 | DSA | RSASHA1 | RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512 | ECDSAP256SHA256 | ECDSAP384SHA384 | ED25519 => true
+        _ => false
+    }
+}
+
+/// miekg `SIG.Sign`: the message `m` packed (uncompressed, as miekg packs
+/// it by default) with the SIG record `sig` appended, signed with `key`,
+/// and ARCOUNT counting it. The caller sets the SIG's key tag, signer name
+/// and algorithm (`.Key` if any is zero or empty) and its inception and
+/// expiration; as in miekg, `sig` then takes the owner `.`, class ANY,
+/// TTL 0 and a type covered, label count and original TTL of 0 before
+/// anything else fails. The signed data is the SIG RDATA without the
+/// signature (the signer name as given, not lower-cased) followed by the
+/// packed message; `m.pack(false)`'s `dns.Error` is passed on. Then `.Alg`
+/// for an algorithm miekg has no hash for, `.UnsupportedSigning` for RSA
+/// and ECDSA, `.Alg` for `RSAMD5` and `DSA` (miekg hashes for them but
+/// does not sign), and `ED25519` is signed: the signature is miekg's byte
+/// for byte, and is put in `sig`. `.Buf` if the signed message is over
+/// 65535 octets (`sig` keeps the signature, as in miekg). Unlike miekg,
+/// which packs a signature already in `sig` into the signed RDATA and
+/// appends the new one after it, any such signature is dropped first. `.NoSig` if `sig` is not a SIG record.
+pub fn RR.sig0_sign(mut sig: RR, key: PrivateKey, m: Msg) -> Vec<u8> fails { DnssecError, Error } {
+    let s = match sig.data { .Sig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    if s.key_tag == 0 || s.signer_name.is_empty() || s.algorithm == 0 { fail DnssecError.Key }
+    sig.name = "."
+    sig.class = ANY
+    sig.ttl = 0
+    s.orig_ttl = 0
+    s.type_covered = 0
+    s.labels = 0
+    s.signature = []
+    sig.data = .Sig(s.clone())
+    let wire = m.pack(false)?
+    let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+    put_record(mut e,sig)?
+    let rr = e.buf.view_of()
+    // The RDATA follows the owner `.` and type, class, TTL and RDLENGTH.
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(rr[11..rr.len()])
+    data.push_bytes(wire.view_of())
+    // miekg's hash check first, which only refuses what the next lines
+    // refuse too.
+    if unsupported_signing(s.algorithm) { fail DnssecError.UnsupportedSigning }
+    if s.algorithm != ED25519 { fail DnssecError.Alg }
+    let signature: Vec<u8> = Vec.new()
+    for b in key.seed.ed25519_sign_bytes(data.view_of()) { signature.push(b) }
+    let out = wire.clone()
+    for b in rr { out.push(b) }
+    for b in signature { out.push(b) }
+    let size = signature.len().to_u16()
+    // As in miekg, `sig` has the signature even if the message is too big.
+    s.signature = signature
+    sig.data = .Sig(s)
+    if out.len() > 65535 { fail DnssecError.Buf }
+    let n = wire.len()
+    set_u16_at(mut out,n+9,be16(out.view_of(),n+9) + size)
+    set_u16_at(mut out,10,be16(out.view_of(),10) + 1)
+    out
+}
+
+/// miekg `SIG.Verify`: checks the SIG(0) record that ends the message
+/// `msg` with the KEY record `key`, at `now` seconds since the epoch, and
+/// returns the SIG record. The message must decode (its `dns.Error` is
+/// passed on) and its last additional record must be a SIG (`.NoSig`;
+/// miekg takes the record from the caller and assumes it is the message's
+/// last). Then, in miekg's order: `.Key` unless `key` is a KEY record and
+/// the SIG's key tag, signer name and algorithm are set; `.Alg` for an
+/// algorithm miekg has no hash for; `.Time` unless inception <= now <=
+/// expiration, with `now` truncated to 32 bits and no serial arithmetic,
+/// as miekg compares them; `.SignerName` unless the signer name is the
+/// KEY's owner (ASCII case-insensitive). Unlike miekg, which hashes by the
+/// SIG's algorithm and verifies by the KEY's, `.Key` unless they are the
+/// same. The signed data is the SIG RDATA from the wire without the
+/// signature, the header with ARCOUNT less one, and the records before
+/// the SIG; the signature is every octet after the signer name, to the
+/// end of `msg` as in miekg, so octets after the SIG record are signature
+/// octets and fail. The SIG's owner, class, TTL and RDLENGTH are not
+/// signed (RFC 2931 section 3.1), nor are KEY flags, protocol or key tag
+/// checked, as in miekg. `RSASHA1`, `RSASHA256`, `RSASHA512`,
+/// `ECDSAP256SHA256`, `ECDSAP384SHA384` and `ED25519` keys verify, as
+/// `RR.verify` checks them (Go's crypto/rsa errors for RSA, `.Sig` for
+/// ECDSA and Ed25519); other algorithms, and keys that do not decode, are
+/// `.KeyAlg`. Unlike miekg, which drops the high octet of ARCOUNT less
+/// one, a message with 257 or more additional records verifies. The
+/// returned record's signature is the octets verified: all of them to the
+/// end of `msg`, even past a shorter RDLENGTH, where miekg's record has
+/// only the RDATA's.
+///
+/// Only the SIG RDATA, header and records before the SIG are
+/// authenticated. Do not trust the SIG's owner, class, TTL or RDLENGTH,
+/// nor the KEY's flags or protocol: check that `key` may sign for the
+/// message yourself. ECDSA signatures are malleable, as in Go: zero-padded
+/// halves of equal length and a high s (n - s) verify too, so one signed
+/// message has several verifying wire forms. To detect a replay, compare
+/// the signed data (or the SIG's times and key tag), not a hash of all of
+/// `msg`. A signer name compressed to an earlier name is read as miekg
+/// reads it. That is not exploitable: the octets the pointer leads to may
+/// be unsigned (the SIG's TTL, say), but the signature must still verify
+/// with `key`, whose owner the name read must be.
+pub fn sig0_verify_at(msg: [u8], key: RR, now: u64) -> RR fails { DnssecError, Error } {
+    if msg.len() < 12 { fail Error.ShortPacket }
+    let qd = be16(msg,4)
+    let an = be16(msg,6)
+    let ns = be16(msg,8)
+    let ar = be16(msg,10)
+    let r = Reader { w: msg, pos: 12 }
+    let _ = questions(mut r,qd)?
+    let _ = section(mut r,an)?
+    let _ = section(mut r,ns)?
+    if ar == 0 { fail DnssecError.NoSig }
+    let _ = section(mut r,ar - 1)?
+    let bodyend = r.pos
+    let record = parse_rr(mut r)?
+    let s = match record.data { .Sig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    if key.rtype() != KEY { fail DnssecError.Key }
+    let k = ds_key(key) ?? fail DnssecError.Key
+    if s.key_tag == 0 || s.signer_name.is_empty() || s.algorithm == 0 { fail DnssecError.Key }
+    if !sig0_hashed(s.algorithm) { fail DnssecError.Alg }
+    let t = now & 0xffffffff
+    if t < s.inception.to_u64() || t > s.expiration.to_u64() { fail DnssecError.Time }
+    if !ascii_eq_fold(s.signer_name,key.name) { fail DnssecError.SignerName }
+    if k.algorithm != s.algorithm { fail DnssecError.Key }
+    let pos = bodyend
+    let _ = read_name(msg,mut pos)?
+    let sigstart = pos + 10
+    pos = sigstart + 18
+    let _ = read_name(msg,mut pos)?
+    let sigend = pos
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(msg[sigstart..sigend])
+    data.push_bytes(msg[0..10])
+    data.push_u16_be(ar - 1)
+    data.push_bytes(msg[12..bodyend])
+    let signature = msg[sigend..msg.len()]
+    let check = match k.algorithm {
+        RSASHA1 | RSASHA256 | RSASHA512 | ECDSAP256SHA256 | ECDSAP384SHA384 | ED25519 => signature_check(k.algorithm,k.public_key.view_of(),data.view_of(),signature) ?? fail DnssecError.KeyAlg
+        _ => fail DnssecError.KeyAlg
+    }
+    match check {
+        .Ok(_) => {}
+        .Err(.Key) => fail DnssecError.KeyAlg
+        .Err(e) => fail e
+    }
+    s.signature = signature.to_vec()
+    RR { name: record.name.clone(), class: record.class, ttl: record.ttl, data: .Sig(s) }
+}
+
+/// `sig0_verify_at` at the current wall-clock time.
+pub fn sig0_verify(msg: [u8], key: RR) -> RR needs { std.sys.Clock } fails { DnssecError, Error } {
+    sig0_verify_at(msg,key,now_seconds())?
+}

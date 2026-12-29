@@ -502,6 +502,52 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   chaining, which `Transfer.In` is checked to match. Blood's `.NotLast`
   is bucketed where miekg's MAC fails on the count or it ignores
   trailing octets.
+- SIG(0) (RFC 2931), ported from miekg sig0.go. `sig.sig0_sign(key,m)`
+  (miekg `SIG.Sign`, Ed25519 only, as for RRSIGs) returns `m` packed
+  uncompressed with the SIG record `sig` appended and counted. The
+  caller sets the key tag, signer name, algorithm, inception and
+  expiration; `sig` takes owner `.`, class ANY, TTL 0 and a zero type
+  covered, labels and original TTL, then the signature. The signed data
+  is the SIG RDATA (signer name as given) and the packed message.
+  `dns.sig0_verify(wire,key)` or `sig0_verify_at(wire,key,now)` (miekg
+  `SIG.Verify`) checks the SIG that ends `wire` with a KEY record the
+  caller looked up, and returns the SIG. Errors, in miekg's order, are
+  `dns.DnssecError`: `bad key`, `bad algorithm`, `bad time`
+  (inception <= now <= expiration, 32-bit, no serial arithmetic),
+  `signer name doesn't match key name` (ASCII case-insensitive), then
+  Go's crypto/rsa errors or `bad signature`, and `bad key algorithm`
+  for keys with no verifier (not RSASHA1NSEC3SHA1, as in miekg) or that
+  do not decode. As in miekg, the SIG's owner, class, TTL and RDLENGTH
+  are not signed, the KEY's flags, protocol and tag are not checked,
+  octets after the SIG are signature octets, and signing fails `buffer
+  size too small` over 65535 octets (`sig` keeps the signature). The
+  caller checks that the key may sign for the message, and must not
+  trust the SIG's owner, class or TTL or the KEY's flags or protocol.
+  ECDSA signatures are malleable (zero-padded halves, a high s), so
+  detect replays by the signed data, not a hash of the whole message. A
+  compressed signer name is accepted as in miekg; it is not exploitable,
+  as the signature must still verify with the key the name must own.
+  - The message must decode and end in a SIG (`no signature found`);
+    miekg takes the record from the caller.
+  - A KEY of another algorithm than the SIG's is `bad key`; miekg
+    hashes by the SIG's and verifies by the KEY's.
+  - miekg drops the high octet of ARCOUNT less one, so it cannot verify
+    a message with 257 or more additional records; Blood can.
+  - A signature already in the template is dropped before signing;
+    miekg signs it in and appends the new one after it.
+  - A DNSKEY or CDNSKEY key is `bad key` (miekg takes a KEY).
+  - With an RDLENGTH shorter than the rest of the message, the returned
+    SIG's signature is every octet verified, to the end; miekg's record
+    has only the RDATA's.
+  - RSAMD5 and DSA, which miekg hashes for but does not sign, are `bad
+    algorithm`.
+  Interop: `TestSig0Sign` compares Blood's signed messages with miekg's
+  byte for byte (up to 65536 octets) and verifies them in miekg;
+  `TestSig0Verify` checks miekg's (Ed25519, RSA, ECDSA) with tampers
+  (bits, header, ID, octets after, truncation, a forged record after,
+  other keys, owners and algorithms, zero key tags, truncated keys,
+  DNSKEY keys, unsigned fields, the validity period's ends, 257 or more
+  records).
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
