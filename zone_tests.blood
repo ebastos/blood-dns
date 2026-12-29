@@ -1,0 +1,157 @@
+namespace dns
+
+// Every record of a zone as text, then "end" or the error text.
+priv fn zone_rows(move zp: ZoneParser) -> Vec<str> needs { dns.ZoneFiles } {
+    let rows: Vec<str> = []
+    while true {
+        match try zp.next_including() {
+            .Ok(.Some(rr)) => {
+                let c = zp.comment()
+                rows.push(if c.is_empty() { rr.to_string() } else { "${rr.to_string()} $c" })
+            }
+            .Ok(.None) => {
+                rows.push("end")
+                break
+            }
+            .Err(e) => {
+                rows.push(e.to_string())
+                break
+            }
+        }
+    }
+    rows
+}
+
+priv fn zone_of(text: str, origin: str) -> Vec<str> {
+    let zp = ZoneParser.new(text,origin,"z.zone")
+    provide { dns.ZoneFiles.Denied } { zone_rows(move zp) }
+}
+
+test "new_rr applies $$TTL and $$ORIGIN and refuses other directives" {
+    assert parse_error("$$TTL 300") == "none"
+    assert parse_error("$$ORIGIN example.") == "none"
+    assert parse_error("$$TTL 300\na. A 192.0.2.1") == "ok a.\t300\tIN\tA\t192.0.2.1"
+    assert parse_error("$$TTL 1h\na. 20 A 192.0.2.1") == "ok a.\t20\tIN\tA\t192.0.2.1"
+    assert parse_error("$$ORIGIN example.\nwww A 192.0.2.1") == "ok www.example.\t3600\tIN\tA\t192.0.2.1"
+    assert parse_error("$$TTL x") == "dns: expecting $$TTL value, not this...: \"x\" at line: 1:6"
+    assert parse_error("$$TTL 300 junk") == "dns: garbage after rdata: \"junk\" at line: 1:13"
+    assert parse_error("$$ORIGIN ..") == "dns: bad origin name: \"..\" at line: 1:10"
+    // miekg's NewRR opens the file; new_rr has no file access.
+    assert parse_error("$$INCLUDE x") == "dns: $$INCLUDE directive not allowed: \"x\" at line: 1:10"
+    assert parse_error("$$GENERATE 1-2 a A 192.0.2.1") == "dns: $$GENERATE directive not supported yet: \"1-2\" at line: 1:14"
+}
+
+test "ZoneParser carries owner, TTL and class and keeps comments" {
+    let rows = zone_of("$$TTL 1h\n@ A 192.0.2.1 ; first\n  20 CH TXT x\nwww A 192.0.2.2\n\n; alone\n\t MX 1 mail\n$$ORIGIN sub\nx.y CNAME @\n",
+        "example")
+    assert rows == [
+        "example.\t3600\tIN\tA\t192.0.2.1 ; first",
+        "example.\t20\tCH\tTXT\t\"x\"",
+        "www.example.\t3600\tIN\tA\t192.0.2.2",
+        "www.example.\t3600\tIN\tMX\t1 mail.example.",
+        "x.y.sub.example.\t3600\tIN\tCNAME\tsub.example.",
+        "end",
+    ]
+    // Without $$TTL, an explicit TTL becomes the default.
+    assert zone_of("a. 30 A 192.0.2.1\nb. A 192.0.2.2\n","") == ["a.\t30\tIN\tA\t192.0.2.1", "b.\t30\tIN\tA\t192.0.2.2", "end"]
+    assert zone_of("a. A 192.0.2.1\n","") == ["z.zone: dns: missing TTL with no previous value: \"A\" at line: 1:5"]
+    let zp = ZoneParser.new("a. A 192.0.2.1\n","","f")
+    zp.set_default_ttl(7)
+    assert provide { dns.ZoneFiles.Denied } { zone_rows(move zp) } == ["a.\t7\tIN\tA\t192.0.2.1", "end"]
+    assert zone_of("","example.") == ["end"]
+    assert zone_of("a A 192.0.2.1\n","") == ["z.zone: dns: bad owner name: \"a\" at line: 1:2"]
+}
+
+test "ZoneParser errors are miekg's and stick" {
+    assert zone_of("a. 1 A 192.0.2.1\n","..") == ["z.zone: dns: bad initial origin name: \"\" at line: 0:0"]
+    // miekg's lexer drops the braces.
+    assert zone_of("$$TTL\t( 300 )\n","") == ["end"]
+    assert zone_of("$$ORIGIN a. b\n","") == ["z.zone: dns: garbage after rdata: \"b\" at line: 1:12"]
+    assert zone_of("$$INCLUDE x\n","") == ["z.zone: dns: $$INCLUDE directive not allowed: \"x\" at line: 1:10"]
+    let zp = ZoneParser.new("a. 1 A 192.0.2.1\nb. 1 A 300.0.0.1\nc. 1 A 192.0.2.3\n","","")
+    assert zp.next()?.is_some()
+    let first = try zp.next()
+    let again = try zp.next()
+    match (first, again) {
+        (.Err(a), .Err(b)) => {
+            assert a.to_string() == "dns: bad A A: \"300.0.0.1\" at line: 2:16"
+            assert b.to_string() == a.to_string()
+        }
+        _ => assert false
+    }
+    assert zp.comment() == ""
+}
+
+test "ZoneParser reads $$INCLUDE files through dns.ZoneFiles" {
+    provide { std.sys.MemFs, dns.ZoneFiles.Fs } {
+        std.sys.Fs.make_dir_all("/tmp/gzz/z/sub")?
+        std.sys.Fs.write("/tmp/gzz/z/top.zone",std.bytes.of_str("$$TTL 60\na A 192.0.2.1\n$$INCLUDE sub/in.zone inc ; why\nb A 192.0.2.2\n"))?
+        std.sys.Fs.write("/tmp/gzz/z/sub/in.zone",std.bytes.of_str("x A 192.0.2.3 ; inner\n$$TTL 5\n$$INCLUDE ../leaf.zone\n\tTXT y\n"))?
+        std.sys.Fs.write("/tmp/gzz/z/leaf.zone",std.bytes.of_str("$$ORIGIN leaf.\nl A 192.0.2.4\n"))?
+        std.sys.Fs.write("/tmp/gzz/z/loop.zone",std.bytes.of_str("l.loop. A 192.0.2.5\n$$INCLUDE loop.zone\n"))?
+        let zp = ZoneParser.new(std.sys.Fs.read_text("/tmp/gzz/z/top.zone")?,"example.","/tmp/gzz/z/top.zone")
+        zp.set_include_allowed(true)
+        assert zone_rows(move zp) == [
+            "a.example.\t60\tIN\tA\t192.0.2.1",
+            "x.inc.example.\t60\tIN\tA\t192.0.2.3 ; inner",
+            "l.leaf.\t5\tIN\tA\t192.0.2.4",
+            "x.inc.example.\t5\tIN\tTXT\t\"y\"",
+            "b.example.\t60\tIN\tA\t192.0.2.2",
+            "end",
+        ]
+        let rows = zone_rows(including("$$INCLUDE missing.zone\n","/tmp/gzz/z/top.zone"))
+        assert rows == ["/tmp/gzz/z/top.zone: dns: failed to open `missing.zone' as `/tmp/gzz/z/missing.zone': open /tmp/gzz/z/missing.zone: no such file or directory: \"missing.zone\" at line: 1:21"]
+        // An included file starts with no owner, and the including file
+        // keeps its own.
+        std.sys.Fs.write("/tmp/gzz/z/blank.zone",std.bytes.of_str("\tA 192.0.2.9 ; blank\nk A 192.0.2.10\n"))?
+        let zp = ZoneParser.new("$$TTL 9\nown A 192.0.2.1\n$$INCLUDE /tmp/gzz/z/blank.zone\n\tA 192.0.2.11\n","example.","top")
+        zp.set_include_allowed(true)
+        assert zone_rows(move zp) == [
+            "own.example.\t9\tIN\tA\t192.0.2.1",
+            "\t9\tIN\tA\t192.0.2.9 ; blank",
+            "k.example.\t9\tIN\tA\t192.0.2.10",
+            "own.example.\t9\tIN\tA\t192.0.2.11",
+            "end",
+        ]
+        // An absolute name is opened as written, not cleaned.
+        let rows = zone_rows(including("$$INCLUDE /x//y/../z\n","top"))
+        assert rows == ["top: dns: failed to open `/x//y/../z': open /x//y/../z: no such file or directory: \"/x//y/../z\" at line: 1:19"]
+        let rows = zone_rows(including("$$INCLUDE /nope\n","top"))
+        assert rows == ["top: dns: failed to open `/nope': open /nope: no such file or directory: \"/nope\" at line: 1:14"]
+        let nested = zone_rows(including("$$TTL 9\n$$INCLUDE /tmp/gzz/z/loop.zone\n","top"))
+        assert nested.len() == 8
+        assert nested[0] == "l.loop.\t9\tIN\tA\t192.0.2.5"
+        assert nested[7] == "/tmp/gzz/z/loop.zone: dns: too deeply nested $$INCLUDE: \"loop.zone\" at line: 2:18"
+        // The token after the origin is read, the rest left to the next line.
+        assert zone_rows(including("$$TTL 9\n$$INCLUDE /tmp/gzz/z/leaf.zone x. y\n","top")) == ["l.leaf.\t9\tIN\tA\t192.0.2.4", "top: dns: not a TTL: \"y\" at line: 2:34"]
+        assert zone_rows(including("$$TTL 9\n$$INCLUDE /tmp/gzz/z/leaf.zone ..\n","top")) == ["top: dns: bad origin name: \"..\" at line: 2:32"]
+        assert zone_rows(including("$$TTL 9\n$$INCLUDE /tmp/gzz/z/leaf.zone(\n","top")) == ["top: dns: garbage after $$INCLUDE: \"unbalanced brace\" at line: 2:30"]
+    }
+}
+
+// A parser for text in file, includes allowed.
+priv fn including(text: str, file: str) -> ZoneParser {
+    let zp = ZoneParser.new(text,"",file)
+    zp.set_include_allowed(true)
+    zp
+}
+
+test "ZoneParser.next refuses to read files" {
+    let zp = ZoneParser.new("a. 1 A 192.0.2.1\n$$INCLUDE in.zone\n","","dir/top")
+    zp.set_include_allowed(true)
+    assert zp.next()?.is_some()
+    match try zp.next() {
+        .Err(e) => assert e.to_string() == "dir/top: dns: failed to open `in.zone' as `dir/in.zone': open dir/in.zone: operation not permitted: \"in.zone\" at line: 2:16"
+        .Ok(_) => assert false
+    }
+}
+
+test "include paths follow Go's filepath.Join and Dir" {
+    assert go_dir("") == "."
+    assert go_dir("top") == "."
+    assert go_dir("/top") == "/"
+    assert go_dir("a//b/./c/../top") == "a/b"
+    assert go_clean("./a/../../b/") == "../b"
+    assert go_clean("/../a") == "/a"
+    assert go_clean("a/..") == "."
+}

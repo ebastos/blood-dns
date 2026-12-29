@@ -1,0 +1,198 @@
+namespace dns
+
+/// Where `ZoneParser` reads `$INCLUDE` files from. Reading a file is host
+/// access, which this package does not ask for: a program that wants
+/// includes provides `dns.ZoneFiles.Fs` (with `std.sys.Fs` from its own
+/// capabilities), or a layer of its own, around `next_including`. The
+/// default refuses every read, failing as Go's `os.Open` does with
+/// "operation not permitted".
+pub service dns.ZoneFiles default dns.ZoneFiles.Denied {
+    /// The UTF-8 text of the file at `path`, as `$INCLUDE` resolved it.
+    fn read(path: str) -> str fails { std.sys.IoError };
+}
+
+/// Refuses every read with `NotPermitted`.
+pub layer dns.ZoneFiles.Denied: dns.ZoneFiles {
+    fn read(path: str) -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .NotPermitted, path: path.clone() }
+    }
+}
+
+/// Reads files through `std.sys.Fs`. A file that is not UTF-8 fails with
+/// `Invalid`.
+pub layer dns.ZoneFiles.Fs: dns.ZoneFiles needs { std.sys.Fs } {
+    fn read(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            e => fail e
+        }
+    }
+}
+
+/// miekg `ZoneParser`: the records of a zone file, one per `next` call,
+/// with owner, TTL and class carried over from earlier lines and the
+/// `$TTL`, `$ORIGIN` and `$INCLUDE` directives. Relative names get the
+/// origin, which `$ORIGIN` changes. A record without a TTL takes the
+/// `$TTL` value, else the last explicit TTL, else the default TTL if one
+/// was set, else fails with "missing TTL with no previous value"; there
+/// is no SOA minimum fallback, as in miekg. The first error stops the
+/// parser and every later call fails with it.
+///
+/// `$INCLUDE file [origin]` is refused unless `set_include_allowed(true)`
+/// is called, as in miekg. A relative file name is taken from the
+/// directory of the including file's name; includes nest at most 7 deep.
+/// The included file inherits the whole default-TTL state (the `$TTL`
+/// value, else the last explicit TTL, else the `set_default_ttl` value)
+/// but starts with no owner, and its own `$TTL`, explicit TTLs and
+/// `$ORIGIN` end with it. Files are read
+/// through `dns.ZoneFiles` (see `next_including`). `$GENERATE` fails with
+/// "$GENERATE directive not supported yet".
+pub struct ZoneParser {
+    cur: Scanner,
+    parents: Vec<Scanner> = [],
+    err: Option<ParseError> = .None,
+}
+
+/// miekg `NewZoneParser`: parse `text` with `origin` for relative names,
+/// `""` for none, and `file` for error messages and relative includes.
+/// A bad origin makes the first `next` fail with "bad initial origin
+/// name". Includes are off and there is no default TTL.
+pub fn ZoneParser.new(text: str, origin: str, file: str) -> ZoneParser {
+    let o = origin.clone()
+    let err: Option<ParseError> = .None
+    if !o.is_empty() {
+        if !is_fqdn(o) { o = "$o." }
+        let ok = is_domain_name(o).is_some()
+        if ok {
+            match try normalize_name(o) {
+                .Ok(n) => { o = n }
+                .Err(_) => { ok = false }
+            }
+        }
+        if !ok { err = .Some(ParseError { file: file.clone(), message: "bad initial origin name", token: "", line: 0, column: 0 }) }
+    }
+    ZoneParser { cur: Scanner { c: Lexer { src: text.clone() }, origin: o, file: file.clone() }, err }
+}
+
+/// miekg `SetDefaultTTL`: the TTL for records before any explicit TTL or
+/// `$TTL`.
+pub fn ZoneParser.set_default_ttl(mut zp: ZoneParser, ttl: u32) {
+    zp.cur.default_ttl = .Some(TtlState { ttl, by_directive: false })
+}
+
+/// miekg `SetIncludeAllowed`: whether `$INCLUDE` is followed.
+pub fn ZoneParser.set_include_allowed(mut zp: ZoneParser, allowed: bool) {
+    zp.cur.include_allowed = allowed
+}
+
+/// miekg `Comment`: the comment on the line of the last record, without a
+/// newline; `""` once the parser has failed.
+pub fn ZoneParser.comment(zp: ZoneParser) -> str {
+    if zp.err.is_some() || zp.cur.c.l.err { return "" }
+    text_of(std.bytes.Bytes.from_vec(zp.cur.c.comment.clone()))
+}
+
+/// miekg `Next` without host access: an `$INCLUDE` that passes the checks
+/// fails opening the file with "operation not permitted".
+pub fn ZoneParser.next(mut zp: ZoneParser) -> Option<RR> fails { ParseError } {
+    provide { dns.ZoneFiles.Denied } { zp.next_including()? }
+}
+
+/// miekg `Next`: the next record, or `.None` at the end of the input.
+/// `$INCLUDE` files are read with `dns.ZoneFiles.read`; a read error fails
+/// as miekg does: "failed to open `name' as `path': open path: reason".
+pub fn ZoneParser.next_including(mut zp: ZoneParser) -> Option<RR> needs { dns.ZoneFiles } fails { ParseError } {
+    if zp.err is .Some(e) { fail e.clone() }
+    while true {
+        let r = try { scanner_step(mut zp.cur)? }
+        match r {
+            .Err(e) => {
+                zp.err = .Some(e.clone())
+                fail e
+            }
+            .Ok(s) => match s {
+                .Record { rr } => return .Some(rr)
+                .Done => {
+                    // The input ended: back to the including file, if any.
+                    let parent = zp.parents.pop() catch { std.NotFound { .. } => return .None }
+                    let _ = std.mem.replace(mut zp.cur,parent)
+                }
+                .Include { path, origin, l } => {
+                    let abs = path.starts_with("/")
+                    let full = if abs { path.clone() } else { go_clean("${go_dir(zp.cur.file)}/$path") }
+                    let text = dns.ZoneFiles.read(full) catch {
+                        e => {
+                            let shown = if abs { "" } else { " as `$full'" }
+                            let pe = scanner_error(zp.cur,"failed to open `$path'$shown: open $full: ${errno_text(e.kind)}",l)
+                            zp.err = .Some(pe.clone())
+                            fail pe
+                        }
+                    }
+                    let sub = ZoneParser.new(text,origin,full)
+                    if sub.err is .Some(e) {
+                        zp.err = .Some(e.clone())
+                        fail e.clone()
+                    }
+                    let next = sub.cur
+                    next.default_ttl = zp.cur.default_ttl
+                    next.include_allowed = true
+                    next.include_depth = zp.cur.include_depth + 1
+                    let parent = std.mem.replace(mut zp.cur,next)
+                    zp.parents.push(parent)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Go's text for the errno behind an os.Open failure.
+priv fn errno_text(k: std.sys.IoKind) -> str {
+    match k {
+        .NotFound => "no such file or directory"
+        .Denied => "permission denied"
+        .NotDir => "not a directory"
+        .NotPermitted => "operation not permitted"
+        .IsDir => "is a directory"
+        .Invalid => "invalid argument"
+        .TimedOut => "operation timed out"
+        _ => "input/output error"
+    }
+}
+
+// Go path.Clean for slash-separated paths.
+priv fn go_clean(p: str) -> str {
+    if p.is_empty() { return "." }
+    let rooted = p.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+            } else if !rooted {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let out = std.bytes.Bytes.new()
+    if rooted { out.push_byte('/') }
+    let first = true
+    for s in parts {
+        if !first { out.push_byte('/') }
+        first = false
+        out.push_str(s)
+    }
+    let r = text_of(out)
+    if r.is_empty() { "." } else { r }
+}
+
+// Go filepath.Dir on Unix: everything before the last slash, cleaned.
+priv fn go_dir(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    go_clean(text_of(std.bytes.Bytes.from_vec(b[0..i].to_vec())))
+}

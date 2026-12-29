@@ -134,8 +134,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   of 2^63 or more where amd64 gives 0; Blood always gives amd64's result;
   every type takes RFC 3597 `\# len hex`, and a typed one unpacks it (extra
   octets ignored, as miekg does). No RDATA at all gives the RFC 2136 empty
-  value. `$` directives fail with `directives are not supported yet`, where
-  miekg applies them (a lone `$TTL` or `$ORIGIN` line gives no record).
+  value. `$TTL` and `$ORIGIN` apply to the records after them, as in
+  miekg (a lone `$TTL` or `$ORIGIN` line gives no record); `$INCLUDE`
+  fails with `$INCLUDE directive not allowed`, where miekg's `NewRR` reads
+  the file, and `$GENERATE` fails with
+  `$GENERATE directive not supported yet` for now.
   `dns.string_to_ttl` ports `stringToTTL`. For every type it parses
   `new_rr(rr.to_string()) == rr`, except with empty RDATA, a TKEY (it
   prints as a comment), an X25 address with a blank, `;`, `(` or `)` (it
@@ -173,6 +176,41 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   HINFO as `"" ""`. RDATA that ends before a name, which miekg leaves
   empty, counts as this case. A line that starts with a blank has the empty
   owner, as in miekg, which packs it as the root; Blood's pack refuses it.
+- `dns.ZoneParser.new(text, origin, file)` ports miekg `ZoneParser`:
+  `next()` returns each record of a zone (`.None` at the end), with owner,
+  TTL and class carried over from earlier lines, `@` and relative names
+  taking the origin, and `comment()` giving the comment on the last
+  record's line, as miekg's `Comment()`. `$TTL` sets the TTL for records
+  that omit one, else the last explicit TTL is used, else
+  `set_default_ttl(ttl)`'s value, else the record fails with
+  `missing TTL with no previous value`; as in miekg there is no SOA minimum
+  fallback. `$ORIGIN` changes the origin. Errors are miekg's, the file name
+  prefix included, and the first one sticks. `$INCLUDE file [origin]` is
+  refused unless `set_include_allowed(true)`, as in miekg; a relative file
+  name is joined to the directory of the including file's name as Go's
+  `filepath.Join` and `Dir` do, includes nest at most 7 deep, and an
+  included file inherits the whole default-TTL state (the `$TTL` value,
+  else the last explicit TTL, else the `set_default_ttl` value) but not the
+  owner, and its own `$TTL`, explicit TTLs and `$ORIGIN` end with it.
+  `$GENERATE` fails with `$GENERATE directive not supported yet` for now.
+  Interop compares random zone files, mutated or not, with includes
+  (nested, absolute, relative with `..`, missing, recursive), against
+  miekg's `ZoneParser`: records, wire, text, comments and errors with
+  file:line:col. Known divergence: an `$INCLUDE` of a directory fails to
+  open with `is a directory`, where miekg opens it and fails with Go's bare
+  `read` error.
+- Reading an `$INCLUDE` file is host access, which this package does not
+  take (its `caps` stay `.Net`, `.Clock` and `.Random`). `next()` needs
+  nothing and fails such an include with miekg's open error and
+  `operation not permitted`. `next_including()` reads files through the
+  `dns.ZoneFiles` service: a program provides `dns.ZoneFiles.Fs`, which
+  reads with `std.sys.Fs` from its own capabilities, or its own layer (an
+  in-memory map, a sandboxed directory), for example
+  `provide { std.sys.Host, dns.ZoneFiles.Fs } { zp.next_including()? }`.
+  The default layer, `dns.ZoneFiles.Denied`, refuses every read. A file
+  that is not UTF-8 fails with `invalid argument`. A callback field would
+  need to be a closure the parser stores; a service keeps the access
+  visible in the caller's `needs` and lets a test provide `std.sys.MemFs`.
   Likewise an OPT record parses with any owner, but Blood packs OPT only
   with the root as owner.
 - `dns.normalize_name(name)` validates a presentation name and returns its
@@ -359,7 +397,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, system search domains, zone files (only single
-records, with `new_rr`), transfers, dynamic updates, TSIG signing, DNSSEC
-validation, DoT or DoH. Use a trusted resolver; plain DNS is not
-authenticated. See [NOTICE](NOTICE) for upstream attribution.
+resolution, caching, system search domains, `$GENERATE` in zone files,
+transfers, dynamic updates, TSIG signing, DNSSEC validation, DoT or DoH.
+Use a trusted resolver; plain DNS is not authenticated. See
+[NOTICE](NOTICE) for upstream attribution.

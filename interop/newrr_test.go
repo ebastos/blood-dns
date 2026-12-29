@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -438,6 +439,10 @@ func svcParam(r *rand.Rand, randBytes func(int, string) []byte, v6 func() net.IP
 // newRREdges are hand-written strings for the header grammar, the lexer and
 // each parser's errors.
 var newRREdges = []string{
+	"$TTL 300", "$TTL 300\na. A 1.2.3.4", "$TTL 1h\na. A 1.2.3.4", "$TTL x", "$TTL 300 junk", "$TTL", "$TTL\t( 300 )\na. A 1.2.3.4",
+	"$ORIGIN example.\nwww A 1.2.3.4", "$ORIGIN example\n@ A 1.2.3.4", "$ORIGIN ..", "$ORIGIN a. b", "$ORIGIN ; c\nx A 1.2.3.4",
+	"$INCLUDE no-such.zone", "$INCLUDE no-such.zone a.", "$INCLUDE /no/such.zone", "$INCLUDE", "$INCLUDE ;", "$FOO 1",
+	"$GENERATE 1-2 a A 1.2.3.4", "$GENERATE", "a. 20 A 1.2.3.4\n$TTL 30\nb. A 1.2.3.4",
 	"a. DS 60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118", "a. DS 60485 rsasha1 1 2BB183AF5F22588179A53B0A98631FAD1A292118",
 	"a. DS 60485 ſ 1 2B", "a. DS 60485 RSASHA256 1 2B ( 18 3A )", "a. DS 60485 x 1 2B", "a. DS 70000 5 1 2B", "a. DS 1 256 1 2B",
 	"a. DS 1 5 256 2B", "a. DS 1 5 1 2G", "a. DS 1 5 1 2", "a. DS 1 5 1", "a. DS 1 5", "a. DS", "a. CDS 1 5 1 ab", "a. DLV x 5 1 ab",
@@ -693,6 +698,8 @@ var newRREdges = []string{
 	"a. TKEY hmac. 2 abcg 1 ef",
 	"a. TKEY \"x\" 2 abcd 1 ef",
 	"a. TKEY hmac. 2 abcd 1",
+	"a. TKEY hm\\#ac. 2 aBcd 1 Ef", "a. IN SOA \\\r# 1 00", "$INCLUDE /",
+	"$INCLUDE E /\\", "a(. HINFO \\# )1 00",
 	"a. NULL 00",
 	"a. TSIG x",
 }
@@ -802,9 +809,9 @@ func splitError(text string) (msg, tok string, line, col int, ok bool) {
 }
 
 // unsupported says whether Blood's error is one of its "not supported yet"
-// refusals: a type with no text parser yet, or a directive.
+// refusals: a type with no text parser yet, or $GENERATE.
 func unsupported(msg string) bool {
-	return strings.HasSuffix(msg, " presentation format not supported yet") || msg == "directives are not supported yet"
+	return strings.HasSuffix(msg, " presentation format not supported yet") || msg == "$GENERATE directive not supported yet"
 }
 
 // decodeError says whether msg is a Go hex, base64 or base32 decoding
@@ -945,6 +952,18 @@ func isIPv6(s string) bool {
 	return ip != nil && ip.To4() == nil
 }
 
+// fqdnTKEYWire is the wire miekg packs for rr, a TKEY record, with its
+// algorithm made absolute, or "" when that does not pack.
+func fqdnTKEYWire(rr dns.RR) string {
+	m := dns.Copy(rr).(*dns.TKEY)
+	m.Algorithm = dns.Fqdn(m.Algorithm)
+	w, err := packAnswer(m)
+	if err != nil {
+		return ""
+	}
+	return w
+}
+
 // tkeyRelative says whether rr is a TKEY record with a relative algorithm
 // name, which miekg's parse keeps as written.
 func tkeyRelative(rr dns.RR) bool {
@@ -965,14 +984,23 @@ func tkeyDecodeError(rr dns.RR) string {
 	return ""
 }
 
-// isASCII says whether s is all ASCII.
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
-		}
+// aplFamilyASCII is miekg's error for an APL family that does not parse,
+// with the family quoted by strconv.QuoteToASCII instead of Quote; else "".
+func aplFamilyASCII(msg string) string {
+	const prefix = "dns: failed to parse APL family: strconv.ParseUint: parsing "
+	rest, ok := strings.CutPrefix(msg, prefix)
+	if !ok {
+		return ""
 	}
-	return true
+	quoted, err := strconv.QuotedPrefix(rest)
+	if err != nil {
+		return ""
+	}
+	family, _ := strconv.Unquote(quoted)
+	if ascii := strconv.QuoteToASCII(family); ascii != quoted {
+		return prefix + ascii + rest[len(quoted):]
+	}
+	return ""
 }
 
 // l32IPv6 says whether rr is an L32 record with an IPv6 locator.
@@ -1096,7 +1124,9 @@ func refusedName(rr dns.RR, msg, tok string) bool {
 // (a presentation name is never empty), so it is used only for Blood's
 // "bad RFC3597 Rdata" refusal.
 func zeroFilled(c string, rr dns.RR) bool {
-	m := regexp.MustCompile(`\\#\s+(\d+)`).FindStringSubmatch(c)
+	// The lexer drops a carriage return outside quotes, even after a
+	// backslash, and braces.
+	m := regexp.MustCompile(`\\#\s+(\d+)`).FindStringSubmatch(strings.NewReplacer("\r", "", "(", " ", ")", " ").Replace(c))
 	if m == nil {
 		return false
 	}
@@ -1297,6 +1327,20 @@ func TestNewRR(t *testing.T) {
 			if f[0] != "err" {
 				t.Errorf("%q: miekg refuses (%v), Blood gives %s", c, err, rows[i])
 			} else if blood != err.Error() {
+				if bMsg, bTok, bLine, bCol, ok := splitError(blood); ok && bMsg == "$INCLUDE directive not allowed" {
+					// new_rr refuses $INCLUDE where miekg's NewRR opens the
+					// file (a README divergence): at the same file token.
+					if _, gTok, gLine, gCol, ok := splitError(err.Error()); ok && strings.HasPrefix(err.Error(), "dns: failed to open `") && gTok == bTok && gLine == bLine && gCol == bCol {
+						counts["include refused"]++
+						continue
+					}
+					// A directory opens, and miekg fails reading it with
+					// Go's bare error.
+					if err.Error() == "read "+filepath.Clean(bTok)+": is a directory" {
+						counts["include refused"]++
+						continue
+					}
+				}
 				bMsg, bTok, bLine, bCol, bOK := splitError(blood)
 				_, gTok, gLine, gCol, gOK := splitError(err.Error())
 				switch {
@@ -1310,12 +1354,16 @@ func TestNewRR(t *testing.T) {
 					// Blood refuses an IPv6 locator (a README divergence)
 					// before miekg's later error.
 					counts["L32 IPv6"]++
-				case strings.HasPrefix(bMsg, "failed to parse APL family: strconv.ParseUint: parsing ") && !isASCII(c) &&
-					bTok == gTok && bLine == gLine && bCol == gCol:
+				case blood == aplFamilyASCII(err.Error()):
 					// Go quotes a non-ASCII family with strconv.Quote, which
 					// keeps printable Unicode; Blood escapes all non-ASCII (a
 					// README divergence).
 					counts["APL family not ASCII"]++
+				case bMsg == "bad origin name" && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && strings.HasPrefix(err.Error(), "dns: failed to open `") && gLine == bLine && gCol < bCol:
+					// An $INCLUDE origin with a name escape Blood refuses:
+					// miekg takes it and fails opening the file, whose
+					// token comes first.
+					counts["name escape first"]++
 				case nameMessages[bMsg] && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && (gLine > bLine || gLine == bLine && gCol >= bCol ||
 					bMsg != "bad owner name" && strings.TrimSpace(gTok) == ""):
 					// Blood refuses the name before miekg's later error. That
@@ -1416,9 +1464,10 @@ func TestNewRR(t *testing.T) {
 				counts["platform float"]++
 				counts["parsed"]++
 				continue
-			case tkeyRelative(rr) && perr != nil && f[1] != "packerr":
+			case tkeyRelative(rr) && perr != nil && f[1] == fqdnTKEYWire(rr):
 				// miekg refuses to pack a relative TKEY algorithm name;
-				// Blood packs it as absolute, as for any name.
+				// Blood packs it as absolute, as for any name: the wire
+				// miekg packs for the absolute algorithm.
 				counts["TKEY relative algorithm"]++
 			case rr.Header().Rrtype == dns.TypeOPT && rr.Header().Name != "." && f[1] == "packerr":
 				// Blood packs OPT only with the root as owner.
@@ -1458,8 +1507,11 @@ func TestNewRR(t *testing.T) {
 			}
 			null, isNull := rr.(*dns.NULL)
 			rawNull := isNull && !utf8.ValidString(null.Data)
+			// A TKEY keeps its algorithm as written, unlike its unpacked
+			// form, and prints its decoded key and other data in lower
+			// case: canonicalText (the "hm\\#ac." edge).
 			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() &&
-				(!tkeyRelative(rr) || string(text) != canonicalText(rr).String()) {
+				(!isTKEY(rr) || string(text) != canonicalText(rr).String()) {
 				if u == nil && f[1] == "packerr" {
 					// Neither packs it (a string over 255 octets, an empty
 					// owner), so miekg's text keeps the escapes as written;

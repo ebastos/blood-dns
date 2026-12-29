@@ -299,6 +299,63 @@ priv fn new_rr() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed 
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// A zone file read with dns.ZoneParser, includes allowed. In: lines with
+// the hex of the file name, the hex of the origin, and the default TTL or
+// "-". Out: per record "rr", a tab, the hex of a message holding it in the
+// additional section (or "packerr"), a tab, the hex of its text, a tab and
+// the hex of its comment; then "end", or "err", a tab and the hex of the
+// error text.
+priv fn zone() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(65536)?.to_str()?
+    let f: Vec<str> = []
+    for line in input.lines() { f.push(line.clone()) }
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let file = hex_text(f[0])?
+    let origin = hex_text(f[1])?
+    let out = std.bytes.Bytes.new()
+    provide { dns.ZoneFiles.Fs } {
+        let top = match try dns.ZoneFiles.read(file) {
+            .Ok(t) => t
+            .Err(e) => {
+                out.push_str("openerr\n")
+                std.sys.Stdio.write_out(out.view_of())?
+                return
+            }
+        }
+        let zp = dns.ZoneParser.new(top,origin,file)
+        if f[2] != "-" { zp.set_default_ttl(num(f[2])?.to_u32()) }
+        zp.set_include_allowed(true)
+        while true {
+            match try zp.next_including() {
+                .Ok(.Some(rr)) => {
+                    out.push_str("rr\t")
+                    let m = dns.Msg { id: 0, additional: [rr.clone()] }
+                    match try m.pack(false) {
+                        .Ok(wire) => for b in wire { out.push_hex(b.to_u64(),2,.Lower) }
+                        .Err(_) => out.push_str("packerr")
+                    }
+                    out.push_byte('\t')
+                    push_text_hex(mut out,rr.to_string())
+                    out.push_byte('\t')
+                    push_text_hex(mut out,zp.comment())
+                    out.push_byte('\n')
+                }
+                .Ok(.None) => {
+                    out.push_str("end\n")
+                    break
+                }
+                .Err(e) => {
+                    out.push_str("err\t")
+                    push_text_hex(mut out,e.to_string())
+                    out.push_byte('\n')
+                    break
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -309,6 +366,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "present" { present()?; return }
         if mode == "options" { options()?; return }
         if mode == "newrr" { new_rr()?; return }
+        if mode == "zone" { zone()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

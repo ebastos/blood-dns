@@ -1,8 +1,8 @@
 namespace dns
 
 // RDATA parsers for APL, HIP, IPSECKEY, AMTRELAY and TKEY (special.blood),
-// ported from miekg/dns v1.1.57 scan_rr.go. NULL, TSIG and OPT have no
-// presentation format there.
+// ported from miekg/dns v1.1.57 scan_rr.go. NULL, TSIG, OPT and ANY have
+// no presentation format there.
 
 // --- APL ---
 

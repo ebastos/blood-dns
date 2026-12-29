@@ -1,7 +1,8 @@
 namespace dns
 
-// Text parsing, ported from miekg/dns v1.1.57 scan.go: the zone file lexer
-// and the record header grammar. scan_rr.blood parses the RDATA.
+// Text parsing, ported from miekg/dns v1.1.57 scan.go: the zone file lexer,
+// the record header grammar and the directives. scan_rr.blood parses the
+// RDATA, zone.blood holds ZoneParser and its $INCLUDE files.
 
 /// A presentation-format parse failure, as miekg's `ParseError`: what went
 /// wrong, the token it happened at, and that token's line and column (the
@@ -475,15 +476,31 @@ priv struct Header { name: str = "", rrtype: u16 = 0, class: u16 = IN, ttl: u32 
 @derive(Copy, Eq)
 priv enum State {
     OwnerDir, OwnerBl, Any, AnyNoClass, AnyNoClassBl, AnyNoTtl, AnyNoTtlBl, Rrtype, RrtypeBl, Rdata,
+    DirTtlBl, DirTtl, DirOriginBl, DirOrigin, DirIncludeBl, DirInclude, DirGenerateBl, DirGenerate,
 }
 
-// miekg ZoneParser, without directives for now.
+// miekg maxIncludeDepth: how deeply $INCLUDE files may nest.
+priv const MAX_INCLUDE_DEPTH: u8 = 7
+
+// One input of a zone: miekg ZoneParser's state for one file, its sub
+// parser aside (ZoneParser keeps those as a stack).
 priv struct Scanner {
     c: Lexer,
     origin: str,
     file: str = "",
     default_ttl: Option<TtlState> = .None,
     h: Header = Header {},
+    include_allowed: bool = false,
+    include_depth: u8 = 0,
+}
+
+// What Scanner.step found: a record, an $INCLUDE to read (the file name as
+// written, the origin for it, and the name's token for errors), or the end
+// of the input.
+priv enum Step {
+    Record { rr: RR },
+    Include { path: str, origin: str, l: Lex },
+    Done,
 }
 
 priv fn Scanner.error(p: Scanner, message: str, l: Lex) -> ParseError {
@@ -504,7 +521,7 @@ priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
     if !directive { p.default_ttl = .Some(TtlState { ttl, by_directive: false }) }
 }
 
-// miekg ZoneParser.Next, for the forms a single record can take:
+// miekg ZoneParser.Next, for the forms a record can take:
 //
 //   0. RRTYPE                        (everything up to the type omitted)
 //   1. owner RRTYPE                  (class and TTL omitted)
@@ -512,7 +529,10 @@ priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
 //   3. owner TTL CLASS RRTYPE
 //   4. owner CLASS RRTYPE            (TTL omitted)
 //   5. owner CLASS TTL RRTYPE
-priv fn Scanner.step(mut p: Scanner) -> Option<RR> fails { ParseError } {
+//
+// and the $TTL, $ORIGIN and $INCLUDE directives. An $INCLUDE that passes
+// miekg's checks is returned for the caller to read; $GENERATE fails.
+priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
     let st: State = .OwnerDir
     while true {
         let (l, ok) = p.c.lex()
@@ -528,7 +548,10 @@ priv fn Scanner.step(mut p: Scanner) -> Option<RR> fails { ParseError } {
                         p.h.name = to_absolute_name(l.token,p.origin) ?? fail p.error("bad owner name",l)
                         st = .OwnerBl
                     }
-                    .DirTtl | .DirOrigin | .DirInclude | .DirGenerate => fail p.error("directives are not supported yet",l)
+                    .DirTtl => { st = .DirTtlBl }
+                    .DirOrigin => { st = .DirOriginBl }
+                    .DirInclude => { st = .DirIncludeBl }
+                    .DirGenerate => { st = .DirGenerateBl }
                     .Rrtype => {
                         p.h.rrtype = l.torc
                         st = .Rdata
@@ -611,11 +634,67 @@ priv fn Scanner.step(mut p: Scanner) -> Option<RR> fails { ParseError } {
                 p.h.rrtype = l.torc
                 st = .Rdata
             }
-            .Rdata => return .Some(p.record(l)?)
+            .Rdata => return .Record { rr: p.record(l)? }
+            .DirIncludeBl => {
+                if l.value != .Blank { fail p.error("no blank after $$INCLUDE-directive",l) }
+                st = .DirInclude
+            }
+            .DirInclude => return p.include(l)?
+            .DirTtlBl => {
+                if l.value != .Blank { fail p.error("no blank after $$TTL-directive",l) }
+                st = .DirTtl
+            }
+            .DirTtl => {
+                if l.value != .String { fail p.error("expecting $$TTL value, not this...",l) }
+                slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
+                let ttl = string_to_ttl(l.token) ?? fail p.error("expecting $$TTL value, not this...",l)
+                p.default_ttl = .Some(TtlState { ttl, by_directive: true })
+                st = .OwnerDir
+            }
+            .DirOriginBl => {
+                if l.value != .Blank { fail p.error("no blank after $$ORIGIN-directive",l) }
+                st = .DirOrigin
+            }
+            .DirOrigin => {
+                if l.value != .String { fail p.error("expecting $$ORIGIN value, not this...",l) }
+                slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
+                p.origin = to_absolute_name(l.token,p.origin) ?? fail p.error("bad origin name",l)
+                st = .OwnerDir
+            }
+            .DirGenerateBl => {
+                if l.value != .Blank { fail p.error("no blank after $$GENERATE-directive",l) }
+                st = .DirGenerate
+            }
+            .DirGenerate => {
+                if l.value != .String { fail p.error("expecting $$GENERATE value, not this...",l) }
+                fail p.error("$$GENERATE directive not supported yet",l)
+            }
         }
     }
     // An input with no records is not an error.
-    .None
+    .Done
+}
+
+// Scanner.step and Scanner.error for zone.blood (methods stay in their file).
+priv fn scanner_step(mut p: Scanner) -> Step fails { ParseError } { p.step()? }
+priv fn scanner_error(p: Scanner, message: str, l: Lex) -> ParseError { p.error(message,l) }
+
+// miekg's $INCLUDE state: `l` is the file name. An optional origin may
+// follow; miekg reads one more token after it without looking, and leaves
+// the rest of the line to the next record.
+priv fn Scanner.include(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
+    if l.value != .String { fail p.error("expecting $$INCLUDE value, not this...",l) }
+    let origin = p.origin.clone()
+    let after = next_token(mut p.c)
+    if after.value == .Blank {
+        let name = next_token(mut p.c)
+        if name.value == .String { origin = to_absolute_name(name.token,p.origin) ?? fail p.error("bad origin name",name) }
+    } else if after.value != .Newline && after.value != .Eof {
+        fail p.error("garbage after $$INCLUDE",after)
+    }
+    if !p.include_allowed { fail p.error("$$INCLUDE directive not allowed",l) }
+    if p.include_depth >= MAX_INCLUDE_DEPTH { fail p.error("too deeply nested $$INCLUDE",l) }
+    .Include { path: l.token.clone(), origin, l: l.clone() }
 }
 
 // The RDATA of the record whose header is in `p.h`; `l` is the token after
@@ -652,13 +731,18 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 /// and the RFC 3597 `\# len hex` form for every type; OPT, NULL, TSIG
 /// and ANY have no presentation format, as in miekg. Hex, base64 and
 /// base32hex fields are decoded here, failing with Go's error text where
-/// miekg fails at pack. $ORIGIN, $TTL, $INCLUDE and $GENERATE fail with
-/// "directives are not supported yet".
+/// miekg fails at pack. `$TTL` and `$ORIGIN` apply to the records after
+/// them, as in `ZoneParser`; `$INCLUDE` fails with "$INCLUDE directive not
+/// allowed", where miekg reads the file, and `$GENERATE` with "$GENERATE
+/// directive not supported yet".
 pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
     // The lexer needs a closing newline.
     let text = if !s.is_empty() && !s.ends_with("\n") { "$s\n" } else { s.clone() }
     let p = Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) }
-    p.step()?
+    match p.step()? {
+        .Record { rr } => .Some(rr)
+        _ => .None
+    }
 }
 
 // miekg toAbsoluteName: `@` is the origin, an absolute name stays as it

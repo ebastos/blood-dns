@@ -401,5 +401,4 @@ test "new_rr errors Blood words its own way" {
     assert parse_error("a. DHCID AAI") == "dns: illegal base64 data at input byte 0: \" \" at line: 1:9"
     // miekg packs an L32 IPv6 locator as 0.0.0.0.
     assert parse_error("a. L32 10 2001:db8::1") == "dns: bad L32 Locator: \"2001:db8::1\" at line: 1:21"
-    assert parse_error("$$TTL 300") == "dns: directives are not supported yet: \"$$TTL\" at line: 1:5"
 }
