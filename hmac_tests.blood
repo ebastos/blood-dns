@@ -1,0 +1,30 @@
+namespace dns
+
+priv fn rep(b: u8, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(b) }
+    v
+}
+
+test "sha224 gives the FIPS 180 examples" {
+    assert std.enc.hex_str(sha224(std.bytes.of_str("abc").view_of())[..]) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    assert std.enc.hex_str(sha224([])[..]) == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+    assert std.enc.hex_str(sha224(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of())[..]) == "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+    assert std.enc.hex_str(sha224(rep('a',1000000).view_of())[..]) == "20794655980c91d8bbb4c1ea97618a4bf03f42581948b2ee4ee7ad67"
+}
+
+priv fn hm(k: Vec<u8>, d: Vec<u8>) -> str { std.enc.hex_str(hmac_sha224(k.view_of(),d.view_of())[..]) }
+
+test "hmac_sha224 gives the RFC 4231 vectors" {
+    assert hm(rep(0x0b,20),std.bytes.of_str("Hi There")) == "896fb1128abbdf196832107cd49df33f47b4b1169912ba4f53684b22"
+    assert hm(std.bytes.of_str("Jefe"),std.bytes.of_str("what do ya want for nothing?")) == "a30e01098bc6dbbf45690f3a7e9e6d0f8bbea2a39e6148008fd05e44"
+    assert hm(rep(0xaa,20),rep(0xdd,50)) == "7fb3cb3588c6c1f6ffa9694d7d6ad2649365b0c1f65d69d1ec8333ea"
+    let k4: Vec<u8> = []
+    for i in 1..26u64 { k4.push(i.to_u8()) }
+    assert hm(k4,rep(0xcd,50)) == "6c11506874013cac6a2abc1bb382627cec6a90d86efc012de7afec5a"
+    assert hm(rep(0x0c,20),std.bytes.of_str("Test With Truncation")).starts_with("0e2aea68a90c8d37c988bcdb9fca6fa8")
+    assert hm(rep(0xaa,131),std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First")) == "95e9a0db962095adaebe9b2d6f0dbce2d499f112f2d2b7273fa6870e"
+    assert hm(rep(0xaa,131),std.bytes.of_str("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")) == "3a854166ac5d9f023f54d517d0b39dbd946770db9c2b95c9f6f565d1"
+    // A key of exactly the block size is used as is.
+    assert hm(rep(0x11,64),[]) != hm(sha224(rep(0x11,64).view_of())[..].to_vec(),[])
+}

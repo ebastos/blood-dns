@@ -80,6 +80,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   deep copy (miekg `Msg.Copy`). The codec checks bounds, RDLENGTH and the
   63-octet label and 255-octet name limits, and rejects reserved label types.
   Bytes after the last record are ignored, as in miekg's `Unpack`. A
+  message that ends before its header counts do is an error (stricter than
+  miekg, whose `Unpack` stops at the end with fewer records). A
   compression pointer must lead strictly backwards and the name it reaches
   must end before it, with at most 126 pointers per name (miekg's cap; miekg
   also follows forward pointers). Decoded names use miekg's escapes: `\.`,
@@ -399,6 +401,61 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   - NSEC3 records hold the next hash as octets, so a lower-case next hash
     in zone text compares as upper case; miekg keeps the text, and covers
     names it should not.
+- TSIG (RFC 8945), ported from miekg tsig.go: `m.set_tsig(name,alg,
+  fudge,time)` adds the stub record (class ANY, original ID `m.id`) and
+  `m.tsig()` returns it if last. `TsigKey.from_base64(secret)` holds the
+  key as a `Secret` (wiped by `key.wipe()`). `m.tsig_generate(key,
+  request_mac,timers_only)` returns the signed wire and its MAC;
+  `dns.tsig_verify(wire,key,request_mac,timers_only)` the TSIG record.
+  The `_at` forms take the time. Algorithms: `HMAC_SHA1`, `HMAC_SHA224`,
+  `HMAC_SHA256`, `HMAC_SHA384`, `HMAC_SHA512`, by canonical name;
+  `HMAC_MD5` and others are `TsigError.KeyAlg` (miekg no longer supports
+  MD5). Errors are miekg's text: `.Sig`, `.Time`, `.KeyAlg`, `.NoSig`,
+  `.Auth`, `.HexOverflow`; a bad secret gives Go's base64 error, an
+  empty one `.EmptyKey`, and a message that does not decode a
+  `dns.Error`. MACs compare in constant
+  time, and the time is checked after the MAC. As in miekg:
+  - The signed message's ID is the TSIG original ID.
+  - A time signed of 0 is now and a fudge of 0 is 300.
+  - BADKEY and BADSIG records go unsigned: no MAC, time 0.
+  - A 1-octet request MAC and TSIG variables over 4096 octets are
+    `.HexOverflow`.
+  - Verify cuts the message at the first TSIG in additional. What
+    follows is not covered by the MAC: records after it are not read
+    (and the count less one no longer matches), and trailing bytes after
+    the TSIG are ignored, so a signed message with junk appended still
+    verifies.
+  - No TSIG in additional is `.KeyAlg` (an empty record is checked);
+    no additional records are `.NoSig`, a NOTAUTH rcode is `.Auth`.
+    `.Auth` and `.NoSig` are unauthenticated: anyone can cause them.
+  - A MAC shorter or longer than the HMAC's is `.Sig`. RFC 8945
+    section 5.2.2.1 wants FORMERR for a long or overly short MAC and
+    allows a truncated one, or BADTRUNC under local policy (5.2.4).
+  - Names are lowered as text for the MAC, so an escaped capital in the
+    key name (`\065.key.`) signs a message that does not verify.
+  Callers must check what verify does not:
+  - The algorithm and key name come from the record. Check both against
+    the key expected, or a peer can choose a weaker algorithm for it
+    (RFC 8945 sections 5.2.1 and 10: one algorithm per key name).
+  - The TSIG error: treat a nonzero one (BADTIME, say) as failure.
+  - The record's class and TTL are not checked.
+  - There is no replay protection: a message verifies again and again
+    inside the fudge window. RFC 8945 section 5.2.3 discusses caching
+    the last time signed and rejecting earlier ones (which can refuse
+    reordered UDP); doing so is the caller's job.
+  Differences: `m` is not changed, nor is the wire (miekg drops the
+  TSIG and rewrites the ID and count in place); the request MAC is
+  octets, not hex; the key decodes up front, so a bad secret fails even
+  where miekg skips the MAC; the packed message is uncompressed (miekg's
+  default); a time past 48 bits is refused (miekg drops the high bits);
+  `.NotLast` where miekg panics; an empty secret (`TsigKey.new([])`,
+  `from_base64("")`) is `.EmptyKey`, where miekg signs with it and so
+  anyone can forge its MACs. A TSIG ending between fields, a
+  message ending before its counts and a name with a refused escape are
+  errors (above). Interop: `TestTsigSign` compares random stubs, keys
+  and messages with miekg's wire and MAC, and `TestTsigVerify` checks
+  miekg- and Blood-signed messages, tampered, both ways. SHA-224 is
+  ported (std has none) and checked against FIPS 180 and RFC 4231.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

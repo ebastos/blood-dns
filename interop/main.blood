@@ -669,6 +669,60 @@ priv fn nsec() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, s
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+priv fn tsig_text(e: dns.TsigError) -> str { e.to_string() }
+
+// One TSIG case: "sign", the hex of the base64 secret, the hex message without its
+// TSIG, the hex owner, class, TTL, hex algorithm, time signed, fudge,
+// original ID, error, hex other data, hex request MAC, timers-only bit
+// and now; or "verify", the hex base64 secret, the hex message, the hex
+// request MAC, the timers-only bit and now.
+priv fn tsig_case(f: Vec<str>) -> str fails { dns.TsigError, dns.Error, std.Malformed, std.Overflow } {
+    if f[0] == "sign" {
+        if f.len() < 15 { fail std.Malformed { at: 0 } }
+        let m = dns.unpack(std.enc.hex_decode_vec(f[2])?.view_of())?
+        let t = dns.Tsig { algorithm: hex_text(f[6])?, time_signed: num(f[7])?, fudge: num(f[8])?.to_u16(), mac: [], orig_id: num(f[9])?.to_u16(), error: num(f[10])?.to_u16(), other: std.enc.hex_decode_vec(f[11])? }
+        m.additional.push(dns.RR { name: hex_text(f[3])?, class: num(f[4])?.to_u16(), ttl: num(f[5])?.to_u32(), data: .Tsig(t) })
+        let key = dns.TsigKey.from_base64(hex_text(f[1])?)?
+        defer key.wipe()
+        let (wire, mac) = m.tsig_generate_at(key,std.enc.hex_decode_vec(f[12])?.view_of(),f[13] == "1",num(f[14])?)?
+        return "ok\t${std.enc.hex_str(wire.view_of())}\t${std.enc.hex_str(mac.view_of())}"
+    }
+    if f.len() < 6 { fail std.Malformed { at: 0 } }
+    let key = dns.TsigKey.from_base64(hex_text(f[1])?)?
+    defer key.wipe()
+    let _ = dns.tsig_verify_at(std.enc.hex_decode_vec(f[2])?.view_of(),key,std.enc.hex_decode_vec(f[3])?.view_of(),f[4] == "1",num(f[5])?)?
+    "ok"
+}
+
+// TSIG generation and verification, a case per line (see tsig_case).
+// Out: "ok" (and, signing, the hex message and MAC), the TsigError text,
+// or "unpack" and the dns.Error kind.
+priv fn tsig() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        let res = try { tsig_case(f)? } catch {
+            dns.TsigError.Sig => tsig_text(.Sig),
+            dns.TsigError.Time => tsig_text(.Time),
+            dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
+            dns.TsigError.NoSig => tsig_text(.NoSig),
+            dns.TsigError.Auth => tsig_text(.Auth),
+            dns.TsigError.NotLast => tsig_text(.NotLast),
+            dns.TsigError.HexOverflow => tsig_text(.HexOverflow),
+            dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
+            dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
+            dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
+            dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
+            dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
+            e => fail e,
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -687,6 +741,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "generate" { generate()?; return }
         if mode == "nsec3" { nsec3()?; return }
         if mode == "nsec" { nsec()?; return }
+        if mode == "tsig" { tsig()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
