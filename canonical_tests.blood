@@ -1,0 +1,111 @@
+namespace dns
+
+// Expected values come from miekg v1.1.57 (KeyTag, ToDS and its
+// rawSignatureData).
+
+priv fn rr_of(s: str) -> RR fails { ParseError, std.Malformed } { new_rr(s)? ?? fail std.Malformed { at: 0 } }
+
+priv fn rfc_key(owner: str) -> RR fails { ParseError, std.Malformed } {
+    rr_of("$owner 86400 IN DNSKEY 256 3 5 AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822aJ5iI9BMzNXxeYCmZDRD99WYwYqUSdjMmmAphXdvxegXd/M5+X7OrzKBaMbCVdFLUUh6DhweJBjEVv5f2wwjM9XzcnOf+EPbtG9DMBmADjFDc2w/rljwvFw==")?
+}
+
+priv fn ds_text(rr: RR, digest_type: u8) -> str {
+    match rr.to_ds(digest_type) { .Some(ds) => ds.to_string(), .None => "nil" }
+}
+
+priv fn md5_key(octets: Vec<u8>) -> RR {
+    RR { name: "a.", data: .Dnskey { value: Dnskey { flags: 256, protocol: 3, algorithm: 1, public_key: octets.clone() } } }
+}
+
+priv fn key_of(rr: RR) -> Dnskey fails { std.Malformed } {
+    match rr.data { .Dnskey { value } => value.clone(), _ => fail std.Malformed { at: 0 } }
+}
+
+test "key tag and DS of the RFC 4034 section 5.4 example" {
+    let k = rfc_key("dskey.example.com.")?
+    assert key_of(k)?.key_tag() == 60485
+    assert ds_text(k,SHA1) == "dskey.example.com.\t86400\tIN\tDS\t60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118"
+    assert ds_text(k,SHA256) == "dskey.example.com.\t86400\tIN\tDS\t60485 5 2 D4B7D520E7BB5F0F67674A0CCEB1E3E0614B93C4F9E99B8383F6A1E4469DA50A"
+    assert ds_text(k,SHA384) == "dskey.example.com.\t86400\tIN\tDS\t60485 5 4 AB64DBEBE13C0B6BAE558B78CCAB93B836F8ADA4CBED2D4484A8715A819DE7B9E846315E70EA5D884B377394BDAF16A3"
+    // 5 is GOST R 34.11-2012 (RFC 9558), not miekg's SHA512.
+    for h in [0u8, GOST94, 5, 6] { assert ds_text(k,h) == "nil" }
+}
+
+test "to_ds hashes the lower-cased owner and keeps the key's header" {
+    assert ds_text(rfc_key("DSKEY.Example.COM.")?,SHA256) == "DSKEY.Example.COM.\t86400\tIN\tDS\t60485 5 2 D4B7D520E7BB5F0F67674A0CCEB1E3E0614B93C4F9E99B8383F6A1E4469DA50A"
+    // An escaped octet keeps its case, as miekg's text lower-casing leaves
+    // it.
+    let esc = RR { name: "\\065b.", class: CH, ttl: 10, data: .Dnskey { value: Dnskey { flags: 257, protocol: 3, algorithm: 8, public_key: [3,1,0,1] } } }
+    assert ds_text(esc,SHA256) == "\\065b.\t10\tCH\tDS\t1803 8 2 E6CAF7A18F9A9409CB74C88B39B39EFA4E583EC84AA249BE7CB4ECDBFDA0D8CF"
+    // KEY and CDNSKEY share DNSKEY's ToDS; other records have none.
+    let key = RR { name: "dskey.example.com.", ttl: 86400, data: .Key { value: key_of(rfc_key("dskey.example.com.")?)? } }
+    assert ds_text(key,SHA1) == "dskey.example.com.\t86400\tIN\tDS\t60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118"
+    let cdnskey = RR { name: "dskey.example.com.", ttl: 86400, data: .Cdnskey { value: key_of(rfc_key("dskey.example.com.")?)? } }
+    assert ds_text(cdnskey,SHA1) == ds_text(key,SHA1)
+    assert ds_text(RR { name: "a.", data: .A(std.sys.Ipv4Addr.LOCALHOST) },SHA1) == "nil"
+    assert ds_text(RR { name: "a..", data: .Dnskey { value: Dnskey { flags: 256, protocol: 3, algorithm: 8, public_key: [1] } } },SHA1) == "nil"
+}
+
+test "RSAMD5 key tags read the octets before the last" {
+    assert ds_text(md5_key([]),SHA1) == "a.\t0\tIN\tDS\t0 1 1 A16AD95F8410A06D38467684C8399F3AD55C1D7B"
+    assert ds_text(md5_key([1]),SHA1) == "a.\t0\tIN\tDS\t0 1 1 0681D5A77BFBE401AE91A2BB1F64B76E1456B86D"
+    // miekg panics on 2 octets.
+    assert ds_text(md5_key([1,2]),SHA1).starts_with("a.\t0\tIN\tDS\t0 1 1 ")
+    assert ds_text(md5_key([1,2,3]),SHA1) == "a.\t0\tIN\tDS\t258 1 1 A775679B7B1B7E26A68D454D982FC9560FE6B1E5"
+    assert ds_text(md5_key([1,2,3,4]),SHA1) == "a.\t0\tIN\tDS\t515 1 1 CAF186EF16EB130F0924C09E34AA68EACD6D3AC3"
+}
+
+test "a key RDATA over 4096 octets has key tag 0 and no DS, as in miekg" {
+    let k = Dnskey { flags: 256, protocol: 3, algorithm: 13, public_key: [] }
+    for i in 0..4092u64 { k.public_key.push((i & 255).to_u8()) }
+    assert k.key_tag() == 3083
+    let rr = RR { name: "a.", data: .Dnskey { value: k.clone() } }
+    assert ds_text(rr,SHA256).ends_with(" 7ED6892421FD703698CD636B460157E4ACCEA34FD8835BA86133320B1C8C7A67")
+    k.public_key.push(0)
+    assert k.key_tag() == 0
+    assert ds_text(RR { name: "a.", data: .Dnskey { value: k } },SHA256) == "nil"
+}
+
+test "canonical_name lower-cases ASCII letters of the absolute name" {
+    assert canonical_name("WWW.Example.ORG") == "www.example.org."
+    assert canonical_name("\\065\\.B.") == "\\065\\.b."
+    assert canonical_name("") == "."
+}
+
+priv fn set_hex(rrs: Vec<str>, orig_ttl: u32, labels: u8) -> str fails { ParseError, std.Malformed } {
+    let set: Vec<RR> = []
+    for s in rrs { set.push(rr_of(s)?) }
+    match try canonical_rrset(set,orig_ttl,labels) {
+        .Ok(b) => std.enc.hex_str(b.view_of())
+        .Err(_) => "err"
+    }
+}
+
+test "canonical_rrset sorts by RDATA, drops duplicates and sets the TTL" {
+    assert set_hex(["A.Example. 5 IN MX 20 Mail.Example.", "a.example. 7 IN MX 10 B.example.", "a.EXAMPLE. 9 IN MX 20 mail.example."],3600,2)? == "0161076578616d706c6500000f000100000e10000d000a0162076578616d706c65000161076578616d706c6500000f000100000e1000100014046d61696c076578616d706c6500"
+    // Only adjacent equal records are dropped, after sorting by RDATA alone.
+    assert set_hex(["a.example. 5 IN A 192.0.2.2", "a.example. 5 CH A 192.0.2.1", "a.example. 5 IN A 192.0.2.2"],1,3)? == "0161076578616d706c650000010003000000010004c00002010161076578616d706c650000010001000000010004c0000202"
+    // Records with equal RDATA keep their order, so equal ones apart stay.
+    assert set_hex(["a.example. 5 IN A 192.0.2.1", "a.example. 5 CH A 192.0.2.1", "a.example. 5 IN A 192.0.2.1", "a.example. 5 HS A 192.0.2.1"],1,3)? == "0161076578616d706c650000010001000000010004c00002010161076578616d706c650000010003000000010004c00002010161076578616d706c650000010001000000010004c00002010161076578616d706c650000010004000000010004c0000201"
+    // RP and MINFO lowercase both names.
+    assert set_hex(["a. RP M.B. T.X.", "a. MINFO R.M. E.M."],1,3)? == "0161000011000100000001000a016d0162000174017800016100000e000100000001000a0172016d000165016d00"
+    // Fewer labels than the owner turns it into a wildcard.
+    assert set_hex(["x.Y.Example. 5 IN A 192.0.2.1"],1,2)? == "012a0179076578616d706c650000010001000000010004c0000201"
+    // An RDATA that is a prefix of another sorts first.
+    assert set_hex(["a. TXT ab c", "a. TXT ab"],1,3)? == "01610000100001000000010003026162016100001000010000000100050261620163"
+    assert set_hex([],1,3)? == ""
+}
+
+test "canonical_rrset writes wildcard owners from the RRSIG labels" {
+    assert set_hex(["x.Y.example. 5 IN A 192.0.2.1"],60,1)? == "012a076578616d706c6500000100010000003c0004c0000201"
+    assert set_hex([". 5 IN A 192.0.2.1"],60,0)? == "00000100010000003c0004c0000201"
+    // miekg joins no labels into `*..`, which does not pack.
+    assert set_hex(["x.example. 5 IN A 192.0.2.1"],60,0)? == "err"
+}
+
+test "canonical_rrset lower-cases miekg's list of RDATA names" {
+    // NSEC, RRSIG and HINFO keep their case, as in miekg. RFC 6840 section
+    // 5.1 would lowercase the RRSIG signer name.
+    assert set_hex(["a.example. 5 IN NSEC B.Example. A", "a.example. 5 IN HINFO \"CPU\" \"OS\"", "a.example. 5 IN RRSIG A 8 2 3600 20300101000000 20200101000000 1 Signer.Example. AAAA"],1,3)? == "0161076578616d706c6500002e00010000000100250001080200000e1070dbd8805e0be1000001065369676e6572074578616d706c65000000000161076578616d706c6500002f000100000001000e0142074578616d706c65000001400161076578616d706c6500000d000100000001000703435055024f53"
+    assert set_hex(["a.example. 5 IN NAPTR 1 2 \"S\" \"SIP\" \"\" Repl.Example.", "a.example. 5 IN SOA NS.example. Host.Example. 1 2 3 4 5", "a.example. 5 IN SRV 1 2 3 T.Example.", "a.example. 5 IN SIG A 8 2 3600 20300101000000 20200101000000 1 Signer.Example. AAAA"],1,3)? == "0161076578616d706c6500002100010000000100110001000200030174076578616d706c65000161076578616d706c6500002300010000000100190001000201530353495000047265706c076578616d706c65000161076578616d706c6500001800010000000100250001080200000e1070dbd8805e0be1000001067369676e6572076578616d706c65000000000161076578616d706c65000006000100000001002e026e73076578616d706c650004686f7374076578616d706c65000000000100000002000000030000000400000005"
+}

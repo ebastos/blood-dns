@@ -1,0 +1,209 @@
+namespace dns
+
+// DNSSEC hashing helpers that need no signature algorithm: the key tag
+// (RFC 4034 appendix B), DS digests (RFC 4034 section 5.1.4) and the
+// canonical form and order of an RRset (RFC 4034 section 6), following
+// miekg dnssec.go.
+
+/// DS digest types (RFC 4034, RFC 4509, RFC 5933, RFC 6605) as miekg
+/// names them. miekg also has `SHA512 = 5` and `ToDS` digests type 5 with
+/// SHA-512, but IANA registers type 5 as GOST R 34.11-2012 (RFC 9558), so
+/// this package has no `SHA512` and `to_ds(5)` gives `.None`: a DS that
+/// claims GOST but carries SHA-512 is never made.
+pub const SHA1: u8 = 1
+pub const SHA256: u8 = 2
+pub const GOST94: u8 = 3
+pub const SHA384: u8 = 4
+
+// miekg packKeyWire writes into a buffer of DefaultMsgSize (4096) octets,
+// so a key RDATA past that fails to pack and miekg's KeyTag gives 0 and
+// ToDS nothing.
+priv const KEY_WIRE_MAX: u64 = 4096
+
+// The DNSKEY RDATA: flags, protocol, algorithm and key, or `.None` where
+// miekg packKeyWire fails for want of room.
+priv fn key_wire(k: Dnskey) -> Option<std.bytes.Bytes> {
+    if 4 + k.public_key.len() > KEY_WIRE_MAX { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(k.flags)
+    b.push_byte(k.protocol)
+    b.push_byte(k.algorithm)
+    b.push_bytes(k.public_key.view_of())
+    .Some(b)
+}
+
+/// The key tag of a DNSKEY, CDNSKEY, KEY or RKEY (RFC 4034 appendix B), as
+/// miekg `KeyTag` computes it: the one's-complement-style sum of the RDATA
+/// octets folded to 16 bits. For algorithm 1 (RSAMD5, appendix B.1) it is
+/// instead the two octets before the last of the public key, as miekg reads
+/// them (RFC 4034 erratum 193); a key of under 3 octets gives 0 (miekg
+/// gives 0 under 2 octets and panics on 2). For other algorithms a key
+/// RDATA over 4096 octets gives 0, as miekg's fixed buffer does.
+pub fn Dnskey.key_tag(k: Dnskey) -> u16 {
+    if k.algorithm == 1 {
+        let n = k.public_key.len()
+        if n < 3 { return 0 }
+        return (k.public_key[n-3].to_u16() << 8) | k.public_key[n-2].to_u16()
+    }
+    let wire = key_wire(k) ?? return 0
+    let sum: u64 = 0
+    let w = wire.view_of()
+    for i in 0..w.len() {
+        sum += if i & 1 != 0 { w[i].to_u64() } else { w[i].to_u64() << 8 }
+    }
+    sum += (sum >> 16) & 0xffff
+    (sum & 0xffff).to_u16()
+}
+
+/// The key of a DNSKEY, CDNSKEY or KEY record, else `.None`. miekg's KEY
+/// and CDNSKEY embed a DNSKEY and share its methods.
+priv fn ds_key(rr: RR) -> Option<Dnskey> {
+    match rr.data {
+        .Dnskey { value } => .Some(value.clone())
+        .Cdnskey { value } => .Some(value.clone())
+        .Key { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+// The digest of `data` with a DS digest type, `.None` for other types.
+priv fn ds_digest(digest_type: u8, data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    match digest_type {
+        1 => out.push_bytes(std.crypto.sha1(data))
+        2 => out.push_bytes(std.crypto.sha256(data))
+        4 => out.push_bytes(std.crypto.sha384(data))
+        _ => return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// miekg `ToDS`: the DS record of a DNSKEY, CDNSKEY or KEY record. Its
+/// owner, class and TTL are the key's, its key tag is `key_tag()` and its
+/// digest is of the canonical (lower-cased, uncompressed) owner followed by
+/// the key RDATA. Digest types are `SHA1`, `SHA256` and `SHA384`. `.None`
+/// for another digest type (5 too, unlike miekg; see `SHA1`) or record
+/// type, an owner that does not pack, or a key RDATA over 4096 octets.
+pub fn RR.to_ds(rr: RR, digest_type: u8) -> Option<RR> {
+    let k = ds_key(rr) ?? return .None
+    let wire = key_wire(k) ?? return .None
+    let data = (try name_bytes(canonical_name(rr.name))).ok() ?? return .None
+    data.push_bytes(wire.view_of())
+    let digest = ds_digest(digest_type,data.view_of()) ?? return .None
+    let ds = Ds { key_tag: k.key_tag(), algorithm: k.algorithm, digest_type, digest }
+    .Some(RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Ds { value: ds } })
+}
+
+/// miekg `CanonicalName`: the name made absolute, with ASCII letters lower
+/// case (RFC 4034 section 6.2). It works on the text, so an escaped octet
+/// such as `\065` keeps its case, as in miekg.
+pub fn canonical_name(s: str) -> str {
+    let f = fqdn(s)
+    let b = std.bytes.Bytes.new()
+    for i in 0..f.len() {
+        let c = f.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? f
+}
+
+/// The record in canonical form as miekg's `rawSignatureData` makes it:
+/// the owner and the RDATA names of NS, MD, MF, CNAME, SOA, MB, MG, MR,
+/// PTR, MINFO, MX, RP, AFSDB, RT, SIG, PX, NAPTR, KX, SRV and DNAME through
+/// `canonical_name`. That is miekg's list: RFC 4034 section 6.2 item 3
+/// without HINFO (RFC 6840 section 5.1), RRSIG and NSEC, with NXT and A6
+/// not modelled. RFC 6840 section 5.1 keeps RRSIG, whose signer name
+/// should be lowercased, and drops only NSEC; like miekg, this does not
+/// lowercase RRSIG. The TTL is left as it is.
+pub fn RR.canonical(rr: RR) -> RR {
+    let data: Data = match rr.data {
+        .Ns { name } => .Ns { name: canonical_name(name) }
+        .Md { name } => .Md { name: canonical_name(name) }
+        .Mf { name } => .Mf { name: canonical_name(name) }
+        .Cname { name } => .Cname { name: canonical_name(name) }
+        .Soa { value } => {
+            let s = value.clone()
+            s.ns = canonical_name(value.ns)
+            s.mbox = canonical_name(value.mbox)
+            .Soa { value: s }
+        }
+        .Mb { name } => .Mb { name: canonical_name(name) }
+        .Mg { name } => .Mg { name: canonical_name(name) }
+        .Mr { name } => .Mr { name: canonical_name(name) }
+        .Ptr { name } => .Ptr { name: canonical_name(name) }
+        .Minfo { rmail, email } => .Minfo { rmail: canonical_name(rmail), email: canonical_name(email) }
+        .Mx { preference, exchange } => .Mx { preference: preference, exchange: canonical_name(exchange) }
+        .Rp { mbox, txt } => .Rp { mbox: canonical_name(mbox), txt: canonical_name(txt) }
+        .Afsdb { subtype, hostname } => .Afsdb { subtype: subtype, hostname: canonical_name(hostname) }
+        .Rt { preference, host } => .Rt { preference: preference, host: canonical_name(host) }
+        .Sig { value } => {
+            let s = value.clone()
+            s.signer_name = canonical_name(value.signer_name)
+            .Sig { value: s }
+        }
+        .Px { preference, map822, mapx400 } => .Px { preference: preference, map822: canonical_name(map822), mapx400: canonical_name(mapx400) }
+        .Naptr { value } => {
+            let n = value.clone()
+            n.replacement = canonical_name(value.replacement)
+            .Naptr { value: n }
+        }
+        .Kx { preference, exchanger } => .Kx { preference: preference, exchanger: canonical_name(exchanger) }
+        .Srv { priority, weight, port, target } => .Srv { priority: priority, weight: weight, port: port, target: canonical_name(target) }
+        .Dname { name } => .Dname { name: canonical_name(name) }
+        d => d.clone()
+    }
+    RR { name: canonical_name(rr.name), class: rr.class, ttl: rr.ttl, data }
+}
+
+// A record's canonical wire form and where its RDATA starts (after the
+// owner and the 10 octets of type, class, TTL and RDLENGTH).
+priv struct CanonicalWire { bytes: Vec<u8>, rdata: u64 }
+
+priv fn compare_from(a: [u8], i: u64, b: [u8], j: u64) -> Ordering {
+    let x = i
+    let y = j
+    while x < a.len() && y < b.len() {
+        if a[x] != b[y] { return if a[x] < b[y] { .Less } else { .Greater } }
+        x += 1
+        y += 1
+    }
+    if x < a.len() { .Greater } else if y < b.len() { .Less } else { .Equal }
+}
+
+/// The signed data of an RRset (RFC 4034 section 3.1.8.1) without the
+/// RRSIG RDATA in front, as miekg's rawSignatureData builds it: each record
+/// with TTL `orig_ttl`, an owner of more than `labels` labels replaced by
+/// the wildcard `*.` and its last `labels` labels (section 6.2 item 4),
+/// in canonical form (`RR.canonical`), packed uncompressed; then sorted by
+/// RDATA as unsigned octet strings (section 6.3) with a stable sort,
+/// dropping a record equal to the one before it, and concatenated. miekg
+/// sorts with Go's unstable sort.Sort, so records whose RDATA are equal
+/// but whose wire differs (not one RRset) may come in another order there
+/// once there are more than 12. Fails where a record does not pack.
+pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fails { Error } {
+    let wires: Vec<CanonicalWire> = []
+    for rr in rrset {
+        let c = rr.canonical()
+        c.ttl = orig_ttl
+        let parts = split_domain_name(rr.name)
+        if parts.len() > labels.to_u64() {
+            // miekg joins the kept labels with dots, so 0 labels give
+            // `*..`, which does not pack.
+            let first = parts.len()-labels.to_u64()
+            let tail = ""
+            for i in first..parts.len() { tail = if i == first { parts[i].clone() } else { "$tail.${parts[i]}" } }
+            c.name = canonical_name("*.$tail.")
+        }
+        let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+        put_record(mut e,c)?
+        let rdata = name_bytes(c.name)?.len() + 10
+        wires.push(CanonicalWire { bytes: std.bytes.Bytes.into_vec(move e.buf), rdata })
+    }
+    wires.sort_by({ a, b => compare_from(a.bytes.view_of(),a.rdata,b.bytes.view_of(),b.rdata) })
+    let out = std.bytes.Bytes.new()
+    for i in 0..wires.len() {
+        if i > 0 && wires[i].bytes == wires[i-1].bytes { continue }
+        out.push_bytes(wires[i].bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

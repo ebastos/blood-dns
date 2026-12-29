@@ -356,6 +356,60 @@ priv fn zone() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// DNSSEC hashing. One line per case: the hex of a message, the original
+// TTL and the RRSIG label count. Out: "unpackerr", or a tab-separated row:
+// the key tag of the first answer's DNSKEY layout ("-" if it has none),
+// for digest types 0 to 6 the hex of a message holding the first answer's
+// to_ds ("nil" for none), and the hex of canonical_rrset over the answer
+// section ("err" if it fails).
+priv fn dnssec() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 3 { fail std.Malformed { at: 0 } }
+        let wire = std.enc.hex_decode_vec(f[0])?
+        let m = match try dns.unpack(wire.view_of()) {
+            .Ok(m) => m
+            .Err(_) => {
+                out.push_str("unpackerr\n")
+                continue
+            }
+        }
+        let key: Option<dns.Dnskey> = .None
+        if m.answer.len() > 0 {
+            key = match m.answer[0].data {
+                .Dnskey { value } => .Some(value.clone())
+                .Cdnskey { value } => .Some(value.clone())
+                .Key { value } => .Some(value.clone())
+                _ => .None
+            }
+        }
+        match key {
+            .Some(k) => out.push_str("${k.key_tag()}")
+            .None => out.push_str("-")
+        }
+        for h in 0..7u8 {
+            out.push_byte('\t')
+            let ds: Option<dns.RR> = if m.answer.len() > 0 { m.answer[0].to_ds(h) } else { .None }
+            match ds {
+                .Some(rr) => {
+                    let dm = dns.Msg { id: 0, answer: [rr] }
+                    for b in dm.pack(false)? { out.push_hex(b.to_u64(),2,.Lower) }
+                }
+                .None => out.push_str("nil")
+            }
+        }
+        out.push_byte('\t')
+        match try dns.canonical_rrset(m.answer,num(f[1])?.to_u32(),num(f[2])?.to_u8()) {
+            .Ok(b) => for x in b { out.push_hex(x.to_u64(),2,.Lower) }
+            .Err(_) => out.push_str("err")
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -367,6 +421,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "options" { options()?; return }
         if mode == "newrr" { new_rr()?; return }
         if mode == "zone" { zone()?; return }
+        if mode == "dnssec" { dnssec()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

@@ -226,6 +226,36 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   visible in the caller's `needs` and lets a test provide `std.sys.MemFs`.
   Likewise an OPT record parses with any owner, but Blood packs OPT only
   with the root as owner.
+- DNSSEC hashing (RFC 4034): `Dnskey.key_tag(k)` with the algorithm 1
+  special case, `rr.to_ds(digest_type)` for a DNSKEY, CDNSKEY or KEY
+  (`dns.SHA1`, `dns.SHA256` or `dns.SHA384`, else `.None`),
+  `dns.canonical_name(s)` (absolute, ASCII lowercase), `rr.canonical()`
+  (the owner and the RDATA names on miekg's list lowercased) and
+  `dns.canonical_rrset(rrset,orig_ttl,labels)`, the signed RRset wire of
+  miekg's `rawSignatureData`: wildcard owner, original TTL, sorted by
+  RDATA, duplicates dropped. Interop (`TestDNSSECHashing`) compares tags,
+  DS records and RRset wire with miekg's `KeyTag`, `ToDS` and a copy of
+  `rawSignatureData` over random records and keys.
+  Deliberate divergence: digest type 5 is GOST R 34.11-2012 in the IANA
+  registry ([RFC 9558](https://www.rfc-editor.org/rfc/rfc9558)), but
+  miekg names it `SHA512` and `ToDS` digests it with SHA-512. Blood has
+  no `SHA512` and `to_ds(5)` gives `.None`, so no DS that claims GOST but
+  carries SHA-512 is published.
+  Known divergences:
+  - A 2-octet RSAMD5 key has tag 0 (and DS records with tag 0), where
+    miekg panics.
+  - A name-only record with empty RDATA (wire MG with RDLENGTH 0) packs no
+    RDATA, where miekg packs the root.
+  - Key RDATA over 4096 octets gives tag 0 (except for algorithm 1) and no
+    DS.
+  - The parser canonicalizes escapes, so the text `\065b.` is hashed as
+    `ab.`, where miekg hashes `Ab.`.
+  - More than 12 records with equal RDATA but other wire (class, type) may
+    sort differently, as Go's sort is unstable there.
+  - miekg's list is RFC 4034 section 6.2 without HINFO, RRSIG and NSEC
+    (NXT and A6 are not modelled). RFC 6840 section 5.1 lowercases the
+    RRSIG signer name and drops only NSEC; like miekg, Blood does not
+    lowercase RRSIG.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -411,6 +441,6 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, DNSSEC validation, DoT or DoH.
+TSIG signing, DNSSEC signing or validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
