@@ -1,0 +1,269 @@
+namespace dns
+
+// Go contexts as Blood takes them (see Client.dial_context): the
+// std.tasks scope's cancellation and a deadline. Expected values come
+// from miekg v1.1.57 `DialContext`, `ExchangeWithConnContext` and
+// `ExchangeContext` and Go's net.Dialer; the interop suite checks them
+// against a miekg server.
+
+priv fn ctx_sim_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5330) }
+
+// `deadline_ms` from now, or none if negative.
+priv fn ctx_deadline(deadline_ms: i64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ms < 0 { return .None }
+    .Some(std.sys.Clock.now()+deadline_ms.to_u64()*1000000)
+}
+
+// The outcome of `c.dial_context` and the milliseconds it took.
+priv fn ctx_dial(c: Client, addr: std.sys.SocketAddr, deadline_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let conn = c.dial_context(addr,ctx_deadline(deadline_ms)) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return "${e.to_string()} ${(std.sys.Clock.now()-start)/1000000}"
+    }
+    let size = conn.udp_size
+    conn.close_quiet()
+    "ok $size"
+}
+
+// `ctx_dial` in a cancelled scope.
+priv fn ctx_dial_cancelled(c: Client, addr: std.sys.SocketAddr, deadline_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        ctx_dial(c,addr,deadline_ms)
+    }
+}
+
+test "client dial_context checks the address, then cancellation, then the deadline" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let l = std.sys.Net.listen(ctx_sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let udp = Client { udp_size: 1232 }
+        let tcp = Client { transport: .Tcp }
+        let v: Vec<str> = [
+            ctx_dial(udp,ctx_sim_addr(),-1),
+            ctx_dial(tcp,ctx_sim_addr(),1000),
+            // A deadline already past: Go's dialSerial checks the
+            // context first, over UDP too.
+            ctx_dial(udp,ctx_sim_addr(),0),
+            ctx_dial(tcp,ctx_sim_addr(),0),
+            ctx_dial_cancelled(udp,ctx_sim_addr(),-1),
+            ctx_dial_cancelled(tcp,ctx_sim_addr(),0),
+            // The address is checked before the context.
+            ctx_dial_cancelled(Client { family: .Ipv6 },ctx_sim_addr(),0),
+            scope {
+                std.tasks.scope_token().cancel()
+                dial_outcome(udp,ctx_sim_addr())
+            },
+        ]
+        v
+    }
+    assert std.text.join(out,"|") == "ok 1232|ok 0|i/o timeout 0|i/o timeout 0|operation was canceled 0|operation was canceled 0|no suitable address found 0|operation was canceled"
+}
+
+test "client dial_context ends a TCP dial at the earlier of its deadline and the dial timeout" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { connect_timeout_one_in: 1 })
+        let l = std.sys.Net.listen(ctx_sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let c = Client { transport: .Tcp, dial_timeout_ms: 300 }
+        let v: Vec<str> = [ctx_dial(c,ctx_sim_addr(),70), ctx_dial(c,ctx_sim_addr(),900), ctx_dial(c,ctx_sim_addr(),-1)]
+        v
+    }
+    assert std.text.join(out,"|") == "i/o timeout 70|i/o timeout 300|i/o timeout 300"
+}
+
+// The outcome of `c.exchange_with_conn_context` with a silent UDP
+// server, and the milliseconds it took.
+priv fn ctx_silent(c: Client, deadline_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let conn = c.dial(ctx_sim_addr())?
+    defer conn.close_quiet()
+    let start = std.sys.Clock.now()
+    let _ = c.exchange_with_conn_context(mut conn,Msg.query(1,"a.example.",A),ctx_deadline(deadline_ms)) catch {
+        ConnError.Timeout => return "i/o timeout ${(std.sys.Clock.now()-start)/1000000}"
+        e => fail e
+    }
+    "reply"
+}
+
+test "client exchange_with_conn_context reads and writes until the earlier deadline" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server,true)?
+        let c = Client { read_timeout_ms: 500 }
+        // Past already: the write fails, as Go's SetWriteDeadline does,
+        // and nothing is sent.
+        let v: Vec<str> = [ctx_silent(c,0)?]
+        let b = std.bytes.Bytes.new()
+        let sent: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(server,mut b,512)
+        v.push(if sent.is_some() { "sent" } else { "none sent" })
+        v.push(ctx_silent(c,40)?)
+        v.push(ctx_silent(c,900)?)
+        v.push(ctx_silent(c,-1)?)
+        v.push(ctx_silent(Client { timeout_ms: 60 },900)?)
+        v
+    }
+    assert std.text.join(out,"|") == "i/o timeout 0|none sent|i/o timeout 40|i/o timeout 500|i/o timeout 500|i/o timeout 60"
+}
+
+// The outcome of `c.exchange_with_conn_context` on `conn`.
+priv fn ctx_exchange(c: Client, mut conn: Conn, deadline_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { ConnError, Error, TsigError } {
+    let ex = c.exchange_with_conn_context(mut conn,Msg.query(2,"a.example.",A),ctx_deadline(deadline_ms)) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        ConnError.Canceled => return ConnError.Canceled.to_string()
+        ConnError.Timeout => return ConnError.Timeout.to_string()
+        e => fail e
+    }
+    "ok ${ex.message.id}"
+}
+
+test "client exchange_with_conn_context in a cancelled scope fails before writing" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None, std.tasks.Tasks.Deterministic } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server,true)?
+        let c = Client {}
+        let conn = c.dial(ctx_sim_addr())?
+        defer conn.close_quiet()
+        let v: Vec<str> = []
+        scope {
+            std.tasks.scope_token().cancel()
+            v.push(exchange_outcome(c,mut conn,Msg.query(1,"a.example.",A))?)
+            v.push(ctx_exchange(c,mut conn,1000)?)
+        }
+        // Nothing was sent.
+        let b = std.bytes.Bytes.new()
+        let sent: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(server,mut b,512)
+        v.push(if sent.is_some() { "sent" } else { "none sent" })
+        v
+    }
+    assert std.text.join(out,"|") == "operation was canceled|operation was canceled|none sent"
+}
+
+// The outcome of `conn.read_packet()`.
+priv fn ctx_read(mut conn: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let p = conn.read_packet() catch {
+        ConnError.Canceled => return ConnError.Canceled.to_string()
+        ConnError.Timeout => return ConnError.Timeout.to_string()
+        e => fail e
+    }
+    "ok ${p.len()}"
+}
+
+test "conn reads in a cancelled scope fail Canceled only when they wait" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let conn = dial(.Udp,ctx_sim_addr())?
+        defer conn.close_quiet()
+        let _ = conn.write([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,512)?
+        let _ = std.sys.Net.send_to(server,from.addr,b.view_of())?
+        conn.set_read_deadline(ctx_deadline(1000))
+        let v: Vec<str> = []
+        scope {
+            std.tasks.scope_token().cancel()
+            v.push(ctx_read(mut conn)?)
+            v.push(ctx_read(mut conn)?)
+        }
+        v
+    }
+    assert std.text.join(out,"|") == "ok 12|operation was canceled"
+}
+
+// The outcome of `c.exchange_context` with a silent UDP server.
+priv fn ctx_once(c: Client, deadline_ms: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { ConnError, Error, TsigError } {
+    let start = std.sys.Clock.now()
+    let ex = c.exchange_context(ctx_sim_addr(),Msg.query(3,"a.example.",A),ctx_deadline(deadline_ms)) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        ConnError.Canceled => return ConnError.Canceled.to_string()
+        ConnError.Timeout => return "i/o timeout ${(std.sys.Clock.now()-start)/1000000}"
+        e => fail e
+    }
+    "ok ${ex.message.id}"
+}
+
+test "client exchange_context dials and exchanges under one context" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None, std.tasks.Tasks.Deterministic } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = Client { read_timeout_ms: 500 }
+        let v: Vec<str> = [ctx_once(c,0)?, ctx_once(c,80)?, ctx_once(c,-1)?]
+        scope {
+            std.tasks.scope_token().cancel()
+            v.push(ctx_once(c,1000)?)
+        }
+        v
+    }
+    assert std.text.join(out,"|") == "i/o timeout 0|i/o timeout 80|i/o timeout 500|operation was canceled"
+}
+
+// The outcome of the Blood extra `exchange`, which gets no reply.
+priv fn extra_outcome() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let _ = Client {}.exchange(ctx_sim_addr(),Msg.query(4,"a.example.",A)) catch {
+        std.sys.IoError { kind, path } => return if is_canceled(std.sys.IoError { kind, path }) { "canceled" } else { "io $kind" }
+        Error.Timeout => return "timeout"
+        e => fail e
+    }
+    "reply"
+}
+
+test "client exchange extra in a cancelled scope fails as std's socket calls do" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, std.tasks.Tasks.Deterministic } {
+        let server = std.sys.bind_udp(ctx_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        scope {
+            std.tasks.scope_token().cancel()
+            extra_outcome()?
+        }
+    }
+    assert out == "canceled"
+}
+
+// The outcome of `conn.read_packet()`, as text.
+priv fn ctx_read_text(mut conn: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let p = conn.read_packet() catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    "ok ${p.len()}"
+}
+
+// The sim does not run a fork while a read waits, so this one is native:
+// a real loopback socket that never answers, and a pool task that
+// cancels the scope once the datagram written just before the read
+// arrives, so mostly while the read waits (and else just before it,
+// which must fail `Canceled` too, not wait to the deadline).
+test "conn reads stop Canceled when the scope is cancelled mid-wait" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let conn = dial(.Udp,std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?))?
+        defer conn.close_quiet()
+        conn.set_read_deadline(ctx_deadline(5000))
+        let start = std.sys.Clock.now()
+        let text = ""
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork {
+                let b = std.bytes.Bytes.new()
+                let got: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(server,mut b,512)
+                if got.is_some() { tok.cancel() }
+            }
+            let sent = conn.write([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) ?? 0
+            text = if sent == 12 { ctx_read_text(mut conn) } else {
+                // Wakes the fork's receive.
+                tok.cancel()
+                "not sent"
+            }
+            t.join_ok()
+        }
+        // Well before the deadline.
+        "$text ${(std.sys.Clock.now()-start)/1000000 < 4000}"
+    }
+    assert out == "operation was canceled true"
+}

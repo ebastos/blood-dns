@@ -26,6 +26,10 @@ pub enum ConnError {
     /// Go's `no suitable address found`: an address outside the
     /// `Client.family` of `udp4`, `tcp4`, `udp6` or `tcp6`.
     NoSuitableAddress,
+    /// Go's `operation was canceled`, which is `context.Canceled`: a dial,
+    /// read or write in a cancelled `std.tasks` scope (the counterpart of
+    /// a cancelled context, see `Client.exchange_context`).
+    Canceled,
 }
 
 pub fn ConnError.to_string(e: ConnError) -> str {
@@ -38,6 +42,7 @@ pub fn ConnError.to_string(e: ConnError) -> str {
         .Id => "dns: id mismatch",
         .UnknownNetwork => "unknown network",
         .NoSuitableAddress => "no suitable address found",
+        .Canceled => "operation was canceled",
     }
 }
 
@@ -92,27 +97,44 @@ pub fn Conn.new(move fd: std.os.Fd, transport: Transport) -> Conn needs { std.sy
     Conn { fd, poller, flag: .Readable, transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None, tsig_mac: [], tsig_pin: .None }
 }
 
-// A dial timeout of `ms` milliseconds; `.None` for 0.
-priv fn dial_limit(ms: u32) -> Option<std.os.Timespec> {
-    if ms == 0 { return .None }
-    .Some(std.os.Timespec { sec: (ms/1000).to_i64(), nsec: (ms%1000).to_i64()*1000000 })
-}
-
 /// miekg `Dial` (and `DialTimeout`, with `timeout_ms` above 0): a
 /// connected UDP socket, or a TCP connection made within `timeout_ms` if
-/// set. A dial past it fails `.Timeout`. Unlike miekg, `addr` is an
-/// address, not a host name to look up.
+/// set. A dial past it fails `.Timeout`, and one in a cancelled
+/// `std.tasks` scope `.Canceled`. Unlike miekg, `addr` is an address, not
+/// a host name to look up.
 pub fn dial(transport: Transport, addr: std.sys.SocketAddr, timeout_ms: u32 = 0) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    dial_within(transport,addr,if timeout_ms == 0 { .None } else { .Some(timeout_ms.to_u64()*1000000) })?
+}
+
+// `dial` within `limit` nanoseconds (above 0), or the system's own
+// limit if `.None`.
+priv fn dial_within(transport: Transport, addr: std.sys.SocketAddr, limit: Option<u64>) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
     let fd = match transport {
         .Udp => std.sys.dial_udp(addr)?
         .Tcp => {
-            std.sys.Net.connect(addr,dial_limit(timeout_ms)) catch {
+            std.sys.Net.connect(addr,dial_limit(limit)) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => fail ConnError.Timeout
-                e => fail e
+                e => { if is_canceled(e) { fail ConnError.Canceled }; fail e }
             }
         }
     }
     Conn.new(move fd,transport)?
+}
+
+// A dial limit of `limit` nanoseconds.
+priv fn dial_limit(limit: Option<u64>) -> Option<std.os.Timespec> {
+    match limit {
+        .None => .None
+        .Some(ns) => .Some(std.os.Timespec { sec: (ns/1000000000).to_i64(), nsec: (ns%1000000000).to_i64() })
+    }
+}
+
+// Whether `e` is std's error for a socket call stopped by cancellation.
+priv fn is_canceled(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.ECANCELED,
+        _ => false,
+    }
 }
 
 /// Closes the socket.
@@ -158,6 +180,8 @@ priv fn Conn.wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>
     }
     let events: Vec<std.sys.PollEvent> = []
     loop {
+        // Cancelling the scope wakes the wait with no events.
+        if std.tasks.scope_cancelled() { fail ConnError.Canceled }
         let limit: Option<u64> = match deadline {
             .None => .None
             .Some(d) => {

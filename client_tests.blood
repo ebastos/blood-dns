@@ -16,6 +16,7 @@ priv fn exchange_outcome(c: Client, mut conn: Conn, m: Msg) -> str needs { std.s
         ConnError.Id => return ConnError.Id.to_string()
         ConnError.UnknownNetwork => return ConnError.UnknownNetwork.to_string()
         ConnError.NoSuitableAddress => return ConnError.NoSuitableAddress.to_string()
+        ConnError.Canceled => return ConnError.Canceled.to_string()
         e => fail e
     }
     "ok ${ex.message.id} ${ex.transport}"

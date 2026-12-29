@@ -2,6 +2,7 @@ package interop
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -28,6 +29,31 @@ type clientCase struct {
 	query                      *dns.Msg
 	replies                    [][]byte      // written in turn (miekg's server frames each over TCP)
 	delay                      time.Duration // before the first reply
+	// A context (ExchangeContext, or ExchangeWithConnContext after Dial),
+	// if either is 0 or more: its deadline, and when it is cancelled, in
+	// milliseconds from its start (0: before the exchange).
+	ctxDeadline, cancel int
+}
+
+// context is c's context, if it has one, and its release.
+func (c *clientCase) context() (context.Context, func()) {
+	if c.ctxDeadline < 0 && c.cancel < 0 {
+		return nil, func() {}
+	}
+	ctx, stop := context.Background(), func() {}
+	if c.ctxDeadline >= 0 {
+		ctx, stop = context.WithDeadline(ctx, time.Now().Add(ms(c.ctxDeadline)))
+	}
+	if c.cancel < 0 {
+		return ctx, stop
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	if c.cancel == 0 {
+		cancel()
+		return ctx, stop
+	}
+	timer := time.AfterFunc(ms(c.cancel), cancel)
+	return ctx, func() { timer.Stop(); cancel(); stop() }
 }
 
 // clientServers are miekg servers, UDP and TCP on one port, on 127.0.0.1
@@ -37,6 +63,7 @@ type clientServers struct {
 	scripts map[uint16]*clientCase
 	v4, v6  string // v6 is "" without IPv6
 	closed  string // a port that refuses UDP and TCP (closedPort)
+	hang    string // a TCP port whose connects hang (hangPort)
 }
 
 func (s *clientServers) script(id uint16) *clientCase {
@@ -84,6 +111,7 @@ func startClientServers(t *testing.T) *clientServers {
 	}
 	s.v6 = s.serve(t, "6", "::1")
 	s.closed = closedPort(t)
+	s.hang = hangPort(t)
 	return s
 }
 
@@ -126,7 +154,7 @@ func clientCorpus(r *rand.Rand, s *clientServers, n int) []*clientCase {
 		if r.Intn(2) == 0 {
 			q.SetEdns0(connUDPSizes[r.Intn(len(connUDPSizes))], r.Intn(2) == 0)
 		}
-		c := &clientCase{kind: "reply", net: clientNets[r.Intn(len(clientNets))], query: q, via: []string{"once", "conn"}[r.Intn(2)]}
+		c := &clientCase{kind: "reply", net: clientNets[r.Intn(len(clientNets))], query: q, via: []string{"once", "conn"}[r.Intn(2)], ctxDeadline: -1, cancel: -1}
 		c.udpSize = connUDPSizes[r.Intn(len(connUDPSizes))]
 		c.preset = connUDPSizes[r.Intn(len(connUDPSizes))]
 		// Any of the timeouts but read do not end these exchanges.
@@ -159,7 +187,7 @@ func clientCorpus(r *rand.Rand, s *clientServers, n int) []*clientCase {
 		if r.Intn(4) == 0 {
 			size = r.Intn(max)
 		}
-		switch k := r.Intn(40); {
+		switch k := r.Intn(46); {
 		case i < 8:
 			// The buffer's edges over a Conn whose UDPSize is larger: a
 			// udp_size or OPT size of exactly 512 sets it, a smaller OPT
@@ -178,6 +206,39 @@ func clientCorpus(r *rand.Rand, s *clientServers, n int) []*clientCase {
 				q.SetEdns0(511, false)
 			}
 			c.replies = [][]byte{clientExact(q, c.buffer()+i%2)}
+		case k >= 44:
+			// A TCP dial that hangs, to its context's deadline or until
+			// the context is cancelled.
+			c.kind = "ctx dial"
+			c.net, c.addr, c.via = "tcp4", s.hang, "once"
+			if r.Intn(2) == 0 {
+				c.ctxDeadline = 50
+			} else {
+				c.cancel = 50
+			}
+		case k >= 42:
+			// A context's deadline, past, before a delayed reply or after
+			// it, under the read timeout or over it.
+			c.kind = "ctx deadline"
+			c.delay = 100 * time.Millisecond
+			c.replies = [][]byte{c.reply(r, id, size)}
+			c.ctxDeadline = []int{0, 30, 400, 400}[r.Intn(4)]
+			c.read = []int{0, 0, 30}[r.Intn(3)]
+		case k >= 40:
+			// A context cancelled before the exchange or during it, with
+			// a prompt reply, a delayed one, or none.
+			c.kind = "ctx canceled"
+			// The margins keep a prompt reply well before the cancel and a
+			// delayed one well after it, under load too.
+			c.cancel = []int{0, 100}[r.Intn(2)]
+			c.read = 600
+			switch r.Intn(3) {
+			case 0:
+				c.replies = [][]byte{c.reply(r, id, size)}
+			case 1:
+				c.delay = 300 * time.Millisecond
+				c.replies = [][]byte{c.reply(r, id, size)}
+			}
 		case k < 14:
 			c.replies = [][]byte{c.reply(r, id, size)}
 		case k < 18:
@@ -307,12 +368,22 @@ func clientWant(c *clientCase) string {
 	var rtt time.Duration
 	var err error
 	if c.via == "once" {
-		m, rtt, err = cl.Exchange(c.query, c.addr)
+		if ctx, stop := c.context(); ctx != nil {
+			m, rtt, err = cl.ExchangeContext(ctx, c.query, c.addr)
+			stop()
+		} else {
+			m, rtt, err = cl.Exchange(c.query, c.addr)
+		}
 	} else {
 		var co *dns.Conn
 		if co, err = cl.Dial(c.addr); err == nil {
 			co.UDPSize = c.preset
-			m, rtt, err = cl.ExchangeWithConn(c.query, co)
+			if ctx, stop := c.context(); ctx != nil {
+				m, rtt, err = cl.ExchangeWithConnContext(ctx, c.query, co)
+				stop()
+			} else {
+				m, rtt, err = cl.ExchangeWithConn(c.query, co)
+			}
 			co.Close()
 		}
 	}
@@ -338,6 +409,13 @@ func clientErr(m *dns.Msg, err error) string {
 	switch {
 	case err == dns.ErrId:
 		return err.Error()
+	case errors.Is(err, context.Canceled):
+		// Go's net: "dial udp ...: operation was canceled".
+		goErrTexts["canceled"] = err.Error()
+		return "operation was canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		// Go's net: a dial past its context's deadline.
+		return "i/o timeout"
 	case errors.As(err, &unknown):
 		goErrTexts["unknown network"] = err.Error()
 		return "unknown network"
@@ -367,7 +445,7 @@ func testClient(t *testing.T, seed int64) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(&in, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%x\t%s\t%d\n", c.net, c.addr, c.udpSize, c.timeout, c.dial, c.read, c.write, q, c.via, c.preset)
+		fmt.Fprintf(&in, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%x\t%s\t%d\t%d\t%d\n", c.net, c.addr, c.udpSize, c.timeout, c.dial, c.read, c.write, q, c.via, c.preset, c.ctxDeadline, c.cancel)
 		wants[i] = clientWant(c)
 	}
 	cmd := oracle(t, "client")
@@ -399,6 +477,12 @@ func testClient(t *testing.T, seed int64) {
 			// Cut by the buffer: Blood skips it by its ID, and times out.
 			ok = got == "i/o timeout"
 			want = "bucket " + want
+		case c.kind == "ctx canceled" && !(c.via == "once" && c.cancel == 0) && (c.cancel == 0 || len(c.replies) == 0 || c.delay > 0):
+			// miekg's ExchangeWithConnContext and its reads take only a
+			// context's deadline; Blood's fail on its scope's cancellation
+			// (README).
+			ok = got == "operation was canceled"
+			want = "bucket " + want
 		case want == "unpack":
 			// Unpack errors differ in kind and text (README).
 			ok = strings.HasPrefix(got, "unpack ")
@@ -407,11 +491,13 @@ func testClient(t *testing.T, seed int64) {
 			ok = got == "io Connection refused"
 		}
 		if !ok {
-			t.Errorf("%s net %q %s via %s udp_size %d preset %d timeouts %d/%d/%d/%d: want %.200s\n got %.200s", c.kind, c.net, c.addr, c.via, c.udpSize, c.preset, c.timeout, c.dial, c.read, c.write, want, got)
+			t.Errorf("%s net %q %s via %s udp_size %d preset %d timeouts %d/%d/%d/%d ctx %d/%d: want %.200s\n got %.200s", c.kind, c.net, c.addr, c.via, c.udpSize, c.preset, c.timeout, c.dial, c.read, c.write, c.ctxDeadline, c.cancel, want, got)
 		}
 		label := want
 		if strings.HasPrefix(want, "ok ") {
 			label = "ok"
+		} else if strings.HasPrefix(want, "bucket ok ") {
+			label = "bucket ok"
 		}
 		counts[c.kind+": "+label]++
 	}

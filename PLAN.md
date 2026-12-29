@@ -46,6 +46,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 6. Client parity
    - Done: `Conn` (`dial`, `Conn.new`, `read_msg`, `read_packet`, `verify_msg`, `write_msg`, `write`, deadlines, `udp_size`, `compress`). No `Conn.Read(p)` counterpart: `read_packet` returns the message.
    - Done: `Client` options (`parse_net`, `family`, `udp_size`, `timeout_ms` over the dial, read and write timeouts), `Client.dial`, `exchange_with_conn` and `exchange_once` (miekg `Exchange`). `exchange` and `lookup` stay as Blood extras. `SingleInflight` (a no-op in v1.1.57) is not ported.
+   - Done: contexts (`Client.dial_context`, `exchange_context`, `exchange_with_conn_context`): a deadline, the earlier of it and each timeout, and the `std.tasks` scope's cancellation (`ConnError.Canceled`; stricter than miekg, which ignores cancellation once dialed).
    - Done: TSIG secrets on `Conn` and `Client` (the ambient `TsigProvider`; `write_msg` signs, `read_msg` verifies against the request MAC and pin, `read_stream_msg` for multi-message answers).
    - TCP pipelining with ID matching.
    - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.

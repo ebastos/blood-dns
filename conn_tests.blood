@@ -204,10 +204,10 @@ test "conn deadlines fail i/o timeout" {
     assert std.text.join(out,"|") == "i/o timeout|i/o timeout|i/o timeout|ok 000102030405060708090a0b"
 }
 
-test "conn dial limit is milliseconds" {
-    assert dial_limit(0) is .None
-    let t = dial_limit(2345) ?? std.os.Timespec { sec: 0, nsec: 0 }
-    assert t.sec == 2 && t.nsec == 345000000
+test "conn dial limit is nanoseconds" {
+    assert dial_limit(.None) is .None
+    let t = dial_limit(.Some(2345000001)) ?? std.os.Timespec { sec: 0, nsec: 0 }
+    assert t.sec == 2 && t.nsec == 345000001
 }
 
 test "conn write_msg packs uncompressed unless compress" {

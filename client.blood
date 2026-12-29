@@ -89,11 +89,44 @@ priv fn timeout_for(c: Client, own_ms: u32) -> u32 {
 /// dialed within the dial timeout (`timeout_ms`, else `dial_timeout_ms`),
 /// with `udp_size`. An address outside `family` fails
 /// `.NoSuitableAddress`; an IPv4-mapped IPv6 address is dialed as IPv4,
-/// as Go does.
+/// as Go does. In a cancelled `std.tasks` scope it fails `.Canceled`. It
+/// is `dial_context` with no deadline.
 pub fn Client.dial(c: Client, addr: std.sys.SocketAddr) -> Conn
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
     let a = family_addr(c.family,addr)?
-    let conn = dial(c.transport,a,timeout_for(c,c.dial_timeout_ms))?
+    if std.tasks.scope_cancelled() { fail ConnError.Canceled }
+    let conn = dial_within(c.transport,a,.Some(timeout_for(c,c.dial_timeout_ms).to_u64()*1000000))?
+    conn.udp_size = c.udp_size
+    conn
+}
+
+// The earlier of `deadline` and `limit`.
+priv fn earliest(deadline: Option<u64>, limit: u64) -> u64 {
+    match deadline {
+        .Some(d) => if d < limit { d } else { limit }
+        .None => limit
+    }
+}
+
+/// miekg `Client.DialContext`. A Go context is two things in Blood: its
+/// cancellation is the `std.tasks` scope's (cancel it with
+/// `std.tasks.scope_token().cancel()`, or let `race` or `with_timeout` do
+/// it), and its deadline is `deadline`, in `std.sys.Clock.now()`
+/// nanoseconds, or `.None`. As in Go, the checks run in this order: the
+/// address (`.NoSuitableAddress`), then cancellation, so a cancelled
+/// scope fails `.Canceled` (Go's `operation was canceled`) even with a
+/// deadline past, then the deadline, `.Timeout` if already past, over
+/// UDP too. A TCP dial must end by the earlier of the deadline and the
+/// dial timeout, and fails `.Timeout` past it or `.Canceled` if the
+/// scope is cancelled meanwhile.
+pub fn Client.dial_context(c: Client, addr: std.sys.SocketAddr, deadline: Option<u64>) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let a = family_addr(c.family,addr)?
+    if std.tasks.scope_cancelled() { fail ConnError.Canceled }
+    let now = std.sys.Clock.now()
+    let until = earliest(deadline,now+timeout_for(c,c.dial_timeout_ms).to_u64()*1000000)
+    if now >= until { fail ConnError.Timeout }
+    let conn = dial_within(c.transport,a,.Some(until-now))?
     conn.udp_size = c.udp_size
     conn
 }
@@ -126,8 +159,24 @@ priv fn last_opt(m: Msg) -> Option<u64> {
 ///   too, and the read goes on until the read timeout; then it fails
 ///   with the TSIG error of the last reply dropped for one, or
 ///   `.Timeout`. miekg ends with the first reply's error.
+/// It is `exchange_with_conn_context` with no deadline, so in a cancelled
+/// `std.tasks` scope it fails `.Canceled` before the write, or while it
+/// waits to write or read, where miekg's `ExchangeWithConn` has no
+/// context to cancel.
 pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    c.exchange_with_conn_context(mut conn,m,.None)?
+}
+
+/// miekg `Client.ExchangeWithConnContext`: `exchange_with_conn`, with
+/// the write and read deadlines each the earlier of its timeout and
+/// `deadline` (see `dial_context`), so one past `deadline` fails
+/// `.Timeout`. Stricter than miekg, which reads only the context's
+/// deadline: a cancelled scope fails `.Canceled`, before the write or
+/// while waiting to write or read.
+pub fn Client.exchange_with_conn_context(c: Client, mut conn: Conn, m: Msg, deadline: Option<u64>) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    if std.tasks.scope_cancelled() { fail ConnError.Canceled }
     match last_opt(m) {
         .Some(i) => {
             let size = m.additional[i].class
@@ -136,8 +185,8 @@ pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
         .None => if c.udp_size >= MIN_MSG_SIZE { conn.udp_size = c.udp_size }
     }
     let t = std.sys.Clock.now()
-    conn.set_write_deadline(.Some(t+timeout_for(c,c.write_timeout_ms).to_u64()*1000000))
-    conn.set_read_deadline(.Some(t+timeout_for(c,c.read_timeout_ms).to_u64()*1000000))
+    conn.set_write_deadline(.Some(earliest(deadline,t+timeout_for(c,c.write_timeout_ms).to_u64()*1000000)))
+    conn.set_read_deadline(.Some(earliest(deadline,t+timeout_for(c,c.read_timeout_ms).to_u64()*1000000)))
     conn.write_msg(m)?
     if conn.transport == .Tcp {
         let r = conn.read_msg()?
@@ -189,12 +238,20 @@ priv fn udp_answer(mut conn: Conn, id: u16) -> Msg
 
 /// miekg `Client.Exchange`: `dial`, then `exchange_with_conn`, then close.
 /// Unlike the Blood extra `exchange`, it neither checks the question nor
-/// falls back to TCP.
+/// falls back to TCP. It is `exchange_context` with no deadline.
 pub fn Client.exchange_once(c: Client, addr: std.sys.SocketAddr, m: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
-    let conn = c.dial(addr)?
+    c.exchange_context(addr,m,.None)?
+}
+
+/// miekg `Client.ExchangeContext`: `dial_context`, then
+/// `exchange_with_conn_context`, then close, under the scope's
+/// cancellation and `deadline` (see `dial_context`).
+pub fn Client.exchange_context(c: Client, addr: std.sys.SocketAddr, m: Msg, deadline: Option<u64>) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let conn = c.dial_context(addr,deadline)?
     defer conn.close_quiet()
-    c.exchange_with_conn(mut conn,m)?
+    c.exchange_with_conn_context(mut conn,m,deadline)?
 }
 
 priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
@@ -229,7 +286,11 @@ priv fn Waiter.wait(mut w: Waiter, fd: std.os.Fd, flag: std.sys.InterestFlag)
         w.flag = flag
     }
     let events: Vec<std.sys.PollEvent> = []
-    while std.sys.Poll.wait(mut w.poller,mut events,.Some(remaining(w.deadline)?))? == 0 {
+    loop {
+        // Cancelling the scope wakes the wait with no events; fail as
+        // std's socket calls do then.
+        if std.tasks.scope_cancelled() { fail std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "" } }
+        if std.sys.Poll.wait(mut w.poller,mut events,.Some(remaining(w.deadline)?))? > 0 { return }
         events.clear()
     }
 }
@@ -342,6 +403,8 @@ priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
 /// a request with a TSIG record fails `.InvalidMessage` (use
 /// `exchange_once`). `family`, `udp_size` and the other timeouts are not
 /// used: `addr` is dialed as given and a UDP reply may take 65535 octets.
+/// In a cancelled `std.tasks` scope a wait fails as std's socket calls
+/// do then: a `std.sys.IoError` of `.Other { code: std.os.ECANCELED }`.
 pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
     if request.is_response() || request.tsig().is_some() { fail .InvalidMessage }

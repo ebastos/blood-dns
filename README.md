@@ -747,10 +747,23 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   (`dns: id mismatch`). The question is not checked.
   `client.exchange_once(addr, msg)` is `Exchange`: dial, exchange,
   close. The result's `elapsed_ns` is the rtt, from before the write.
+  - Contexts: a Go `context.Context` is a deadline and the `std.tasks`
+    scope. `client.dial_context(addr, deadline)`,
+    `client.exchange_context(addr, msg, deadline)` and
+    `client.exchange_with_conn_context(conn, msg, deadline)` are
+    `DialContext`, `ExchangeContext` and `ExchangeWithConnContext`.
+    `deadline` is `std.sys.Clock.now()` nanoseconds or `.None`; the
+    earlier of it and each timeout applies. A dial checks the address,
+    then cancellation (`Canceled`, `operation was canceled`), then the
+    deadline (`Timeout`, `i/o timeout`, at once if passed, over UDP
+    too). Stricter than miekg, `exchange_with_conn_context` fails
+    `Canceled` before it writes in a cancelled scope, and a read or
+    write that waits fails `Canceled` when the scope is cancelled;
+    miekg takes only the context's deadline there.
   - An address outside the `family` fails `NoSuitableAddress`; an
     IPv4-mapped IPv6 address is dialed as IPv4, as Go does.
   - Not ported: `tcp-tls` (TLS is blocked, see PLAN), Go's other
-    networks (`unix`, `ip`), `Dialer`, `TLSConfig`, contexts and
+    networks (`unix`, `ip`), `Dialer`, `TLSConfig` and
     `SingleInflight`, a no-op in v1.1.57.
   - `TsigSecret` and `TsigProvider` are the `dns.TsigProvider` in scope
     (`TsigProvider.Keyring` for a map of secrets): a `Client` is `Copy`
@@ -767,10 +780,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     mismatched addresses, unknown names, `udp_size`s and OPT sizes at
     the UDP buffer's edge, replies with other IDs (decodable or not) or
     questions, delayed and silent servers against each timeout, cut and
-    TSIG replies, TSIG queries and closed ports. Unpack errors differ in
-    kind and text. Buckets: over UDP, Blood skips an undecodable reply
-    with another ID, so it takes the next or times out where miekg
-    fails to unpack.
+    TSIG replies, TSIG queries and closed ports, and contexts: deadlines
+    passed, before a delayed reply or after it, cancellation before the
+    exchange or during it, and both during a TCP dial that hangs (to a
+    full accept queue). Unpack errors differ in kind and text.
+    Buckets: over UDP, Blood skips an undecodable reply with another
+    ID, so it takes the next or times out where miekg fails to unpack;
+    Blood fails `Canceled` in a cancelled scope where miekg's
+    `ExchangeWithConnContext` or its read goes on (to a reply, a
+    timeout or an unpack error).
   - Interop: `TestTsigConn` runs 200 signed exchanges and AXFR streams
     with miekg's `Client`, `Conn` and `Transfer.In` against a miekg
     server with `TsigSecret`, over UDP and TCP, compressed or not. The
@@ -795,7 +813,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   final transport and elapsed nanoseconds. I/O and protocol errors are
   failures; NXDOMAIN and SERVFAIL are valid responses. `addresses()`
   collects answer-section A/AAAA records, not a validated CNAME chain.
-  They do not sign: a request with TSIG fails `InvalidMessage`.
+  They do not sign: a request with TSIG fails `InvalidMessage`. In a
+  cancelled `std.tasks` scope they fail as std's socket calls do: a
+  `std.sys.IoError` of kind `.Other { code: std.os.ECANCELED }`.
 - resolv.conf(5) parsing is ported from miekg clientconfig.go.
   `dns.client_config_from_bytes(text)` is miekg `ClientConfigFromReader`
   and `dns.client_config_from_file(path)` is `ClientConfigFromFile`; the
@@ -840,7 +860,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   `ShortRead`. `set_deadline`, `set_read_deadline` and `set_write_deadline`
   take `std.sys.Clock.now()` nanoseconds, or `.None` to wait forever, as Go
   does. A deadline that has passed fails `Timeout` before any read or
-  write. `dns.ConnError.to_string` gives miekg's and Go's texts.
+  write. A read or write that would wait in a cancelled `std.tasks`
+  scope fails `Canceled` (`operation was canceled`), as does a TCP
+  dial. `dns.ConnError.to_string` gives miekg's and Go's texts.
   - `read_msg` fails without a partial message, where miekg's `ReadMsg`
     returns what it unpacked along with an unpack or TSIG error.
   - There is no counterpart of `Conn.Read(p)`; `read_packet` returns the

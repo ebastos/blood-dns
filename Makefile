@@ -5,7 +5,7 @@ test:
 
 interop:
 	blood build oracle.main -o interop/oracle
-	cd interop && go test -count=1 -timeout=45s ./...
+	cd interop && go test -count=1 -timeout=120s ./...
 
 check: test interop
 	blood check

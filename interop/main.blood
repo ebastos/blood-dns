@@ -983,10 +983,14 @@ priv fn conn_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys
 // timeout_ms, dial_timeout_ms, read_timeout_ms and write_timeout_ms, the
 // hex query, "once" for exchange_once or "conn" for dial and
 // exchange_with_conn, and the Conn's udp_size set after the dial (for
-// "conn"; "once" ignores it). Out: "ok" and the reply's uncompressed
-// repack in hex, then " rtt0" if the rtt is 0.
-priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
-    if f.len() < 10 { fail std.Malformed { at: 0 } }
+// "conn"; "once" ignores it), then a context's deadline and the time it
+// is cancelled in milliseconds from its start, "-1" for none (both "-1":
+// exchange_once or exchange_with_conn; else exchange_context, or
+// exchange_with_conn_context after the dial, in a scope cancelled then;
+// 0: before the exchange). Out: "ok" and the reply's uncompressed repack
+// in hex, then " rtt0" if the rtt is 0.
+priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    if f.len() < 12 { fail std.Malformed { at: 0 } }
     let (transport, family) = dns.parse_net(f[0])?
     let addr = std.sys.SocketAddr.parse(f[1])?
     let client = dns.Client {
@@ -998,7 +1002,24 @@ priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.s
         write_timeout_ms: num(f[6])?.to_u32(),
     }
     let query = dns.unpack(std.enc.hex_decode_vec(f[7])?.view_of())?
-    let ex = if f[8] == "once" {
+    let ctx = f[10] != "-1" || f[11] != "-1"
+    let preset = num(f[9])?.to_u16()
+    // Go's context starts after the dial: so do these.
+    let deadline_ms = ctx_deadline(f[10])?
+    let wait = cancel_wait(f[11])?
+    let ex = if f[8] == "once" && ctx {
+        in_context(client,addr,.None,query,from_now(deadline_ms),f[11] == "0",wait) catch {
+            std.sys.IoError { kind, .. } => return "io $kind"
+            e => fail e
+        }
+    } else if ctx {
+        let c = client.dial(addr) catch {
+            std.sys.IoError { kind, .. } => return "io $kind"
+            e => fail e
+        }
+        c.udp_size = preset
+        in_context(client,addr,.Some(move c),query,from_now(deadline_ms),f[11] == "0",wait)?
+    } else if f[8] == "once" {
         client.exchange_once(addr,query) catch {
             std.sys.IoError { kind, .. } => return "io $kind"
             e => fail e
@@ -1009,11 +1030,69 @@ priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.s
             e => fail e
         }
         defer c.close_quiet()
-        c.udp_size = num(f[9])?.to_u16()
+        c.udp_size = preset
         client.exchange_with_conn(mut c,query)?
     }
+    exchange_text(ex)?
+}
+
+// A context's deadline in milliseconds, or none for "-1".
+priv fn ctx_deadline(ms: str) -> Option<u64> fails { std.Malformed, std.Overflow } {
+    if ms == "-1" { return .None }
+    .Some(num(ms)?)
+}
+
+// The absolute deadline `ms` milliseconds from now, if any.
+priv fn from_now(ms: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    match ms {
+        .Some(n) => .Some(std.sys.Clock.now()+n*1000000)
+        .None => .None
+    }
+}
+
+// Cancels the current scope `ms` milliseconds after it starts (0: at
+// once; "-1": never), unless the scope ends first.
+priv fn cancel_wait(ms: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if ms == "-1" { 0 } else { num(ms)? }
+}
+
+// The text of an Exchange: "ok", its uncompressed repack in hex, then
+// " rtt0" if its rtt is 0.
+priv fn exchange_text(ex: dns.Exchange) -> str fails { dns.Error } {
     let rtt = if ex.elapsed_ns == 0 { " rtt0" } else { "" }
     "ok ${std.enc.hex_str(ex.message.pack(false)?.view_of())}$rtt"
+}
+
+// exchange_context (`c` none) or exchange_with_conn_context on `c`,
+// which it closes, until `until`, in a scope cancelled at once if `now`,
+// or `wait` ms after it starts if above 0 (see client_case).
+priv fn in_context(client: dns.Client, addr: std.sys.SocketAddr, move c: Option<dns.Conn>, query: dns.Msg, until: Option<u64>, now: bool, wait: u64) -> dns.Exchange needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError } {
+    scope {
+        let tok = std.tasks.scope_token()
+        if now { tok.cancel() }
+        let t = fork {
+            if wait > 0 {
+                let slept: Option<()> = try std.tasks.sleep(std.time.millis(wait.to_i64()))
+                if slept.is_some() { tok.cancel() }
+            }
+        }
+        // Joined (not cancelled) before the scope's end, which the fork's
+        // borrow of `tok` would outlive: `wait` is short.
+        let ex = try {
+            match move c {
+                .Some(conn) => {
+                    let owned = conn
+                    defer owned.close_quiet()
+                    client.exchange_with_conn_context(mut owned,query,until)?
+                },
+                .None => client.exchange_context(addr,query,until)?,
+            }
+        } catch {
+            e => { t.join_ok(); fail e }
+        }
+        t.join_ok()
+        ex
+    }
 }
 
 // The keys of `spec`, "-" or comma-separated "name:algorithm:base64".
@@ -1085,7 +1164,7 @@ priv fn tsig_conn_case(f: Vec<str>, mut done: Vec<str>) needs { std.sys.Net, std
 // the error), one per line. Out: its result, the ConnError or TsigError
 // text, "unpack" and the dns.Error kind, or "io" and the std.sys.IoError
 // kind.
-priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
@@ -1109,6 +1188,7 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
             dns.ConnError.Id => dns.ConnError.Id.to_string(),
             dns.ConnError.UnknownNetwork => dns.ConnError.UnknownNetwork.to_string(),
             dns.ConnError.NoSuitableAddress => dns.ConnError.NoSuitableAddress.to_string(),
+            dns.ConnError.Canceled => dns.ConnError.Canceled.to_string(),
             dns.TsigError.Sig => tsig_text(.Sig),
             dns.TsigError.Time => tsig_text(.Time),
             dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
@@ -1154,7 +1234,10 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
         if mode == "clientconfig" { client_config()?; return }
-        if mode == "conn" || mode == "client" || mode == "tsig-conn" { conn(mode)?; return }
+        if mode == "conn" || mode == "client" || mode == "tsig-conn" {
+            provide { std.tasks.PoolTasks } { conn(mode)? }
+            return
+        }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
