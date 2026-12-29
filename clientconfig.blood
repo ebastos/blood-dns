@@ -5,8 +5,8 @@ namespace dns
 /// miekg `ClientConfig`: what a resolv.conf(5) file says. `servers` are
 /// the `nameserver` values as written (not checked to be addresses),
 /// `search` the suffixes `name_list` appends, `port` always "53", `ndots`
-/// 0 to 15, and `timeout` (seconds) and `attempts` at least 1. Like miekg,
-/// nothing here uses `attempts`.
+/// 0 to 15, and `timeout` (seconds) and `attempts` at least 1. miekg uses
+/// none of them; the Blood extra `Client.resolve` uses them all.
 pub struct ClientConfig {
     pub servers: Vec<str> = [],
     pub search: Vec<str> = [],

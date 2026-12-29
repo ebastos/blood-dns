@@ -1,0 +1,321 @@
+namespace dns
+
+// Client.resolve and Client.lookup_host (Blood extras). The loop runs
+// with a scripted exchange, so each case sets what every server says to
+// every name; a few cases go through the sim network too.
+
+// What `server` (an address's text) says to `name` for the type `qt`,
+// from the first of the `script` lines "server name outcome" or "server
+// name:qt outcome" that fits; unlisted pairs answer with an address.
+priv fn rs_outcome(script: [str], server: str, name: str, qt: str) -> str {
+    for line in script {
+        let f = std.text.split(line," ")
+        if f[0] == server && (f[1] == name || f[1] == "$name:$qt") { return f[2].clone() }
+    }
+    "answer"
+}
+
+// One scripted try of `m` with `addr`, noted in `trace`.
+priv fn rs_try(script: [str], mut trace: Vec<str>, addr: std.sys.SocketAddr, m: Msg) -> Result<Exchange, TryFailure> {
+    let server = addr.text()
+    let name = m.question[0].name.clone()
+    let outcome = rs_outcome(script,server,name,if m.question[0].qtype == A { "A" } else { "AAAA" })
+    trace.push("$server $name")
+    let r = m.reply(NOERROR)
+    match outcome {
+        "timeout" => return .Err(.Dns(.Timeout))
+        "refused" => return .Err(.Io(std.sys.IoError { kind: .Other { code: std.os.ECONNREFUSED }, path: "" }))
+        "SERVFAIL" => r.set_rcode(SERVFAIL)
+        "REFUSED" => r.set_rcode(REFUSED)
+        "NOTIMP" => r.set_rcode(NOTIMP)
+        "NXDOMAIN" => r.set_rcode(NXDOMAIN)
+        "FORMERR" => r.set_rcode(FORMERR)
+        "nodata" => ()
+        "cname" => r.answer.push(RR { name: name.clone(), ttl: 1, data: .Cname("c.example.") })
+        // A truncated reply, as `exchange` gives it with no TCP fallback.
+        "tc" => r.flags = r.flags | TC
+        _ => {
+            if m.question[0].qtype == A {
+                r.answer.push(RR { name: name.clone(), ttl: 1, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+            } else {
+                r.answer.push(RR { name: name.clone(), ttl: 1, data: .Aaaa(std.sys.Ipv6Addr.parse("2001:db8::1") ?? std.sys.Ipv6Addr.LOCALHOST) })
+            }
+        }
+    }
+    .Ok(Exchange { message: r, elapsed_ns: 0, transport: .Udp })
+}
+
+priv fn rs_config() -> ClientConfig {
+    ClientConfig { servers: ["192.0.2.1", "ns.example", "2001:db8::53"], search: ["a.example", "b.example"], attempts: 2 }
+}
+
+// The resolution of `name` under `script`, as "name server tries rcode
+// | trace", or the failure.
+priv fn rs_run(config: ClientConfig, script: [str], name: str) -> str needs { std.sys.Random } {
+    let trace: Vec<str> = []
+    let out = try {
+        let r = resolve_with(config,name,A) { addr, m => rs_try(script,mut trace,addr,m) }?
+        "${r.name} ${r.server.text()} ${r.tries} ${rcode_to_string(r.exchange.message.rcode())}"
+    } catch {
+        std.sys.IoError { kind, path } => "io ${std.sys.IoError { kind, path }.kind}"
+        ResolveError.NoServers => "no servers"
+        ResolveError.NoSuchHost => "no such host"
+        ResolveError.ServerMisbehaving => "misbehaving"
+        e => "dns $e"
+    }
+    "$out | ${std.text.join(trace,",")}"
+}
+
+priv fn rs_lookup(config: ClientConfig, script: [str], name: str) -> str needs { std.sys.Random } {
+    let trace: Vec<str> = []
+    let out = try {
+        std.text.join(lookup_host_with(config,name) { addr, m => rs_try(script,mut trace,addr,m) }?,",")
+    } catch {
+        std.sys.IoError { kind, path } => "io"
+        ResolveError.NoServers => "no servers"
+        ResolveError.NoSuchHost => "no such host"
+        ResolveError.ServerMisbehaving => "misbehaving"
+        e => "dns $e"
+    }
+    "$out | ${trace.len()}"
+}
+
+test "resolve server_addrs keeps IP addresses with the port" {
+    let c = rs_config()
+    let v: Vec<str> = []
+    for a in c.server_addrs() { v.push(a.text()) }
+    assert std.text.join(v,",") == "192.0.2.1:53,[2001:db8::53]:53"
+    c.port = "5353"
+    assert c.server_addrs()[0].text() == "192.0.2.1:5353"
+    c.port = "65536"
+    assert c.server_addrs().is_empty()
+    c.port = "x"
+    assert c.server_addrs().is_empty()
+}
+
+test "resolve stops at the first answer" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        assert rs_run(rs_config(),[],"www") == "www.a.example. 192.0.2.1:53 1 NOERROR | 192.0.2.1:53 www.a.example."
+        // More dots than ndots: the name as is first.
+        assert rs_run(rs_config(),[],"www.b") == "www.b. 192.0.2.1:53 1 NOERROR | 192.0.2.1:53 www.b."
+        // A fully qualified name is the only one.
+        assert rs_run(rs_config(),["192.0.2.1:53 www. NXDOMAIN"],"www.") == "www. 192.0.2.1:53 1 NXDOMAIN | 192.0.2.1:53 www."
+        // Another RCODE ends the query for a name at once.
+        assert rs_run(rs_config(),["192.0.2.1:53 www.a.example. FORMERR", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www. 192.0.2.1:53 2 NXDOMAIN | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www."
+    }
+}
+
+test "resolve goes to the next server on SERVFAIL, REFUSED, NOTIMP and failures" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        for o in ["SERVFAIL", "REFUSED", "NOTIMP", "timeout", "refused"] {
+            assert rs_run(rs_config(),["192.0.2.1:53 www.a.example. $o"],"www") == "www.a.example. [2001:db8::53]:53 2 NOERROR | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example."
+        }
+        // The second round goes back to the first server.
+        let c = rs_config()
+        c.attempts = 3
+        assert rs_run(c,["192.0.2.1:53 www.a.example. timeout", "[2001:db8::53]:53 www.a.example. SERVFAIL", "192.0.2.1:53 www.b.example. REFUSED", "[2001:db8::53]:53 www.b.example. NXDOMAIN", "192.0.2.1:53 www. SERVFAIL"],"www") == "www. [2001:db8::53]:53 10 NOERROR | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.,192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.,192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.,192.0.2.1:53 www.b.example.,[2001:db8::53]:53 www.b.example.,192.0.2.1:53 www.,[2001:db8::53]:53 www."
+    }
+}
+
+test "resolve goes to the next name on NXDOMAIN" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        assert rs_run(rs_config(),["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www.b.example. NXDOMAIN"],"www") == "www. 192.0.2.1:53 3 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,192.0.2.1:53 www."
+        // Every name NXDOMAIN: the last.
+        assert rs_run(rs_config(),["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www.b.example. NXDOMAIN", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www. 192.0.2.1:53 3 NXDOMAIN | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,192.0.2.1:53 www."
+    }
+}
+
+test "resolve with no conclusive answer gives the last SERVFAIL, else the last failure" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = ClientConfig { servers: ["192.0.2.1", "192.0.2.2"], attempts: 2 }
+        // The NXDOMAIN of one name does not hide another with no answer.
+        assert rs_run(c,["192.0.2.1:53 www. REFUSED", "192.0.2.2:53 www. SERVFAIL"],"www") == "www. 192.0.2.2:53 4 SERVFAIL | 192.0.2.1:53 www.,192.0.2.2:53 www.,192.0.2.1:53 www.,192.0.2.2:53 www."
+        c.search = ["a.example"]
+        assert rs_run(c,["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www. SERVFAIL", "192.0.2.2:53 www. timeout"],"www") == "www. 192.0.2.1:53 4 SERVFAIL | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.,192.0.2.2:53 www.,192.0.2.1:53 www.,192.0.2.2:53 www."
+        assert rs_run(c,["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www. timeout", "192.0.2.2:53 www. refused"],"www") == "io Connection refused | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.,192.0.2.2:53 www.,192.0.2.1:53 www.,192.0.2.2:53 www."
+        assert rs_run(c,["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www. refused", "192.0.2.2:53 www. timeout"],"www") == "dns Error.Timeout | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.,192.0.2.2:53 www.,192.0.2.1:53 www.,192.0.2.2:53 www."
+        // A SERVFAIL for an earlier name is kept past a later timeout.
+        c.attempts = 1
+        assert rs_run(c,["192.0.2.1:53 www.a.example. SERVFAIL", "192.0.2.2:53 www.a.example. SERVFAIL", "192.0.2.1:53 www. timeout", "192.0.2.2:53 www. timeout"],"www") == "www.a.example. 192.0.2.2:53 2 SERVFAIL | 192.0.2.1:53 www.a.example.,192.0.2.2:53 www.a.example.,192.0.2.1:53 www.,192.0.2.2:53 www."
+    }
+}
+
+test "resolve fails with no servers, a bad name or in a cancelled scope" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        assert rs_run(ClientConfig { servers: ["ns.example", "fe80::1%en0"] },[],"www") == "no servers | "
+        assert rs_run(ClientConfig {},[],"www") == "no servers | "
+        assert rs_run(rs_config(),[],"a..b") == "dns Error.InvalidName | "
+        let c = rs_config()
+        c.attempts = 0
+        assert rs_run(c,["192.0.2.1:53 www.a.example. SERVFAIL"],"www") == "www.a.example. [2001:db8::53]:53 2 NOERROR | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example."
+        let cancelled = scope {
+            std.tasks.scope_token().cancel()
+            rs_run(rs_config(),[],"www")
+        }
+        assert cancelled == "io Operation canceled | "
+        // Cancelled during the last try, after a SERVFAIL: the try's
+        // failure, not the SERVFAIL.
+        let during = scope {
+            let c = ClientConfig { servers: ["192.0.2.1", "192.0.2.2"], attempts: 1 }
+            let r = try {
+                let r = resolve_with(c,"www.",A) { addr, m =>
+                    if addr.text() == "192.0.2.1:53" { .Ok(Exchange { message: m.reply(SERVFAIL), elapsed_ns: 0, transport: .Udp }) } else {
+                        std.tasks.scope_token().cancel()
+                        .Err(.Io(std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "" }))
+                    }
+                }?
+                rcode_to_string(r.exchange.message.rcode())
+            } catch {
+                std.sys.IoError { kind, path } => "io"
+                e => fail e
+            }
+            r
+        }
+        assert during == "io"
+    }
+}
+
+test "resolve uses one random ID per name" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let ids: Vec<u16> = []
+        let c = ClientConfig { servers: ["192.0.2.1"], search: ["a.example"] }
+        let _: Option<Resolution> = try resolve_with(c,"www",A) { _, m =>
+            ids.push(m.id)
+            if m.question[0].name == "www.a.example." { .Err(.Dns(.Timeout)) } else { .Ok(Exchange { message: m.reply(NOERROR), elapsed_ns: 0, transport: .Udp }) }
+        }
+        assert ids.len() == 3 && ids[0] == ids[1] && ids[1] != ids[2]
+    }
+}
+
+test "resolve lookup_host collects A then AAAA answers" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = ClientConfig { servers: ["192.0.2.1"] }
+        assert rs_lookup(c,[],"www") == "192.0.2.1,2001:db8::1 | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www. nodata"],"www") == "no such host | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www. NXDOMAIN"],"www") == "no such host | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www. SERVFAIL"],"www") == "misbehaving | 4"
+        assert rs_lookup(c,["192.0.2.1:53 www. FORMERR"],"www") == "misbehaving | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www. timeout"],"www") == "dns Error.Timeout | 4"
+        assert rs_lookup(ClientConfig {},[],"www") == "no servers | 0"
+    }
+}
+
+// A sim nameserver that says nothing, and a closed port: both time out
+// or fail, and the loop goes through each for every round.
+test "resolve over the sim network" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(5360))?
+        defer std.sys.Net.close_quiet(move server)
+        let c = ClientConfig { servers: ["127.0.0.1"], port: "5360", timeout: 1, attempts: 2 }
+        let start = std.sys.Clock.now()
+        let r = try { let _ = Client {}.resolve(c,"www.example.",A)?; "answer" } catch {
+            std.sys.IoError { kind, path } => "io"
+            ResolveError.NoServers => "no servers"
+            ResolveError.NoSuchHost => "no such host"
+            ResolveError.ServerMisbehaving => "misbehaving"
+            e => "dns $e"
+        }
+        let b = std.bytes.Bytes.new()
+        let got = 0u64
+        loop {
+            let f: Option<std.sys.DatagramInfo> = try std.sys.Net.recv_from(server,mut b,512)
+            if f.is_none() { break }
+            got += 1
+            b.clear()
+            if got > 5 { break }
+        }
+        let ms = (std.sys.Clock.now()-start)/1000000
+        "$r $got $ms"
+    }
+    assert out == "dns Error.Timeout 2 2000"
+}
+
+test "resolve search names go on after NXDOMAIN, NODATA and SERVFAIL" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = rs_config()
+        c.attempts = 1
+        // NODATA, then SERVFAIL, then NXDOMAIN: NODATA comes first.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. nodata", "192.0.2.1:53 www.b.example. SERVFAIL", "[2001:db8::53]:53 www.b.example. SERVFAIL", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www.a.example. 192.0.2.1:53 1 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,[2001:db8::53]:53 www.b.example.,192.0.2.1:53 www."
+        // The last NODATA.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. nodata", "192.0.2.1:53 www.b.example. nodata", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www.b.example. 192.0.2.1:53 2 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,192.0.2.1:53 www."
+        // SERVFAIL, then NXDOMAIN: the SERVFAIL, from the last server.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. SERVFAIL", "[2001:db8::53]:53 www.a.example. timeout", "192.0.2.1:53 www.b.example. NXDOMAIN", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www.a.example. 192.0.2.1:53 1 SERVFAIL | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.,192.0.2.1:53 www.b.example.,192.0.2.1:53 www."
+        // NODATA after an answer for a later name: the answer.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. nodata"],"www") == "www.b.example. 192.0.2.1:53 2 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example."
+        // A truncated reply is taken as it is: with no answer, NODATA.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. tc", "192.0.2.1:53 www.b.example. NXDOMAIN", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www.a.example. 192.0.2.1:53 1 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,192.0.2.1:53 www."
+    }
+}
+
+test "resolve search ends on REFUSED, other RCODEs and timeouts, but tries the name as is" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = rs_config()
+        c.attempts = 1
+        let rest = ",192.0.2.1:53 www."
+        // REFUSED (or NOTIMP) from the last server, then the name as is.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. SERVFAIL", "[2001:db8::53]:53 www.a.example. REFUSED"],"www") == "www. 192.0.2.1:53 3 NOERROR | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.$rest"
+        assert rs_run(c,["192.0.2.1:53 www.a.example. NOTIMP", "[2001:db8::53]:53 www.a.example. NOTIMP", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www. 192.0.2.1:53 3 NXDOMAIN | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.$rest"
+        assert rs_run(c,["192.0.2.1:53 www.a.example. FORMERR"],"www") == "www. 192.0.2.1:53 2 NOERROR | 192.0.2.1:53 www.a.example.$rest"
+        // No reply, a try having reached a server: the last failure if the
+        // name as is fails too.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. timeout", "[2001:db8::53]:53 www.a.example. refused", "192.0.2.1:53 www. refused", "[2001:db8::53]:53 www. refused"],"www") == "io Connection refused | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.$rest,[2001:db8::53]:53 www."
+        assert rs_run(c,["192.0.2.1:53 www.a.example. timeout", "[2001:db8::53]:53 www.a.example. timeout"],"www") == "www. 192.0.2.1:53 3 NOERROR | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example.$rest"
+        // A NODATA before the end of the search is still the result.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. nodata", "192.0.2.1:53 www.b.example. timeout", "[2001:db8::53]:53 www.b.example. timeout", "192.0.2.1:53 www. NXDOMAIN"],"www") == "www.a.example. 192.0.2.1:53 1 NOERROR | 192.0.2.1:53 www.a.example.,192.0.2.1:53 www.b.example.,[2001:db8::53]:53 www.b.example.$rest"
+        // No try reached a server: that failure, at once.
+        assert rs_run(c,["192.0.2.1:53 www.a.example. refused", "[2001:db8::53]:53 www.a.example. refused"],"www") == "io Connection refused | 192.0.2.1:53 www.a.example.,[2001:db8::53]:53 www.a.example."
+    }
+}
+
+test "resolve with the name as is first keeps its outcome and goes on after any" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = rs_config()
+        c.attempts = 1
+        let tried = "192.0.2.1:53 www.x.,[2001:db8::53]:53 www.x.,192.0.2.1:53 www.x.a.example.,192.0.2.1:53 www.x.b.example."
+        // Unreachable as is: on to the search names; the failure wins
+        // over their NODATA.
+        assert rs_run(c,["192.0.2.1:53 www.x. refused", "[2001:db8::53]:53 www.x. refused", "192.0.2.1:53 www.x.a.example. nodata", "192.0.2.1:53 www.x.b.example. NXDOMAIN"],"www.x") == "io Connection refused | $tried"
+        assert rs_run(c,["192.0.2.1:53 www.x. NXDOMAIN", "192.0.2.1:53 www.x.a.example. nodata", "192.0.2.1:53 www.x.b.example. SERVFAIL", "[2001:db8::53]:53 www.x.b.example. SERVFAIL"],"www.x") == "www.x. 192.0.2.1:53 1 NXDOMAIN | 192.0.2.1:53 www.x.,192.0.2.1:53 www.x.a.example.,192.0.2.1:53 www.x.b.example.,[2001:db8::53]:53 www.x.b.example."
+        assert rs_run(c,["192.0.2.1:53 www.x. timeout", "[2001:db8::53]:53 www.x. SERVFAIL"],"www.x") == "www.x.a.example. 192.0.2.1:53 3 NOERROR | 192.0.2.1:53 www.x.,[2001:db8::53]:53 www.x.,192.0.2.1:53 www.x.a.example."
+        assert rs_run(c,["192.0.2.1:53 www.x. timeout", "[2001:db8::53]:53 www.x. timeout", "192.0.2.1:53 www.x.a.example. NXDOMAIN", "192.0.2.1:53 www.x.b.example. NXDOMAIN"],"www.x") == "dns Error.Timeout | $tried"
+        // ndots 0: as is first, with no dots.
+        c.ndots = 0
+        assert rs_run(c,["192.0.2.1:53 www. NXDOMAIN"],"www") == "www.a.example. 192.0.2.1:53 2 NOERROR | 192.0.2.1:53 www.,192.0.2.1:53 www.a.example."
+        // A fully qualified name: its outcome alone.
+        assert rs_run(c,["192.0.2.1:53 www. SERVFAIL", "[2001:db8::53]:53 www. NOTIMP"],"www.") == "www. [2001:db8::53]:53 2 NOTIMP | 192.0.2.1:53 www.,[2001:db8::53]:53 www."
+    }
+}
+
+test "resolve lookup_host takes A and AAAA from the first name with an address" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = ClientConfig { servers: ["192.0.2.1"], search: ["a.example"], attempts: 1 }
+        // NXDOMAIN or NODATA for both types: the next name.
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. NXDOMAIN"],"www") == "192.0.2.1,2001:db8::1 | 4"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example.:A nodata", "192.0.2.1:53 www.a.example. NXDOMAIN"],"www") == "192.0.2.1,2001:db8::1 | 4"
+        // One type's address is enough, and the other is not looked for
+        // under the next name.
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example.:AAAA nodata"],"www") == "192.0.2.1 | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example.:A NXDOMAIN"],"www") == "2001:db8::1 | 2"
+        // An error for one type keeps the other's addresses.
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example.:AAAA SERVFAIL"],"www") == "192.0.2.1 | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example.:A timeout"],"www") == "2001:db8::1 | 2"
+        // Failures go on to the next name too.
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. timeout"],"www") == "192.0.2.1,2001:db8::1 | 4"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. refused"],"www") == "192.0.2.1,2001:db8::1 | 4"
+        // An answer with no address is no such host.
+        assert rs_lookup(ClientConfig { servers: ["192.0.2.1"] },["192.0.2.1:53 www. cname"],"www") == "no such host | 2"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. SERVFAIL", "192.0.2.1:53 www. cname"],"www") == "no such host | 4"
+    }
+}
+
+test "resolve lookup_host fails with the first error, or the last for the name as is" {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
+        let c = ClientConfig { servers: ["192.0.2.1"], search: ["a.example", "b.example"], attempts: 1 }
+        // As is last: its errors win, the last of them.
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. SERVFAIL", "192.0.2.1:53 www.b.example. timeout", "192.0.2.1:53 www. NXDOMAIN"],"www") == "no such host | 6"
+        assert rs_lookup(c,["192.0.2.1:53 www.a.example. NXDOMAIN", "192.0.2.1:53 www.b.example. NXDOMAIN", "192.0.2.1:53 www.:A NXDOMAIN", "192.0.2.1:53 www.:AAAA timeout"],"www") == "dns Error.Timeout | 6"
+        // As is first: its first error stays unless it has another.
+        assert rs_lookup(c,["192.0.2.1:53 www.x.:A timeout", "192.0.2.1:53 www.x.:AAAA FORMERR", "192.0.2.1:53 www.x.a.example. NXDOMAIN", "192.0.2.1:53 www.x.b.example. NXDOMAIN"],"www.x") == "misbehaving | 6"
+        assert rs_lookup(c,["192.0.2.1:53 www.x.:A timeout", "192.0.2.1:53 www.x.:AAAA nodata", "192.0.2.1:53 www.x.a.example. SERVFAIL", "192.0.2.1:53 www.x.b.example. SERVFAIL"],"www.x") == "no such host | 6"
+    }
+}

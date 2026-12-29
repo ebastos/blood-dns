@@ -1,0 +1,338 @@
+namespace dns
+
+// A Blood extra: a stub resolver loop over a ClientConfig, after glibc's
+// res_search, res_query and res_send. miekg has none.
+
+/// The failures of `Client.resolve` and `Client.lookup_host` that are not
+/// I/O or protocol errors.
+@derive(Copy)
+pub enum ResolveError {
+    /// No `servers` entry is an IP address, or `port` is not a port.
+    NoServers,
+    /// Go's `no such host`: `lookup_host` got NXDOMAIN or no addresses.
+    NoSuchHost,
+    /// Go's `server misbehaving`: `lookup_host` got no addresses and no
+    /// conclusive answer (SERVFAIL, REFUSED or NOTIMP from every server).
+    ServerMisbehaving,
+}
+
+pub fn ResolveError.to_string(e: ResolveError) -> str {
+    match e {
+        .NoServers => "dns: no usable nameservers",
+        .NoSuchHost => "no such host",
+        .ServerMisbehaving => "server misbehaving",
+    }
+}
+
+/// The answer `Client.resolve` stopped at: the exchange, the name it
+/// asked for (from `name_list`, normalized), the server that answered and
+/// the number of exchanges tried, this one included.
+pub struct Resolution {
+    pub exchange: Exchange,
+    pub name: str,
+    pub server: std.sys.SocketAddr,
+    pub tries: u64,
+}
+
+// A failure kept to fail with: a try's, or lookup_host's for a name.
+priv enum TryFailure { Io(std.sys.IoError), Dns(Error), Resolve(ResolveError) }
+
+/// The usable `servers` of `c`: each that is an IP address, with `port`.
+/// Others (host names, zoned IPv6 addresses) are skipped.
+pub fn ClientConfig.server_addrs(c: ClientConfig) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    let port: Option<u16> = try std.num.parse_u16(c.port)
+    let p = match port { .Some(p) => p, .None => return out }
+    for s in c.servers {
+        let a: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(s,p)
+        if a is .Some(addr) { out.push(addr) }
+    }
+    out
+}
+
+// Whether a reply with `rcode` sends res_send on to the next server.
+priv fn next_server(rcode: u16) -> bool {
+    rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP
+}
+
+// How the query for one name ended, as glibc's res_query reports it.
+priv enum NameOutcome {
+    // NOERROR with an answer record: a result.
+    Answer(Resolution),
+    // NXDOMAIN (HOST_NOT_FOUND).
+    NxDomain(Resolution),
+    // NOERROR with no answer record (NO_DATA).
+    NoData(Resolution),
+    // SERVFAIL from the last server that replied (TRY_AGAIN on SERVFAIL).
+    ServFail(Resolution),
+    // REFUSED or NOTIMP from the last server that replied, or another
+    // RCODE at once, such as FORMERR (TRY_AGAIN or NO_RECOVERY).
+    Other(Resolution),
+    // No reply, and a try reached a server: it timed out, say, or a TCP
+    // reply did not match (TRY_AGAIN, ETIMEDOUT).
+    TimedOut(TryFailure),
+    // No reply, and every try failed with an I/O error, such as a
+    // refused port (TRY_AGAIN, ECONNREFUSED).
+    Unreachable(TryFailure),
+}
+
+// A query for the name `n` with a random ID.
+priv fn name_query(n: str, qtype: u16) -> Msg needs { std.sys.Random } fails { Error } {
+    let qname = normalize_name(n)?
+    let random = std.sys.Random.bytes(2) ?? fail .RandomUnavailable
+    Msg.query(std.bytes.load_u16_be(random.view_of(),0),qname,qtype)
+}
+
+priv fn is_io(e: TryFailure) -> bool {
+    match e {
+        .Io(_) => true
+        _ => false
+    }
+}
+
+// The query `m` for one name, as res_send runs it: `rounds` rounds of
+// `servers`, each try by `exchange`, counted in `tries`.
+priv fn query_name(servers: [std.sys.SocketAddr], rounds: u64, m: Msg, mut tries: u64, exchange: (std.sys.SocketAddr, Msg) -> Result<Exchange, TryFailure>) -> NameOutcome
+    fails { std.sys.IoError, Error, ResolveError } {
+    let last_reply: Option<Resolution> = .None
+    let last_err: Option<TryFailure> = .None
+    let reached = false
+    for _ in 0..rounds {
+        for addr in servers {
+            if std.tasks.scope_cancelled() { fail std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "" } }
+            tries += 1
+            match exchange(addr,m) {
+                .Ok(ex) => {
+                    let rcode = ex.message.rcode()
+                    let empty = ex.message.answer.is_empty()
+                    let r = Resolution { exchange: ex, name: m.question[0].name.clone(), server: addr, tries }
+                    if next_server(rcode) {
+                        last_reply = .Some(r)
+                    } else if rcode == NOERROR {
+                        return if empty { .NoData(r) } else { .Answer(r) }
+                    } else if rcode == NXDOMAIN {
+                        return .NxDomain(r)
+                    } else {
+                        return .Other(r)
+                    }
+                }
+                .Err(e) => {
+                    // A try cut short by cancellation ends it.
+                    if std.tasks.scope_cancelled() { let _ = refail(move e)? } else {
+                        if !is_io(e) { reached = true }
+                        last_err = .Some(e)
+                    }
+                }
+            }
+        }
+    }
+    if last_reply is .Some(r) { return if r.exchange.message.rcode() == SERVFAIL { .ServFail(r) } else { .Other(r) } }
+    // A round has a try, so there is a failure.
+    let e = last_err ?? .Dns(.Timeout)
+    if reached { .TimedOut(e) } else { .Unreachable(e) }
+}
+
+// The reply of `o`, or its failure.
+priv fn finish(move o: NameOutcome) -> Resolution fails { std.sys.IoError, Error, ResolveError } {
+    match o {
+        .Answer(r) => r
+        .NxDomain(r) => r
+        .NoData(r) => r
+        .ServFail(r) => r
+        .Other(r) => r
+        .TimedOut(e) => refail(move e)?
+        .Unreachable(e) => refail(move e)?
+    }
+}
+
+/// A Blood extra: a stub resolver over `config`, as glibc's res_search
+/// runs one; miekg has none. It queries the names of
+/// `config.name_list(name)` (miekg `NameList`: the name as is first if
+/// it has at least `ndots` dots, else last; a fully qualified name
+/// alone). Each query, as res_send runs it, is up to `attempts` rounds
+/// of every usable server in order (`server_addrs`), each try a
+/// `client.exchange` with `timeout_ms` set to `config.timeout` seconds,
+/// with one random ID for the name.
+///
+/// - A query goes on to the next server on SERVFAIL, REFUSED or NOTIMP,
+///   or when a try fails (a timeout, a refused port, a TCP mismatch). It
+///   ends at once with any other reply.
+/// - NOERROR with an answer record is the result. Each other end of the
+///   name as is first goes on to the next name.
+/// - For a search name, NXDOMAIN, NOERROR with no answer (NODATA) and a
+///   SERVFAIL from the last server that replied go on to the next search
+///   name. Anything else ends the search: REFUSED or NOTIMP, another
+///   RCODE, or no reply. The name as is is still tried last if it has
+///   not been, but when no try reached a server (each failed with an I/O
+///   error, glibc's ECONNREFUSED), that failure is the result at once.
+/// - With no result, as glibc sets `h_errno`: the outcome of the name as
+///   is if it went first, else the last NODATA reply, else the last
+///   SERVFAIL reply, else the outcome of the last name tried. An outcome
+///   is the final reply, or the last try's failure if none.
+///
+/// With `tcp_fallback: false` a truncated UDP reply is taken as it is,
+/// and with no answer record it is NODATA (glibc retries over TCP).
+/// Unlike glibc, each try has the whole `timeout` (glibc divides it by
+/// the server count and doubles it each round), every server is used
+/// (glibc takes 3), `rotate` and the other options are not, and there is
+/// no cache. A name that is not a valid domain name fails as
+/// `normalize_name` does. No usable server fails
+/// `ResolveError.NoServers`. In a cancelled `std.tasks` scope it fails
+/// before the next try, or with the try it cut short, as `exchange`
+/// does.
+pub fn Client.resolve(client: Client, config: ClientConfig, name: str, qtype: u16) -> Resolution
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, ResolveError } {
+    let c = try_client(client,config)
+    resolve_with(config,name,qtype) { addr, m => try_exchange(c,addr,m) }?
+}
+
+// `client` with `config.timeout` as its timeout_ms.
+priv fn try_client(client: Client, config: ClientConfig) -> Client {
+    let c = client
+    c.timeout_ms = (std.num.min(config.timeout,4294967)*1000).to_u32()
+    c
+}
+
+// One try of Client.resolve.
+priv fn try_exchange(c: Client, addr: std.sys.SocketAddr, m: Msg) -> Result<Exchange, TryFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        try { .Ok(c.exchange(addr,m)?) } catch {
+            std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+            e => fail e
+        }
+    } catch { e => .Err(.Dns(e)) }
+}
+
+// The usable servers of `config` and its rounds, or NoServers.
+priv fn servers_of(config: ClientConfig) -> Vec<std.sys.SocketAddr> fails { ResolveError } {
+    let servers = config.server_addrs()
+    if servers.is_empty() { fail ResolveError.NoServers }
+    servers
+}
+
+// The loop of Client.resolve, with `exchange` for one try.
+priv fn resolve_with(config: ClientConfig, name: str, qtype: u16, exchange: (std.sys.SocketAddr, Msg) -> Result<Exchange, TryFailure>) -> Resolution
+    needs { std.sys.Random } fails { std.sys.IoError, Error, ResolveError } {
+    let servers = servers_of(config)?
+    let rounds = std.num.max(config.attempts,1)
+    let tries = 0u64
+    let names = config.name_list(name)
+    // As name_list orders them.
+    let first = is_fqdn(name) || count_label(name) > config.ndots
+    let saved: Option<NameOutcome> = .None
+    let nodata: Option<Resolution> = .None
+    let servfail: Option<Resolution> = .None
+    let last: Option<NameOutcome> = .None
+    let done = false
+    for i in 0..names.len() {
+        let as_is = if first { i == 0 } else { i+1 == names.len() }
+        if done && !as_is { continue }
+        let o = query_name(servers[..],rounds,name_query(names[i],qtype)?,mut tries,exchange)?
+        if o is .Answer(_) { return finish(move o)? }
+        if as_is {
+            if first { saved = .Some(o) } else { last = .Some(o) }
+            continue
+        }
+        match move o {
+            .Answer(r) => return r
+            .NxDomain(r) => last = .Some(.NxDomain(r))
+            .NoData(r) => {
+                nodata = .Some(r.clone())
+                last = .Some(.NoData(r))
+            }
+            .ServFail(r) => {
+                servfail = .Some(r.clone())
+                last = .Some(.ServFail(r))
+            }
+            .Other(r) => {
+                done = true
+                last = .Some(.Other(r))
+            }
+            .TimedOut(e) => {
+                done = true
+                last = .Some(.TimedOut(e))
+            }
+            .Unreachable(e) => { let _ = refail(move e)? }
+        }
+    }
+    if saved is .Some(o) { return finish(move o)? }
+    if nodata is .Some(r) { return r }
+    if servfail is .Some(r) { return r }
+    match last {
+        .Some(o) => finish(move o)?
+        // Unreachable: name_list has a name.
+        .None => fail ResolveError.NoServers
+    }
+}
+
+priv fn refail(move f: TryFailure) -> Resolution fails { std.sys.IoError, Error, ResolveError } {
+    match f {
+        .Io(e) => fail e.clone()
+        .Dns(e) => fail e
+        .Resolve(e) => fail e
+    }
+}
+
+/// A Blood extra: the addresses of `name`, as text, as Go's resolver
+/// looks them up over `config`. For each name of `name_list` in turn it
+/// queries A, then AAAA, each as `resolve` queries one name, and returns
+/// the answer-section addresses (`Msg.addresses`) of the first name that
+/// has any, A first; so both come from one name. An error for one type
+/// keeps the other's addresses. NXDOMAIN, NODATA, failures and other
+/// RCODEs go on to the next name. With no address it fails with an error
+/// of the names tried, as Go keeps one: the first, or the last for the
+/// name as is. NXDOMAIN or no address is `ResolveError.NoSuchHost` (`no
+/// such host`), SERVFAIL, REFUSED, NOTIMP or another RCODE is
+/// `ServerMisbehaving` (`server misbehaving`), and a try's failure is
+/// itself (`Error.Timeout`, say).
+pub fn Client.lookup_host(client: Client, config: ClientConfig, name: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, ResolveError } {
+    let c = try_client(client,config)
+    lookup_host_with(config,name) { addr, m => try_exchange(c,addr,m) }?
+}
+
+// What a name's query for one type says to lookup_host: its addresses
+// go to `out`, else the error.
+priv fn host_error(move o: NameOutcome, mut out: Vec<str>) -> Option<TryFailure> {
+    match o {
+        .Answer(r) => {
+            let a = r.exchange.message.addresses()
+            if a.is_empty() { return .Some(.Resolve(.NoSuchHost)) }
+            for x in a { out.push(x.clone()) }
+            .None
+        }
+        .NxDomain(_) => .Some(.Resolve(.NoSuchHost))
+        .NoData(_) => .Some(.Resolve(.NoSuchHost))
+        .ServFail(_) => .Some(.Resolve(.ServerMisbehaving))
+        .Other(_) => .Some(.Resolve(.ServerMisbehaving))
+        .TimedOut(e) => .Some(e)
+        .Unreachable(e) => .Some(e)
+    }
+}
+
+// Client.lookup_host, with `exchange` for one try.
+priv fn lookup_host_with(config: ClientConfig, name: str, exchange: (std.sys.SocketAddr, Msg) -> Result<Exchange, TryFailure>) -> Vec<str>
+    needs { std.sys.Random } fails { std.sys.IoError, Error, ResolveError } {
+    let servers = servers_of(config)?
+    let rounds = std.num.max(config.attempts,1)
+    let tries = 0u64
+    let as_is = fqdn(name)
+    let kept: Option<TryFailure> = .None
+    for n in config.name_list(name) {
+        let out: Vec<str> = []
+        for qtype in [A, AAAA] {
+            let o = query_name(servers[..],rounds,name_query(n,qtype)?,mut tries,exchange)?
+            // Go keeps the first error, or the last for the name as is.
+            if host_error(move o,mut out) is .Some(e) {
+                if kept.is_none() || n == as_is { kept = .Some(e) }
+            }
+        }
+        if !out.is_empty() { return out }
+    }
+    match kept {
+        .Some(e) => { let _ = refail(move e)? }
+        .None => ()
+    }
+    fail ResolveError.NoSuchHost
+}

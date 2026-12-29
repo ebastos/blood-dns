@@ -51,7 +51,8 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Done (a Blood extra; miekg has none): TCP pipelining (`Pipeline`), with replies matched by ID, QR, opcode and question (RFC 7766 section 7), refused replies dropped and reported at the deadline, reads while a write waits (no write/read deadlock with a one-at-a-time server), a deadline per query, IDs chosen around those outstanding or retired, TSIG per query, a bound on queries in flight, and every waiter failed when the connection fails or closes. It is a single-owner event loop, not a reader task, because a linear `Conn` cannot be shared with forks.
    - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.
    - Done: `ClientConfigFromReader`/`ClientConfigFromFile` (`client_config_from_bytes`, `client_config_from_file`) and `NameList` (`ClientConfig.name_list`).
-   - Context-style cancellation and per-exchange deadlines.
+   - Done (a Blood extra; miekg has none): a stub resolver over a `ClientConfig` (`Client.resolve`, `ClientConfig.server_addrs`), after glibc's res_search and res_send: `attempts` rounds of the servers per name, `timeout` per try, SERVFAIL, REFUSED, NOTIMP and failed tries to the next server; the name as is first goes on after anything, search names on NXDOMAIN, NODATA and SERVFAIL, and glibc's `h_errno` precedence at the end. `Client.lookup_host` looks up A and AAAA per name as Go's resolver does. README maps item 6's miekg names to Blood names.
+   - Item 6 is done but for DNS over TLS (`tcp-tls`), blocked as above.
 
 7. Server parity
    - Long-running `Server` with `ListenAndServe`, `ActivateAndServe`, graceful `Shutdown`, worker pool, read/write timeouts.
@@ -66,11 +67,11 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 9. Utilities and polish
    - `dnsutil`-style helpers (`AddOrigin`, `TrimDomainName`), RR `Header()` and `Copy`, `IsDuplicate`, `Dedup`.
    - Fuzz-style tests for unpack and the zone parser, plus benchmarks.
-   - Update the README with an API map from miekg names to Blood names.
+   - Update the README with an API map from miekg names to Blood names (item 6's is done).
 
 ## Risks to check first
 
-- Crypto and TLS support in Blood 0.0.25 stdlib. Items 4, 5 and DoT depend on it.
+- Crypto and TLS support in Blood's stdlib. Items 4 and 5 are done; DoT is blocked on a TLS handshake (Blood 0.0.26).
 - Concurrency primitives for a multi-worker server. The pipelined client avoids needing them; see item 6.
 
 ## Definition of done

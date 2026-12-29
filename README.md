@@ -843,6 +843,47 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   - Interop: `TestClientConfig` compares 600 random resolv.conf texts
     (keywords, options, edge numbers, Unicode and invalid separators, CR
     and CRLF, lines around 64 KiB) and their name lists with miekg.
+- `client.resolve(config, name, qtype)` is a Blood extra, a stub
+  resolver over a `ClientConfig` after glibc's res_search; miekg has
+  none. It queries the names of `name_list`: the name as is first if it
+  has at least `ndots` dots, else last. Each query, as glibc's res_send
+  runs it, is up to `attempts` rounds of the servers in order, each try
+  a `client.exchange` with `timeout` seconds, with one random ID.
+  - A query goes on to the next server on SERVFAIL, REFUSED or NOTIMP,
+    or when a try fails (a timeout, a closed port), and ends at once
+    with any other reply. NOERROR with an answer record is the result.
+  - The name as is, if first, goes on to the search names after any
+    outcome. A search name goes on to the next on NXDOMAIN, NODATA or a
+    SERVFAIL from the last server that replied; anything else ends the
+    search (REFUSED, NOTIMP, another RCODE, no reply), but the name as
+    is is still tried last if it has not been. If no try reached a
+    server (each failed with an I/O error, glibc's ECONNREFUSED), that
+    failure is the result at once.
+  - With no result, as glibc sets `h_errno`: the outcome of the name as
+    is if it went first, else the last NODATA, else the last SERVFAIL,
+    else the outcome of the last name tried. An outcome is the final
+    reply, or the last try's failure. The `Resolution` has the
+    `exchange`, the `name` asked, the `server` and the count of `tries`.
+  - With `tcp_fallback: false` a truncated UDP reply is final as it is
+    (with no answer, NODATA); glibc retries it over TCP.
+  - `config.server_addrs()` are the servers that are IP addresses, with
+    `port`; host names and zoned addresses are skipped, and none fails
+    `ResolveError.NoServers`. Unlike glibc, each try has the whole
+    timeout (glibc splits it among the servers and doubles it each
+    round), all servers are used (glibc takes 3), `rotate` and the other
+    options are ignored, and nothing is cached. A cancelled `std.tasks`
+    scope fails before the next try, or with the try it cut short.
+  - `client.lookup_host(config, name)` looks up addresses as Go's
+    resolver does: for each name of `name_list`, A then AAAA, each
+    queried as above, and it returns the answer addresses (as text) of
+    the first name with any, so both types come from one name. An error
+    for one type keeps the other's addresses; NXDOMAIN, NODATA, other
+    RCODEs and failures go on to the next name. With no address it
+    fails with Go's error: the first, or the last for the name as is.
+    NXDOMAIN or no address is `ResolveError.NoSuchHost` (`no such
+    host`), another RCODE `ServerMisbehaving` (`server misbehaving`), and
+    a try's failure itself (`Error.Timeout`, say).
+  - Tests run the loop on scripted replies and on the sim network.
 - `dns.Conn` is miekg's `Conn`. `dns.dial(transport, addr, timeout_ms)`
   is `Dial` (`DialTimeout` with a timeout above 0) to an address, not a
   host name. `dns.Conn.new(fd, transport)` wraps a connected socket, as
@@ -969,6 +1010,44 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   miekg-style `MsgAcceptFunc` filter comes with the server work (PLAN
   item 7). See [the test server](interop/main.blood).
 
+### Client API map
+
+PLAN item 6, miekg client names and their Blood names:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `Conn`, `&Conn{Conn: c}`       | `dns.Conn`, `dns.Conn.new(fd, t)`     |
+| `Dial`, `DialTimeout`          | `dns.dial(transport, addr, ms)`       |
+| `ReadMsg`, `ReadMsgHeader`     | `conn.read_msg()`, `read_packet()`    |
+| `Conn.WriteMsg`, `Conn.Write`  | `conn.write_msg(m)`, `conn.write(p)`  |
+| `SetDeadline` and the like     | `conn.set_deadline` and the like      |
+| `Client` (`Net`, `UDPSize`...) | `dns.Client` (`transport`, `family`,  |
+|                                | `udp_size`, `*timeout_ms`)            |
+| `Client.Dial`, `DialContext`   | `client.dial`, `dial_context`         |
+| `Client.Exchange`              | `client.exchange_once(addr, m)`       |
+| `Exchange(m, a)`               | `Client {}.exchange_once(addr, m)`    |
+| `ExchangeContext(ctx, m, a)`   | `Client {}.exchange_context`          |
+| `ExchangeConn(c, m)`           | `conn.write_msg(m)`, then `read_msg`  |
+|                                | and an ID check (deprecated in miekg) |
+| `Client.ExchangeContext`       | `client.exchange_context`             |
+| `Client.ExchangeWithConn`      | `client.exchange_with_conn(conn, m)`  |
+| `ExchangeWithConnContext`      | `client.exchange_with_conn_context`   |
+| `TsigSecret`, `TsigProvider`   | `dns.TsigProvider` in scope           |
+| `ClientConfigFromReader`       | `dns.client_config_from_bytes`        |
+| `ClientConfigFromFile`         | `dns.client_config_from_file`         |
+| `ClientConfig.NameList`        | `config.name_list(name)`              |
+| `Client.Net = "tcp-tls"` (DoT) | blocked: no TLS handshake in std      |
+| `DialWithTLS`                  | blocked, as `tcp-tls`                 |
+| `DialTimeoutWithTLS`           | blocked, as `tcp-tls`                 |
+| `Client.Dialer`, `TLSConfig`   | not ported                            |
+| `Client.SingleInflight`        | not ported (a no-op in v1.1.57)       |
+| (none)                         | `client.exchange`, `client.lookup`    |
+| (none)                         | `dns.Pipeline` (TCP pipelining)       |
+| (none)                         | `client.resolve`, `lookup_host`       |
+
+DNS over TLS waits on a TLS handshake with X.509 verification, SNI and
+ALPN, which Blood 0.0.26's std does not have (see PLAN item 6).
+
 ## Verification
 
 ```sh
@@ -985,7 +1064,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, system search domains, transfers, dynamic updates,
-RSA or ECDSA signing, chain validation, DoT or DoH.
+resolution, caching, transfers, dynamic updates, RSA or ECDSA signing,
+chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
