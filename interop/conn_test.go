@@ -435,7 +435,7 @@ func testConn(t *testing.T, seed int64) {
 		fmt.Fprintf(&in, "%s\t%s\t%d\t%d\t%x\t%t\n", c.net, c.addr, c.udpSize, c.deadline.Milliseconds(), q, c.query.Compress)
 		wants[i] = connWant(c)
 	}
-	cmd := oracle(t, "conn")
+	cmd := oracleWithin(t, time.Minute, "conn")
 	cmd.Stdin = &in
 	out, err := cmd.Output()
 	if err != nil {

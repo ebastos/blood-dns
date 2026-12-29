@@ -22,6 +22,9 @@ import (
 	"github.com/miekg/dns"
 )
 
+// oracle runs the Blood oracle, killed after 5s. Use oracleWithin for a
+// batch that waits on timeouts or does heavy crypto, which can take
+// seconds under load.
 func oracle(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	return oracleWithin(t, 5*time.Second, args...)

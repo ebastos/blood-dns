@@ -448,7 +448,7 @@ func testClient(t *testing.T, seed int64) {
 		fmt.Fprintf(&in, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%x\t%s\t%d\t%d\t%d\n", c.net, c.addr, c.udpSize, c.timeout, c.dial, c.read, c.write, q, c.via, c.preset, c.ctxDeadline, c.cancel)
 		wants[i] = clientWant(c)
 	}
-	cmd := oracle(t, "client")
+	cmd := oracleWithin(t, time.Minute, "client")
 	cmd.Stdin = &in
 	out, err := cmd.Output()
 	if err != nil {

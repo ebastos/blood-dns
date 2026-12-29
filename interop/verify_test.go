@@ -621,7 +621,7 @@ func TestVerify(t *testing.T) {
 	for _, c := range cases {
 		fmt.Fprintf(&in, "%x\t%d\n", c.wire, c.utc)
 	}
-	cmd := oracle(t, "verify")
+	cmd := oracleWithin(t, time.Minute, "verify")
 	cmd.Stdin = &in
 	out, err := cmd.Output()
 	if err != nil {
