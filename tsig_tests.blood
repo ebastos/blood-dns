@@ -23,6 +23,7 @@ priv fn tsig_outcome(msg: [u8], secret: str, request_mac: [u8], timers_only: boo
         TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
         TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
         e => "unpack $e",
     }
 }
@@ -54,6 +55,7 @@ priv fn tsig_sign_outcome(m: Msg, secret: str, request_mac: [u8], timers_only: b
         TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
         TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
         e => "unpack $e",
     }
 }
@@ -115,13 +117,12 @@ test "tsig_verify_at returns the record, and miekg's other cases" {
     let m = unpack(w.view_of())?
     m.additional[0] = RR { name: "testkey.", class: IN, ttl: 0, data: .A(std.sys.Ipv4Addr.from_bits(1)) }
     assert tsig_outcome(m.pack(false)?.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad key algorithm"
-    // Records after the TSIG record are cut off unread, even one that
-    // does not decode; ARCOUNT less one no longer matches, so the MAC
-    // fails as in miekg.
+    // A record after the TSIG record is .NotLast, unread even if it does
+    // not decode (miekg cuts it off, and the MAC fails on the count).
     let tail = w.clone()
     tail[11] = 2
     for b in [0u8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 9] { tail.push(b) }
-    assert tsig_outcome(tail.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad signature"
+    assert tsig_outcome(tail.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
     // A TSIG record of RDLENGTH 0 is an empty one.
     let empty = w[0..w.len() - 80].to_vec()
     for b in [7u8, 't', 'e', 's', 't', 'k', 'e', 'y', 0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0] { empty.push(b) }
@@ -313,15 +314,42 @@ test "a truncated MAC and an unsigned BADSIG or BADKEY record are .Sig" {
     }
 }
 
-test "bytes after the TSIG record are not covered by the MAC" {
+// `w`, a signed message whose last 80 octets are its TSIG record (owner
+// testkey., hmac-sha256), with a forged A record appended and, if
+// `copy`, a copy of the TSIG record after it: the additional count is
+// raised to match.
+priv fn with_record_after(w: [u8], copy: bool) -> Vec<u8> {
+    let out = w.to_vec()
+    for b in [6u8, 'f', 'o', 'r', 'g', 'e', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1, 0, 0, 0x0e, 0x10, 0, 4, 6, 6, 6, 6] { out.push(b) }
+    if copy { for b in w[w.len() - 80..] { out.push(b) } }
+    out[11] += if copy { 2 } else { 1 }
+    out
+}
+
+test "verify refuses a TSIG that is not the last record or octets" {
     let w = tsig_wire(TSIG_TEST_TIME)?
-    let junk: Vec<u8> = []
-    for b in w.view_of() { junk.push(b) }
+    assert tsig_outcome(w.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "ok"
+    // Octets after the record are not under the MAC (miekg ignores them).
+    let junk = w.clone()
     for b in [0xdeu8, 0xad, 0xbe, 0xef] { junk.push(b) }
-    assert tsig_outcome(junk.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "ok"
+    assert tsig_outcome(junk.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
+    assert unpack(junk.view_of())?.tsig().is_some()
+    // Forged records and a copy of the TSIG after it, so the last record
+    // is a TSIG (miekg verifies the first, and its MAC fails on the
+    // raised count).
+    let forged = with_record_after(w.view_of(),true)
+    assert unpack(forged.view_of())?.additional.len() == 3
+    assert tsig_outcome(forged.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
+    // A record after the only TSIG.
+    let after = with_record_after(w.view_of(),false)
+    assert unpack(after.view_of())?.tsig().is_none()
+    assert tsig_outcome(after.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
+    // A count of records past the TSIG that are not there.
+    let counted = w.clone()
+    counted[11] = 2
+    assert tsig_outcome(counted.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
     // A byte inside the record is covered.
-    let bad: Vec<u8> = []
-    for b in w.view_of() { bad.push(b) }
+    let bad = w.clone()
     bad[w.len() - 7] ^= 1
     assert tsig_outcome(bad.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad signature"
 }

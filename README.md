@@ -420,11 +420,6 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   - BADKEY and BADSIG records go unsigned: no MAC, time 0.
   - A 1-octet request MAC and TSIG variables over 4096 octets are
     `.HexOverflow`.
-  - Verify cuts the message at the first TSIG in additional. What
-    follows is not covered by the MAC: records after it are not read
-    (and the count less one no longer matches), and trailing bytes after
-    the TSIG are ignored, so a signed message with junk appended still
-    verifies.
   - No TSIG in additional is `.KeyAlg` (an empty record is checked);
     no additional records are `.NoSig`, a NOTAUTH rcode is `.Auth`.
     `.Auth` and `.NoSig` are unauthenticated: anyone can cause them.
@@ -448,7 +443,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   octets, not hex; the key decodes up front, so a bad secret fails even
   where miekg skips the MAC; the packed message is uncompressed (miekg's
   default); a time past 48 bits is refused (miekg drops the high bits);
-  `.NotLast` where miekg panics; an empty secret (`TsigKey.new([])`,
+  `.NotLast` where miekg panics; verify is `.NotLast` (RFC 8945
+  sections 5.1 and 5.2, FORMERR) unless the first TSIG in additional is
+  the last record and the last octets, so all of the message is under
+  the MAC and the record returned is the one checked (miekg cuts at the
+  first TSIG: records after it fail its MAC by the count, but octets
+  after it are ignored and verify; `unpack` still ignores octets after
+  the last record); an empty secret (`TsigKey.new([])`,
   `from_base64("")`) is `.EmptyKey`, where miekg signs with it and so
   anyone can forge its MACs. A TSIG ending between fields, a
   message ending before its counts and a name with a refused escape are
@@ -456,6 +457,51 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   and messages with miekg's wire and MAC, and `TestTsigVerify` checks
   miekg- and Blood-signed messages, tampered, both ways. SHA-224 is
   ported (std has none) and checked against FIPS 180 and RFC 4231.
+- TSIG keys can come from a `dns.TsigProvider` service (miekg's
+  `TsigProvider`): `generate(rr,data)` and `verify(rr,data)` get the TSIG
+  record, so a server or transfer can pick the key by the record's owner
+  and algorithm. `m.tsig_generate_with(request_mac,timers_only,now)` and
+  `dns.tsig_verify_with(wire,request_mac,timers_only,now)` use it (miekg
+  `TsigGenerateWithProvider`, `TsigVerifyWithProvider`); the key forms
+  above provide `dns.TsigProvider.Hmac(key)`, miekg's HMAC provider. The
+  default, `dns.TsigProvider.None`, has no secrets: `TsigError.Secret`
+  ("dns: no secrets defined", miekg's `ErrSecret`). A `verify` that
+  returns normally accepts the MAC: only the time is checked after it.
+- `dns.TsigStream` signs or verifies a multi-message answer (AXFR, IXFR;
+  RFC 8945 section 5.3.1) as miekg's `Transfer` and server chain it:
+  `TsigStream.new(request_mac)`, then `s.sign(m,now)` or
+  `s.verify(wire,now)` for each message in order, with the provider.
+  Each message's MAC is the request MAC of the next; the first signs the
+  full TSIG variables and the rest the timers only. `s.mac()` is the
+  running MAC, `s.unsigned_run()` the unsigned messages since the last
+  signed one. On failure the stream is unchanged; the caller ends the
+  transfer, as miekg's does. The MAC chained is that of the record
+  verified (`.NotLast` otherwise, above).
+  Safe policy: for peers that sign every message (BIND, NSD 4.3 and
+  later, miekg), require `s.unsigned_run() == 0` after every message,
+  which also refuses an unsigned first or last message. Unsigned
+  messages are not authenticated, as miekg takes them (laxer than RFC
+  8945):
+  - A message without a TSIG record last is taken unsigned (sign packs
+    it so), any number in a row, first or last, where the RFC allows 99
+    and wants the first and last signed. `unsigned_run()` under 100 and
+    0 at the end gives the RFC's shape only, not its protection.
+  - Unsigned messages are not in the next MAC (the RFC puts them there),
+    so they can be changed or inserted unnoticed, and a peer that leaves
+    messages unsigned the RFC's way does not verify. A TSIG stripped
+    from a message is noticed only at the next signed one.
+  - Nothing tells a stream cut short: a transfer ends at its closing
+    SOA, which the caller checks.
+  Interop: `TestTsigStreamMiekg` verifies AXFR streams from miekg's
+  server (`Transfer.Out`), and `TestTsigStreamBlood` compares Blood's
+  signed streams, some messages unsigned, with miekg's chained
+  `TsigGenerate` and passes them through `Transfer.In`. Both tamper
+  with streams (drop, swap, replace, strip a TSIG, flip a bit, insert an
+  unsigned copy, drop the last, records after a TSIG with or without a
+  copy of it, trailing octets) and compare with miekg's `ReadMsg`
+  chaining, which `Transfer.In` is checked to match. Blood's `.NotLast`
+  is bucketed where miekg's MAC fails on the count or it ignores
+  trailing octets.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

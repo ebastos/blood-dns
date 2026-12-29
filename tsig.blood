@@ -1,8 +1,9 @@
 namespace dns
 
 // TSIG (RFC 8945) for single messages, ported from miekg tsig.go:
-// `TsigGenerate`, `TsigVerify`, `tsigBuffer` and `stripTsig`, with
-// miekg's HMAC provider (hmac-sha1, -sha224, -sha256, -sha384, -sha512).
+// `TsigGenerate`, `TsigVerify`, `tsigBuffer` and `stripTsig`, their
+// `WithProvider` forms and miekg's HMAC provider (hmac-sha1, -sha224,
+// -sha256, -sha384, -sha512). Streams are in tsig_stream.blood.
 // The request MAC and timers-only arguments are miekg's, for responses
 // and for the later messages of a multi-message answer.
 
@@ -36,7 +37,10 @@ pub enum TsigError {
     /// `ErrAuth`: a message whose rcode is NOTAUTH.
     Auth,
     /// The last additional record of the message to sign is not TSIG
-    /// (miekg panics: "dns: TSIG not last RR in additional").
+    /// (miekg panics: "dns: TSIG not last RR in additional"); or, in a
+    /// message to verify, the first TSIG record is not the last record or
+    /// has octets after it (RFC 8945 sections 5.1 and 5.2: FORMERR; miekg
+    /// verifies that record, see `tsig_verify_at`).
     NotLast,
     /// miekg's `overflow packing hex`: TSIG variables over its 4096-octet
     /// buffer (other data longer than about 3.5 KiB), or a request MAC of
@@ -48,6 +52,9 @@ pub enum TsigError {
     /// An empty secret, which miekg accepts: anyone can compute its
     /// MACs, so a message "signed" with it is forgeable.
     EmptyKey,
+    /// miekg `ErrSecret`: no secret for the key name (the default
+    /// `TsigProvider` has none).
+    Secret,
 }
 
 pub fn TsigError.to_string(e: TsigError) -> str {
@@ -61,6 +68,7 @@ pub fn TsigError.to_string(e: TsigError) -> str {
         .HexOverflow => "dns: overflow packing hex",
         .Base64 { at } => "illegal base64 data at input byte $at",
         .EmptyKey => "dns: empty TSIG secret",
+        .Secret => "dns: no secrets defined",
     }
 }
 
@@ -98,6 +106,46 @@ pub fn TsigKey.expose_secret(k: TsigKey) -> [u8] from { k } { k.secret.expose_by
 pub fn TsigKey.wipe(move k: TsigKey) {
     let TsigKey { secret } = k
     secret.wipe()
+}
+
+/// miekg `TsigProvider`: computes and checks the MAC of a TSIG record,
+/// so a server or transfer can choose the key by the record's owner (the
+/// key name) and algorithm. `generate` gets the record to sign (time
+/// signed and fudge filled in, no MAC) and the data `tsig_buffer` lays
+/// out; `verify` gets the record received, MAC included. Both see the
+/// owner and algorithm as the record has them; a provider that picks a
+/// key by name should compare in canonical form. The default has no
+/// secrets (`.Secret`, as miekg's client with none); `TsigProvider.Hmac`
+/// is miekg's HMAC provider for one key.
+pub service dns.TsigProvider default dns.TsigProvider.None {
+    /// The MAC of `data` for the TSIG record `rr`.
+    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError };
+    /// Returning normally is acceptance: `tsig_verify_with` then checks
+    /// only the time, so a layer that returns without comparing the MAC
+    /// (or for a key it does not hold) accepts a forgery. `.Sig` unless
+    /// the MAC of `rr` is right for `data`; `.Secret` for no key.
+    fn verify(rr: RR, data: [u8]) fails { TsigError };
+}
+
+/// No secrets: `.Secret` for every record.
+pub layer dns.TsigProvider.None: dns.TsigProvider {
+    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } { fail TsigError.Secret }
+    fn verify(rr: RR, data: [u8]) fails { TsigError } { fail TsigError.Secret }
+}
+
+/// miekg `tsigHMACProvider`: the HMAC under `key` for the record's
+/// algorithm, whatever its owner; `.KeyAlg` for an algorithm without one.
+/// Verify compares in constant time.
+pub layer dns.TsigProvider.Hmac(key: TsigKey): dns.TsigProvider {
+    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
+        let t = tsig_of(rr) ?? zero_tsig()
+        tsig_mac(t.algorithm,key,data)?
+    }
+    fn verify(rr: RR, data: [u8]) fails { TsigError } {
+        let t = tsig_of(rr) ?? zero_tsig()
+        let mac = tsig_mac(t.algorithm,key,data)?
+        if !std.crypto.ct_eq(mac.view_of(),t.mac.view_of()) { fail TsigError.Sig }
+    }
 }
 
 /// miekg `Msg.SetTsig`: appends a TSIG record to sign with: owner
@@ -211,6 +259,12 @@ priv fn now_seconds() -> u64 needs { std.sys.Clock } {
 /// without an HMAC. Unlike miekg, `m` is not changed (miekg drops its
 /// TSIG record).
 pub fn Msg.tsig_generate_at(m: Msg, key: TsigKey, request_mac: [u8], timers_only: bool, now: u64) -> (Vec<u8>, Vec<u8>) fails { TsigError, Error } {
+    provide { dns.TsigProvider.Hmac(key) } { m.tsig_generate_with(request_mac,timers_only,now)? }
+}
+
+/// miekg `TsigGenerateWithProvider`: `tsig_generate_at` with the MAC from
+/// the `TsigProvider` (its errors as it gives them), at time `now`.
+pub fn Msg.tsig_generate_with(m: Msg, request_mac: [u8], timers_only: bool, now: u64) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
     let n = m.additional.len()
     if n == 0 || m.additional[n-1].rtype() != TSIG { fail TsigError.NotLast }
     let rr = m.additional[n-1].clone()
@@ -226,7 +280,7 @@ pub fn Msg.tsig_generate_at(m: Msg, key: TsigKey, request_mac: [u8], timers_only
     t.time_signed = 0
     t.mac = []
     if stub.error != BADKEY && stub.error != BADSIG {
-        t.mac = tsig_mac(stub.algorithm,key,data.view_of())?
+        t.mac = dns.TsigProvider.generate(RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(stub.clone()) },data.view_of())?
         t.time_signed = stub.time_signed
     }
     let mac = t.mac.clone()
@@ -246,10 +300,17 @@ pub fn Msg.tsig_generate(m: Msg, key: TsigKey, request_mac: [u8], timers_only: b
 /// `key`, and returns it. As miekg's `stripTsig` does: `.NoSig` if there
 /// are no additional records, `.Auth` if the rcode is NOTAUTH, then the
 /// message is decoded up to the first TSIG record of the additional
-/// section (a `dns.Error` if it does not decode), which need not be last:
-/// it and what follows are cut off, the additional count less one and the
-/// ID the original ID. No TSIG record is `.KeyAlg`, as in miekg (it
-/// verifies an empty one). The MAC is computed as in `tsig_generate_at`
+/// section (a `dns.Error` if it does not decode). Stricter than miekg:
+/// `.NotLast` (RFC 8945 sections 5.1 and 5.2, FORMERR) unless it is the
+/// last additional record and nothing follows it, so the record returned
+/// is the one checked and every octet of `msg` is under the MAC. miekg
+/// cuts the message at that record wherever it is; records after it
+/// still fail there, as the additional count less one it MACs is then
+/// not the signer's, but octets after it are ignored and verify.
+/// (`unpack` still ignores octets after the last record; a message whose
+/// TSIG has some is not taken as signed.) The record is cut off, the
+/// additional count less one and the ID the original ID. No TSIG record
+/// is `.KeyAlg`, as in miekg (it verifies an empty one). The MAC is computed as in `tsig_generate_at`
 /// (`request_mac`, `timers_only`, a time signed of 0 taken as `now`, a
 /// fudge of 0 as `TSIG_FUDGE`); `.KeyAlg` for an algorithm without an
 /// HMAC, `.Sig` unless it equals the record's (compared in constant
@@ -261,8 +322,6 @@ pub fn Msg.tsig_generate(m: Msg, key: TsigKey, request_mac: [u8], timers_only: b
 /// What the MAC covers and what the caller checks, as in miekg:
 /// - `.NoSig` and `.Auth` are unauthenticated: no MAC was checked, and
 ///   anyone can cause them.
-/// - Bytes after the TSIG record, counted records or not, are not
-///   covered by the MAC: a signed message with junk appended verifies.
 /// - The algorithm and owner (key name) come from the record. Check both
 ///   against the key expected, or a peer picks a weaker algorithm for it
 ///   (RFC 8945 sections 5.2.1 and 10).
@@ -273,6 +332,12 @@ pub fn Msg.tsig_generate(m: Msg, key: TsigKey, request_mac: [u8], timers_only: b
 ///   inside the fudge window. RFC 8945 section 5.2.3 discusses rejecting
 ///   a time signed earlier than the last one seen; that is the caller's.
 pub fn tsig_verify_at(msg: [u8], key: TsigKey, request_mac: [u8], timers_only: bool, now: u64) -> RR fails { TsigError, Error } {
+    provide { dns.TsigProvider.Hmac(key) } { tsig_verify_with(msg,request_mac,timers_only,now)? }
+}
+
+/// miekg `TsigVerifyWithProvider`: `tsig_verify_at` with the MAC checked
+/// by the `TsigProvider` (its errors as it gives them), at time `now`.
+pub fn tsig_verify_with(msg: [u8], request_mac: [u8], timers_only: bool, now: u64) -> RR needs { dns.TsigProvider } fails { TsigError, Error } {
     if msg.len() < 12 { fail Error.ShortPacket }
     let flags = be16(msg,2)
     let qd = be16(msg,4)
@@ -287,10 +352,13 @@ pub fn tsig_verify_at(msg: [u8], key: TsigKey, request_mac: [u8], timers_only: b
     let _ = section(mut r,ns)?
     let at: u64 = r.pos
     let found: Option<RR> = .None
-    for _ in 0..ar.to_u64() {
+    for i in 0..ar.to_u64() {
         at = r.pos
         let rr = parse_rr(mut r)?
         if rr.rtype() == TSIG {
+            // Unlike miekg, the TSIG must be the last record and the
+            // last octets: what follows it is not under the MAC.
+            if i + 1 != ar.to_u64() || r.pos != msg.len() { fail TsigError.NotLast }
             found = .Some(rr)
             break
         }
@@ -307,8 +375,7 @@ pub fn tsig_verify_at(msg: [u8], key: TsigKey, request_mac: [u8], timers_only: b
     if t.time_signed == 0 { t.time_signed = now }
     if t.fudge == 0 { t.fudge = TSIG_FUDGE }
     let data = tsig_buffer(stripped.view_of(),record.name,record.ttl,t,request_mac,timers_only)?
-    let mac = tsig_mac(t.algorithm,key,data.view_of())?
-    if !std.crypto.ct_eq(mac.view_of(),t.mac.view_of()) { fail TsigError.Sig }
+    dns.TsigProvider.verify(RR { name: record.name.clone(), class: record.class, ttl: record.ttl, data: .Tsig(t.clone()) },data.view_of())?
     let skew = if now < t.time_signed { t.time_signed - now } else { now - t.time_signed }
     if t.fudge.to_u64() < skew { fail TsigError.Time }
     record

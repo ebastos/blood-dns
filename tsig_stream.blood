@@ -1,0 +1,90 @@
+namespace dns
+
+// TSIG over a multi-message answer (an AXFR or IXFR stream, RFC 8945
+// section 5.3.1), as miekg's `Transfer` and server chain it: each
+// message's MAC is the request MAC of the next, the first message signs
+// the full TSIG variables and later ones the timers alone.
+
+/// The running state of a TSIG-signed stream: the MAC to chain into the
+/// next message, whether the next one is timers-only, and how many
+/// unsigned messages came since the last signed one. A sender and a
+/// receiver each keep one, from the request's MAC (`new`), and pass every
+/// message through `sign` or `verify` in order, with the key from the
+/// `TsigProvider`.
+///
+/// The safe policy, for peers that sign every message (BIND, NSD 4.3 and
+/// later, miekg): require `unsigned_run() == 0` after every message, and
+/// end the transfer otherwise. That also refuses an unsigned first
+/// message, and an unsigned last one.
+///
+/// Unsigned messages are not authenticated here. As miekg does, and laxer
+/// than RFC 8945 section 5.3.1: a message with no TSIG record last is
+/// taken unsigned, with no limit (the RFC allows 99 in a row) and also as
+/// the first or last message; its octets are not in the next MAC (the
+/// RFC puts them there), so a peer that leaves messages unsigned the
+/// RFC's way does not verify. Whoever can write to the stream can insert
+/// unsigned messages, or strip the TSIG from the last one and change it,
+/// and no MAC fails; a TSIG stripped in the middle shows only when the
+/// next signed message's MAC fails. Checking `unsigned_run()` under 100
+/// after each message and 0 at the end gives the RFC's shape only, not
+/// its protection.
+pub struct TsigStream { mac: Vec<u8>, timers_only: bool, unsigned: u64 }
+
+/// A stream answering a request whose MAC is `request_mac` (empty for an
+/// unsigned request): the first message signs with it and the full TSIG
+/// variables.
+pub fn TsigStream.new(request_mac: [u8]) -> TsigStream {
+    TsigStream { mac: request_mac.to_vec(), timers_only: false, unsigned: 0 }
+}
+
+/// The MAC the next message chains over: the last signed message's (empty
+/// after a BADKEY or BADSIG one, which has none), or the request's.
+pub fn TsigStream.mac(s: TsigStream) -> [u8] from { s } { s.mac.view_of() }
+
+/// The number of unsigned messages since the last signed one (or the
+/// start).
+pub fn TsigStream.unsigned_run(s: TsigStream) -> u64 { s.unsigned }
+
+/// miekg's server `WriteMsg` in a transfer: signs `m` with
+/// `tsig_generate_with`, chaining the stream's MAC, if its last additional
+/// record is TSIG; otherwise packs it unsigned (uncompressed), the MAC
+/// kept. Later messages are timers-only either way. On failure the
+/// stream is unchanged.
+pub fn TsigStream.sign(mut s: TsigStream, m: Msg, now: u64) -> Vec<u8> needs { dns.TsigProvider } fails { TsigError, Error } {
+    if m.tsig().is_none() {
+        let wire = m.pack(false)?
+        s.timers_only = true
+        s.unsigned += 1
+        return wire
+    }
+    let (wire, mac) = m.tsig_generate_with(s.mac.view_of(),s.timers_only,now)?
+    s.mac = mac
+    s.timers_only = true
+    s.unsigned = 0
+    wire
+}
+
+/// miekg `Transfer.ReadMsg` in a transfer: decodes `msg` (a `dns.Error`
+/// if it does not), then, if its last additional record is TSIG, checks
+/// it with `tsig_verify_with`, chaining the stream's MAC, and takes the
+/// MAC of the record it checked for the next message. That record must
+/// be the message's only TSIG and its last octets (`.NotLast`, stricter
+/// than miekg, which verifies the first TSIG; see `tsig_verify_at`), so
+/// the MAC chained is the one verified. A message with no TSIG last (one
+/// before other records included) is unsigned (see `TsigStream`). Later messages are timers-only either
+/// way. Returns the decoded message, TSIG record included. On failure the
+/// stream is unchanged, and the caller ends the transfer (as miekg's
+/// does: the next message would chain over a MAC not taken).
+pub fn TsigStream.verify(mut s: TsigStream, msg: [u8], now: u64) -> Msg needs { dns.TsigProvider } fails { TsigError, Error } {
+    let m = unpack(msg)?
+    match m.tsig() {
+        .Some(_) => {
+            let rr = tsig_verify_with(msg,s.mac.view_of(),s.timers_only,now)?
+            s.mac = (tsig_of(rr) ?? zero_tsig()).mac
+            s.unsigned = 0
+        }
+        .None => { s.unsigned += 1 }
+    }
+    s.timers_only = true
+    m
+}

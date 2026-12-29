@@ -412,7 +412,7 @@ func tamperTsig(r *rand.Rand, c tsigVerifyCase) tsigVerifyCase {
 	w := append([]byte(nil), c.msg...)
 	c.tamper = "none"
 	start, ownerEnd, algStart, algEnd, ok := tsigLayout(w)
-	switch r.Intn(17) {
+	switch r.Intn(20) {
 	case 0, 1:
 	case 2:
 		c.tamper = "header bit"
@@ -443,6 +443,22 @@ func tamperTsig(r *rand.Rand, c tsigVerifyCase) tsigVerifyCase {
 		c.tamper = "record after"
 		w = append(w, 1, 'a', 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1)
 		w[11]++
+	case 17:
+		// Forged records and a copy of the TSIG after it, so the
+		// last record is a TSIG: .NotLast in Blood. miekg verifies
+		// the first TSIG, and the count it MACs no longer matches.
+		if !ok {
+			break
+		}
+		c.tamper = "forged after"
+		w = appendForged(w, w[start:])
+	case 19:
+		// ARCOUNT one past the TSIG, nothing after it.
+		c.tamper = "count past tsig"
+		w[11]++
+	case 18:
+		c.tamper = "trailing bytes"
+		w = append(w, tsigBytes(r, 1+r.Intn(4))...)
 	case 9:
 		c.tamper = "notauth"
 		w[3] = w[3]&0xf0 | dns.RcodeNotAuth
@@ -529,8 +545,74 @@ func partialRecord(w []byte, off int) bool {
 	return err != nil || !bytes.Equal(buf[:n], w[off:end])
 }
 
+// forgedA is an A record, forged.example. 192.0.2.66, uncompressed.
+var forgedA = []byte{6, 'f', 'o', 'r', 'g', 'e', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, 1, 0, 1, 0, 0, 0x0e, 0x10, 0, 4, 192, 0, 2, 66}
+
+// appendForged is w with forgedA and then tsig (a copy of its TSIG
+// record, or nothing) appended, ARCOUNT raised to match.
+func appendForged(w, tsig []byte) []byte {
+	out := append(append(append([]byte(nil), w...), forgedA...), tsig...)
+	ar := int(out[10])<<8 | int(out[11]) + 1
+	if len(tsig) > 0 {
+		ar++
+	}
+	out[10], out[11] = byte(ar>>8), byte(ar)
+	return out
+}
+
+const notLastText = "dns: TSIG not last RR in additional"
+
+// tsigNotLast is whether the first TSIG in the additional section of w,
+// as miekg's stripTsig finds it, is followed by a record or by octets.
+func tsigNotLast(w []byte) bool {
+	if len(w) < 12 {
+		return false
+	}
+	be := func(i int) int { return int(w[i])<<8 | int(w[i+1]) }
+	qd, an, ns, ar := be(4), be(6), be(8), be(10)
+	off := 12
+	for i := 0; i < qd; i++ {
+		_, o, err := dns.UnpackDomainName(w, off)
+		if err != nil {
+			return false
+		}
+		off = o + 4
+	}
+	for i := 0; i < an+ns+ar; i++ {
+		rr, o, err := dns.UnpackRR(w, off)
+		if err != nil || rr == nil {
+			return false
+		}
+		off = o
+		if i >= an+ns && rr.Header().Rrtype == dns.TypeTSIG {
+			return i != an+ns+ar-1 || off != len(w)
+		}
+	}
+	return false
+}
+
+// mustNotLast is whether Blood must refuse c with .NotLast: its first
+// TSIG is not last (tsigNotLast), and miekg got past the checks Blood
+// makes before it (no additional records, NOTAUTH, decoding).
+func mustNotLast(c tsigVerifyCase) bool {
+	if !tsigNotLast(c.msg) || emptySecret(c.secret) {
+		return false
+	}
+	switch c.want {
+	case dns.ErrNoSig.Error(), dns.ErrAuth.Error(), "unpack":
+		return false
+	}
+	return true
+}
+
 // tsigVerifyBucket names a known divergence for a verify case, or "".
 func tsigVerifyBucket(c tsigVerifyCase, signed []byte, got string) string {
+	if got == notLastText && tsigNotLast(c.msg) {
+		// Blood refuses a TSIG with a record or octets after it
+		// (README). miekg verifies the first TSIG: octets after it
+		// are ignored (ok), records after it fail on ARCOUNT less one.
+		return "TSIG not last, miekg " + c.want
+	}
 	if emptySecret(c.secret) && got == emptyKeyText {
 		return "empty secret"
 	}
@@ -575,6 +657,10 @@ func testTsigVerify(t *testing.T, r *rand.Rand, signed []tsigVerifyCase, what st
 	for i, c := range cases {
 		if emptySecret(c.secret) && rows[i] != emptyKeyText {
 			t.Errorf("%s case %d %q: empty secret not refused: %s", what, i, c.line(), rows[i])
+			continue
+		}
+		if mustNotLast(c) && rows[i] != notLastText && tsigVerifyBucket(c, originals[i], rows[i]) == "" {
+			t.Errorf("%s case %d (%s) %q: want %s, got %s", what, i, c.tamper, c.line(), notLastText, rows[i])
 			continue
 		}
 		if bloodClass(rows[i]) != c.want {

@@ -39,7 +39,8 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 5. Transaction security
    - TSIG sign/verify (HMAC-SHA1/224/256/384/512) for client, server and multi-message transfers.
      - Done: single messages (`Msg.tsig_generate`, `tsig_verify`, miekg's request MAC chaining, timers-only, fudge and BADKEY/BADSIG/BADTIME rules; SHA-224 and HMAC-SHA224 ported, HMAC-MD5 unsupported as in miekg).
-     - Next: multi-message (AXFR) chaining.
+     - Done: multi-message (AXFR/IXFR) chaining (`TsigStream`, miekg's laxer unsigned-message rules) and the `TsigProvider` service (`Hmac` key layer, `None` default).
+     - Next: a key-by-name provider (miekg's `TsigSecret` map) with the server and `Transfer` work. It must pin the key name and algorithm of the request across a stream (and a response to its request), refusing a message signed under another key or algorithm, even one it holds.
    - SIG(0) sign/verify, reusing the DNSSEC signers.
 
 6. Client parity

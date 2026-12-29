@@ -1,0 +1,287 @@
+namespace dns
+
+// Message `i` of a test AXFR answer: two A records, ID 7, and a TSIG
+// stub under testkey. at `time` (none if `signed` is false).
+priv fn stream_msg(i: u64, time: u64, signed: bool) -> Msg {
+    let m = Msg { id: 7, flags: 0x8400, question: [Question { name: "example.com.", qtype: AXFR }] }
+    for j in 0..2u64 {
+        m.answer.push(RR { name: "h$i.example.com.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits((i * 2 + j).to_u32())) })
+    }
+    if signed { m.set_tsig("testkey.",HMAC_SHA256,300,time) }
+    m
+}
+
+// The outcome of `s.verify(w,now)` as text: "ok", "unsigned" or the
+// error.
+priv fn stream_verify_text(mut s: TsigStream, w: [u8], now: u64) -> str needs { dns.TsigProvider } {
+    try { let m = s.verify(w,now)?; if m.tsig().is_some() { "ok" } else { "unsigned" } } catch {
+        TsigError.Sig => TsigError.Sig.to_string(),
+        TsigError.Time => TsigError.Time.to_string(),
+        TsigError.KeyAlg => TsigError.KeyAlg.to_string(),
+        TsigError.NoSig => TsigError.NoSig.to_string(),
+        TsigError.Auth => TsigError.Auth.to_string(),
+        TsigError.NotLast => TsigError.NotLast.to_string(),
+        TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
+        TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
+        TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
+        e => "unpack $e",
+    }
+}
+
+// The outcome of `s.sign(m,now)` as text: "ok" or the error.
+priv fn stream_sign_text(mut s: TsigStream, m: Msg, now: u64) -> str needs { dns.TsigProvider } {
+    try { let _ = s.sign(m,now)?; "ok" } catch {
+        TsigError.Sig => TsigError.Sig.to_string(),
+        TsigError.Time => TsigError.Time.to_string(),
+        TsigError.KeyAlg => TsigError.KeyAlg.to_string(),
+        TsigError.NoSig => TsigError.NoSig.to_string(),
+        TsigError.Auth => TsigError.Auth.to_string(),
+        TsigError.NotLast => TsigError.NotLast.to_string(),
+        TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
+        TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
+        TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
+        e => "unpack $e",
+    }
+}
+
+// The wires of `msgs` signed as one stream answering `request_mac`.
+priv fn stream_sign_all(msgs: Vec<Msg>, request_mac: [u8], now: u64) -> Vec<Vec<u8>> needs { dns.TsigProvider } fails { TsigError, Error } {
+    let s = TsigStream.new(request_mac)
+    let out: Vec<Vec<u8>> = []
+    for m in msgs.view_of() { out.push(s.sign(m,now)?) }
+    out
+}
+
+// Each message's outcome verifying `wires` as one stream ("ok",
+// "unsigned" or the error), up to the first error; then the unsigned run.
+priv fn stream_verify_all(wires: Vec<Vec<u8>>, request_mac: [u8], now: u64) -> Vec<str> needs { dns.TsigProvider } {
+    let s = TsigStream.new(request_mac)
+    let out: Vec<str> = []
+    for w in wires.view_of() {
+        let r = stream_verify_text(mut s,w.view_of(),now)
+        out.push(r.clone())
+        if r != "ok" && r != "unsigned" { return out }
+    }
+    out.push("run ${s.unsigned_run()}")
+    out
+}
+
+// `m` without its last additional record (its TSIG stub).
+priv fn Msg.unsigned_copy(m: Msg) -> Msg {
+    let c = m.clone()
+    c.additional.truncate(c.additional.len() - 1)
+    c
+}
+
+priv fn stream_key() -> TsigKey fails { TsigError } { TsigKey.from_base64(TSIG_TEST_SECRET)? }
+
+test "a TSIG stream chains each MAC into the next, timers-only after the first" {
+    let key = stream_key()?
+    defer key.wipe()
+    let now = TSIG_TEST_TIME
+    let req = [9u8; 32]
+    let msgs: Vec<Msg> = []
+    for i in 0..4u64 { msgs.push(stream_msg(i,now,true)) }
+    let wires = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(msgs,req[..],now)? }
+    // The same as tsig_generate_at chained by hand.
+    let mac = req[..].to_vec()
+    for i in 0..4u64 {
+        let (w, next) = msgs[i].tsig_generate_at(key,mac.view_of(),i > 0,now)?
+        assert w == wires[i]
+        mac = next
+    }
+    let got = provide { dns.TsigProvider.Hmac(key) } { stream_verify_all(wires,req[..],now) }
+    assert got == ["ok", "ok", "ok", "ok", "run 0"]
+    // Each later message verifies alone, timers-only over the one before.
+    let prev = (tsig_of(unpack(wires[1].view_of())?.tsig() ?? fail std.Malformed { at: 0 }) ?? zero_tsig()).mac
+    let _ = tsig_verify_at(wires[2].view_of(),key,prev.view_of(),true,now)?
+    assert tsig_outcome(wires[2].view_of(),TSIG_TEST_SECRET,prev.view_of(),false,now) == "dns: bad signature"
+    // Another request MAC, another time.
+    let other = provide { dns.TsigProvider.Hmac(key) } { stream_verify_all(wires,[8u8; 32][..],now) }
+    assert other == ["dns: bad signature"]
+    let late = provide { dns.TsigProvider.Hmac(key) } { stream_verify_all(wires,req[..],now + 301) }
+    assert late == ["dns: bad time"]
+}
+
+test "a dropped, reordered or replaced message breaks a TSIG stream" {
+    let key = stream_key()?
+    defer key.wipe()
+    let now = TSIG_TEST_TIME
+    let msgs: Vec<Msg> = []
+    for i in 0..4u64 { msgs.push(stream_msg(i,now,true)) }
+    let wires = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(msgs,[],now)? }
+    // A second stream under the same key, other records.
+    let others: Vec<Msg> = []
+    for i in 10..14u64 { others.push(stream_msg(i,now,true)) }
+    let wires2 = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(others,[],now)? }
+    let dropped = [wires[0].clone(), wires[2].clone(), wires[3].clone()].to_vec()
+    let swapped = [wires[0].clone(), wires[2].clone(), wires[1].clone(), wires[3].clone()].to_vec()
+    let replaced = [wires[0].clone(), wires2[1].clone(), wires[2].clone(), wires[3].clone()].to_vec()
+    let first = [wires[1].clone(), wires[2].clone()].to_vec()
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(dropped,[],now) == ["ok", "dns: bad signature"]
+        assert stream_verify_all(swapped,[],now) == ["ok", "dns: bad signature"]
+        assert stream_verify_all(replaced,[],now) == ["ok", "dns: bad signature"]
+        // A later message is not a first one: it signs the timers only.
+        assert stream_verify_all(first,[],now) == ["dns: bad signature"]
+        // The last message dropped: the receiver cannot tell (miekg's
+        // transfer stops at the closing SOA).
+        assert stream_verify_all(wires[0..3].to_vec(),[],now) == ["ok", "ok", "ok", "run 0"]
+    }
+}
+
+test "unsigned messages in a TSIG stream are taken as miekg takes them" {
+    let key = stream_key()?
+    defer key.wipe()
+    let now = TSIG_TEST_TIME
+    // Signed, unsigned, unsigned, signed: the sender keeps its MAC over
+    // the unsigned ones, which are not in the next MAC (RFC 8945 puts
+    // them there).
+    let msgs = [stream_msg(0,now,true), stream_msg(1,now,false), stream_msg(2,now,false), stream_msg(3,now,true)].to_vec()
+    let s = TsigStream.new([])
+    let wires: Vec<Vec<u8>> = []
+    provide { dns.TsigProvider.Hmac(key) } {
+        for m in msgs.view_of() { wires.push(s.sign(m,now)?) }
+    }
+    assert s.unsigned_run() == 0
+    assert wires[1] == msgs[1].pack(false)?
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(wires,[],now) == ["ok", "unsigned", "unsigned", "ok", "run 0"]
+        // The unsigned messages can be changed: miekg does not cover them.
+        let changed = wires.clone()
+        changed[1][wires[1].len() - 1] ^= 1
+        assert stream_verify_all(changed,[],now) == ["ok", "unsigned", "unsigned", "ok", "run 0"]
+    }
+    // An unsigned first message: the next is timers-only all the same,
+    // over the request MAC.
+    let late_start = [stream_msg(0,now,false), stream_msg(1,now,true)].to_vec()
+    let ls = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(late_start,[3u8; 20][..],now)? }
+    let (w1, _) = late_start[1].tsig_generate_at(key,[3u8; 20][..],true,now)?
+    assert ls[1] == w1
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(ls,[3u8; 20][..],now) == ["unsigned", "ok", "run 0"]
+    }
+    // A TSIG stripped from a signed message: taken unsigned, and the next
+    // signed one fails; stripped from the last, nothing fails, but the
+    // unsigned run is not 0.
+    let signed: Vec<Msg> = []
+    for i in 0..3u64 { signed.push(stream_msg(i,now,true)) }
+    let all = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(signed,[],now)? }
+    let strip_mid = all.clone()
+    strip_mid[1] = signed[1].unsigned_copy().pack(false)?
+    let strip_last = all.clone()
+    strip_last[2] = signed[2].unsigned_copy().pack(false)?
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(strip_mid,[],now) == ["ok", "unsigned", "dns: bad signature"]
+        assert stream_verify_all(strip_last,[],now) == ["ok", "ok", "unsigned", "run 1"]
+    }
+}
+
+test "a TSIG stream through BADSIG, a bad message and no provider" {
+    let key = stream_key()?
+    defer key.wipe()
+    let now = TSIG_TEST_TIME
+    // A BADSIG message has no MAC: the stream's MAC is then empty.
+    let bad = stream_msg(0,now,true)
+    let n = bad.additional.len()
+    match bad.additional[n-1].data {
+        .Tsig(t) => {
+            let t2 = t.clone()
+            t2.error = BADSIG
+            bad.additional[n-1].data = .Tsig(t2)
+        }
+        _ => fail std.Malformed { at: 0 }
+    }
+    let s = TsigStream.new([5u8; 32][..])
+    provide { dns.TsigProvider.Hmac(key) } {
+        let _ = s.sign(bad,now)?
+        assert s.mac().is_empty()
+        // A failure leaves the stream as it was.
+        let t = TsigStream.new([5u8; 32][..])
+        assert stream_verify_text(mut t,[0u8, 1][..],now) == "unpack Error.ShortPacket"
+        assert t.mac() == [5u8; 32][..]
+        let w = s.sign(stream_msg(1,now,true),now)?
+        assert stream_verify_text(mut t,w.view_of(),now) == "dns: bad signature"
+        assert t.mac() == [5u8; 32][..]
+        assert t.unsigned_run() == 0
+    }
+    // The default provider has no secrets.
+    let d = TsigStream.new([])
+    let w = tsig_wire(now)?
+    provide { dns.TsigProvider.None } {
+        assert stream_sign_text(mut d,stream_msg(0,now,true),now) == "dns: no secrets defined"
+        assert stream_verify_text(mut d,w.view_of(),now) == "dns: no secrets defined"
+    }
+    assert d.mac().is_empty()
+}
+
+// A provider with a key per name, as a server would plug in its secrets:
+// testkey. has the test secret, every other name none.
+priv layer dns.TsigProvider.TestKeys: dns.TsigProvider {
+    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
+        if canonical_name(rr.name) != "testkey." { fail TsigError.Secret }
+        let key = stream_key()?
+        defer key.wipe()
+        provide { dns.TsigProvider.Hmac(key) } { dns.TsigProvider.generate(rr,data)? }
+    }
+    fn verify(rr: RR, data: [u8]) fails { TsigError } {
+        if canonical_name(rr.name) != "testkey." { fail TsigError.Secret }
+        let key = stream_key()?
+        defer key.wipe()
+        provide { dns.TsigProvider.Hmac(key) } { dns.TsigProvider.verify(rr,data)? }
+    }
+}
+
+test "a TsigProvider picks the key by name" {
+    let now = TSIG_TEST_TIME
+    provide { dns.TsigProvider.TestKeys } {
+        let _ = tsig_verify_with(tsig_wire(now)?.view_of(),[],false,now)?
+        let m = stream_msg(0,now,true)
+        let (w, _) = m.tsig_generate_with([],false,now)?
+        let _ = tsig_verify_with(w.view_of(),[],false,now)?
+        let other = stream_msg(0,now,false)
+        other.set_tsig("otherkey.",HMAC_SHA256,300,now)
+        let o = TsigStream.new([])
+        assert stream_sign_text(mut o,other,now) == "dns: no secrets defined"
+    }
+}
+
+test "a TSIG stream refuses a TSIG with records or octets after it" {
+    let key = stream_key()?
+    defer key.wipe()
+    let now = TSIG_TEST_TIME
+    let msgs: Vec<Msg> = []
+    for i in 0..3u64 { msgs.push(stream_msg(i,now,true)) }
+    let wires = provide { dns.TsigProvider.Hmac(key) } { stream_sign_all(msgs,[],now)? }
+    // Forged records and a copy of the TSIG appended: .NotLast, the
+    // stream unchanged (miekg's MAC fails on the raised count).
+    let forged = wires.clone()
+    forged[1] = with_record_after(wires[1].view_of(),true)
+    let s = TsigStream.new([])
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(forged,[],now) == ["ok", "dns: TSIG not last RR in additional"]
+        assert stream_verify_text(mut s,wires[0].view_of(),now) == "ok"
+        let mac = s.mac().to_vec()
+        assert stream_verify_text(mut s,forged[1].view_of(),now) == "dns: TSIG not last RR in additional"
+        assert s.mac() == mac.view_of() && s.unsigned_run() == 0
+        assert stream_verify_text(mut s,wires[1].view_of(),now) == "ok"
+    }
+    // Octets after the TSIG: .NotLast (miekg ignores them).
+    let trailing = wires.clone()
+    trailing[2].push(0)
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(trailing,[],now) == ["ok", "ok", "dns: TSIG not last RR in additional"]
+    }
+    // A record after the only TSIG: unsigned, as in miekg. In the middle
+    // the next MAC fails; last, only the unsigned run tells.
+    let mid = wires.clone()
+    mid[1] = with_record_after(wires[1].view_of(),false)
+    let last = wires.clone()
+    last[2] = with_record_after(wires[2].view_of(),false)
+    provide { dns.TsigProvider.Hmac(key) } {
+        assert stream_verify_all(mid,[],now) == ["ok", "unsigned", "dns: bad signature"]
+        assert stream_verify_all(last,[],now) == ["ok", "ok", "unsigned", "run 1"]
+    }
+}

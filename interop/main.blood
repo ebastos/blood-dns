@@ -712,9 +712,96 @@ priv fn tsig() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.M
             dns.TsigError.HexOverflow => tsig_text(.HexOverflow),
             dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
+            dns.TsigError.Secret => tsig_text(.Secret),
             dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
             dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
             dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
+            e => fail e,
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// One TSIG stream: "sign", the hex base64 secret, the hex request MAC,
+// now and the hex messages (comma-separated, each with its TSIG stub or
+// none). Out: "ok", the signed messages and the stream's last MAC.
+priv fn stream_sign_case(f: Vec<str>) -> str fails { dns.TsigError, dns.Error, std.Malformed, std.Overflow } {
+    if f.len() < 5 { fail std.Malformed { at: 0 } }
+    let key = dns.TsigKey.from_base64(hex_text(f[1])?)?
+    defer key.wipe()
+    let s = dns.TsigStream.new(std.enc.hex_decode_vec(f[2])?.view_of())
+    let now = num(f[3])?
+    let out: Vec<str> = []
+    provide { dns.TsigProvider.Hmac(key) } {
+        for h in f[4].split(",") {
+            let m = dns.unpack(std.enc.hex_decode_vec(h)?.view_of())?
+            out.push(std.enc.hex_str(s.sign(m,now)?.view_of()))
+        }
+    }
+    "ok\t${std.text.join(out,",")}\t${std.enc.hex_str(s.mac())}"
+}
+
+// One message of a stream verified: "ok" or "unsigned".
+priv fn stream_step(mut s: dns.TsigStream, h: str, now: u64) -> str needs { dns.TsigProvider } fails { dns.TsigError, dns.Error, std.Malformed } {
+    let m = s.verify(std.enc.hex_decode_vec(h)?.view_of(),now)?
+    if m.tsig().is_some() { "ok" } else { "unsigned" }
+}
+
+// "verify", as "sign" but the messages signed. Out: each message's
+// outcome ("ok", "unsigned", the TsigError text or "unpack" and the
+// kind), up to the first failure, then "run" and the unsigned run.
+priv fn stream_verify_case(f: Vec<str>) -> str fails { dns.TsigError, dns.Error, std.Malformed, std.Overflow } {
+    if f.len() < 5 { fail std.Malformed { at: 0 } }
+    let key = dns.TsigKey.from_base64(hex_text(f[1])?)?
+    defer key.wipe()
+    let s = dns.TsigStream.new(std.enc.hex_decode_vec(f[2])?.view_of())
+    let now = num(f[3])?
+    let out: Vec<str> = []
+    provide { dns.TsigProvider.Hmac(key) } {
+        for h in f[4].split(",") {
+            let r = try { stream_step(mut s,h,now)? } catch {
+                dns.TsigError.Sig => tsig_text(.Sig),
+                dns.TsigError.Time => tsig_text(.Time),
+                dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
+                dns.TsigError.NoSig => tsig_text(.NoSig),
+                dns.TsigError.Auth => tsig_text(.Auth),
+                dns.TsigError.NotLast => tsig_text(.NotLast),
+                dns.TsigError.HexOverflow => tsig_text(.HexOverflow),
+                dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
+                dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
+                dns.TsigError.Secret => tsig_text(.Secret),
+                dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
+                dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
+                dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
+                e => fail e,
+            }
+            out.push(r.clone())
+            if r != "ok" && r != "unsigned" { return std.text.join(out,"\t") }
+        }
+    }
+    out.push("run ${s.unsigned_run()}")
+    std.text.join(out,"\t")
+}
+
+// TSIG streams, one per line (see stream_sign_case, stream_verify_case).
+priv fn tsig_stream() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        let res = try { if f[0] == "sign" { stream_sign_case(f)? } else { stream_verify_case(f)? } } catch {
+            dns.TsigError.Sig => tsig_text(.Sig),
+            dns.TsigError.Time => tsig_text(.Time),
+            dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
+            dns.TsigError.NoSig => tsig_text(.NoSig),
+            dns.TsigError.Auth => tsig_text(.Auth),
+            dns.TsigError.NotLast => tsig_text(.NotLast),
+            dns.TsigError.HexOverflow => tsig_text(.HexOverflow),
+            dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
+            dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
+            dns.TsigError.Secret => tsig_text(.Secret),
             e => fail e,
         }
         out.push_str(res)
@@ -742,6 +829,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "nsec3" { nsec3()?; return }
         if mode == "nsec" { nsec()?; return }
         if mode == "tsig" { tsig()?; return }
+        if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
