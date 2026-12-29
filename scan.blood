@@ -650,8 +650,11 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 ///
 /// The RDATA syntax so far covers A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA,
 /// TXT, SPF, AVC, NINFO, SRV, CAA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA,
-/// OPENPGPKEY, URI, NAPTR, CERT, LOC, SVCB and HTTPS, and the RFC 3597
-/// `\# len hex` form for every type.
+/// OPENPGPKEY, URI, NAPTR, CERT, LOC, SVCB, HTTPS, DS, CDS, DLV, TA,
+/// DNSKEY, CDNSKEY, KEY, RKEY, RRSIG, SIG, NSEC, NSEC3, NSEC3PARAM, CSYNC
+/// and ZONEMD, and the RFC 3597 `\# len hex` form for every type. Hex,
+/// base64 and base32hex fields are decoded here, failing with Go's error
+/// text where miekg fails at pack.
 /// Other typed types fail with "… presentation format not supported yet",
 /// and $ORIGIN, $TTL, $INCLUDE and $GENERATE with "directives are not
 /// supported yet".

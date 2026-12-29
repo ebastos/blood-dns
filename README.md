@@ -117,38 +117,51 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   with a `dns.ParseError` whose `to_string()` is miekg's error text,
   positions included. A, AAAA, NS, CNAME, PTR, DNAME, MX, SOA, SRV, TXT,
   SPF, AVC, NINFO, CAA, HINFO, RP, AFSDB, SSHFP, TLSA, SMIMEA, OPENPGPKEY,
-  URI, NAPTR, CERT (with miekg's mnemonics), LOC, SVCB and HTTPS have their
-  own syntax; SVCB and HTTPS take miekg's SvcParam syntax, with pairs and
-  mandatory keys kept in the order written and a repeated key refused at
-  pack, as in miekg; LOC numbers follow Go's `ParseFloat` (an altitude
-  below -100000m wraps, as in miekg). miekg's altitude depends on the
-  platform: arm64, ppc64 and s390x fuse its multiply and add into one
-  rounding, and arm64 saturates a value of 2^63 or more where amd64 gives
-  0; Blood always gives amd64's result; every type takes RFC 3597
-  `\# len hex`, and a typed one unpacks it (extra octets ignored, as miekg
-  does). No RDATA at all gives the RFC 2136 empty value. Other types fail
-  with `<TYPE> presentation format not supported yet`, and `$` directives
-  with `directives are not supported yet`, where miekg applies them (a lone
+  URI, NAPTR, CERT (with miekg's mnemonics), LOC, SVCB, HTTPS, DS, CDS,
+  DLV, TA, DNSKEY, CDNSKEY, KEY, RKEY, RRSIG, SIG, NSEC, NSEC3, NSEC3PARAM,
+  CSYNC and ZONEMD have their own syntax; RRSIG and SIG times are
+  `YYYYMMDDHHMMSS` (as Go's `time.Parse` reads it, a fraction of a second
+  ignored) or seconds, and type bitmaps are kept in the order written,
+  repeats included, as in miekg; SVCB and HTTPS take miekg's SvcParam
+  syntax, with pairs and mandatory keys kept in the order written and a
+  repeated key refused at pack, as in miekg; LOC numbers follow Go's
+  `ParseFloat` (an altitude below -100000m wraps, as in miekg). miekg's
+  altitude depends on the platform: arm64, ppc64 and s390x fuse its
+  multiply and add into one rounding, and arm64 saturates a value of 2^63
+  or more where amd64 gives 0; Blood always gives amd64's result; every
+  type takes RFC 3597 `\# len hex`, and a typed one unpacks it (extra
+  octets ignored, as miekg does). No RDATA at all gives the RFC 2136 empty
+  value. Other types fail with
+  `<TYPE> presentation format not supported yet`, and `$` directives with
+  `directives are not supported yet`, where miekg applies them (a lone
   `$TTL` or `$ORIGIN` line gives no record). `dns.string_to_ttl` ports
   `stringToTTL`. For the types above `new_rr(rr.to_string()) == rr`, except
   with empty RDATA, a CAA value or URI target octet `\` (its text is
-  ambiguous, as in miekg) or an unknown or reserved key name in SVCB
-  mandatory (it is key 65535, which prints as nothing), and interop checks
-  new_rr against miekg on random record text, edge cases and mutations:
-  same accept/reject, errors, wire and text. Known divergences: names get
-  canonical escapes, and a name escape the packer refuses (`\1x`, `\256`, a
-  final lone backslash) fails to parse; hex (RFC 3597 bodies of untyped
-  types, SSHFP, TLSA, SMIMEA) and base64 (OPENPGPKEY, CERT) are decoded at
-  parse time, where miekg fails at pack with the same Go error text; a
-  typed RFC 3597 body Blood cannot unpack fails as
-  `bad RFC3597 Rdata for <TYPE>`, not with miekg's unpack error; a CAA tag
-  that is not UTF-8 is refused. With no RDATA miekg packs zero fields (20
-  octets for SOA); Blood packs an empty RDATA, and prints HINFO as `"" ""`.
-  RDATA that ends before a name, which miekg leaves empty, counts as this
-  case. A line that starts with a blank has the empty owner, as in miekg,
-  which packs it as the root; Blood's pack refuses it. Likewise an OPT
-  record parses with any owner, but Blood packs OPT only with the root as
-  owner.
+  ambiguous, as in miekg), an unknown or reserved key name in SVCB
+  mandatory (it is key 65535, which prints as nothing), type 0 or 65535 in
+  a type bitmap or as an RRSIG or SIG type covered (they print as `None`
+  and `Reserved`, which do not parse) or an NSEC3 with an empty next hashed
+  owner and types (its first type reads back as the owner), and interop
+  checks new_rr against miekg on random record text, edge cases and
+  mutations: same accept/reject, errors, wire and text. Known divergences:
+  names get canonical escapes, and a name escape the packer refuses (`\1x`,
+  `\256`, a final lone backslash) fails to parse; hex (RFC 3597 bodies of
+  untyped types, SSHFP, TLSA, SMIMEA, DS and its kin, ZONEMD, NSEC3 and
+  NSEC3PARAM salts), base64 (OPENPGPKEY, CERT, DNSKEY and its kin, RRSIG,
+  SIG) and base32hex (the NSEC3 next hashed owner) are decoded at parse
+  time, where miekg fails at pack with the same Go error text; a typed RFC
+  3597 body Blood cannot unpack fails as `bad RFC3597 Rdata for <TYPE>`,
+  not with miekg's unpack error; a CAA tag that is not UTF-8 is refused;
+  miekg packs an NSEC3 hash length of 20 whatever the hash decodes to, an
+  NSEC3 salt of 128 octets or more and an NSEC3PARAM salt over 255 octets
+  with a wrapped length, where Blood packs the decoded lengths and refuses
+  to pack a salt or next hashed owner over 255 octets. With no RDATA miekg
+  packs zero fields (20 octets for SOA); Blood packs an empty RDATA, and
+  prints HINFO as `"" ""`. RDATA that ends before a name, which miekg
+  leaves empty, counts as this case. A line that starts with a blank has
+  the empty owner, as in miekg, which packs it as the root; Blood's pack
+  refuses it. Likewise an OPT record parses with any owner, but Blood packs
+  OPT only with the root as owner.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`

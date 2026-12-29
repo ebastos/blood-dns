@@ -50,6 +50,27 @@ test "new_rr reads back the text of every record it parses" {
             .DohPath(std.bytes.of_str("/q{?dns}\\;")), .Local { key: 65534, value: [0,34,32,92] },
             .Mandatory([SVC_PORT,SVC_ALPN,9]), .Local { key: 9, value: [] }] }) },
         RR { name: owner.clone(), data: .Svcb(Svcb { priority: 0, target: ".", params: [] }) },
+        RR { name: owner.clone(), data: .Ds(Ds { key_tag: 60485, algorithm: 5, digest_type: 1, digest: [43,177,131] }) },
+        RR { name: owner.clone(), data: .Cds(Ds { key_tag: 0, algorithm: 0, digest_type: 0, digest: [] }) },
+        RR { name: owner.clone(), data: .Dlv(Ds { key_tag: 1, algorithm: 255, digest_type: 2, digest: [0] }) },
+        RR { name: owner.clone(), data: .Ta(Ds { key_tag: 2, algorithm: 8, digest_type: 2, digest: [255,254] }) },
+        RR { name: owner.clone(), data: .Dnskey(Dnskey { flags: 257, protocol: 3, algorithm: 8, public_key: [3,1,0,1] }) },
+        RR { name: owner.clone(), data: .Cdnskey(Dnskey { flags: 0, protocol: 3, algorithm: 0, public_key: [] }) },
+        RR { name: owner.clone(), data: .Key(Dnskey { flags: 65535, protocol: 255, algorithm: 253, public_key: [1] }) },
+        RR { name: owner.clone(), data: .Rkey(Dnskey { flags: 1, protocol: 2, algorithm: 3, public_key: [1,2] }) },
+        RR { name: owner.clone(), data: .Rrsig(Rrsig { type_covered: A, algorithm: 8, labels: 2, orig_ttl: 3600,
+            expiration: 4294967295, inception: 0, key_tag: 12345, signer_name: "sig\\.ner.example.", signature: [3,1,0,1] }) },
+        RR { name: owner.clone(), data: .Sig(Rrsig { type_covered: 65400, algorithm: 200, labels: 0, orig_ttl: 0,
+            expiration: 1672531200, inception: 2147483648, key_tag: 0, signer_name: ".", signature: [] }) },
+        RR { name: owner.clone(), data: .Nsec { next: "b\\ c.example.", types: [NS,A,A,65400,RRSIG] } },
+        RR { name: owner.clone(), data: .Nsec { next: ".", types: [] } },
+        RR { name: owner.clone(), data: .Nsec3(Nsec3 { hash: 1, flags: 1, iterations: 12, salt: [170,187],
+            next_hashed: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20], types: [A,RRSIG] }) },
+        RR { name: owner.clone(), data: .Nsec3(Nsec3 { hash: 255, flags: 0, iterations: 65535, salt: [], next_hashed: [255,0,7], types: [] }) },
+        RR { name: owner.clone(), data: .Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 0, salt: [] }) },
+        RR { name: owner.clone(), data: .Nsec3param(Nsec3param { hash: 1, flags: 255, iterations: 10, salt: [0,1,254] }) },
+        RR { name: owner.clone(), data: .Csync { serial: 66, flags: 3, types: [A,NS,AAAA] } },
+        RR { name: owner.clone(), data: .Zonemd { serial: 2018031500, scheme: 1, hash: 1, digest: [254,190,61] } },
         RR { name: owner.clone(), class: NONE, data: .Unknown { code: 65400, bytes: [192,12,0,1] } },
         RR { name: owner.clone(), data: .Unknown { code: 65401, bytes: [] } },
     ]
@@ -82,6 +103,10 @@ test "new_rr text strings, quotes and parentheses" {
     assert parsed("a. NINFO a \"b c\"")?.data == .Ninfo([[97],[98,32,99]])
     let long = parsed("a. TXT ${"x".repeat(300)}")?
     assert long.data is .Txt(chunks) && chunks.len() == 2 && chunks[0].len() == 255
+    // A multiple of 255 octets ends with an empty piece, as in miekg.
+    let even = parsed("a. TXT \"${"x".repeat(510)}\"")?
+    assert even.data is .Txt(pieces) && pieces.len() == 3 && pieces[1].len() == 255 && pieces[2].is_empty()
+    assert parsed("a. TXT ${"x".repeat(255)}")?.data is .Txt(one) && one.len() == 1
     assert parsed("a. CAA 0 issue \"ca.example\"")?.data == .Caa { flags: 0, tag: "issue", value: std.bytes.of_str("ca.example") }
 }
 
@@ -160,6 +185,58 @@ test "new_rr SVCB and HTTPS" {
     assert parse_error("a. SVCB 1 . key8=\\") == "dns: dns: svcblocal: svcb private/experimental key escape unterminated: \"key8=\\\\\" at line: 1:18"
 }
 
+test "new_rr DNSSEC records" {
+    let ds = Ds { key_tag: 60485, algorithm: 5, digest_type: 1, digest: [43,177,131,175] }
+    assert parsed("a. DS 60485 5 1 2BB183AF")?.data == .Ds(ds.clone())
+    // DS, CDS, DLV and TA take an algorithm mnemonic in any case, RRSIG only as
+    // written; DNSKEY only a number.
+    assert parsed("a. DS 60485 rsasha1 1 2bb1 83AF")?.data == .Ds(ds.clone())
+    assert parsed("a. TA 60485 RSASHA1 1 ( 2BB1\n 83AF )")?.data == .Ta(ds)
+    assert parsed("a. CDS 60485 5 1")?.data == .Cds(Ds { key_tag: 60485, algorithm: 5, digest_type: 1, digest: [] })
+    assert parsed("a. KEY 257 3 8 AwEA AQ==")?.data == .Key(Dnskey { flags: 257, protocol: 3, algorithm: 8, public_key: [3,1,0,1] })
+    let sig = Rrsig { type_covered: A, algorithm: 8, labels: 2, orig_ttl: 3600, expiration: 1672531200, inception: 1669852800,
+        key_tag: 12345, signer_name: "example.", signature: [3,1,0,1] }
+    assert parsed("a. RRSIG A RSASHA256 2 3600 20230101000000 20221201000000 12345 example. AwEAAQ==")?.data == .Rrsig(sig.clone())
+    assert parsed("a. SIG a 8 2 3600 1672531200 1669852800 12345 example. AwEAAQ==")?.data == .Sig(sig)
+    // Times: YYYYMMDDHHMMSS (a fraction of a second ignored) or seconds,
+    // the date kept within 2^31 of a multiple of 2^31 (RFC 1982).
+    assert parsed("a. RRSIG TYPE65534 8 2 3600 21060207062816 00000101000000.5 3 . AQ==")?.data is .Rrsig(r) &&
+        r.type_covered == 65534 && r.expiration == 0x80000000 && r.inception == 0x868b8400
+    assert parsed("a. RRSIG A 8 2 3600 99991231235959 4294967295 3 @ AQ==")?.data is .Rrsig(r) &&
+        r.expiration == 0xfff4417f && r.inception == 4294967295 && r.signer_name == "."
+    // Type bitmaps stay as written, in any order and with repeats (packing
+    // refuses a type before an earlier one's window or octet).
+    assert parsed("a. NSEC b. ns a A type65534 abcd99 ſoa")?.data == .Nsec { next: "b.", types: [NS,A,A,65534,99,SOA] }
+    assert parsed("a. NSEC3 1 1 12 aabb 2vptu5timamqttgl4luu9kg21e0aor3s A RRSIG")?.data is .Nsec3(n) &&
+        n.salt == [170,187] && n.next_hashed.len() == 20 && n.next_hashed[0] == 0x17 && n.types == [A,RRSIG]
+    // base32hex as Go decodes it: a final group of 1, 3 or 6 characters
+    // yields nothing.
+    assert parsed("a. NSEC3 1 1 12 - 2VPTU5T")?.data is .Nsec3(n) && n.salt == [] && n.next_hashed == [0x17,0xf3,0xdf,0x17]
+    assert parsed("a. NSEC3 1 1 12 - 2VPTU5TI2V")?.data is .Nsec3(n) && n.next_hashed == [0x17,0xf3,0xdf,0x17,0xb2,0x17]
+    assert parsed("a. NSEC3PARAM 1 0 12")?.data == .Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 12, salt: [] })
+    assert parsed("a. NSEC3PARAM 1 0 12 aabbccdd")?.data == .Nsec3param(Nsec3param { hash: 1, flags: 0, iterations: 12, salt: [170,187,204,221] })
+    assert parsed("a. CSYNC 66 3 A NS AAAA")?.data == .Csync { serial: 66, flags: 3, types: [A,NS,AAAA] }
+    assert parsed("a. ZONEMD 2018031500 1 1 ( FEBE\n 3D4C )")?.data == .Zonemd { serial: 2018031500, scheme: 1, hash: 1, digest: [254,190,61,76] }
+    assert parse_error("a. DS 60485 x 1 2B") == "dns: bad DS Algorithm: \"x\" at line: 1:14"
+    assert parse_error("a. DLV 70000 5 1 2B") == "dns: bad DLV KeyTag: \"70000\" at line: 1:13"
+    assert parse_error("a. TA 1 5 256 2B") == "dns: bad TA DigestType: \"256\" at line: 1:14"
+    assert parse_error("a. DNSKEY 257 3 RSASHA256 AQ==") == "dns: bad DNSKEY Algorithm: \"RSASHA256\" at line: 1:26"
+    assert parse_error("a. RKEY 1 300 8 AQ==") == "dns: bad RKEY Protocol: \"300\" at line: 1:14"
+    assert parse_error("a. RRSIG FOO 8 2 3600 1 2 3 a. AQ==") == "dns: bad RRSIG Typecovered: \"FOO\" at line: 1:13"
+    assert parse_error("a. RRSIG A rsasha256 2 3600 1 2 3 a. AQ==") == "dns: bad RRSIG Algorithm: \"rsasha256\" at line: 1:21"
+    assert parse_error("a. SIG A 8 2 3600 20231301000000 2 3 a. AQ==") == "dns: bad RRSIG Expiration: \"20231301000000\" at line: 1:33"
+    assert parse_error("a. RRSIG A 8 2 3600 1 20230229000000 3 a. AQ==") == "dns: bad RRSIG Inception: \"20230229000000\" at line: 1:37"
+    assert parse_error("a. RRSIG A 8 2 3600 1 2 3 a.. AQ==") == "dns: bad RRSIG SignerName: \"a..\" at line: 1:30"
+    assert parse_error("a. NSEC b. FOO") == "dns: bad NSEC TypeBitMap: \"FOO\" at line: 1:14"
+    assert parse_error("a. NSEC b. \"A\"") == "dns: bad NSEC TypeBitMap: \"\\\"\" at line: 1:12"
+    assert parse_error("a. NSEC3 1 1 12") == "dns: bad NSEC3 Salt: \" \" at line: 1:9"
+    assert parse_error("a. NSEC3 1 1 12 aabb") == "dns: bad NSEC3 NextDomain: \" \" at line: 1:9"
+    assert parse_error("a. NSEC3 1 1 12 aabb 2VPTU5 FOO") == "dns: bad NSEC3 TypeBitMap: \"FOO\" at line: 1:31"
+    assert parse_error("a. NSEC3PARAM 1 0 12 aa x") == "dns: garbage after rdata: \"x\" at line: 1:25"
+    assert parse_error("a. CSYNC 66 70000 A") == "dns: bad CSYNC flags: \"70000\" at line: 1:18"
+    assert parse_error("a. ZONEMD 1 1 300 FE") == "dns: bad ZONEMD Hash Algorithm: \"300\" at line: 1:18"
+}
+
 test "new_rr empty input, updates and the generic form" {
     assert new_rr("")?.is_none()
     assert new_rr("; only a comment\n\n")?.is_none()
@@ -224,6 +301,11 @@ test "new_rr errors Blood words its own way" {
     // miekg keeps hex and base64 as text and fails when it packs them.
     assert parse_error("a. SSHFP 1 1 abc") == "dns: encoding/hex: odd length hex string: \" \" at line: 1:9"
     assert parse_error("a. OPENPGPKEY AQ=") == "dns: illegal base64 data at input byte 3: \" \" at line: 1:14"
-    assert parse_error("a. IN DS 1 2 3 ab") == "dns: DS presentation format not supported yet: \" \" at line: 1:9"
+    assert parse_error("a. DS 1 5 1 2G") == "dns: encoding/hex: invalid byte: U+0047 'G': \" \" at line: 1:6"
+    assert parse_error("a. NSEC3 1 1 12 aab 2VPTU5 FOO") == "dns: bad NSEC3 TypeBitMap: \"FOO\" at line: 1:30"
+    assert parse_error("a. NSEC3 1 1 12 aab 2VPTU5") == "dns: encoding/hex: odd length hex string: \" \" at line: 1:9"
+    assert parse_error("a. NSEC3 1 1 12 - 2VPTU=") == "dns: illegal base32 data at input byte 5: \" \" at line: 1:9"
+    assert parse_error("a. RRSIG A 8 2 3600 1 2 3 a. AwEAAa") == "dns: illegal base64 data at input byte 4: \" \" at line: 1:9"
+    assert parse_error("a. IN APL 1:1.2.3.4/32") == "dns: APL presentation format not supported yet: \" \" at line: 1:10"
     assert parse_error("$$TTL 300") == "dns: directives are not supported yet: \"$$TTL\" at line: 1:5"
 }

@@ -1,6 +1,7 @@
 package interop
 
 import (
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -86,7 +88,7 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			}
 			return dns.LOC_EQUATOR - uint32(r.Intn(max*3600000+1))
 		}
-		switch r.Intn(30) {
+		switch r.Intn(38) {
 		case 0:
 			rr = &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -171,12 +173,93 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			} else {
 				rr = &svcb
 			}
+		case 30:
+			ds := dns.DS{Hdr: hdr(dns.TypeDS), KeyTag: u16(), Algorithm: u8(), DigestType: u8(), Digest: hex.EncodeToString(randBytes(r.Intn(48), ""))}
+			switch r.Intn(4) {
+			case 0:
+				rr = &ds
+			case 1:
+				ds.Hdr.Rrtype = dns.TypeCDS
+				rr = &dns.CDS{DS: ds}
+			case 2:
+				ds.Hdr.Rrtype = dns.TypeDLV
+				rr = &dns.DLV{DS: ds}
+			default:
+				rr = &dns.TA{Hdr: hdr(dns.TypeTA), KeyTag: ds.KeyTag, Algorithm: ds.Algorithm, DigestType: ds.DigestType, Digest: strings.ToUpper(ds.Digest)}
+			}
+		case 31:
+			k := dns.DNSKEY{Hdr: hdr(dns.TypeDNSKEY), Flags: u16(), Protocol: u8(), Algorithm: u8(), PublicKey: base64.StdEncoding.EncodeToString(randBytes(r.Intn(60), ""))}
+			switch r.Intn(4) {
+			case 0:
+				rr = &k
+			case 1:
+				k.Hdr.Rrtype = dns.TypeCDNSKEY
+				rr = &dns.CDNSKEY{DNSKEY: k}
+			case 2:
+				k.Hdr.Rrtype = dns.TypeKEY
+				rr = &dns.KEY{DNSKEY: k}
+			default:
+				rr = &dns.RKEY{Hdr: hdr(dns.TypeRKEY), Flags: k.Flags, Protocol: k.Protocol, Algorithm: k.Algorithm, PublicKey: k.PublicKey}
+			}
+		case 32:
+			sig := dns.RRSIG{Hdr: hdr(dns.TypeRRSIG), TypeCovered: bitmapTypes[r.Intn(len(bitmapTypes))], Algorithm: u8(), Labels: u8(), OrigTtl: r.Uint32(),
+				Expiration: r.Uint32(), Inception: r.Uint32(), KeyTag: u16(), SignerName: name(), Signature: base64.StdEncoding.EncodeToString(randBytes(r.Intn(60), ""))}
+			if r.Intn(2) == 0 {
+				rr = &sig
+			} else {
+				sig.Hdr.Rrtype = dns.TypeSIG
+				rr = &dns.SIG{RRSIG: sig}
+			}
+		case 33:
+			rr = &dns.NSEC{Hdr: hdr(dns.TypeNSEC), NextDomain: name(), TypeBitMap: typeList(r)}
+		case 34:
+			n := dns.NSEC3{Hdr: hdr(dns.TypeNSEC3), Hash: u8(), Flags: u8(), Iterations: u16(), HashLength: 20, TypeBitMap: typeList(r)}
+			if salt := randBytes(r.Intn(12), ""); len(salt) > 0 {
+				n.SaltLength, n.Salt = uint8(len(salt)), hex.EncodeToString(salt)
+			}
+			hashed := randBytes(20, "")
+			if r.Intn(6) == 0 {
+				hashed = randBytes(1+r.Intn(30), "")
+			}
+			n.NextDomain = base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(hashed)
+			if r.Intn(4) == 0 {
+				n.NextDomain = strings.ToLower(n.NextDomain)
+			}
+			rr = &n
+		case 35:
+			p := dns.NSEC3PARAM{Hdr: hdr(dns.TypeNSEC3PARAM), Hash: u8(), Flags: u8(), Iterations: u16()}
+			if salt := randBytes(r.Intn(12), ""); len(salt) > 0 {
+				p.SaltLength, p.Salt = uint8(len(salt)), hex.EncodeToString(salt)
+			}
+			rr = &p
+		case 36:
+			rr = &dns.CSYNC{Hdr: hdr(dns.TypeCSYNC), Serial: r.Uint32(), Flags: u16(), TypeBitMap: typeList(r)}
+		case 37:
+			rr = &dns.ZONEMD{Hdr: hdr(dns.TypeZONEMD), Serial: r.Uint32(), Scheme: u8(), Hash: u8(), Digest: hex.EncodeToString(randBytes(r.Intn(64), ""))}
 		default:
 			rr = &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(255))), Rdata: hex.EncodeToString(randBytes(r.Intn(30), ""))}
 		}
 		out = append(out, rr.String())
 	}
 	return out
+}
+
+// bitmapTypes are types for RRSIG's covered type and the type bitmaps:
+// named ones, unnamed ones (TYPEnnn) and ones in later windows, but not
+// 0 or 65535, whose names (None, Reserved) miekg does not read back.
+var bitmapTypes = []uint16{1, 2, 5, 6, 15, 16, 28, 43, 46, 47, 48, 50, 51, 52, 64, 65, 99, 249, 255, 256, 257, 300, 1234, 32768, 32769, 65280, 65534, 54, 128}
+
+// typeList is a random type bitmap, mostly in order (miekg refuses one
+// whose types go back a window or an octet, at pack).
+func typeList(r *rand.Rand) []uint16 {
+	var types []uint16
+	for n := r.Intn(6); n > 0; n-- {
+		types = append(types, bitmapTypes[r.Intn(len(bitmapTypes))])
+	}
+	if r.Intn(5) > 0 {
+		sort.Slice(types, func(i, j int) bool { return types[i] < types[j] })
+	}
+	return types
 }
 
 // svcParam is a random SvcParam of any key, a repeat of another now and
@@ -227,6 +310,43 @@ func svcParam(r *rand.Rand, randBytes func(int, string) []byte, v6 func() net.IP
 // newRREdges are hand-written strings for the header grammar, the lexer and
 // each parser's errors.
 var newRREdges = []string{
+	"a. DS 60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118", "a. DS 60485 rsasha1 1 2BB183AF5F22588179A53B0A98631FAD1A292118",
+	"a. DS 60485 ſ 1 2B", "a. DS 60485 RSASHA256 1 2B ( 18 3A )", "a. DS 60485 x 1 2B", "a. DS 70000 5 1 2B", "a. DS 1 256 1 2B",
+	"a. DS 1 5 256 2B", "a. DS 1 5 1 2G", "a. DS 1 5 1 2", "a. DS 1 5 1", "a. DS 1 5", "a. DS", "a. CDS 1 5 1 ab", "a. DLV x 5 1 ab",
+	"a. TA 1 y 1 ab", "a. TA 1 5 1 abc", "a. DS 1 5 1 \"ab\"", "a. DNSKEY 257 3 8 AwEAAag=", "a. DNSKEY 257 3 RSASHA256 AwEAAag=",
+	"a. DNSKEY 70000 3 8 AwEAAag=", "a. DNSKEY 1 300 8 AwEAAag=", "a. CDNSKEY 1 3 8 AwEA Aag=", "a. KEY 1 3 8 AwEA(", "a. KEY 1 3 8 ( AwEA\n Aag= )",
+	"a. RKEY 1 3 8 AwE", "a. RKEY x 3 8 AwE", "a. DNSKEY 1 3 8", "a. RRSIG A 8 2 3600 20230101000000 20221201000000 12345 example. AwEAAag=",
+	"a. RRSIG a rsasha256 2 3600 20230101000000 20221201000000 12345 example. AwEAAag=", "a. RRSIG A RSASHA256 2 3600 20230101000000 20221201000000 12345 example. AwEAAag=",
+	"a. RRSIG TYPE65534 8 2 3600 1 2 3 example. AwEAAag=", "a. RRSIG type5 8 2 3600 1 2 3 example. AwEAAag=", "a. RRSIG TYPE 8 2 3600 1 2 3 example. AwEAAag=",
+	"a. RRSIG FOO 8 2 3600 1 2 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 4294967295 0 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 4294967296 0 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 99991231235959 19700101000000 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 00000101000000 19691231235959 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 21060207062816 21060207062815 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 20240229000000 20230229000000 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 20230101000000.5 20230101000000,123456789012 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 20230101000000. 1 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 20231301000000 1 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 20230101240000 1 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 20230101006000 1 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 20230101000060 1 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 2023010100000 1 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 202301010000000 1 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 1 x 3 example. AwEAAag=", "a. RRSIG A 8 2 3600 1 2 70000 example. AwEAAag=", "a. RRSIG A 8 2 3600 1 2 3 example AwEAAag=",
+	"a. RRSIG A 8 2 3600 1 2 3 example.. AwEAAag=", "a. RRSIG A 8 2 3600 1 2 3 example. AwEAAa", "a. RRSIG A 8 300 3600 1 2 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 x 1 2 3 example. AwEAAag=", "a. SIG A 8 2 3600 1 2 3 example. AwEAAag=", "a. SIG A 8 2 3600 x 2 3 example. AwEAAag=",
+	"a. RRSIG A 8 2 3600 1 2 3 @ AwEAAag=", "a. RRSIG A 8 2 3600 1 2 3 example.", "a. NSEC b. A NS SOA", "a. NSEC b. a ns type65534 TYPE1",
+	"a. NSEC b. NS A", "a. NSEC b. A A A", "a. NSEC b.", "a. NSEC b. A ABCD99", "a. NSEC b. FOO", "a. NSEC b. \"A\"", "a. NSEC b. ( A\n NS )",
+	"a. NSEC b. TYPE65536", "a. NSEC b. ſoa", "a. NSEC3 1 1 12 aabbccdd 2vptu5timamqttgl4luu9kg21e0aor3s A RRSIG", "a. NSEC3 1 1 12 - 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S",
+	"a. NSEC3 1 1 12 aabbcc 2VPTU5TI", "a. NSEC3 1 1 12 aabbcc 2VPTU5T", "a. NSEC3 1 1 12 aabbcc 2VPTU5", "a. NSEC3 1 1 12 aabbcc 2VPTU5TIW",
+	"a. NSEC3 1 1 12 aabbcc 2VPTU=", "a. NSEC3 1 1 12 aab 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S", "a. NSEC3 1 1 12 aab 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3W",
+	"a. NSEC3 1 1 12 aabb 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3W", "a. NSEC3 1 1 12 aabb 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S FOO", "a. NSEC3 1 1 12 aabb",
+	"a. NSEC3 1 1 12", "a. NSEC3 1 1 12 ", "a. NSEC3 1 1 12 - ", "a. NSEC3 300 1 12 - X", "a. NSEC3 1 300 12 - X", "a. NSEC3 1 1 70000 - X",
+	"a. NSEC3 1 1 1 - 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S NS A", "a. NSEC3PARAM 1 0 12 aabbccdd", "a. NSEC3PARAM 1 0 12 -", "a. NSEC3PARAM 1 0 12",
+	"a. NSEC3PARAM 1 0 12 ", "a. NSEC3PARAM 1 0 12 aab", "a. NSEC3PARAM 1 0 12 aab x", "a. NSEC3PARAM 1 0 12 aa x", "a. NSEC3PARAM 1 0 12 aa ",
+	"a. NSEC3PARAM 300 0 12 aa", "a. CSYNC 66 3 A NS AAAA", "a. CSYNC 66 3", "a. CSYNC 66 3 FOO", "a. CSYNC x 3 A", "a. CSYNC 66 70000 A",
+	"a. CSYNC 66", "a. ZONEMD 2018031500 1 1 FEBE3D4CE2EC2FFA4BA99D46CD69D6D29711E55217057BEE7EB1A7B641A47BA7FED2DD5B97AE499FAFA4F22C6BD647DE",
+	"a. ZONEMD 2018031500 1 1 ( FEBE 3D4C )", "a. ZONEMD 2018031500 1 1 FEB", "a. ZONEMD x 1 1 FE", "a. ZONEMD 1 300 1 FE", "a. ZONEMD 1 1 300 FE",
+	"a. ZONEMD 1 1 1", "a. RRSIG None 8 2 3600 1 2 3 a. AQ==", "a. NSEC b. None", "a. NSEC b. Reserved", "a. NSEC b. RESERVED",
+	"a. NSEC3 1 1 1 abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S",
+	"a. NSEC3 1 1 1 " + strings.Repeat("ab", 256) + " 2VPTU5TI", "a. NSEC3PARAM 1 1 1 " + strings.Repeat("ab", 256),
+	"a. NSEC3 1 1 1 - " + strings.Repeat("2VPTU5TI", 52), "a. NSEC3 1 1 1 - " + strings.Repeat("2VPTU5TI", 51),
+	"a. NSEC3PARAM 1 1 1 abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+	"a. RRSIG A 8 2 3600 1 2 3 a\\1x. AQ==", "a. NSEC a\\1x. A", "a. NSEC3 1 1 1 - 2VPTU5TI\r", "a. DS 1 5 1 ab\\", "a. DS 1 5 1 ab;c",
+	"a. RRSIG A 8 2 3600 1 2 3 a. ( AQ==\n AQ== )", "a. NSEC3 1 1 1 \"\" X", "a. NSEC3 1 1 1 - \"\"", "a. CSYNC 1 1 \"A\"", "a. RRSIG A 8 2 3600 20230101000000 2023010100000a 1 a. AQ==",
+	"a. RRSIG A ed25519 2 3600 1 2 3 a. AQ==", "a. RRSIG \"A\" 8 2 3600 1 2 3 a. AQ==",
 	"a. SVCB x .", "a. SVCB 1 . alpn=h2,", "a. SVCB 1 . alpn= x", "a. HTTPS 1 . alpn=\"h2\"x",
 	"a. SVCB 1", "a. SVCB 1 . key65535", "a. SVCB 1 . port=1 port=2", "a. SVCB 1 . mandatory=foo,,",
 	"a. SVCB 1 . dohpath=\\065", "a. SVCB 1 . ipv6hint=1.2.3.4", "a. HTTPS 1 . alpn=\"h2,h3\\\\,x\" no-default-alpn port=443 ipv4hint=1.2.3.4,5.6.7.8 ech=AQID ipv6hint=2001:db8::1 dohpath=/q{?dns} key9=\"a b\\\"c\"", "a. SVCB 0 svc.example.",
@@ -284,7 +404,7 @@ var newRREdges = []string{
 	"a. IN A 0.0.0.0", "a. IN AAAA ::", "a. IN AAAA 1::2::3", "a. IN AAAA :::", "a. IN AAAA ::1x",
 	"a. HINFO", "a. HINFO \"x86\" \"Linux\"", "a. HINFO x86 Linux", "a. HINFO \"x86 Linux\"", "a. HINFO \"one\"", "a. HINFO a b c d",
 	"a. HINFO \"a\\ b\"", "a. HINFO \"a\u00a0b\"", "a. HINFO \"a\u2003b\"", "a. HINFO \"a\\tb\"", "a. HINFO \"\" \"\"", "a. HINFO \"\"",
-	"a. HINFO \"x", "a. HINFO \"" + strings.Repeat("c", 300) + "\"", "a. HINFO c " + strings.Repeat("o", 300), "a. HINFO a\\",
+	"a. HINFO \"x", "a. HINFO \"" + strings.Repeat("c", 300) + "\"", "a. HINFO \"" + strings.Repeat("c", 510) + "\"", "a. TXT " + strings.Repeat("c", 510), "a. HINFO c " + strings.Repeat("o", 300), "a. HINFO a\\",
 	"a. HINFO \\# 2 0000", "a. HINFO \\# 1 00", "a. HINFO \\# 3 016100",
 	"a. RP mbox.a. txt.a.", "a. RP mbox txt", "a. RP @ @", "a. RP mbox", "a. RP mbox. txt. x", "a. RP a..b c.", "a. RP a. \\1x",
 	"a. AFSDB 1 h.a.", "a. AFSDB 65536 h.", "a. AFSDB x h.", "a. AFSDB 1", "a. AFSDB 1 \"h\"", "a. AFSDB 1 h. j",
@@ -366,11 +486,14 @@ func packAnswer(rr dns.RR) (string, error) {
 }
 
 // goRoundTrip says whether miekg parses its own text for rr back to the
-// same record.
+// same record, taking an NSEC3 record's lengths as decoded (nsec3Lengths).
 func goRoundTrip(rr dns.RR) bool {
 	back, err := dns.NewRR(rr.String())
 	if err != nil || back == nil {
 		return false
+	}
+	if fixed := nsec3Lengths(back); fixed != nil {
+		back = fixed
 	}
 	a, errA := packAnswer(rr)
 	b, errB := packAnswer(back)
@@ -434,11 +557,81 @@ func unsupported(msg string) bool {
 	return strings.HasSuffix(msg, " presentation format not supported yet") || msg == "directives are not supported yet"
 }
 
-// decodeError says whether msg is a Go hex or base64 decoding error, which
-// Blood reports at parse time.
+// decodeError says whether msg is a Go hex, base64 or base32 decoding
+// error, which Blood reports at parse time.
 func decodeError(msg string) bool {
 	return strings.HasPrefix(msg, "encoding/hex: invalid byte: ") || msg == "encoding/hex: odd length hex string" ||
-		strings.HasPrefix(msg, "illegal base64 data at input byte ")
+		strings.HasPrefix(msg, "illegal base64 data at input byte ") || strings.HasPrefix(msg, "illegal base32 data at input byte ")
+}
+
+// nsec3Lengths is rr with the salt and hash lengths miekg's parse should
+// have set, when rr is an NSEC3 record whose salt and next hashed owner
+// decode but whose lengths are not theirs: miekg always sets the hash
+// length to 20 and the salt length to uint8(len(salt text))/2. Else nil.
+func nsec3Lengths(rr dns.RR) dns.RR {
+	n, ok := rr.(*dns.NSEC3)
+	if !ok {
+		return nil
+	}
+	var salt []byte
+	if n.Salt != "-" {
+		var err error
+		if salt, err = hex.DecodeString(n.Salt); err != nil {
+			return nil
+		}
+	}
+	hashed, err := base32.HexEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(n.NextDomain))
+	if err != nil || len(salt) > 255 || len(hashed) > 255 || (int(n.SaltLength) == len(salt) && int(n.HashLength) == len(hashed)) {
+		return nil
+	}
+	fixed := *n
+	fixed.SaltLength, fixed.HashLength = uint8(len(salt)), uint8(len(hashed))
+	return &fixed
+}
+
+// oversized says whether rr is an NSEC3 or NSEC3PARAM whose salt, or an
+// NSEC3 whose next hashed owner, decodes to more than 255 octets. miekg
+// packs such a field with its length wrapped (the hash length is always
+// 20); Blood refuses to pack it.
+func oversized(rr dns.RR) bool {
+	var salt string
+	switch r := rr.(type) {
+	case *dns.NSEC3:
+		salt = r.Salt
+		hashed, err := base32.HexEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(r.NextDomain))
+		if err == nil && len(hashed) > 255 {
+			return true
+		}
+	case *dns.NSEC3PARAM:
+		salt = r.Salt
+	default:
+		return false
+	}
+	b, err := hex.DecodeString(salt)
+	return err == nil && len(b) > 255
+}
+
+// canonicalNsec3 is rr, an NSEC3 or NSEC3PARAM, with its salt and next
+// hashed owner as Blood prints them: decoded and encoded again in upper
+// case, which drops a final base32 group too short for an octet.
+func canonicalNsec3(rr dns.RR) dns.RR {
+	m := dns.Copy(rr)
+	upper := func(salt *string) {
+		if b, err := hex.DecodeString(*salt); err == nil && len(b) > 0 {
+			*salt = strings.ToUpper(hex.EncodeToString(b))
+		}
+	}
+	switch r := m.(type) {
+	case *dns.NSEC3:
+		upper(&r.Salt)
+		enc := base32.HexEncoding.WithPadding(base32.NoPadding)
+		if b, err := enc.DecodeString(strings.ToUpper(r.NextDomain)); err == nil {
+			r.NextDomain = enc.EncodeToString(b)
+		}
+	case *dns.NSEC3PARAM:
+		upper(&r.Salt)
+	}
+	return m
 }
 
 // nameField is a domain name in a record and the error for a bad one.
@@ -447,7 +640,8 @@ type nameField struct{ name, message string }
 // nameMessages are the errors for the domain names the parsers read.
 var nameMessages = map[string]bool{"bad owner name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
 	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true,
-	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true, "bad SVCB Target": true}
+	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true, "bad SVCB Target": true,
+	"bad RRSIG SignerName": true, "bad NSEC NextDomain": true}
 
 // rrNames is the owner and the domain names in the RDATA, as miekg holds
 // them, each with the error Blood gives for it.
@@ -478,6 +672,12 @@ func rrNames(rr dns.RR) []nameField {
 		names = append(names, nameField{x.Target, "bad SVCB Target"})
 	case *dns.HTTPS:
 		names = append(names, nameField{x.Target, "bad SVCB Target"})
+	case *dns.RRSIG:
+		names = append(names, nameField{x.SignerName, "bad RRSIG SignerName"})
+	case *dns.SIG:
+		names = append(names, nameField{x.SignerName, "bad RRSIG SignerName"})
+	case *dns.NSEC:
+		names = append(names, nameField{x.NextDomain, "bad NSEC NextDomain"})
 	}
 	return names
 }
@@ -502,7 +702,7 @@ func refusedName(rr dns.RR, msg, tok string) bool {
 // (a presentation name is never empty), so it is used only for Blood's
 // "bad RFC3597 Rdata" refusal.
 func zeroFilled(c string, rr dns.RR) bool {
-	m := regexp.MustCompile(`\\#[ \t]+(\d+)`).FindStringSubmatch(c)
+	m := regexp.MustCompile(`\\#\s+(\d+)`).FindStringSubmatch(c)
 	if m == nil {
 		return false
 	}
@@ -542,10 +742,17 @@ func platformFloat(c string, rr dns.RR, bloodWire string) bool {
 		return false
 	}
 	// The tokens of c, near enough: miekg's lexer drops \r, and a comment
-	// runs to the end of the line.
+	// (a `;` not escaped) runs to the end of the line.
 	var toks []string
 	for _, line := range strings.Split(strings.ReplaceAll(c, "\r", ""), "\n") {
-		line, _, _ = strings.Cut(line, ";")
+		for i := 0; i < len(line); i++ {
+			if line[i] == '\\' {
+				i++
+			} else if line[i] == ';' {
+				line = line[:i]
+				break
+			}
+		}
 		toks = append(toks, strings.FieldsFunc(line, func(r rune) bool { return strings.ContainsRune(" \t()\"", r) })...)
 	}
 	for _, tok := range toks {
@@ -586,6 +793,19 @@ func svcbOf(rr dns.RR) *dns.SVCB {
 		return x
 	case *dns.HTTPS:
 		return &x.SVCB
+	}
+	return nil
+}
+
+// bitmapOf is the type bitmap of an NSEC, NSEC3 or CSYNC record, else nil.
+func bitmapOf(rr dns.RR) *[]uint16 {
+	switch x := rr.(type) {
+	case *dns.NSEC:
+		return &x.TypeBitMap
+	case *dns.NSEC3:
+		return &x.TypeBitMap
+	case *dns.CSYNC:
+		return &x.TypeBitMap
 	}
 	return nil
 }
@@ -710,6 +930,15 @@ func TestNewRR(t *testing.T) {
 			}
 			counts["none"]++
 		default:
+			if fixed := nsec3Lengths(rr); fixed != nil {
+				// miekg packs a hash length of 20 whatever the hash
+				// decodes to, and a salt length from the salt text's
+				// length as a uint8; Blood packs the lengths decoded (a
+				// README divergence). The rest is judged on the record
+				// with those lengths.
+				counts["NSEC3 lengths"]++
+				rr = fixed
+			}
 			want, perr := packAnswer(rr)
 			if f[0] == "err" {
 				caa, isCAA := rr.(*dns.CAA)
@@ -742,6 +971,17 @@ func TestNewRR(t *testing.T) {
 			platform := platformFloat(c, rr, f[1])
 			switch {
 			case f[1] == want:
+			case oversized(rr) && f[1] == "packerr":
+				// A salt or next hashed owner over 255 octets: miekg
+				// packs its length wrapped, Blood refuses (a README
+				// divergence). With no wire to agree on, only the text
+				// is judged.
+				counts["over 255 octets"]++
+				if text, _ := hex.DecodeString(f[2]); string(text) != rr.String() && string(text) != canonicalNsec3(rr).String() {
+					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
+				}
+				counts["parsed"]++
+				continue
 			case platform:
 				// miekg's LOC altitude depends on the platform's float
 				// arithmetic; Blood matches amd64 (a README divergence).
@@ -776,9 +1016,17 @@ func TestNewRR(t *testing.T) {
 				svcbOf(m).Target = svcbOf(u).Target
 				model = m
 			}
+			if b := bitmapOf(rr); b != nil && u != nil {
+				// Blood keeps a type bitmap's types as written, repeats
+				// and all, as miekg's parse does; its unpack sorts them
+				// and drops repeats.
+				m := dns.Copy(u)
+				*bitmapOf(m) = append([]uint16(nil), *b...)
+				model = m
+			}
 			null, isNull := rr.(*dns.NULL)
 			rawNull := isNull && !utf8.ValidString(null.Data)
-			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() {
+			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() {
 				if u == nil && f[1] == "packerr" {
 					// Neither packs it (a string over 255 octets, an empty
 					// owner), so miekg's text keeps the escapes as written;

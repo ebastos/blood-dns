@@ -1,0 +1,289 @@
+namespace dns
+
+// DNSSEC RDATA parsers, ported from miekg/dns v1.1.57 scan_rr.go: DS and
+// its kin, DNSKEY and its kin, RRSIG and SIG, NSEC, NSEC3, NSEC3PARAM,
+// CSYNC and ZONEMD. miekg keeps digests, keys, salts and hashes as text
+// and decodes them when it packs; here they are decoded at parse time with
+// the Go decoder's error text.
+
+// --- decoders ---
+
+priv fn base32hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c-'0') }
+    if c >= 'A' && c <= 'V' { return .Some(c-'A'+10) }
+    .None
+}
+
+// miekg fromBase32: ASCII letters upper-cased, then Go
+// base32.HexEncoding.WithPadding(NoPadding).Decode. CR and LF are dropped
+// first and error offsets count the rest. A final group of 1, 3 or 6
+// characters, too short for an octet of its own, yields nothing at all.
+priv fn base32hex_octets(s: str) -> Vec<u8> fails { ParseError } {
+    let src = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' { continue }
+        src.push_byte(if c >= 'a' && c <= 'z' { c-32 } else { c })
+    }
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let si: u64 = 0
+    while si < n {
+        let d: [u64; 8] = [0; 8]
+        let j: u64 = 0
+        while j < 8 && si < n {
+            let v = base32hex_value(src.view_of()[si]) ?? fail bad_here("illegal base32 data at input byte $si")
+            d[j] = v.to_u64()
+            j += 1
+            si += 1
+        }
+        let bits = d[0] << 35 | d[1] << 30 | d[2] << 25 | d[3] << 20 | d[4] << 15 | d[5] << 10 | d[6] << 5 | d[7]
+        let octets: u64 = match j {
+            8 => 5
+            7 => 4
+            5 => 3
+            4 => 2
+            2 => 1
+            _ => 0
+        }
+        for k in 0..octets { out.push_byte(((bits >> (32 - 8*k)) & 0xff).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn digits_at(s: str, from: u64, n: u64) -> Option<i64> {
+    let v: i64 = 0
+    for i in from..from+n {
+        let c = s.byte(i)
+        if !digit(c) { return .None }
+        v = v*10 + (c-'0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn is_leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+priv fn days_in(m: i64, y: i64) -> i64 {
+    if m == 2 { return if is_leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+// Days from 1970-01-01 to y-m-d in the proleptic Gregorian calendar
+// (Howard Hinnant's days_from_civil), for years 0 to 9999.
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era*400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153*mp + 2)/5 + d - 1
+    let doe = yoe*365 + yoe/4 - yoe/100 + doy
+    era*146097 + doe - 719468
+}
+
+// miekg StringToTime: Go time.Parse with layout "20060102150405", which
+// takes exactly fourteen digits for a valid UTC date and time, then
+// optionally a fraction of a second (`.` or `,` and digits) that it
+// ignores. RFC 1982 serial arithmetic keeps the result within 2^31 of a
+// multiple of 2^31; the value is that time's low 32 bits.
+priv fn string_to_time(s: str) -> Option<u32> {
+    if s.len() < 14 { return .None }
+    let year = digits_at(s,0,4)?
+    let month = digits_at(s,4,2)?
+    let day = digits_at(s,6,2)?
+    let hour = digits_at(s,8,2)?
+    let minute = digits_at(s,10,2)?
+    let second = digits_at(s,12,2)?
+    if month < 1 || month > 12 || hour >= 24 || minute >= 60 || second >= 60 { return .None }
+    if day < 1 || day > days_in(month,year) { return .None }
+    if s.len() > 14 {
+        let c = s.byte(14)
+        if (c != '.' && c != ',') || s.len() == 15 { return .None }
+        for i in 15..s.len() { if !digit(s.byte(i)) { return .None } }
+    }
+    let unix = days_from_civil(year,month,day)*86400 + hour*3600 + minute*60 + second
+    let year68: i64 = 1 << 31
+    let m = unix / year68 - 1
+    let mod_ = if m < 0 { 0 } else { m }
+    let v = unix - mod_*year68
+    let wrap: i64 = 1 << 32
+    .Some((((v % wrap) + wrap) % wrap).to_u32())
+}
+
+// --- fields ---
+
+// A DNSSEC algorithm: a number, or (for DS and TA) a mnemonic in any case.
+priv fn ds_algorithm(mut c: Lexer, message: str) -> u8 fails { ParseError } {
+    let l = next_token(mut c)
+    if parse_uint(l.token,255) is .Some(v) { return v.to_u8() }
+    match code_of(ALGORITHM_NAMES,upper(l.token)) {
+        .Some(v) if !l.err => v.to_u8()
+        _ => fail bad(message,l)
+    }
+}
+
+// miekg's type bitmap loop: blanks between type mnemonics (any case) or
+// TYPEnnn. Like miekg, typeToInt reads the number after any four leading
+// characters, not only "TYPE".
+priv fn type_list(mut c: Lexer, message: str) -> Vec<u16> fails { ParseError } {
+    let types: Vec<u16> = []
+    let l = next_token(mut c)
+    while l.value != .Newline && l.value != .Eof {
+        match l.value {
+            .Blank => ()
+            .String => {
+                let t = string_to_type(upper(l.token)) ?? type_to_int(l.token) ?? fail bad(message,l)
+                types.push(t)
+            }
+            _ => fail bad(message,l)
+        }
+        let n = next_token(mut c)
+        l = n
+    }
+    types
+}
+
+// --- records ---
+
+// DS, CDS, DLV and TA.
+priv fn parse_ds_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let t = type_to_string(code)
+    let key_tag = uint_field(mut c,0xffff,"bad $t KeyTag")?.to_u16()
+    skip(mut c)
+    let algorithm = ds_algorithm(mut c,"bad $t Algorithm")?
+    skip(mut c)
+    let digest_type = uint_field(mut c,255,"bad $t DigestType")?.to_u8()
+    let digest = hex_octets(ending_to_string(mut c,"bad $t Digest")?)?
+    let d = Ds { key_tag, algorithm, digest_type, digest }
+    match code {
+        CDS => .Cds(d)
+        DLV => .Dlv(d)
+        TA => .Ta(d)
+        _ => .Ds(d)
+    }
+}
+
+// DNSKEY, CDNSKEY, KEY and RKEY; the algorithm is a number only.
+priv fn parse_dnskey_text(mut c: Lexer, code: u16) -> Data fails { ParseError } {
+    let t = type_to_string(code)
+    let flags = uint_field(mut c,0xffff,"bad $t Flags")?.to_u16()
+    skip(mut c)
+    let protocol = uint_field(mut c,255,"bad $t Protocol")?.to_u8()
+    skip(mut c)
+    let algorithm = uint_field(mut c,255,"bad $t Algorithm")?.to_u8()
+    let public_key = base64_octets(ending_to_string(mut c,"bad $t PublicKey")?)?
+    let k = Dnskey { flags, protocol, algorithm, public_key }
+    match code {
+        CDNSKEY => .Cdnskey(k)
+        KEY => .Key(k)
+        RKEY => .Rkey(k)
+        _ => .Dnskey(k)
+    }
+}
+
+// An RRSIG time: YYYYMMDDHHMMSS or seconds since the epoch.
+priv fn rrsig_time(mut c: Lexer, message: str) -> u32 fails { ParseError } {
+    let l = next_token(mut c)
+    if string_to_time(l.token) is .Some(v) { return v }
+    (parse_uint(l.token,0xffffffff) ?? fail bad(message,l)).to_u32()
+}
+
+// RRSIG and SIG; SIG's errors say RRSIG, as miekg's do. The covered type
+// is a mnemonic in any case or TYPEnnn; the algorithm a number or a
+// mnemonic as written (miekg upper-cases it for DS but not here).
+priv fn parse_rrsig_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    let up = upper(l.token)
+    let type_covered = match string_to_type(up) {
+        .Some(t) => t
+        .None if up.starts_with("TYPE") => type_to_int(l.token) ?? fail bad("bad RRSIG Typecovered",l)
+        .None => fail bad("bad RRSIG Typecovered",l)
+    }
+    skip(mut c)
+    let a = next_token(mut c)
+    if a.err { fail bad("bad RRSIG Algorithm",a) }
+    let algorithm = match parse_uint(a.token,255) {
+        .Some(v) => v.to_u8()
+        .None => (code_of(ALGORITHM_NAMES,a.token) ?? fail bad("bad RRSIG Algorithm",a)).to_u8()
+    }
+    skip(mut c)
+    let labels = uint_field(mut c,255,"bad RRSIG Labels")?.to_u8()
+    skip(mut c)
+    let orig_ttl = uint_field(mut c,0xffffffff,"bad RRSIG OrigTtl")?.to_u32()
+    skip(mut c)
+    let expiration = rrsig_time(mut c,"bad RRSIG Expiration")?
+    skip(mut c)
+    let inception = rrsig_time(mut c,"bad RRSIG Inception")?
+    skip(mut c)
+    let key_tag = uint_field(mut c,0xffff,"bad RRSIG KeyTag")?.to_u16()
+    skip(mut c)
+    let signer_name = name_field(mut c,origin,"bad RRSIG SignerName")?
+    let signature = base64_octets(ending_to_string(mut c,"bad RRSIG Signature")?)?
+    let r = Rrsig { type_covered, algorithm, labels, orig_ttl, expiration, inception, key_tag, signer_name, signature }
+    if code == SIG { .Sig(r) } else { .Rrsig(r) }
+}
+
+priv fn parse_nsec_text(mut c: Lexer, origin: str) -> Data fails { ParseError } {
+    let next = name_field(mut c,origin,"bad NSEC NextDomain")?
+    .Nsec { next, types: type_list(mut c,"bad NSEC TypeBitMap")? }
+}
+
+// The salt: hex, or "-" for none.
+priv fn salt_octets(token: str) -> Vec<u8> fails { ParseError } {
+    if token == "-" { return [] }
+    hex_octets(token)?
+}
+
+// miekg checks the salt and next hashed owner only for being present; it
+// decodes them when it packs, and packs the hash length as 20 whatever
+// the hash decodes to.
+priv fn parse_nsec3_text(mut c: Lexer) -> Data fails { ParseError } {
+    let hash = uint_field(mut c,255,"bad NSEC3 Hash")?.to_u8()
+    skip(mut c)
+    let flags = uint_field(mut c,255,"bad NSEC3 Flags")?.to_u8()
+    skip(mut c)
+    let iterations = uint_field(mut c,0xffff,"bad NSEC3 Iterations")?.to_u16()
+    skip(mut c)
+    let s = next_token(mut c)
+    if s.token == "" || s.err { fail bad("bad NSEC3 Salt",s) }
+    skip(mut c)
+    let h = next_token(mut c)
+    if h.token == "" || h.err { fail bad("bad NSEC3 NextDomain",h) }
+    let types = type_list(mut c,"bad NSEC3 TypeBitMap")?
+    let salt = salt_octets(s.token)?
+    let next_hashed = base32hex_octets(h.token)?
+    .Nsec3(Nsec3 { hash, flags, iterations, salt, next_hashed, types })
+}
+
+// The salt is whatever token follows, even the end of the line.
+priv fn parse_nsec3param_text(mut c: Lexer) -> Data fails { ParseError } {
+    let hash = uint_field(mut c,255,"bad NSEC3PARAM Hash")?.to_u8()
+    skip(mut c)
+    let flags = uint_field(mut c,255,"bad NSEC3PARAM Flags")?.to_u8()
+    skip(mut c)
+    let iterations = uint_field(mut c,0xffff,"bad NSEC3PARAM Iterations")?.to_u16()
+    skip(mut c)
+    let s = next_token(mut c)
+    slurp_remainder(mut c)?
+    let salt = salt_octets(s.token)?
+    .Nsec3param(Nsec3param { hash, flags, iterations, salt })
+}
+
+// miekg checks neither number for a lexer error, whose text is no number.
+priv fn parse_csync_text(mut c: Lexer) -> Data fails { ParseError } {
+    let l = next_token(mut c)
+    let serial = (parse_uint(l.token,0xffffffff) ?? fail bad("bad CSYNC serial",l)).to_u32()
+    skip(mut c)
+    let f = next_token(mut c)
+    let flags = (parse_uint(f.token,0xffff) ?? fail bad("bad CSYNC flags",f)).to_u16()
+    .Csync { serial, flags, types: type_list(mut c,"bad CSYNC TypeBitMap")? }
+}
+
+priv fn parse_zonemd_text(mut c: Lexer) -> Data fails { ParseError } {
+    let serial = uint_field(mut c,0xffffffff,"bad ZONEMD Serial")?.to_u32()
+    skip(mut c)
+    let scheme = uint_field(mut c,255,"bad ZONEMD Scheme")?.to_u8()
+    skip(mut c)
+    let hash = uint_field(mut c,255,"bad ZONEMD Hash Algorithm")?.to_u8()
+    let digest = hex_octets(ending_to_string(mut c,"bad ZONEMD Digest")?)?
+    .Zonemd { serial, scheme, hash, digest }
+}

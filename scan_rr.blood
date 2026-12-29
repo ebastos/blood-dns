@@ -61,8 +61,8 @@ priv fn ending_to_string(mut c: Lexer, message: str) -> str fails { ParseError }
 }
 
 // miekg endingToTxtSlice: the rest of the line as character-strings, still
-// escaped. Quoted strings may be empty; an unquoted string longer than 255
-// octets is cut into 255-octet pieces before unescaping, as miekg cuts it.
+// escaped. Quoted strings may be empty; a string longer than 255 octets is
+// cut into 255-octet pieces before unescaping, as miekg cuts it.
 priv fn ending_to_txt_slice(mut c: Lexer, message: str) -> Vec<Vec<u8>> fails { ParseError } {
     let first = next_token(mut c)
     if first.err { fail bad(message,first) }
@@ -76,10 +76,14 @@ priv fn ending_to_txt_slice(mut c: Lexer, message: str) -> Vec<Vec<u8>> fails { 
             .String => {
                 empty = false
                 let b = std.bytes.of_str(l.token)
+                // As miekg cuts it: a string of a multiple of 255 octets
+                // over 255 ends with an empty piece.
                 let at: u64 = 0
-                while at+255 < b.len() {
-                    out.push(b.view_of()[at..at+255].to_vec())
-                    at += 255
+                if b.len() > 255 {
+                    while at+255 <= b.len() {
+                        out.push(b.view_of()[at..at+255].to_vec())
+                        at += 255
+                    }
                 }
                 out.push(b.view_of()[at..b.len()].to_vec())
             }
@@ -480,6 +484,14 @@ priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseE
         CERT => parse_cert_text(mut c)?
         LOC => parse_loc_text(mut c)?
         SVCB | HTTPS => parse_svcb_text(mut c,origin,code)?
+        DS | CDS | DLV | TA => parse_ds_text(mut c,code)?
+        DNSKEY | CDNSKEY | KEY | RKEY => parse_dnskey_text(mut c,code)?
+        RRSIG | SIG => parse_rrsig_text(mut c,origin,code)?
+        NSEC => parse_nsec_text(mut c,origin)?
+        NSEC3 => parse_nsec3_text(mut c)?
+        NSEC3PARAM => parse_nsec3param_text(mut c)?
+        CSYNC => parse_csync_text(mut c)?
+        ZONEMD => parse_zonemd_text(mut c)?
         OPT | ANY | NULL | TSIG => fail bad_here("${type_to_string(code)} records do not have a presentation format")
         _ => fail bad_here("${type_to_string(code)} presentation format not supported yet")
     }
