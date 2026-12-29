@@ -86,7 +86,7 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 			}
 			return dns.LOC_EQUATOR - uint32(r.Intn(max*3600000+1))
 		}
-		switch r.Intn(28) {
+		switch r.Intn(30) {
 		case 0:
 			rr = &dns.A{Hdr: hdr(dns.TypeA), A: net.IP(randBytes(4, ""))}
 		case 1:
@@ -157,6 +157,20 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 				Certificate: base64.StdEncoding.EncodeToString(randBytes(1+r.Intn(40), ""))}
 		case 26, 27:
 			rr = &dns.LOC{Hdr: hdr(dns.TypeLOC), Size: cm(), HorizPre: cm(), VertPre: cm(), Latitude: coord(90), Longitude: coord(180), Altitude: r.Uint32()}
+		case 28, 29:
+			svcb := dns.SVCB{Hdr: hdr(dns.TypeSVCB), Priority: u16(), Target: name()}
+			if r.Intn(4) == 0 {
+				svcb.Priority = 0
+			}
+			for n := r.Intn(5); n > 0; n-- {
+				svcb.Value = append(svcb.Value, svcParam(r, randBytes, v6))
+			}
+			if r.Intn(2) == 0 {
+				svcb.Hdr.Rrtype = dns.TypeHTTPS
+				rr = &dns.HTTPS{SVCB: svcb}
+			} else {
+				rr = &svcb
+			}
 		default:
 			rr = &dns.RFC3597{Hdr: hdr(uint16(65280 + r.Intn(255))), Rdata: hex.EncodeToString(randBytes(r.Intn(30), ""))}
 		}
@@ -165,9 +179,72 @@ func newRRCorpus(r *rand.Rand, n int) []string {
 	return out
 }
 
+// svcParam is a random SvcParam of any key, a repeat of another now and
+// then (which miekg refuses at pack). Its text reads back in miekg: no
+// empty hint list or ALPN ID, no reserved key in mandatory (each prints
+// as nothing).
+func svcParam(r *rand.Rand, randBytes func(int, string) []byte, v6 func() net.IP) dns.SVCBKeyValue {
+	keys := []dns.SVCBKey{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 65534}
+	switch r.Intn(9) {
+	case 0:
+		var codes []dns.SVCBKey
+		for n := r.Intn(4); n > 0; n-- {
+			codes = append(codes, keys[r.Intn(len(keys))])
+		}
+		return &dns.SVCBMandatory{Code: codes}
+	case 1:
+		var ids []string
+		for n := r.Intn(4); n > 0; n-- {
+			ids = append(ids, string(randBytes(1+r.Intn(8), "h2\\,\" ;\x00\xff")))
+		}
+		return &dns.SVCBAlpn{Alpn: ids}
+	case 2:
+		return &dns.SVCBNoDefaultAlpn{}
+	case 3:
+		return &dns.SVCBPort{Port: uint16(r.Intn(65536))}
+	case 4:
+		var hints []net.IP
+		for n := 1 + r.Intn(3); n > 0; n-- {
+			hints = append(hints, net.IP(randBytes(4, "")))
+		}
+		return &dns.SVCBIPv4Hint{Hint: hints}
+	case 5:
+		return &dns.SVCBECHConfig{ECH: randBytes(r.Intn(30), "")}
+	case 6:
+		var hints []net.IP
+		for n := 1 + r.Intn(3); n > 0; n-- {
+			hints = append(hints, v6())
+		}
+		return &dns.SVCBIPv6Hint{Hint: hints}
+	case 7:
+		return &dns.SVCBDoHPath{Template: string(randBytes(r.Intn(20), ""))}
+	default:
+		local := []dns.SVCBKey{8, 9, 100, 65000, 65534}
+		return &dns.SVCBLocal{KeyCode: local[r.Intn(len(local))], Data: randBytes(r.Intn(20), "")}
+	}
+}
+
 // newRREdges are hand-written strings for the header grammar, the lexer and
 // each parser's errors.
 var newRREdges = []string{
+	"a. SVCB x .", "a. SVCB 1 . alpn=h2,", "a. SVCB 1 . alpn= x", "a. HTTPS 1 . alpn=\"h2\"x",
+	"a. SVCB 1", "a. SVCB 1 . key65535", "a. SVCB 1 . port=1 port=2", "a. SVCB 1 . mandatory=foo,,",
+	"a. SVCB 1 . dohpath=\\065", "a. SVCB 1 . ipv6hint=1.2.3.4", "a. HTTPS 1 . alpn=\"h2,h3\\\\,x\" no-default-alpn port=443 ipv4hint=1.2.3.4,5.6.7.8 ech=AQID ipv6hint=2001:db8::1 dohpath=/q{?dns} key9=\"a b\\\"c\"", "a. SVCB 0 svc.example.",
+	"a. SVCB 1 . alpn=", "a. SVCB 1 . alpn=\"", "a. SVCB 1 . alpn=\"x", "a. SVCB 1 . \"alpn\"",
+	"a. SVCB 1 . =x", "a. SVCB 1 . key0=x", "a. SVCB 1 . key7=x", "a. SVCB 1 . key08=x",
+	"a. SVCB 1 . key8=\\256", "a. SVCB 1 . key8=\\", "a. SVCB 1 . ech=@@", "a. SVCB 1 . no-default-alpn=x",
+	"a. SVCB 1 . port=x", "a. SVCB 1 . ipv4hint=", "a. SVCB 1 . ipv4hint=::1", "a. SVCB 1 . ipv4hint=1.2.3",
+	"a. SVCB 1 . ipv6hint=::ffff:1.2.3.4", "a. SVCB 1 . ipv6hint=::1,", "a. SVCB 1 . ipv6hint=,::1", "a. SVCB 1 . alpn=a\\\\b",
+	"a. SVCB 1 . alpn=a\\\\\\\\b", "a. SVCB 1 . alpn=a\\\\", "a. SVCB 1 . alpn=,a", "a. SVCB 1 . alpn=a,,b",
+	"a. SVCB 1 . alpn=a\\", "a. SVCB 1 . alpn=\\044", "a. SVCB 1 . alpn=\"a\"port=1", "a. SVCB 1 . ( alpn=h2\n port=1 )",
+	"a. SVCB 1 . alpn=h2 ; c", "a. SVCB 1 . alpn= ; c", "a. SVCB 1 . mandatory=alpn,port alpn=h2 port=1", "a. SVCB 1 . key65534=\"\"",
+	"a. SVCB 1 x", "a. SVCB 1 . port=\"\"", "a. SVCB 1 . alpn=a\"b\"", "a. HTTPS 1 . alpn=h3 alpn=h2",
+	"a. SVCB 1 . mandatory=key65535,key8,port", "a. SVCB 1 . key8", "a. SVCB 1 . key8= key9=\"\"", "a. SVCB 1 . ech=\"AQ\\nID\"",
+	"a. SVCB 1 . ech=AQ==", "a. SVCB 1 . ipv6hint=::1%eth0", "a. SVCB 1 . ipv4hint=01.2.3.4", "a. SVCB 1 . port=+1",
+	"a. SVCB 1 . port=65536", "a. SVCB 1 . alpn=\\\\\\044", "a. SVCB 1 . dohpath=\"a\\\"b\"", "a. SVCB 1 . key8=\\06",
+	"a. SVCB 1 . key8=\\0650", "a. SVCB 1 . alpn=\"a\" \"b\"", "a. SVCB 1 . alpn=\"a\"\tport=1", "a. SVCB 1 . alpn=\nb. A 1.2.3.4",
+	"a. HTTPS 0 . alpn=h2", "a. SVCB 65536 .", "a. SVCB 1 . ALPN=h2", "a. SVCB 1 . key=x",
+	"a. SVCB 1 . key1x=y", "a. HTTPS 1 . no-default-alpn=\"\"",
 	"", " ", "\n", "; only a comment", "a.example. 300 IN A 1.2.3.4", "a 1.2.3.4", "a. A 1.2.3.4", "a. IN 300 A 1.2.3.4",
 	"a. 300 A 1.2.3.4", "a. IN A 1.2.3.4 ; c", "a. IN A 1.2.3.4 garbage", "a. IN A 1.2.3.4 ", "a. IN A 1.2.3", "a. IN A 1.2.3.4.5",
 	"a. IN A ::1", "a. IN A 01.2.3.4", "a. IN A 256.1.1.1", "a. IN AAAA ::1", "a. IN AAAA 1.2.3.4", "a. IN AAAA ::ffff:1.2.3.4",
@@ -253,7 +330,7 @@ var newRREdges = []string{
 // mutate applies a few random edits to s.
 func mutate(r *rand.Rand, s string) string {
 	b := []byte(s)
-	alphabet := " \t\n;()\"\\#$@.:0123456789abcAIN\r\x00\xc5\xbfNSEWmx_=+/-"
+	alphabet := " \t\n;()\"\\#$@.:0123456789abcAIN\r\x00\xc5\xbfNSEWmx_=+/-,k"
 	for n := 1 + r.Intn(3); n > 0; n-- {
 		switch r.Intn(4) {
 		case 0:
@@ -370,7 +447,7 @@ type nameField struct{ name, message string }
 // nameMessages are the errors for the domain names the parsers read.
 var nameMessages = map[string]bool{"bad owner name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
 	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true,
-	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true}
+	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true, "bad SVCB Target": true}
 
 // rrNames is the owner and the domain names in the RDATA, as miekg holds
 // them, each with the error Blood gives for it.
@@ -397,6 +474,10 @@ func rrNames(rr dns.RR) []nameField {
 		names = append(names, nameField{x.Hostname, "bad AFSDB Hostname"})
 	case *dns.NAPTR:
 		names = append(names, nameField{x.Replacement, "bad NAPTR Replacement"})
+	case *dns.SVCB:
+		names = append(names, nameField{x.Target, "bad SVCB Target"})
+	case *dns.HTTPS:
+		names = append(names, nameField{x.Target, "bad SVCB Target"})
 	}
 	return names
 }
@@ -492,6 +573,34 @@ func rawNameOctet(rr dns.RR) bool {
 		for i := 0; i < len(f.name); i++ {
 			if f.name[i] <= ' ' || f.name[i] >= 0x7f {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+// svcbOf is the SVCB RDATA of an SVCB or HTTPS record, else nil.
+func svcbOf(rr dns.RR) *dns.SVCB {
+	switch x := rr.(type) {
+	case *dns.SVCB:
+		return x
+	case *dns.HTTPS:
+		return &x.SVCB
+	}
+	return nil
+}
+
+// reservedMandatory says whether rr is an SVCB or HTTPS record whose
+// mandatory list holds key 65535.
+func reservedMandatory(rr dns.RR) bool {
+	if s := svcbOf(rr); s != nil {
+		for _, kv := range s.Value {
+			if m, ok := kv.(*dns.SVCBMandatory); ok {
+				for _, k := range m.Code {
+					if k == 65535 {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -655,9 +764,21 @@ func TestNewRR(t *testing.T) {
 			// README): Blood prints it in RFC 3597 form, miekg as raw bytes.
 			// The round trip is judged on the unpacked record, Blood's model.
 			u := unpacked(rr)
+			model := rr
+			if u != nil {
+				model = u
+			}
+			if s := svcbOf(rr); s != nil && u != nil {
+				// Blood keeps the pairs and mandatory keys in the order
+				// written, as miekg's parse does; its unpack sorts them.
+				m := dns.Copy(rr)
+				m.Header().Name = u.Header().Name
+				svcbOf(m).Target = svcbOf(u).Target
+				model = m
+			}
 			null, isNull := rr.(*dns.NULL)
 			rawNull := isNull && !utf8.ValidString(null.Data)
-			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || string(text) != u.String()) {
+			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() {
 				if u == nil && f[1] == "packerr" {
 					// Neither packs it (a string over 255 octets, an empty
 					// owner), so miekg's text keeps the escapes as written;
@@ -671,10 +792,6 @@ func TestNewRR(t *testing.T) {
 					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
 				}
 			}
-			model := rr
-			if u != nil {
-				model = u
-			}
 			caa, isCAA := model.(*dns.CAA)
 			uri, isURI := model.(*dns.URI)
 			if f[3] == "unsupported" {
@@ -684,6 +801,13 @@ func TestNewRR(t *testing.T) {
 				// ambiguous (miekg prints it bare and its repack reads
 				// escapes in the value).
 				counts["octet backslash"]++
+			} else if _, perr := packAnswer(model); reservedMandatory(model) && f[3] == "differs" && perr != nil && goRoundTrip(model) {
+				// A reserved key (65535, from an unknown name) in
+				// mandatory prints as nothing, so the reparse loses it.
+				// miekg packs 65535 fine, but this record does not pack
+				// (a repeated key), so goRoundTrip compares the text,
+				// which reads the same.
+				counts["mandatory reserved key"]++
 			} else if zeroRdata(rr) && f[3] == "differs" && goRoundTrip(model) {
 				// No RDATA is the RFC 2136 empty value, whose text is not
 				// that value but the zero fields' (a README divergence):

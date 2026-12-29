@@ -1,0 +1,227 @@
+namespace dns
+
+// SVCB and HTTPS presentation format, ported from miekg/dns v1.1.57
+// svcb.go: SVCB.parse and each pair's parse. A pair's error is miekg's
+// error text, "dns: svcb…: …", at the token miekg had last read.
+
+// miekg svcbStringToKey: a mnemonic or keyNNNNN (no leading zero, not a
+// typed key, not 65535); 65535 for anything else.
+priv fn svc_string_to_key(s: str) -> u16 {
+    if s.starts_with("key") {
+        return match parse_uint_from(s,3,0xffff) {
+            .Some(a) if a != 65535 && s.byte(3) != '0' && a > SVC_DOHPATH.to_u64() => a.to_u16()
+            _ => SVC_RESERVED
+        }
+    }
+    for k in 0..SVC_DOHPATH+1 { if svc_key_to_string(k) == s { return k } }
+    SVC_RESERVED
+}
+
+// Go strings.Cut on commas, as miekg's list parsers loop: a trailing comma
+// ends the list, an empty element between commas stays.
+priv fn comma_list(s: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    while start < s.len() {
+        let end = start
+        while end < s.len() && s[end] != ',' { end += 1 }
+        out.push(s[start..end].to_vec())
+        start = end + 1
+    }
+    out
+}
+
+priv fn svc_text(s: [u8]) -> str { std.text.from_utf8(s.to_vec()) ?? "" }
+
+// miekg SVCBAlpn.parse: a comma separates IDs, and an escaped backslash
+// must be followed by another backslash or a comma, which it keeps.
+priv fn svc_parse_alpn(b: [u8]) -> SvcParam fails { ParseError } {
+    let ids: Vec<Vec<u8>> = []
+    if b.len() == 0 { return .Alpn(ids) }
+    let a: Vec<u8> = []
+    let p: u64 = 0
+    while p < b.len() {
+        let (c, q) = next_byte(b,p)
+        if q == 0 { fail bad_here("dns: svcbalpn: unterminated escape") }
+        p += q
+        let octet = c
+        if c == ',' {
+            if a.len() == 0 { fail bad_here("dns: svcbalpn: empty protocol identifier") }
+            ids.push(std.mem.take(mut a))
+            continue
+        }
+        if c == '\\' {
+            let (dc, dq) = next_byte(b,p)
+            if dq == 0 { fail bad_here("dns: svcbalpn: unterminated escape decoding comma-separated list") }
+            if dc != '\\' && dc != ',' { fail bad_here("dns: svcbalpn: bad escaped character decoding comma-separated list") }
+            p += dq
+            octet = dc
+        }
+        a.push(octet)
+    }
+    if a.len() == 0 { fail bad_here("dns: svcbalpn: last protocol identifier empty") }
+    ids.push(a)
+    .Alpn(ids)
+}
+
+// miekg svcbParseParam: `\DDD` (at most 255) or `\X` for X.
+priv fn svc_parse_param(b: [u8]) -> Vec<u8> fails { ParseError } {
+    let data: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            data.push(b[i])
+            i += 1
+            continue
+        }
+        if i+1 == b.len() { fail bad_here("escape unterminated") }
+        if digit(b[i+1]) {
+            if i+3 < b.len() && digit(b[i+2]) && digit(b[i+3]) {
+                let n = (b[i+1]-'0').to_u64()*100 + (b[i+2]-'0').to_u64()*10 + (b[i+3]-'0').to_u64()
+                if n <= 255 {
+                    data.push(n.to_u8())
+                    i += 4
+                    continue
+                }
+            }
+            fail bad_here("bad escaped octet")
+        }
+        data.push(b[i+1])
+        i += 2
+    }
+    data
+}
+
+priv fn svc_parse_ipv4(b: [u8]) -> SvcParam fails { ParseError } {
+    if b.len() == 0 { fail bad_here("dns: svcbipv4hint: empty hint") }
+    for o in b { if o == ':' { fail bad_here("dns: svcbipv4hint: expected ipv4, got ipv6") } }
+    let hints: Vec<std.sys.Ipv4Addr> = []
+    for e in comma_list(b) {
+        match try std.sys.Ipv4Addr.parse(svc_text(e.view_of())) {
+            .Ok(ip) => hints.push(ip)
+            _ => fail bad_here("dns: svcbipv4hint: bad ip")
+        }
+    }
+    .Ipv4Hint(hints)
+}
+
+// Go net.ParseIP: IPv6 text has a colon, else it is IPv4, which (like an
+// IPv4-mapped address) is no IPv6 hint.
+priv fn svc_parse_ipv6(b: [u8]) -> SvcParam fails { ParseError } {
+    if b.len() == 0 { fail bad_here("dns: svcbipv6hint: empty hint") }
+    let hints: Vec<std.sys.Ipv6Addr> = []
+    for e in comma_list(b) {
+        let text = svc_text(e.view_of())
+        let mapped = if text.contains(":") {
+            match try std.sys.Ipv6Addr.parse(text) {
+                .Ok(ip) => {
+                    let m = is_v4_mapped(ip.octets())
+                    hints.push(ip)
+                    m
+                }
+                _ => fail bad_here("dns: svcbipv6hint: bad ip")
+            }
+        } else {
+            match try std.sys.Ipv4Addr.parse(text) {
+                .Ok(_) => true
+                _ => fail bad_here("dns: svcbipv6hint: bad ip")
+            }
+        }
+        if mapped { fail bad_here("dns: svcbipv6hint: expected ipv6, got ipv4-mapped-ipv6") }
+    }
+    .Ipv6Hint(hints)
+}
+
+// miekg makeSVCBKeyValue and the pair's parse of `value` as written.
+priv fn svc_parse_value(key: u16, value: str) -> SvcParam fails { ParseError } {
+    let b = std.bytes.of_str(value)
+    match key {
+        SVC_MANDATORY => {
+            let keys: Vec<u16> = []
+            for k in comma_list(b.view_of()) { keys.push(svc_string_to_key(svc_text(k.view_of()))) }
+            .Mandatory(keys)
+        }
+        SVC_ALPN => svc_parse_alpn(b.view_of())?
+        SVC_NO_DEFAULT_ALPN => {
+            if !value.is_empty() { fail bad_here("dns: svcbnodefaultalpn: no-default-alpn must have no value") }
+            .NoDefaultAlpn
+        }
+        SVC_PORT => .Port((parse_uint(value,0xffff) ?? fail bad_here("dns: svcbport: port out of range")).to_u16())
+        SVC_IPV4HINT => svc_parse_ipv4(b.view_of())?
+        SVC_ECH => match try base64_octets(value) {
+            .Ok(config) => .Ech(config)
+            _ => fail bad_here("dns: svcbech: bad base64 ech")
+        }
+        SVC_IPV6HINT => svc_parse_ipv6(b.view_of())?
+        SVC_DOHPATH => match try svc_parse_param(b.view_of()) {
+            .Ok(template) => .DohPath(template)
+            .Err(e) => fail bad_here("dns: svcbdohpath: ${e.message}")
+        }
+        _ => match try svc_parse_param(b.view_of()) {
+            .Ok(v) => .Local { key, value: v }
+            .Err(e) => fail bad_here("dns: svcblocal: svcb private/experimental key ${e.message}")
+        }
+    }
+}
+
+// miekg SVCB.parse. Pairs are separated by blanks; a value is unquoted or
+// quoted. A `key=` with no value takes the next token (dropped unless it
+// opens a quote), as in miekg. Repeated keys are refused at pack.
+priv fn parse_svcb_text(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseError } {
+    let priority = uint_field(mut c,0xffff,"bad SVCB priority")?.to_u16()
+    skip(mut c)
+    let target = name_field(mut c,origin,"bad SVCB Target")?
+    let params: Vec<SvcParam> = []
+    // A quoted value must be followed by a blank before the next key.
+    let can_have_next_key = true
+    let l = next_token(mut c)
+    while l.value != .Newline && l.value != .Eof {
+        match l.value {
+            .String => {
+                if !can_have_next_key { fail bad("bad SVCB value quotation",l) }
+                // Whether the token is a key and `=` with nothing after.
+                let bare_equals = false
+                let (key, value) = match (try l.token.find("=")).ok() {
+                    .None => (l.token.clone(), "")
+                    .Some(0) => fail bad("bad SVCB key",l)
+                    .Some(idx) => {
+                        bare_equals = idx+1 == l.token.len()
+                        (l.token[0..idx].clone(), l.token[idx+1..l.token.len()].clone())
+                    }
+                }
+                if bare_equals {
+                    let n = next_token(mut c)
+                    l = n
+                    if l.value == .Quote {
+                        can_have_next_key = false
+                        let n = next_token(mut c)
+                        l = n
+                        match l.value {
+                            .String => {
+                                value = l.token.clone()
+                                let n = next_token(mut c)
+                                l = n
+                                if l.value != .Quote { fail bad("SVCB unterminated value",l) }
+                            }
+                            .Quote => ()
+                            _ => fail bad("bad SVCB value",l)
+                        }
+                    }
+                }
+                let k = svc_string_to_key(key)
+                if k == SVC_RESERVED { fail bad("bad SVCB key",l) }
+                match try svc_parse_value(k,value) {
+                    .Ok(p) => params.push(p)
+                    .Err(e) => fail bad(e.message,l)
+                }
+            }
+            .Quote => fail bad("SVCB key can't contain double quotes",l)
+            .Blank => can_have_next_key = true
+            _ => fail bad("bad SVCB values",l)
+        }
+        let n = next_token(mut c)
+        l = n
+    }
+    let s = Svcb { priority, target, params }
+    if code == HTTPS { .Https(s) } else { .Svcb(s) }
+}

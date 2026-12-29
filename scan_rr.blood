@@ -479,6 +479,7 @@ priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseE
         NAPTR => parse_naptr_text(mut c,origin)?
         CERT => parse_cert_text(mut c)?
         LOC => parse_loc_text(mut c)?
+        SVCB | HTTPS => parse_svcb_text(mut c,origin,code)?
         OPT | ANY | NULL | TSIG => fail bad_here("${type_to_string(code)} records do not have a presentation format")
         _ => fail bad_here("${type_to_string(code)} presentation format not supported yet")
     }

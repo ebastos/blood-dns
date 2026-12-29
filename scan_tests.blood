@@ -43,6 +43,13 @@ test "new_rr reads back the text of every record it parses" {
         RR { name: owner.clone(), data: .Cert { cert_type: 9, key_tag: 0, algorithm: 200, certificate: [1] } },
         RR { name: owner.clone(), data: .Loc(Loc { version: 0, size: 0x12, horiz_pre: 0x16, vert_pre: 0x13,
             latitude: 0x80000000 - 188543500, longitude: 0x80000000 + 17612250, altitude: 9999750 }) },
+        RR { name: owner.clone(), data: .Https(Svcb { priority: 1, target: "svc.example.", params: [
+            .Alpn([std.bytes.of_str("h2"), std.bytes.of_str("a,b\\ \""), [0,255]]), .NoDefaultAlpn, .Port(443),
+            .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0xc0000201), std.sys.Ipv4Addr.from_bits(0)]), .Ech([1,2,3]),
+            .Ipv6Hint([std.sys.Ipv6Addr.from_octets([32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1])]),
+            .DohPath(std.bytes.of_str("/q{?dns}\\;")), .Local { key: 65534, value: [0,34,32,92] },
+            .Mandatory([SVC_PORT,SVC_ALPN,9]), .Local { key: 9, value: [] }] }) },
+        RR { name: owner.clone(), data: .Svcb(Svcb { priority: 0, target: ".", params: [] }) },
         RR { name: owner.clone(), class: NONE, data: .Unknown { code: 65400, bytes: [192,12,0,1] } },
         RR { name: owner.clone(), data: .Unknown { code: 65401, bytes: [] } },
     ]
@@ -102,6 +109,55 @@ test "new_rr strings, hex, base64 and LOC" {
     assert parsed("a. LOC 52 N 4 E inf")?.data is .Loc(l) && l.altitude == 0
     assert parsed("a. LOC 52 N 4 E 1_0")?.data is .Loc(l) && l.altitude == 10001000
     assert go_parse_float("1__0").is_none() && go_parse_float("1e400").is_none() && go_parse_float("+nan").is_none()
+}
+
+test "new_rr SVCB and HTTPS" {
+    let ok = parsed("a. HTTPS 1 . alpn=\"h2,h3\\\\,x\" no-default-alpn port=443 ipv4hint=1.2.3.4 ech=AQID dohpath=/q key9=\"a b\\\"c\"")?
+    assert ok.data == .Https(Svcb { priority: 1, target: ".", params: [
+        .Alpn([std.bytes.of_str("h2"), std.bytes.of_str("h3,x")]), .NoDefaultAlpn, .Port(443),
+        .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0x01020304)]), .Ech([1,2,3]), .DohPath(std.bytes.of_str("/q")),
+        .Local { key: 9, value: std.bytes.of_str("a b\"c") }] })
+    // Pairs and mandatory keys stay in the order written (packing sorts
+    // them).
+    assert parsed("a. SVCB 1 . port=1 alpn=h2 mandatory=port,alpn")?.data == .Svcb(Svcb { priority: 1, target: ".", params: [
+        .Port(1), .Alpn([std.bytes.of_str("h2")]), .Mandatory([SVC_PORT,SVC_ALPN])] })
+    // An unknown name in mandatory is the reserved key, and a trailing
+    // comma ends the list.
+    assert parsed("a. SVCB 1 . mandatory=port,foo, port=1")?.data == .Svcb(Svcb { priority: 1, target: ".", params: [
+        .Mandatory([SVC_PORT,SVC_RESERVED]), .Port(1)] })
+    // `key=` with nothing after it is an empty value.
+    assert parsed("a. SVCB 1 . alpn= key8=")?.data == .Svcb(Svcb { priority: 1, target: ".", params: [.Alpn([]), .Local { key: 8, value: [] }] })
+    assert parsed("a. SVCB 1 . ( alpn=h2\n port=1 )")?.data is .Svcb(v) && v.params.len() == 2
+    assert parsed("a. SVCB 1 . dohpath=\\065")?.data is .Svcb(v) && v.params == [.DohPath([65])]
+    // miekg packs repeated keys as an error, so they parse.
+    assert parsed("a. SVCB 1 . port=1 port=2")?.data is .Svcb(v) && v.params == [.Port(1), .Port(2)]
+    assert parse_error("a. SVCB x .") == "dns: bad SVCB priority: \"x\" at line: 1:10"
+    assert parse_error("a. SVCB 1") == "dns: bad SVCB Target: \" \" at line: 1:8"
+    assert parse_error("a. SVCB 1 . alpn= x") == "dns: bad SVCB key: \"x\" at line: 1:19"
+    assert parse_error("a. HTTPS 1 . alpn=\"h2\"x") == "dns: bad SVCB value quotation: \"x\" at line: 1:23"
+    assert parse_error("a. SVCB 1 . alpn=\"a\"port=1") == "dns: bad SVCB value quotation: \"port=1\" at line: 1:26"
+    assert parse_error("a. SVCB 1 . alpn=\"x") == "dns: SVCB unterminated value: \" \" at line: 1:8"
+    assert parse_error("a. SVCB 1 . \"alpn\"") == "dns: SVCB key can't contain double quotes: \"\\\"\" at line: 1:13"
+    assert parse_error("a. SVCB 1 . alpn=a\"b\"") == "dns: SVCB key can't contain double quotes: \"\\\"\" at line: 1:19"
+    assert parse_error("a. SVCB 1 . =x") == "dns: bad SVCB key: \"=x\" at line: 1:14"
+    assert parse_error("a. SVCB 1 . key65535") == "dns: bad SVCB key: \"key65535\" at line: 1:20"
+    assert parse_error("a. SVCB 1 . key7=x") == "dns: bad SVCB key: \"key7=x\" at line: 1:18"
+    assert parse_error("a. SVCB 1 . key08=x") == "dns: bad SVCB key: \"key08=x\" at line: 1:19"
+    assert parse_error("a. SVCB 1 . alpn=h2,") == "dns: dns: svcbalpn: last protocol identifier empty: \"alpn=h2,\" at line: 1:20"
+    assert parse_error("a. SVCB 1 . alpn=\\044") == "dns: dns: svcbalpn: empty protocol identifier: \"alpn=\\\\044\" at line: 1:21"
+    assert parse_error("a. SVCB 1 . alpn=a\\\\b") == "dns: dns: svcbalpn: bad escaped character decoding comma-separated list: \"alpn=a\\\\\\\\b\" at line: 1:21"
+    assert parse_error("a. SVCB 1 . alpn=a\\\\") == "dns: dns: svcbalpn: unterminated escape decoding comma-separated list: \"alpn=a\\\\\\\\\" at line: 1:20"
+    assert parse_error("a. SVCB 1 . alpn=a\\") == "dns: dns: svcbalpn: unterminated escape: \"alpn=a\\\\\" at line: 1:19"
+    assert parse_error("a. SVCB 1 . no-default-alpn=x") == "dns: dns: svcbnodefaultalpn: no-default-alpn must have no value: \"no-default-alpn=x\" at line: 1:29"
+    assert parse_error("a. SVCB 1 . port=\"\"") == "dns: dns: svcbport: port out of range: \"\\\"\" at line: 1:19"
+    assert parse_error("a. SVCB 1 . ipv4hint=") == "dns: dns: svcbipv4hint: empty hint: \"\\n\" at line: 1:21"
+    assert parse_error("a. SVCB 1 . ipv4hint=::1") == "dns: dns: svcbipv4hint: expected ipv4, got ipv6: \"ipv4hint=::1\" at line: 1:24"
+    assert parse_error("a. SVCB 1 . ipv4hint=1.2.3") == "dns: dns: svcbipv4hint: bad ip: \"ipv4hint=1.2.3\" at line: 1:26"
+    assert parse_error("a. SVCB 1 . ipv6hint=1.2.3.4") == "dns: dns: svcbipv6hint: expected ipv6, got ipv4-mapped-ipv6: \"ipv6hint=1.2.3.4\" at line: 1:28"
+    assert parse_error("a. SVCB 1 . ipv6hint=,::1") == "dns: dns: svcbipv6hint: bad ip: \"ipv6hint=,::1\" at line: 1:25"
+    assert parse_error("a. SVCB 1 . ech=@@") == "dns: dns: svcbech: bad base64 ech: \"ech=@@\" at line: 1:18"
+    assert parse_error("a. SVCB 1 . key8=\\256") == "dns: dns: svcblocal: svcb private/experimental key bad escaped octet: \"key8=\\\\256\" at line: 1:21"
+    assert parse_error("a. SVCB 1 . key8=\\") == "dns: dns: svcblocal: svcb private/experimental key escape unterminated: \"key8=\\\\\" at line: 1:18"
 }
 
 test "new_rr empty input, updates and the generic form" {
