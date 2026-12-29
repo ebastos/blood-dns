@@ -24,7 +24,13 @@ import (
 
 func oracle(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	return oracleWithin(t, 5*time.Second, args...)
+}
+
+// oracleWithin is oracle, killed after d.
+func oracleWithin(t *testing.T, d time.Duration, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
 	return exec.CommandContext(ctx, "./oracle", args...)
 }

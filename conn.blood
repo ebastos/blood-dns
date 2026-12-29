@@ -65,6 +65,10 @@ pub linear struct Conn {
     pub compress: bool,
     read_deadline: Option<u64>,
     write_deadline: Option<u64>,
+    // miekg's `tsigRequestMAC`: the MAC of the last request signed.
+    tsig_mac: Vec<u8>,
+    // The key name and algorithm of the last request signed.
+    tsig_pin: Option<TsigPin>,
 }
 
 priv const CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
@@ -85,7 +89,7 @@ pub fn Conn.new(move fd: std.os.Fd, transport: Transport) -> Conn needs { std.sy
         std.sys.Net.close_quiet(move fd)
         fail e
     }
-    Conn { fd, poller, flag: .Readable, transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None }
+    Conn { fd, poller, flag: .Readable, transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None, tsig_mac: [], tsig_pin: .None }
 }
 
 // A dial timeout of `ms` milliseconds; `.None` for 0.
@@ -252,30 +256,95 @@ pub fn Conn.read_packet(mut c: Conn) -> Vec<u8>
     std.bytes.Bytes.into_vec(move packet)
 }
 
-/// miekg `Conn.ReadMsg`: the next message (`read_packet`), unpacked. As
-/// this `Conn` has no TSIG secrets, a message with a TSIG record fails as
-/// miekg's `Conn` without secrets does: with the `TsigError` its check
-/// gives first, `.Secret` at the latest.
+/// miekg's `tsigRequestMAC`: the MAC of the last request `write_msg`
+/// signed, which replies are verified against; empty before one.
+pub fn Conn.tsig_request_mac(c: Conn) -> [u8] from { c } { c.tsig_mac.view_of() }
+
+/// The key name and algorithm of the last request `write_msg` signed,
+/// which replies must be signed with.
+pub fn Conn.tsig_pin(c: Conn) -> Option<TsigPin> { c.tsig_pin.clone() }
+
+/// miekg `Conn.ReadMsg`: the next message (`read_packet`), unpacked. A
+/// message with a TSIG record is verified with the `TsigProvider`
+/// against `tsig_request_mac` (`tsig_verify_with`, full TSIG variables,
+/// the wall-clock time), and fails with its `TsigError`; the default
+/// provider has no secrets (`.Secret`). Stricter than miekg, after a
+/// signed request (see `write_msg`):
+/// - the reply must be signed with the request's key name and
+///   algorithm (`.BadKey` otherwise, `TsigProvider.Pinned`), even if
+///   the provider holds the other key;
+/// - an unsigned reply fails `.NoSig`, where miekg returns it unchecked.
+/// Each message is verified alone; read the messages of a signed
+/// multi-message answer with `read_stream_msg`. `read_msg` is
+/// `read_packet`, then `verify_msg`.
 pub fn Conn.read_msg(mut c: Conn) -> Msg
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     let p = c.read_packet()?
-    let m = unpack(p.view_of())?
-    if m.tsig() is .Some(_) {
-        provide { dns.TsigProvider.None } { let _ = tsig_verify_with(p.view_of(),[],false,now_seconds())? }
+    c.verify_msg(p.view_of())?
+}
+
+/// The checks of `read_msg` on a packet `p` read from `c`: unpacks it
+/// and verifies its TSIG record, if any, against `tsig_request_mac` and
+/// `tsig_pin`, at the wall-clock time; after a signed request, an
+/// unsigned `p` fails `.NoSig`. `c` is not changed.
+pub fn Conn.verify_msg(c: Conn, p: [u8]) -> Msg
+    needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
+    let m = unpack(p)?
+    match m.tsig() {
+        .Some(_) => {
+            match c.tsig_pin {
+                .Some(pin) => provide { dns.TsigProvider.Pinned(pin) } { let _ = tsig_verify_with(p,c.tsig_mac.view_of(),false,now_seconds())? }
+                .None => { let _ = tsig_verify_with(p,c.tsig_mac.view_of(),false,now_seconds())? }
+            }
+        }
+        .None => if c.tsig_pin.is_some() { fail TsigError.NoSig }
     }
     m
 }
 
-/// miekg `Conn.WriteMsg`: packs `m` (compressed if `c.compress`) and
-/// writes it. As this `Conn` has no TSIG secrets, a message with a TSIG
-/// record is not sent: it fails as miekg's `Conn` without secrets does,
-/// with the `TsigError` signing gives first, `.Secret` at the latest.
-pub fn Conn.write_msg(mut c: Conn, m: Msg)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
-    if m.tsig() is .Some(_) {
-        provide { dns.TsigProvider.None } { let _ = m.tsig_generate_with([],false,now_seconds())? }
-        fail TsigError.Secret
+/// A `TsigStream` for the answer to the last request `write_msg` signed
+/// (or an unsigned one): it chains from `tsig_request_mac`.
+pub fn Conn.tsig_stream(c: Conn) -> TsigStream { TsigStream.new(c.tsig_mac.view_of()) }
+
+/// miekg `Transfer.ReadMsg`: the next message of a multi-message answer
+/// (`read_packet`), decoded and passed through `s.verify` (see
+/// `TsigStream`): signed messages are chained and timers-only after the
+/// first, and unsigned ones are counted in `s.unsigned_run()`. After a
+/// signed request, signed messages must use its key name and algorithm
+/// (`.BadKey`, as in `read_msg`).
+pub fn Conn.read_stream_msg(mut c: Conn, mut s: TsigStream) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let p = c.read_packet()?
+    match c.tsig_pin {
+        .Some(pin) => provide { dns.TsigProvider.Pinned(pin) } { s.verify(p.view_of(),now_seconds())? }
+        .None => s.verify(p.view_of(),now_seconds())?
     }
-    let packet = m.pack(c.compress)?
-    let _ = c.write(packet.view_of())?
+}
+
+/// miekg `Conn.WriteMsg`: packs `m` (compressed if `c.compress`, as
+/// miekg's `Msg.Compress`) and writes it. If its last additional record
+/// is TSIG, it is signed first with the `TsigProvider` (the default has
+/// no secrets: `.Secret`, nothing sent), and its MAC, key name and
+/// algorithm are kept for the replies (`tsig_request_mac`, `tsig_pin`)
+/// once it is written; a failure to sign or write clears them (miekg
+/// clears the MAC if signing fails, and keeps it if the write does).
+/// Unlike miekg, which chains the previous request's MAC into the next
+/// request on the same `Conn` (so a server fails it), each request is
+/// signed with no request MAC (RFC 8945 section 4.3.1).
+pub fn Conn.write_msg(mut c: Conn, m: Msg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    match m.tsig() {
+        .Some(rr) => {
+            c.tsig_mac = []
+            c.tsig_pin = .None
+            let (packet, mac) = tsig_generate_packed(m,[],false,now_seconds(),c.compress)?
+            let _ = c.write(packet.view_of())?
+            c.tsig_mac = mac
+            c.tsig_pin = .Some(TsigPin.of(rr))
+        }
+        .None => {
+            let packet = m.pack(c.compress)?
+            let _ = c.write(packet.view_of())?
+        }
+    }
 }

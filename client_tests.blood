@@ -5,7 +5,7 @@ namespace dns
 
 priv fn client_sim_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5310) }
 
-priv fn exchange_outcome(c: Client, mut conn: Conn, m: Msg) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, TsigError } {
+priv fn exchange_outcome(c: Client, mut conn: Conn, m: Msg) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
     let ex = c.exchange_with_conn(mut conn,m) catch {
         std.sys.IoError { kind, .. } => return "io $kind"
         ConnError.ShortRead => return ConnError.ShortRead.to_string()
@@ -69,7 +69,7 @@ test "client family as Go's address filters" {
 }
 
 test "client udp skips other IDs, tcp fails dns: id mismatch" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let client = Client { read_timeout_ms: 50 }
         let server = std.sys.bind_udp(client_sim_addr())?
         defer std.sys.Net.close_quiet(move server)
@@ -111,7 +111,7 @@ test "client udp skips other IDs, tcp fails dns: id mismatch" {
 
 // The Conn's udp_size after an exchange of `m` by `c` with the Conn's
 // udp_size set to `preset` after the dial.
-priv fn udp_size_after(c: Client, preset: u16, m: Msg) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+priv fn udp_size_after(c: Client, preset: u16, m: Msg) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError } {
     let server = std.sys.bind_udp(client_sim_addr())?
     defer std.sys.Net.close_quiet(move server)
     let conn = c.dial(client_sim_addr())?
@@ -131,7 +131,7 @@ priv fn with_opt(size: u16) -> Msg {
 }
 
 test "client udp size from OPT, else udp_size" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let none = Msg.query(1,"a.example.",A)
         let c0 = Client { read_timeout_ms: 1 }
         let c4 = Client { read_timeout_ms: 1, udp_size: 4096 }
@@ -158,7 +158,7 @@ test "client udp size from OPT, else udp_size" {
 }
 
 test "client timeout overrides read_timeout" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(client_sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let waits: Vec<u64> = []
@@ -187,7 +187,7 @@ priv fn dial_outcome(c: Client, addr: std.sys.SocketAddr) -> str needs { std.sys
 }
 
 test "client dial checks family" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(client_sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let v: Vec<str> = [
@@ -201,7 +201,7 @@ test "client dial checks family" {
 }
 
 test "client udp size from the last OPT, as IsEdns0" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let c = Client { read_timeout_ms: 1 }
         let m = with_opt(4096)
         let last = with_opt(511)
@@ -225,7 +225,7 @@ priv fn dial_wait(c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
 }
 
 test "client dial timeout, which timeout_ms overrides" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         std.sim.Env.set_net_faults(std.sim.NetFaults { connect_timeout_one_in: 1 })
         let l = std.sys.Net.listen(client_sim_addr(),std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move l)
@@ -253,7 +253,7 @@ priv fn silent_exchange(c: Client) -> str needs { std.sys.Net, std.sys.Poll, std
 }
 
 test "client exchange extra with timeout 0 waits 2000 ms" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let v: Vec<str> = [silent_exchange(Client {})?, silent_exchange(Client { timeout_ms: 150, read_timeout_ms: 50 })?]
         v
     }

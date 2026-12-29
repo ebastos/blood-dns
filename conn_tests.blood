@@ -44,7 +44,7 @@ priv fn octets(n: u64, from: u8) -> Vec<u8> {
 }
 
 test "conn tcp framing as io.ReadFull" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let twelve = octets(12,1)
         let frame: Vec<u8> = [0u8,12]
         frame.push_bytes(twelve.view_of())
@@ -92,7 +92,7 @@ priv fn udp_read(n: u64, udp_size: u16) -> str needs { std.sys.Net, std.sys.Poll
 }
 
 test "conn udp buffer is udp_size or 512" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let v: Vec<str> = [udp_read(11,0)?, udp_read(12,0)?, udp_read(600,0)?, udp_read(600,100)?, udp_read(600,512)?, udp_read(600,513)?, udp_read(600,4096)?, udp_read(5000,4096)?]
         v
     }
@@ -100,7 +100,7 @@ test "conn udp buffer is udp_size or 512" {
 }
 
 test "conn write frames and limits" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let l = std.sys.Net.listen(sim_addr(),std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move l)
         let c = dial(.Tcp,sim_addr())?
@@ -121,9 +121,10 @@ test "conn write frames and limits" {
     assert out == ["dns: message too large", "65537", "ffff0001", "29", "29", "true"]
 }
 
-priv fn msg_outcome(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+priv fn msg_outcome(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     let m = c.read_msg() catch {
         TsigError.Secret => return TsigError.Secret.to_string()
+        TsigError.BadKey => return TsigError.BadKey.to_string()
         Error.ShortPacket => return "unpack ShortPacket"
         _ => ?
     }
@@ -132,7 +133,7 @@ priv fn msg_outcome(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.s
 
 // The server side of a TCP connection sends each of `frames`, prefixed;
 // the client's `read_msg` outcome for each.
-priv fn tcp_msgs(frames: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+priv fn tcp_msgs(frames: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     let l = std.sys.Net.listen(sim_addr(),std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move l)
     let c = dial(.Tcp,sim_addr())?
@@ -150,7 +151,7 @@ priv fn tcp_msgs(frames: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Net, std.sys.
 }
 
 test "conn read_msg unpacks, and TSIG fails without secrets" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let q = Msg.query(7,"example.org.",A).pack()?
         let bad = q.clone()
         bad[5] = 2
@@ -160,7 +161,7 @@ test "conn read_msg unpacks, and TSIG fails without secrets" {
 }
 
 test "conn write_msg does not send TSIG without secrets" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let c = dial(.Udp,sim_addr())?
@@ -170,6 +171,7 @@ test "conn write_msg does not send TSIG without secrets" {
         let r = "sent"
         c.write_msg(m) catch {
             TsigError.Secret => { r = TsigError.Secret.to_string() }
+            TsigError.BadKey => { r = TsigError.BadKey.to_string() }
             _ => ?
         }
         let v: Vec<str> = [r, "${std.sys.Net.readable(server)?}"]
@@ -179,7 +181,7 @@ test "conn write_msg does not send TSIG without secrets" {
 }
 
 test "conn deadlines fail i/o timeout" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let c = dial(.Udp,sim_addr())?
@@ -209,7 +211,7 @@ test "conn dial limit is milliseconds" {
 }
 
 test "conn write_msg packs uncompressed unless compress" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let c = dial(.Udp,sim_addr())?
@@ -232,7 +234,7 @@ test "conn write_msg packs uncompressed unless compress" {
 }
 
 test "conn over udp reads only its peer" {
-    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(sim_addr())?
         defer std.sys.Net.close_quiet(move server)
         let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(5301))?

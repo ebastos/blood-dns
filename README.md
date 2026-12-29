@@ -477,6 +477,26 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   default, `dns.TsigProvider.None`, has no secrets: `TsigError.Secret`
   ("dns: no secrets defined", miekg's `ErrSecret`). A `verify` that
   returns normally accepts the MAC: only the time is checked after it.
+- `dns.TsigKeyring` holds keys by name, each for one algorithm (miekg's
+  `TsigSecret` map), and `dns.TsigProvider.Keyring(ring)` serves them:
+  `ring.add(name,alg,move key)` (replacing and wiping a key held under
+  that name; `.KeyAlg` without an HMAC, a `dns.Error` for a bad name,
+  the key wiped either way), `ring.len()`, `ring.algorithm(name)` and
+  `ring.wipe()`. Names and algorithms compare in canonical form. The
+  provider fails `.Secret` for a name not held, as miekg does, and
+  `.BadKey` ("dns: bad key", miekg's `ErrKey`) for a key held for
+  another algorithm, where miekg computes that HMAC with it.
+  `dns.TsigProvider.Pinned(pin)` forwards to the provider outside it
+  after checking the record's name and algorithm against a `TsigPin`
+  (`TsigPin.of(rr)`): another key, even one held, is `.BadKey`.
+  - Keys are linear `Secret`s, so a keyring is a linear struct owning
+    them in a linear `Vec`; `wipe` drains it, zeroing each. A provider
+    layer only borrows its parameter, so `provide { ...Keyring(ring) }`
+    lends the keys for the block, and the owner wipes the ring after
+    (`defer ring.wipe()`). No key is copied: the layer indexes the
+    `Vec` through a view and passes the HMAC a borrowed key. A provider
+    has no state between records, so the pin of a request is a
+    forwarding layer, and the request MAC and pin live in the `Conn`.
 - `dns.TsigStream` signs or verifies a multi-message answer (AXFR, IXFR;
   RFC 8945 section 5.3.1) as miekg's `Transfer` and server chain it:
   `TsigStream.new(request_mac)`, then `s.sign(m,now)` or
@@ -721,23 +741,51 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   (`DNS_TIMEOUT_MS`). `client.dial(addr)` is `Client.Dial`, and
   `client.exchange_with_conn(conn, msg)` is `ExchangeWithConn`: the UDP
   buffer is the query's OPT size if at least 512, else `udp_size` if
-  the query has no OPT and it is at least 512. Over UDP, replies with
-  another ID are skipped; over TCP one fails `Id` (`dns: id mismatch`).
-  The question is not checked. `client.exchange_once(addr, msg)` is
-  `Exchange`: dial, exchange, close. The result's `elapsed_ns` is the
-  rtt, from before the write.
+  the query has no OPT and it is at least 512. Over UDP, datagrams with
+  another ID are skipped before they are decoded (miekg decodes them
+  first, so an undecodable one fails it); over TCP one fails `Id`
+  (`dns: id mismatch`). The question is not checked.
+  `client.exchange_once(addr, msg)` is `Exchange`: dial, exchange,
+  close. The result's `elapsed_ns` is the rtt, from before the write.
   - An address outside the `family` fails `NoSuitableAddress`; an
     IPv4-mapped IPv6 address is dialed as IPv4, as Go does.
   - Not ported: `tcp-tls` (TLS is blocked, see PLAN), Go's other
     networks (`unix`, `ip`), `Dialer`, `TLSConfig`, contexts and
-    `SingleInflight`, a no-op in v1.1.57. A `Client` has no TSIG
-    secrets yet, so a TSIG query fails `Secret` unsent.
+    `SingleInflight`, a no-op in v1.1.57.
+  - `TsigSecret` and `TsigProvider` are the `dns.TsigProvider` in scope
+    (`TsigProvider.Keyring` for a map of secrets): a `Client` is `Copy`
+    and keys are linear. The exchange signs and verifies through the
+    `Conn`, below. Over TCP the first reply is final, a TSIG failure
+    or another ID too. Over UDP after a signed request, stricter than
+    miekg: a reply with the right ID that is cut, undecodable, unsigned
+    or fails TSIG is dropped, so that one forged datagram cannot end the
+    exchange, and the read goes on to the deadline, which fails with
+    the last TSIG error, or `Timeout` if none. miekg takes the first
+    reply with the right ID.
   - Interop: `TestClient` runs 300 cases against miekg's `Client` with
     a miekg server on 127.0.0.1 and [::1]: every net name, mapped and
     mismatched addresses, unknown names, `udp_size`s and OPT sizes at
-    the UDP buffer's edge, replies with other IDs or questions, delayed
-    and silent servers against each timeout, cut and TSIG replies, TSIG
-    queries and closed ports. Unpack errors differ in kind and text.
+    the UDP buffer's edge, replies with other IDs (decodable or not) or
+    questions, delayed and silent servers against each timeout, cut and
+    TSIG replies, TSIG queries and closed ports. Unpack errors differ in
+    kind and text. Buckets: over UDP, Blood skips an undecodable reply
+    with another ID, so it takes the next or times out where miekg
+    fails to unpack.
+  - Interop: `TestTsigConn` runs 200 signed exchanges and AXFR streams
+    with miekg's `Client`, `Conn` and `Transfer.In` against a miekg
+    server with `TsigSecret`, over UDP and TCP, compressed or not. The
+    replies are signed by the request's key, another held or unheld
+    key, another algorithm, an hour off, unchained or tampered, or are
+    unsigned, and queries use keys not held, other algorithms or a
+    mixed-case name. Over UDP, forged datagrams come first: unsigned
+    with another ID, unsigned, and tampered. Buckets: Blood's `BadKey`
+    where miekg accepts a reply under another key or algorithm, or
+    fails `ErrSecret` for an unheld one; `NoSig` where miekg takes an
+    unsigned reply; the signed reply after forged ones, where miekg
+    takes the unsigned one; a mixed-case name or a second exchange on
+    one `Conn` that Blood completes, where miekg fails `ErrSecret` or
+    times out. Each completed bucket is decoded and checked for the
+    query's ID, key name and algorithm, and the server's answer.
 - The Blood extras `client.exchange` and `client.lookup` use
   `timeout_ms` (or 2 seconds if 0) as one budget for the whole exchange.
   A matching TC reply retries over TCP within that same budget. Set
@@ -747,6 +795,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   final transport and elapsed nanoseconds. I/O and protocol errors are
   failures; NXDOMAIN and SERVFAIL are valid responses. `addresses()`
   collects answer-section A/AAAA records, not a validated CNAME chain.
+  They do not sign: a request with TSIG fails `InvalidMessage`.
 - resolv.conf(5) parsing is ported from miekg clientconfig.go.
   `dns.client_config_from_bytes(text)` is miekg `ClientConfigFromReader`
   and `dns.client_config_from_file(path)` is `ClientConfigFromFile`; the
@@ -782,13 +831,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   miekg's `Msg.Compress`. `write(p)` sends raw octets, framed with a
   2-octet length over TCP, and fails `MessageTooLarge` over 65535
   octets. `read_packet()` is `ReadMsgHeader(nil)` and `read_msg()` is
-  `ReadMsg`. Over UDP a datagram is cut to `udp_size`, or to
-  `MIN_MSG_SIZE` (512) if that is larger, and only the peer's datagrams
-  are read. Over TCP the stream is read as Go's `io.ReadFull` reads it:
-  `Eof` if it ends before or right after the length, `UnexpectedEof` if
-  it ends inside either. Under 12 octets is `ShortRead`. `set_deadline`,
-  `set_read_deadline` and `set_write_deadline` take
-  `std.sys.Clock.now()` nanoseconds, or `.None` to wait forever, as Go
+  `ReadMsg`: `read_packet`, then `verify_msg(p)`, which decodes and
+  verifies a packet already read. Over UDP a datagram is cut to
+  `udp_size`, or to `MIN_MSG_SIZE` (512) if that is larger, and only the
+  peer's datagrams are read. Over TCP the stream is read as Go's
+  `io.ReadFull` reads it: `Eof` if it ends before or right after the
+  length, `UnexpectedEof` if it ends inside either. Under 12 octets is
+  `ShortRead`. `set_deadline`, `set_read_deadline` and `set_write_deadline`
+  take `std.sys.Clock.now()` nanoseconds, or `.None` to wait forever, as Go
   does. A deadline that has passed fails `Timeout` before any read or
   write. `dns.ConnError.to_string` gives miekg's and Go's texts.
   - `read_msg` fails without a partial message, where miekg's `ReadMsg`
@@ -797,10 +847,22 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     message instead of filling a buffer.
   - std fails a read of a longer datagram than asked for, so the
     datagram is read whole and then cut, which gives Go's octets.
-  - A `Conn` has no TSIG secrets yet. As with miekg's `Conn` without
-    them, `write_msg` of a message with TSIG sends nothing, and
-    `read_msg` of one fails. Each fails with the `TsigError` that
-    signing or checking gives first, `Secret` at the latest.
+  - TSIG keys come from the `dns.TsigProvider` in scope (the default
+    has none: `Secret`, nothing sent). `write_msg` signs a message whose
+    last record is TSIG and keeps its MAC (`tsig_request_mac()`) and its
+    key name and algorithm (`tsig_pin()`) once it is written; a failure
+    to sign or write clears both (miekg keeps the MAC if the write
+    fails).
+    `read_msg` verifies a signed message against that MAC with the full
+    TSIG variables. `tsig_stream()` and `read_stream_msg(s)` read a
+    multi-message answer through a `TsigStream` (miekg
+    `Transfer.ReadMsg`). Stricter than miekg:
+    - After a signed request, replies must use its key name and
+      algorithm (`BadKey`, through `TsigProvider.Pinned`), and
+      `read_msg` fails an unsigned reply `NoSig`; miekg takes either.
+    - Each request is signed without a request MAC (RFC 8945 section
+      4.3.1); miekg chains the previous request's MAC into the next on
+      the same `Conn`, which servers fail.
   - Interop: `TestConn` runs 400 cases against miekg's own `Conn`. They
     go over UDP and TCP to a miekg server on 127.0.0.1 and to a raw TCP
     listener for broken framing. The replies are of many sizes and
@@ -838,6 +900,6 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, RSA or ECDSA signing, chain validation, DoT or DoH.
+RSA or ECDSA signing, chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.

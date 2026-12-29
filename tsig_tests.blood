@@ -24,6 +24,7 @@ priv fn tsig_outcome(msg: [u8], secret: str, request_mac: [u8], timers_only: boo
         TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
+        TsigError.BadKey => TsigError.BadKey.to_string(),
         e => "unpack $e",
     }
 }
@@ -56,6 +57,7 @@ priv fn tsig_sign_outcome(m: Msg, secret: str, request_mac: [u8], timers_only: b
         TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
+        TsigError.BadKey => TsigError.BadKey.to_string(),
         e => "unpack $e",
     }
 }

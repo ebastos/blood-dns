@@ -16,11 +16,13 @@ pub const DNS_TIMEOUT_MS: u32 = 2000
 /// `parse_net`); `udp_size` is its `UDPSize`; `timeout_ms` is its
 /// `Timeout`, which overrides `dial_timeout_ms`, `read_timeout_ms` and
 /// `write_timeout_ms`. A timeout that is 0 is `DNS_TIMEOUT_MS`.
-/// miekg's `SingleInflight` is a no-op in v1.1.57 and is not ported;
-/// neither are `tcp-tls`, `Dialer`, `TLSConfig` nor the TSIG fields
-/// (`TsigSecret`, `TsigProvider`): a query with TSIG fails `.Secret`
-/// unsent, as with a miekg `Client` without secrets. `tcp_fallback` is
-/// used only by the Blood extra `exchange`.
+/// miekg's `TsigSecret` and `TsigProvider` are the `dns.TsigProvider` in
+/// scope (`TsigProvider.Keyring` for a map of secrets), as a `Client` is
+/// `Copy` and keys are linear: `exchange_with_conn` signs a query with a
+/// TSIG record and verifies the reply (see `Conn.write_msg` and
+/// `Conn.read_msg`). miekg's `SingleInflight` is a no-op in v1.1.57 and
+/// is not ported; neither are `tcp-tls`, `Dialer` and `TLSConfig`.
+/// `tcp_fallback` is used only by the Blood extra `exchange`.
 @derive(Copy)
 pub struct Client {
     pub transport: Transport = .Udp,
@@ -106,14 +108,26 @@ priv fn last_opt(m: Msg) -> Option<u64> {
     .None
 }
 
-/// miekg `Client.ExchangeWithConn`: writes `m` on `conn` and reads the
-/// reply, each within its timeout from the start. The UDP buffer becomes
-/// the last OPT record's size if `m` has one of at least `MIN_MSG_SIZE`, or
-/// `udp_size` if `m` has none and it is that large. Over UDP, replies with
-/// another ID are skipped; over TCP one fails `.Id`. As in miekg, the
-/// question is not checked, and an unpack failure ends the exchange.
+/// miekg `Client.ExchangeWithConn`: writes `m` on `conn` (signing it if
+/// its last record is TSIG, see `Conn.write_msg`) and reads the reply,
+/// each within its timeout from the start. The UDP buffer becomes the
+/// last OPT record's size if `m` has one of at least `MIN_MSG_SIZE`, or
+/// `udp_size` if `m` has none and it is that large. As in miekg, the
+/// question is not checked.
+/// - Over TCP, the first reply is the answer: one with another ID fails
+///   `.Id`, and an unpack or TSIG failure (`Conn.read_msg`) is final.
+/// - Over UDP, a datagram whose header ID is not `m`'s is skipped before
+///   it is decoded, as miekg skips it after. Otherwise an unpack failure
+///   is final, as in miekg, unless `m` was signed.
+/// - Over UDP with `m` signed, stricter than miekg: anyone who can reach
+///   the source port could otherwise end the exchange with one forged
+///   datagram. So a reply with the right ID that is cut short, does not
+///   decode, is unsigned or fails TSIG (`Conn.verify_msg`) is dropped
+///   too, and the read goes on until the read timeout; then it fails
+///   with the TSIG error of the last reply dropped for one, or
+///   `.Timeout`. miekg ends with the first reply's error.
 pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     match last_opt(m) {
         .Some(i) => {
             let size = m.additional[i].class
@@ -125,20 +139,59 @@ pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
     conn.set_write_deadline(.Some(t+timeout_for(c,c.write_timeout_ms).to_u64()*1000000))
     conn.set_read_deadline(.Some(t+timeout_for(c,c.read_timeout_ms).to_u64()*1000000))
     conn.write_msg(m)?
-    let r = conn.read_msg()?
-    if conn.transport == .Udp {
-        while r.id != m.id { r = conn.read_msg()? }
-    } else if r.id != m.id {
-        fail ConnError.Id
+    if conn.transport == .Tcp {
+        let r = conn.read_msg()?
+        if r.id != m.id { fail ConnError.Id }
+        return Exchange { message: r, elapsed_ns: std.sys.Clock.now()-t, transport: conn.transport }
     }
+    let r = udp_answer(mut conn,m.id)?
     Exchange { message: r, elapsed_ns: std.sys.Clock.now()-t, transport: conn.transport }
+}
+
+// The UDP reply to the request `id` on `conn` (see `exchange_with_conn`).
+priv fn udp_answer(mut conn: Conn, id: u16) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let signed = conn.tsig_pin().is_some()
+    let last: Option<TsigError> = .None
+    loop {
+        let p = conn.read_packet() catch {
+            ConnError.Timeout => {
+                if last is .Some(e) { fail e }
+                fail ConnError.Timeout
+            }
+            ConnError.ShortRead => {
+                if signed { continue }
+                fail ConnError.ShortRead
+            }
+            _ => ?
+        }
+        if std.bytes.load_u16_be(p.view_of(),0) != id { continue }
+        if !signed { return conn.verify_msg(p.view_of())? }
+        let decoded: Option<Msg> = try unpack(p.view_of())
+        if decoded.is_none() { continue }
+        let r = conn.verify_msg(p.view_of()) catch {
+            TsigError.Sig => { last = .Some(.Sig); continue }
+            TsigError.Time => { last = .Some(.Time); continue }
+            TsigError.KeyAlg => { last = .Some(.KeyAlg); continue }
+            TsigError.NoSig => { last = .Some(.NoSig); continue }
+            TsigError.Auth => { last = .Some(.Auth); continue }
+            TsigError.NotLast => { last = .Some(.NotLast); continue }
+            TsigError.HexOverflow => { last = .Some(.HexOverflow); continue }
+            TsigError.Base64 { at } => { last = .Some(.Base64 { at }); continue }
+            TsigError.EmptyKey => { last = .Some(.EmptyKey); continue }
+            TsigError.Secret => { last = .Some(.Secret); continue }
+            TsigError.BadKey => { last = .Some(.BadKey); continue }
+            _ => ?
+        }
+        return r
+    }
 }
 
 /// miekg `Client.Exchange`: `dial`, then `exchange_with_conn`, then close.
 /// Unlike the Blood extra `exchange`, it neither checks the question nor
 /// falls back to TCP.
 pub fn Client.exchange_once(c: Client, addr: std.sys.SocketAddr, m: Msg) -> Exchange
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     let conn = c.dial(addr)?
     defer conn.close_quiet()
     c.exchange_with_conn(mut conn,m)?
@@ -285,12 +338,13 @@ priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
 /// `DNS_TIMEOUT_MS`) in all. Unlike `exchange_once`, a reply must match
 /// the request's ID, opcode and question (else, over TCP, `.Mismatch`),
 /// and a truncated UDP reply is retried over TCP if `tcp_fallback`.
-/// Negative DNS replies are returned with their RCODE. `family`,
-/// `udp_size` and the other timeouts are not used: `addr` is dialed as
-/// given and a UDP reply may take 65535 octets.
+/// Negative DNS replies are returned with their RCODE. It does not sign:
+/// a request with a TSIG record fails `.InvalidMessage` (use
+/// `exchange_once`). `family`, `udp_size` and the other timeouts are not
+/// used: `addr` is dialed as given and a UDP reply may take 65535 octets.
 pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
-    if request.is_response() { fail .InvalidMessage }
+    if request.is_response() || request.tsig().is_some() { fail .InvalidMessage }
     let packet = request.pack()?
     let start = std.sys.Clock.now()
     let deadline = start+or_default(client.timeout_ms).to_u64()*1000000

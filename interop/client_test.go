@@ -200,10 +200,16 @@ func clientCorpus(r *rand.Rand, s *clientServers, n int) []*clientCase {
 				n = c.buffer()
 			}
 			c.replies = [][]byte{clientExact(q, n+r.Intn(2))}
-		case k < 22:
+		case k < 20:
 			// miekg's UDP exchange skips it; over TCP it is ErrId.
 			c.kind = "other id first"
 			c.replies = [][]byte{c.reply(r, id^0x8000, 100), c.reply(r, id, size)}
+		case k < 22:
+			// Undecodable: miekg fails it, and Blood's UDP exchange skips
+			// it by its ID before decoding (a bucket); over TCP both fail.
+			c.kind = "garbage other id first"
+			w := c.reply(r, id^0x8000, 100)
+			c.replies = [][]byte{w[:12+r.Intn(len(w)-12)], c.reply(r, id, 100)}
 		case k < 24:
 			// The question is not checked.
 			c.kind = "other question"
@@ -384,7 +390,21 @@ func testClient(t *testing.T, seed int64) {
 	for i, c := range cases {
 		got, want := rows[i], wants[i]
 		ok := got == want
+		udp := !strings.HasPrefix(c.net, "tcp")
 		switch {
+		case c.kind == "garbage other id first" && udp && want == "unpack":
+			// Blood skips it by its ID before decoding: the reply after
+			// it, as miekg reads it alone (miekg decodes some cuts).
+			m := new(dns.Msg)
+			if err := m.Unpack(c.replies[1]); err != nil {
+				t.Fatal(err)
+			}
+			ok = got == "ok "+repack(m)
+			want = "bucket " + want
+		case c.kind == "other id only" && udp && want == "unpack":
+			// Cut by the buffer: Blood skips it by its ID, and times out.
+			ok = got == "i/o timeout"
+			want = "bucket " + want
 		case want == "unpack":
 			// Unpack errors differ in kind and text (README).
 			ok = strings.HasPrefix(got, "unpack ")

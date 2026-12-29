@@ -40,13 +40,14 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - TSIG sign/verify (HMAC-SHA1/224/256/384/512) for client, server and multi-message transfers.
      - Done: single messages (`Msg.tsig_generate`, `tsig_verify`, miekg's request MAC chaining, timers-only, fudge and BADKEY/BADSIG/BADTIME rules; SHA-224 and HMAC-SHA224 ported, HMAC-MD5 unsupported as in miekg).
      - Done: multi-message (AXFR/IXFR) chaining (`TsigStream`, miekg's laxer unsigned-message rules) and the `TsigProvider` service (`Hmac` key layer, `None` default).
-     - Next: a key-by-name provider (miekg's `TsigSecret` map) with the server and `Transfer` work. It must pin the key name and algorithm of the request across a stream (and a response to its request), refusing a message signed under another key or algorithm, even one it holds.
+     - Done: the key-by-name provider (`TsigKeyring` and `TsigProvider.Keyring`, miekg's `TsigSecret` map, each key for one algorithm, `BadKey` otherwise) and `TsigProvider.Pinned`, which pins the request's key name and algorithm across its response or stream, refusing another key or algorithm even if held. Used by `Conn` and `Client`; the server and `Transfer` work (items 7 and 8) will use them too.
    - Done: SIG(0) sign/verify (`RR.sig0_sign`, `sig0_verify`), reusing the DNSSEC verifiers and Ed25519 signing. The KEY lookup and the policy on which keys may sign are the caller's.
 
 6. Client parity
-   - Done: `Conn` (`dial`, `Conn.new`, `read_msg`, `read_packet`, `write_msg`, `write`, deadlines, `udp_size`, `compress`), without TSIG secrets yet. No `Conn.Read(p)` counterpart: `read_packet` returns the message.
+   - Done: `Conn` (`dial`, `Conn.new`, `read_msg`, `read_packet`, `verify_msg`, `write_msg`, `write`, deadlines, `udp_size`, `compress`). No `Conn.Read(p)` counterpart: `read_packet` returns the message.
    - Done: `Client` options (`parse_net`, `family`, `udp_size`, `timeout_ms` over the dial, read and write timeouts), `Client.dial`, `exchange_with_conn` and `exchange_once` (miekg `Exchange`). `exchange` and `lookup` stay as Blood extras. `SingleInflight` (a no-op in v1.1.57) is not ported.
-   - TCP pipelining with ID matching; TSIG secrets on `Conn` and `Client`.
+   - Done: TSIG secrets on `Conn` and `Client` (the ambient `TsigProvider`; `write_msg` signs, `read_msg` verifies against the request MAC and pin, `read_stream_msg` for multi-message answers).
+   - TCP pipelining with ID matching.
    - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.
    - Done: `ClientConfigFromReader`/`ClientConfigFromFile` (`client_config_from_bytes`, `client_config_from_file`) and `NameList` (`ClientConfig.name_list`).
    - Context-style cancellation and per-exchange deadlines.

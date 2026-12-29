@@ -1,0 +1,472 @@
+namespace dns
+
+// The keyring, its provider and the pin, then TSIG on Conn and Client:
+// expected values follow miekg v1.1.57 (tsig.go, client.go, xfr.go) but
+// for the stricter checks the README lists; the interop suite checks
+// them against a miekg server with TsigSecret.
+
+priv const RING_OTHER_SECRET: str = "pRZgBrBvI4NAHZYhxmhs/Q=="
+
+priv fn tsig_error_text(e: TsigError) -> str { e.to_string() }
+
+// `ring.add` as text: "ok" or the error.
+priv fn add_outcome(mut ring: TsigKeyring, name: str, algorithm: str, secret: str) -> str fails { TsigError, Error } {
+    let key = TsigKey.from_base64(secret) ?? return "bad secret"
+    try { ring.add(name,algorithm,move key)?; "ok" } catch {
+        TsigError.KeyAlg => tsig_error_text(.KeyAlg),
+        TsigError.Secret => tsig_error_text(.Secret),
+        TsigError.BadKey => tsig_error_text(.BadKey),
+        TsigError.Base64 { at } => tsig_error_text(.Base64 { at }),
+        Error.InvalidName => "error InvalidName",
+        e => fail e,
+    }
+}
+
+// A keyring holding testkey. (hmac-sha256, unless `algorithm`) and
+// other. (hmac-sha1).
+priv fn test_ring(algorithm: str) -> TsigKeyring fails { TsigError, Error } {
+    let ring = TsigKeyring.new()
+    let a = TsigKey.from_base64(TSIG_TEST_SECRET) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("testkey.",algorithm,move a) catch {
+        e => { ring.wipe(); fail e }
+    }
+    let b = TsigKey.from_base64(RING_OTHER_SECRET) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("other.",HMAC_SHA1,move b) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring
+}
+
+// The TSIG outcome of `r` as text: "ok" or the error.
+priv fn tsig_try(r: Result<(), TsigError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => tsig_error_text(e),
+    }
+}
+
+test "tsig keyring adds, replaces and refuses keys" {
+    let ring = TsigKeyring.new()
+    defer ring.wipe()
+    assert ring.len() == 0 && ring.algorithm("testkey.").is_none()
+    assert add_outcome(mut ring,"TestKey.","HMAC-SHA256.",TSIG_TEST_SECRET)? == "ok"
+    assert ring.len() == 1
+    assert ring.algorithm("testkey.") == .Some(HMAC_SHA256)
+    assert ring.algorithm("TESTKEY.") == .Some(HMAC_SHA256)
+    // The same name in another case replaces the key, as a map does.
+    assert add_outcome(mut ring,"testkey.",HMAC_SHA512,RING_OTHER_SECRET)? == "ok"
+    assert ring.len() == 1 && ring.algorithm("testkey.") == .Some(HMAC_SHA512)
+    assert add_outcome(mut ring,"other.",HMAC_SHA1,RING_OTHER_SECRET)? == "ok"
+    assert ring.len() == 2
+    // No HMAC, or no name: refused, the key wiped, the ring unchanged.
+    assert add_outcome(mut ring,"third.","hmac-md5.sig-alg.reg.int.",TSIG_TEST_SECRET)? == "dns: bad key algorithm"
+    assert add_outcome(mut ring,"third.","bogus.",TSIG_TEST_SECRET)? == "dns: bad key algorithm"
+    assert add_outcome(mut ring,"a..b.",HMAC_SHA256,TSIG_TEST_SECRET)? == "error InvalidName"
+    assert ring.len() == 2 && ring.algorithm("third.").is_none()
+    assert TsigError.BadKey.to_string() == "dns: bad key"
+}
+
+// miekg TestTsigGenerate's request signed under the keyring of
+// `algorithm`, verified with the test secret.
+priv fn ring_sign(owner: str, algorithm: str, request_algorithm: str) fails { TsigError } {
+    ring_sign_or(owner,algorithm,request_algorithm) catch {
+        TsigError.Sig => fail TsigError.Sig, TsigError.Time => fail TsigError.Time, TsigError.KeyAlg => fail TsigError.KeyAlg,
+        TsigError.NoSig => fail TsigError.NoSig, TsigError.NotLast => fail TsigError.NotLast, TsigError.Secret => fail TsigError.Secret,
+        TsigError.BadKey => fail TsigError.BadKey,
+        // The test's own setup.
+        _ => fail TsigError.Auth
+    }
+}
+
+priv fn ring_sign_or(owner: str, algorithm: str, request_algorithm: str) fails { TsigError, Error } {
+    let ring = test_ring(algorithm)?
+    defer ring.wipe()
+    let m = tsig_request(request_algorithm,0,[])
+    m.additional[0].name = owner.clone()
+    let (wire, _) = provide { TsigProvider.Keyring(ring) } { m.tsig_generate_with([],false,TSIG_TEST_TIME)? }
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let _ = tsig_verify_at(wire.view_of(),key,[],false,TSIG_TEST_TIME)?
+}
+
+// miekg tsig_test.go's wire message, perhaps tampered at octet `at`,
+// verified under the keyring of `algorithm`, pinned to `pin` unless "".
+priv fn ring_verify(algorithm: str, pin: str, pin_algorithm: str, at: u64) fails { TsigError } {
+    ring_verify_or(algorithm,pin,pin_algorithm,at) catch {
+        TsigError.Sig => fail TsigError.Sig, TsigError.Time => fail TsigError.Time, TsigError.KeyAlg => fail TsigError.KeyAlg,
+        TsigError.NoSig => fail TsigError.NoSig, TsigError.NotLast => fail TsigError.NotLast, TsigError.Secret => fail TsigError.Secret,
+        TsigError.BadKey => fail TsigError.BadKey,
+        // The test's own setup.
+        _ => fail TsigError.Auth
+    }
+}
+
+priv fn ring_verify_or(algorithm: str, pin: str, pin_algorithm: str, at: u64) fails { TsigError, Error } {
+    let w = tsig_wire(TSIG_TEST_TIME) catch { _ => fail Error.InvalidMessage }
+    if at > 0 { w[at] = w[at] ^ 1 }
+    let ring = test_ring(algorithm)?
+    defer ring.wipe()
+    provide { TsigProvider.Keyring(ring) } {
+        if pin == "" {
+            let _ = tsig_verify_with(w.view_of(),[],false,TSIG_TEST_TIME)?
+        } else {
+            provide { TsigProvider.Pinned(TsigPin { name: pin.clone(), algorithm: pin_algorithm.clone() }) } {
+                let _ = tsig_verify_with(w.view_of(),[],false,TSIG_TEST_TIME)?
+            }
+        }
+    }
+}
+
+test "tsig keyring provider signs and verifies by name and algorithm" {
+    assert tsig_try(try ring_sign("testkey.",HMAC_SHA256,HMAC_SHA256)) == "ok"
+    // The owner in any case (miekg's exact map lookup fails it).
+    assert tsig_try(try ring_sign("TestKey.",HMAC_SHA256,"HMAC-SHA256.")) == "ok"
+    assert tsig_try(try ring_sign("missing.",HMAC_SHA256,HMAC_SHA256)) == "dns: no secrets defined"
+    // A key held for another algorithm (miekg signs with it).
+    assert tsig_try(try ring_sign("testkey.",HMAC_SHA512,HMAC_SHA256)) == "dns: bad key"
+    assert tsig_try(try ring_verify(HMAC_SHA256,"",HMAC_SHA256,0)) == "ok"
+    assert tsig_try(try ring_verify(HMAC_SHA384,"",HMAC_SHA256,0)) == "dns: bad key"
+    // The last MAC octet.
+    assert tsig_try(try ring_verify(HMAC_SHA256,"",HMAC_SHA256,118)) == "dns: bad signature"
+}
+
+test "tsig pin refuses another key or algorithm, even one held" {
+    assert tsig_try(try ring_verify(HMAC_SHA256,"testkey.",HMAC_SHA256,0)) == "ok"
+    assert tsig_try(try ring_verify(HMAC_SHA256,"TESTKEY.","HMAC-SHA256.",0)) == "ok"
+    assert tsig_try(try ring_verify(HMAC_SHA256,"other.",HMAC_SHA256,0)) == "dns: bad key"
+    assert tsig_try(try ring_verify(HMAC_SHA256,"testkey.",HMAC_SHA1,0)) == "dns: bad key"
+    // The pin is checked first: a bad MAC under another key is BADKEY.
+    assert tsig_try(try ring_verify(HMAC_SHA256,"other.",HMAC_SHA1,118)) == "dns: bad key"
+    let rr = RR { name: "TestKey.", class: ANY, data: .Tsig(Tsig { algorithm: "HMAC-SHA256.", time_signed: 0, fudge: 300, mac: [], orig_id: 0, error: 0, other: [] }) }
+    let pin = TsigPin.of(rr)
+    assert pin.name == "testkey." && pin.algorithm == HMAC_SHA256
+}
+
+priv fn ring_sim_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5320) }
+
+// The reply the server signs to `request` (a signed packet it verified
+// with the test secret, `mac` its MAC): `kind` is "signed", "unchained"
+// (no request MAC), "unsigned", "other" (other.'s key), "otheralg"
+// (testkey. for hmac-sha512) or "late" (time signed an hour off).
+priv fn ring_reply(request: [u8], mac: [u8], kind: str, now: u64) -> Vec<u8> fails { TsigError, Error } {
+    let q = unpack(request)?
+    let r = Msg.reply(q,NOERROR)
+    r.additional = []
+    if kind == "unsigned" { return r.pack()? }
+    let secret = if kind == "other" { RING_OTHER_SECRET } else { TSIG_TEST_SECRET }
+    let name = if kind == "other" { "other." } else { "testkey." }
+    let alg = if kind == "other" { HMAC_SHA1 } else if kind == "otheralg" { HMAC_SHA512 } else { HMAC_SHA256 }
+    let signed = if kind == "late" { now + 3600 } else { now }
+    r.set_tsig(name,alg,300,signed)
+    let key = TsigKey.from_base64(secret)?
+    defer key.wipe()
+    let rm: [u8] = if kind == "unchained" { [] } else { mac }
+    let (wire, _) = r.tsig_generate_at(key,rm,false,now)?
+    wire
+}
+
+// Over SimNet UDP: the Conn writes `q`, the server verifies it with the
+// test secret (or answers unsigned queries unsigned) and replies as
+// `kind`, and the Conn reads the reply. Out: "ok", whether the request
+// MAC the Conn kept is the server's, or the read error.
+priv fn ring_exchange(mut c: Conn, server: std.os.Fd, q: Msg, kind: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    c.write_msg(q)?
+    let b = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(server,mut b,65535)?
+    let now = now_seconds()
+    let mac: Vec<u8> = []
+    if q.tsig().is_some() {
+        let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+        defer key.wipe()
+        let rr = tsig_verify_at(b.view_of(),key,[],false,now)?
+        mac = (tsig_of(rr) ?? zero_tsig()).mac
+    }
+    let reply = ring_reply(b.view_of(),mac.view_of(),kind,now)?
+    let _ = std.sys.Net.send_to(server,from.addr,reply.view_of())?
+    let _ = c.read_msg() catch {
+        TsigError.Sig => return tsig_error_text(.Sig)
+        TsigError.Time => return tsig_error_text(.Time)
+        TsigError.NoSig => return tsig_error_text(.NoSig)
+        TsigError.Secret => return tsig_error_text(.Secret)
+        TsigError.BadKey => return tsig_error_text(.BadKey)
+        e => fail e
+    }
+    "ok ${c.tsig_request_mac() == mac.view_of()}"
+}
+
+priv fn signed_query(id: u16) -> Msg {
+    let q = Msg.query(id,"example.org.",A)
+    q.set_tsig("testkey.",HMAC_SHA256,300,0)
+    q
+}
+
+priv fn ring_conn_outcomes(kinds: Vec<str>, signed: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let ring = test_ring(HMAC_SHA256)?
+    defer ring.wipe()
+    let server = std.sys.bind_udp(ring_sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let c = dial(.Udp,ring_sim_addr())?
+    defer c.close_quiet()
+    let out: Vec<str> = []
+    provide { TsigProvider.Keyring(ring) } {
+        for i in 0..kinds.len() {
+            let q = if signed { signed_query(i.to_u16()) } else { Msg.query(i.to_u16(),"example.org.",A) }
+            out.push(ring_exchange(mut c,server,q,kinds[i])?)
+        }
+    }
+    out
+}
+
+test "conn signs with the provider and verifies replies against the request" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        // On one Conn: each request is signed alone (the server verifies
+        // it with no request MAC), and a failed read keeps the pin.
+        ring_conn_outcomes(["signed", "signed", "unchained", "unsigned", "other", "otheralg", "late", "signed"],true)?
+    }
+    assert std.text.join(out,"|") == "ok true|ok true|dns: bad signature|dns: no signature found|dns: bad key|dns: bad key|dns: bad time|ok true"
+}
+
+test "conn without a signed request reads replies unpinned" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        // The keyring verifies any key it holds, chaining no MAC, and
+        // still checks the time.
+        ring_conn_outcomes(["unsigned", "other", "unchained", "late"],false)?
+    }
+    assert std.text.join(out,"|") == "ok true|ok true|ok true|dns: bad time"
+}
+
+test "conn write_msg signs what it sends, compressed or not" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, TsigProvider.None } {
+        let ring = test_ring(HMAC_SHA256)?
+        defer ring.wipe()
+        let server = std.sys.bind_udp(ring_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = dial(.Udp,ring_sim_addr())?
+        defer c.close_quiet()
+        let q = signed_query(9)
+        q.authority.push(parsed("example.org. 300 IN NS ns.example.org.")?)
+        let sizes: Vec<u64> = []
+        let ok: Vec<bool> = []
+        provide { TsigProvider.Keyring(ring) } {
+            for compress in [false, true] {
+                c.compress = compress
+                c.write_msg(q)?
+                let b = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_from(server,mut b,65535)?
+                let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+                defer key.wipe()
+                let rr = tsig_verify_at(b.view_of(),key,[],false,now_seconds())?
+                ok.push((tsig_of(rr) ?? zero_tsig()).mac.view_of() == c.tsig_request_mac())
+                sizes.push(b.len())
+            }
+        }
+        // A failed signing clears the request MAC and the pin.
+        let missing = Msg.query(10,"example.org.",A)
+        missing.set_tsig("missing.",HMAC_SHA256,300,0)
+        let sent: Option<()> = try c.write_msg(missing)
+        let failed = sent.is_none()
+        ok.push(failed && c.tsig_request_mac().len() == 0 && c.tsig_pin().is_none())
+        ok.push(sizes[1] < sizes[0])
+        ok
+    }
+    assert out == [true, true, true, true]
+}
+
+// Over SimNet TCP: the Conn writes a signed query, the server signs
+// `count` messages of a stream chained from its MAC (the message at
+// `bad` tampered, or under other.'s key if `other`), and the Conn reads
+// them with read_stream_msg. Out: "ok" for each, then the error.
+priv fn ring_stream(count: u64, bad: u64, other: bool) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, ParseError, std.Malformed } {
+    let ring = test_ring(HMAC_SHA256)?
+    defer ring.wipe()
+    let l = std.sys.Net.listen(ring_sim_addr(),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let c = dial(.Tcp,ring_sim_addr())?
+    defer c.close_quiet()
+    let s = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move s)
+    let out: Vec<str> = []
+    provide { TsigProvider.Keyring(ring) } {
+        c.write_msg(signed_query(1))?
+        let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+        defer key.wipe()
+        let other_key = TsigKey.from_base64(RING_OTHER_SECRET)?
+        defer other_key.wipe()
+        let server = TsigStream.new(c.tsig_request_mac())
+        for i in 0..count {
+            let m = Msg.reply(signed_query(1),NOERROR)
+            m.additional = []
+            m.answer.push(parsed("example.org. 300 IN A 192.0.2.$i")?)
+            let w: Vec<u8> = []
+            if other && i == bad {
+                m.set_tsig("other.",HMAC_SHA1,300,0)
+                w = provide { TsigProvider.Hmac(other_key) } { server.sign(m,now_seconds())? }
+            } else {
+                m.set_tsig("testkey.",HMAC_SHA256,300,0)
+                w = provide { TsigProvider.Hmac(key) } { server.sign(m,now_seconds())? }
+                if !other && i == bad { w[w.len()-8] = w[w.len()-8] ^ 1 }
+            }
+            let f: Vec<u8> = [(w.len()/256).to_u8(),(w.len()%256).to_u8()]
+            f.push_bytes(w.view_of())
+            std.sys.Net.send(s,f.view_of())?
+        }
+        let r = c.tsig_stream()
+        for _ in 0..count {
+            let _ = c.read_stream_msg(mut r) catch {
+                TsigError.Sig => { out.push(tsig_error_text(.Sig)); return out }
+                TsigError.BadKey => { out.push(tsig_error_text(.BadKey)); return out }
+                e => fail e
+            }
+            out.push("ok")
+        }
+    }
+    out
+}
+
+test "conn read_stream_msg chains a signed stream from the request" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let v: Vec<str> = [std.text.join(ring_stream(3,99,false)?,","), std.text.join(ring_stream(3,1,false)?,","), std.text.join(ring_stream(3,1,true)?,",")]
+        v
+    }
+    assert out == ["ok,ok,ok", "ok,dns: bad signature", "ok,dns: bad key"]
+}
+
+// Whether the Blood extra `exchange` refuses `q` unsent (with no
+// server, a query it sends times out).
+priv fn exchange_refused(q: Msg) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let c = Client { timeout_ms: 50 }
+    let _ = c.exchange(ring_sim_addr(),q) catch {
+        Error.InvalidMessage => return true
+        Error.Timeout => return false
+        e => fail e
+    }
+    false
+}
+
+test "client exchange refuses a request with TSIG, as it does not sign" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, TsigProvider.None } {
+        let v: Vec<bool> = [exchange_refused(signed_query(3))?, exchange_refused(Msg.query(3,"example.org.",A))?]
+        v
+    }
+    assert out == [true, false]
+}
+
+// Over SimNet UDP: the Conn writes a query (signed if `signed`), the
+// server sends a datagram for each of `kinds` and then, if `good`, the
+// right reply (signed if the query is), and the client's UDP reply loop
+// reads within 50 ms. A kind is "wrong id" (another ID, unsigned),
+// "wrong id garbage" (another ID, undecodable), "unsigned", "tampered"
+// (a bad MAC), "other" (other.'s key), "short" (5 octets) or "garbage"
+// (undecodable), each but the wrong IDs with the query's ID. Out: "ok"
+// and the reply's ID, or the error.
+priv fn forged_udp(signed: bool, kinds: Vec<str>, good: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let ring = test_ring(HMAC_SHA256)?
+    defer ring.wipe()
+    let server = std.sys.bind_udp(ring_sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let c = dial(.Udp,ring_sim_addr())?
+    defer c.close_quiet()
+    provide { TsigProvider.Keyring(ring) } {
+        let q = if signed { signed_query(0x1234) } else { Msg.query(0x1234,"example.org.",A) }
+        c.write_msg(q)?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,65535)?
+        let now = now_seconds()
+        let mac: Vec<u8> = []
+        if signed {
+            let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+            defer key.wipe()
+            mac = (tsig_of(tsig_verify_at(b.view_of(),key,[],false,now)?) ?? zero_tsig()).mac
+        }
+        let request = b.view_of().to_vec()
+        let sends: Vec<Vec<u8>> = []
+        for k in kinds {
+            let w: Vec<u8> = []
+            if k == "wrong id" {
+                w = Msg.reply(Msg.query(0x4321,"example.org.",A),NOERROR).pack()?
+            } else if k == "wrong id garbage" {
+                w = [0x43u8, 0x21, 0x81, 0x80, 0, 9, 0, 0, 0, 0, 0, 0, 1]
+            } else if k == "short" {
+                w = [0x12u8, 0x34, 0x81, 0x80, 0]
+            } else if k == "garbage" {
+                w = [0x12u8, 0x34, 0x81, 0x80, 0, 9, 0, 0, 0, 0, 0, 0, 1]
+            } else if k == "tampered" {
+                w = ring_reply(request.view_of(),mac.view_of(),"signed",now)?
+                w[w.len()-7] = w[w.len()-7] ^ 1
+            } else {
+                w = ring_reply(request.view_of(),mac.view_of(),k,now)?
+            }
+            sends.push(w)
+        }
+        if good { sends.push(ring_reply(request.view_of(),mac.view_of(),if signed { "signed" } else { "unsigned" },now)?) }
+        for w in sends { let _ = std.sys.Net.send_to(server,from.addr,w.view_of())? }
+        c.set_read_deadline(.Some(std.sys.Clock.now()+50000000))
+        let r = udp_answer(mut c,0x1234) catch {
+            ConnError.Timeout => return ConnError.Timeout.to_string()
+            ConnError.ShortRead => return ConnError.ShortRead.to_string()
+            TsigError.Sig => return tsig_error_text(.Sig)
+            TsigError.NoSig => return tsig_error_text(.NoSig)
+            TsigError.BadKey => return tsig_error_text(.BadKey)
+            Error.ShortPacket => return "unpack ShortPacket"
+            e => fail e
+        }
+        "ok ${r.id} ${r.tsig().is_some()}"
+    }
+}
+
+test "client UDP drops forged replies to a signed request until the deadline" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let all: Vec<str> = ["wrong id", "wrong id garbage", "unsigned", "tampered", "other", "short", "garbage"]
+        let v: Vec<str> = [
+            forged_udp(true,all,true)?,
+            forged_udp(true,["unsigned", "tampered"],true)?,
+            // None good: the last TSIG error, or Timeout if none.
+            forged_udp(true,["tampered", "unsigned"],false)?,
+            forged_udp(true,["unsigned", "tampered", "garbage", "short"],false)?,
+            forged_udp(true,["wrong id", "garbage", "short"],false)?,
+            forged_udp(true,[],false)?,
+        ]
+        v
+    }
+    assert std.text.join(out,"|") == "ok 4660 true|ok 4660 true|dns: no signature found|dns: bad signature|i/o timeout|i/o timeout"
+}
+
+test "client UDP skips other IDs before decoding; unsigned errors stay final" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let v: Vec<str> = [
+            forged_udp(false,["wrong id", "wrong id garbage"],true)?,
+            forged_udp(false,["garbage"],true)?,
+            forged_udp(false,["short"],true)?,
+        ]
+        v
+    }
+    assert std.text.join(out,"|") == "ok 4660 false|unpack ShortPacket|dns: short read"
+}
+
+test "conn write_msg clears the request MAC and pin when the write fails" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let ring = test_ring(HMAC_SHA256)?
+        defer ring.wipe()
+        let server = std.sys.bind_udp(ring_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let c = dial(.Udp,ring_sim_addr())?
+        defer c.close_quiet()
+        let v: Vec<str> = []
+        provide { TsigProvider.Keyring(ring) } {
+            c.write_msg(signed_query(1))?
+            v.push("${c.tsig_request_mac().len()} ${c.tsig_pin().is_some()}")
+            c.set_write_deadline(.Some(std.sys.Clock.now()))
+            c.write_msg(signed_query(2)) catch {
+                ConnError.Timeout => v.push(ConnError.Timeout.to_string())
+                e => fail e
+            }
+            v.push("${c.tsig_request_mac().len()} ${c.tsig_pin().is_some()}")
+        }
+        v
+    }
+    assert std.text.join(out,"|") == "32 true|i/o timeout|0 false"
+}

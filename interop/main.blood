@@ -761,6 +761,7 @@ priv fn tsig() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.M
             dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
+            dns.TsigError.BadKey => tsig_text(.BadKey),
             dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
             dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
             dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
@@ -820,6 +821,7 @@ priv fn stream_verify_case(f: Vec<str>) -> str fails { dns.TsigError, dns.Error,
                 dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
                 dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
                 dns.TsigError.Secret => tsig_text(.Secret),
+                dns.TsigError.BadKey => tsig_text(.BadKey),
                 dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
                 dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
                 dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
@@ -850,6 +852,7 @@ priv fn tsig_stream() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error
             dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
+            dns.TsigError.BadKey => tsig_text(.BadKey),
             e => fail e,
         }
         out.push_str(res)
@@ -958,7 +961,7 @@ priv fn sig0() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.M
 // deadline in milliseconds, the hex query and "true" to compress it.
 // Dials, writes the query with write_msg and reads one message with
 // read_msg. Out: "ok" and the reply's uncompressed repack in hex.
-priv fn conn_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+priv fn conn_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
     if f.len() < 6 { fail std.Malformed { at: 0 } }
     let transport: dns.Transport = if f[0] == "tcp" { .Tcp } else { .Udp }
     let addr = std.sys.SocketAddr.parse(f[1])?
@@ -982,7 +985,7 @@ priv fn conn_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys
 // exchange_with_conn, and the Conn's udp_size set after the dial (for
 // "conn"; "once" ignores it). Out: "ok" and the reply's uncompressed
 // repack in hex, then " rtt0" if the rtt is 0.
-priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
     if f.len() < 10 { fail std.Malformed { at: 0 } }
     let (transport, family) = dns.parse_net(f[0])?
     let addr = std.sys.SocketAddr.parse(f[1])?
@@ -1013,15 +1016,90 @@ priv fn client_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.s
     "ok ${std.enc.hex_str(ex.message.pack(false)?.view_of())}$rtt"
 }
 
-// Conn cases (see conn_case), or Client cases if `client` (see
-// client_case), one per line. Out: its result, the ConnError or TsigError
+// The keys of `spec`, "-" or comma-separated "name:algorithm:base64".
+priv fn add_keys(mut ring: dns.TsigKeyring, spec: str) fails { dns.TsigError, dns.Error, std.Malformed } {
+    if spec == "-" { return }
+    for k in spec.split(",") {
+        let p = k.split(":")
+        if p.len() != 3 { fail std.Malformed { at: 0 } }
+        ring.add(p[0],p[1],dns.TsigKey.from_base64(p[2])?)?
+    }
+}
+
+// The Client of a TSIG case: the net name, read_timeout_ms.
+priv fn tsig_client(net: str, read_ms: u64) -> dns.Client fails { dns.ConnError } {
+    let (transport, family) = dns.parse_net(net)?
+    dns.Client { transport, family, read_timeout_ms: read_ms.to_u32() }
+}
+
+// One TSIG Conn and Client case: the net name, the server address, the
+// keyring (see add_keys), the hex query, "once" for exchange_once,
+// "conn" for dial and exchange_with_conn, "reuse" for two of those on
+// one Conn, or "stream" for dial, write_msg and read_stream_msg; the
+// read timeout in milliseconds, "true" to compress (but "once"), and the
+// hex second query ("reuse") or the number of messages ("stream"). The
+// uncompressed repack of each message read, in hex, is pushed to `done`
+// (for "stream", its answer records, ";"-separated).
+priv fn tsig_conn_case(f: Vec<str>, mut done: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    if f.len() < 8 { fail std.Malformed { at: 0 } }
+    let client = tsig_client(f[0],num(f[5])?)?
+    let addr = std.sys.SocketAddr.parse(f[1])?
+    let query = dns.unpack(std.enc.hex_decode_vec(f[3])?.view_of())?
+    let ring = dns.TsigKeyring.new()
+    defer ring.wipe()
+    add_keys(mut ring,f[2])?
+    provide { dns.TsigProvider.Keyring(ring) } {
+        if f[4] == "once" {
+            let ex = client.exchange_once(addr,query)?
+            done.push(std.enc.hex_str(ex.message.pack(false)?.view_of()))
+            return
+        }
+        let c = client.dial(addr)?
+        defer c.close_quiet()
+        c.compress = f[6] == "true"
+        if f[4] == "stream" {
+            c.set_deadline(.Some(std.sys.Clock.now()+num(f[5])?*1000000))
+            c.write_msg(query)?
+            let s = c.tsig_stream()
+            for _ in 0..num(f[7])? {
+                let m = c.read_stream_msg(mut s)?
+                let rrs: Vec<str> = []
+                for rr in m.answer { rrs.push(rr.to_string()) }
+                done.push(std.text.join(rrs,";"))
+            }
+            return
+        }
+        let ex = client.exchange_with_conn(mut c,query)?
+        done.push(std.enc.hex_str(ex.message.pack(false)?.view_of()))
+        if f[4] == "reuse" {
+            let second = dns.unpack(std.enc.hex_decode_vec(f[7])?.view_of())?
+            let again = client.exchange_with_conn(mut c,second)?
+            done.push(std.enc.hex_str(again.message.pack(false)?.view_of()))
+        }
+    }
+}
+
+// Conn cases (see conn_case), Client cases if `mode` is "client" (see
+// client_case), or TSIG cases if "tsig-conn" (see tsig_conn_case; out:
+// "ok" and the messages read, comma-separated, or those read, "|" and
+// the error), one per line. Out: its result, the ConnError or TsigError
 // text, "unpack" and the dns.Error kind, or "io" and the std.sys.IoError
 // kind.
-priv fn conn(client: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
-        let res = try { if client { client_case(line.split("\t"))? } else { conn_case(line.split("\t"))? } } catch {
+        let done: Vec<str> = []
+        let res = try {
+            if mode == "client" {
+                provide { dns.TsigProvider.None } { client_case(line.split("\t"))? }
+            } else if mode == "conn" {
+                provide { dns.TsigProvider.None } { conn_case(line.split("\t"))? }
+            } else {
+                tsig_conn_case(line.split("\t"),mut done)?
+                "ok ${std.text.join(done,",")}"
+            }
+        } catch {
             std.sys.IoError { kind, .. } => "io $kind",
             dns.ConnError.ShortRead => dns.ConnError.ShortRead.to_string(),
             dns.ConnError.MessageTooLarge => dns.ConnError.MessageTooLarge.to_string(),
@@ -1041,11 +1119,13 @@ priv fn conn(client: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std
             dns.TsigError.Base64 { at } => tsig_text(.Base64 { at }),
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
+            dns.TsigError.BadKey => tsig_text(.BadKey),
             dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
             dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
             dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
             e => fail e,
         }
+        if !res.starts_with("ok ") && done.len() > 0 { out.push_str("${std.text.join(done,",")}|") }
         out.push_str(res)
         out.push_byte('\n')
     }
@@ -1074,8 +1154,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
         if mode == "clientconfig" { client_config()?; return }
-        if mode == "conn" { conn(false)?; return }
-        if mode == "client" { conn(true)?; return }
+        if mode == "conn" || mode == "client" || mode == "tsig-conn" { conn(mode)?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
