@@ -1,0 +1,160 @@
+namespace dns
+
+// RFC 8080 section 6 examples; expected errors come from miekg v1.1.57
+// `RRSIG.Verify` and `ValidityPeriod` on the same records.
+
+priv const EX1_KEY: str = "l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4="
+priv const EX1_SIG: str = "oL9krJun7xfBOIWcGHi7mag5/hdZrKWw15jPGrHpjQeRAvTdszaPD+QLs3fx8A4M3e23mRZ9VrbpMngwcrqNAg=="
+priv const EX_MX: str = "example.com. 3600 IN MX 10 mail.example.com."
+
+priv fn key_rr(flags: u16, protocol: u8, algorithm: u8, key: str) -> RR fails { ParseError, std.Malformed } {
+    rr_of("example.com. 3600 IN DNSKEY $flags $protocol $algorithm $key")?
+}
+
+priv fn sig_rr(class: str, covered: str, algorithm: u8, labels: u8, orig_ttl: u32, tag: u16, signer: str, signature: str) -> RR fails { ParseError, std.Malformed } {
+    rr_of("example.com. 3600 $class RRSIG $covered $algorithm $labels $orig_ttl 1440021600 1438207200 $tag $signer $signature")?
+}
+
+priv fn ex1_sig() -> RR fails { ParseError, std.Malformed } { sig_rr("IN","MX",15,2,3600,3613,"example.com.",EX1_SIG)? }
+
+priv fn ex1_key() -> RR fails { ParseError, std.Malformed } { key_rr(257,3,15,EX1_KEY)? }
+
+// The outcome of `verify` as text: "ok", the DnssecError text, or the
+// dns.Error of a name that does not pack.
+priv fn outcome(sig: RR, key: RR, rrset: Vec<RR>) -> str {
+    try { sig.verify(key,rrset)?; "ok" } catch {
+        DnssecError.Alg => DnssecError.Alg.to_string(),
+        DnssecError.Key => DnssecError.Key.to_string(),
+        DnssecError.NoSig => DnssecError.NoSig.to_string(),
+        DnssecError.Rrset => DnssecError.Rrset.to_string(),
+        DnssecError.Sig => DnssecError.Sig.to_string(),
+        e => "pack $e",
+    }
+}
+
+priv fn tag_of(rr: RR) -> u16 fails { std.Malformed } { key_of(rr)?.key_tag() }
+
+test "the RFC 8080 examples verify" {
+    let k1 = ex1_key()?
+    assert tag_of(k1)? == 3613
+    assert ds_text(k1,SHA256) == "example.com.\t3600\tIN\tDS\t3613 15 2 3AA5AB37EFCE57F737FC1627013FEE07BDF241BD10F3B1964AB55C78E79A304B"
+    assert outcome(ex1_sig()?,k1,[rr_of(EX_MX)?]) == "ok"
+    let k2 = key_rr(257,3,15,"zPnZ/QwEe7S8C5SPz2OfS5RR40ATk2/rYnE9xHIEijs=")?
+    assert tag_of(k2)? == 35217
+    assert ds_text(k2,SHA256) == "example.com.\t3600\tIN\tDS\t35217 15 2 401781B934E392DE492EC77AE2E15D70F6575A1C0BC59C5275C04EBE80C6614C"
+    let s2 = sig_rr("IN","MX",15,2,3600,35217,"example.com.","zXQ0bkYgQTEFyfLyi9QoiY6D8ZdYo4wyUhVioYZXFdT410QPRITQSqJSnzQoSm5poJ7gD7AQR0O7KuI5k2pcBg==")?
+    assert outcome(s2,k2,[rr_of(EX_MX)?]) == "ok"
+    // The keys are not interchangeable.
+    assert outcome(s2,k1,[rr_of(EX_MX)?]) == "dns: bad key"
+}
+
+test "verify hashes the canonical RRset: case, TTL and duplicates do not matter" {
+    let k = ex1_key()?
+    assert outcome(ex1_sig()?,k,[rr_of("EXAMPLE.com. 1 IN MX 10 MAIL.example.com.")?]) == "ok"
+    assert outcome(ex1_sig()?,k,[rr_of("example.com. 7 IN MX 10 mail.example.com.")?]) == "ok"
+    assert outcome(ex1_sig()?,k,[rr_of(EX_MX)?, rr_of(EX_MX)?]) == "ok"
+    assert outcome(sig_rr("IN","MX",15,2,3600,3613,"EXAMPLE.COM.",EX1_SIG)?,k,[rr_of(EX_MX)?]) == "ok"
+    assert outcome(ex1_sig()?,k,[rr_of("example.com. 3600 IN MX 10 mail.example.org.")?]) == "dns: bad signature"
+}
+
+test "a tampered RRSIG fails with miekg's error" {
+    let k = ex1_key()?
+    let mx: Vec<RR> = [rr_of(EX_MX)?]
+    assert outcome(sig_rr("IN","MX",15,2,3600,3613,"example.com.","AL9krJun7xfBOIWcGHi7mag5/hdZrKWw15jPGrHpjQeRAvTdszaPD+QLs3fx8A4M3e23mRZ9VrbpMngwcrqNAg==")?,k,mx) == "dns: bad signature"
+    assert outcome(sig_rr("IN","MX",15,2,3600,3613,"example.com.","AAAA")?,k,mx) == "dns: bad signature"
+    assert outcome(sig_rr("IN","MX",15,2,3600,3614,"example.com.",EX1_SIG)?,k,mx) == "dns: bad key"
+    assert outcome(sig_rr("CH","MX",15,2,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad key"
+    assert outcome(sig_rr("IN","MX",13,2,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad key"
+    assert outcome(sig_rr("IN","MX",15,2,3600,3613,"example.org.",EX1_SIG)?,k,mx) == "dns: bad key"
+    assert outcome(sig_rr("IN","A",15,2,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad rrset"
+    assert outcome(sig_rr("IN","MX",15,2,1,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad signature"
+    // miekg does not check the label count: more labels than the owner's
+    // hash the owner, fewer a wildcard, and none `*..`, which does not pack.
+    assert outcome(sig_rr("IN","MX",15,5,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad signature"
+    assert outcome(sig_rr("IN","MX",15,1,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "dns: bad signature"
+    assert outcome(sig_rr("IN","MX",15,0,3600,3613,"example.com.",EX1_SIG)?,k,mx) == "pack Error.InvalidName"
+}
+
+test "verify checks the key and the RRset as miekg does" {
+    let mx: Vec<RR> = [rr_of(EX_MX)?]
+    let p2 = key_rr(257,2,15,EX1_KEY)?
+    assert outcome(sig_rr("IN","MX",15,2,3600,tag_of(p2)?,"example.com.",EX1_SIG)?,p2,mx) == "dns: bad key"
+    let nz = key_rr(1,3,15,EX1_KEY)?
+    assert outcome(sig_rr("IN","MX",15,2,3600,tag_of(nz)?,"example.com.",EX1_SIG)?,nz,mx) == "dns: bad key"
+    let short = key_rr(257,3,15,"l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA==")?
+    assert outcome(sig_rr("IN","MX",15,2,3600,tag_of(short)?,"example.com.",EX1_SIG)?,short,mx) == "dns: bad key"
+    let long = key_rr(257,3,15,"l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4B")?
+    assert outcome(sig_rr("IN","MX",15,2,3600,tag_of(long)?,"example.com.",EX1_SIG)?,long,mx) == "dns: bad key"
+    let a99 = key_rr(257,3,99,EX1_KEY)?
+    assert outcome(sig_rr("IN","MX",99,2,3600,tag_of(a99)?,"example.com.",EX1_SIG)?,a99,mx) == "dns: bad algorithm"
+    // The signed data is built first: a wildcard of no labels fails to
+    // pack before the algorithm is looked at.
+    assert outcome(sig_rr("IN","MX",99,0,3600,tag_of(a99)?,"example.com.",EX1_SIG)?,a99,mx) == "pack Error.InvalidName"
+    // miekg has an RSA verifier and fails this key with `bad key`; Blood
+    // has none yet.
+    let rsa = key_rr(257,3,8,EX1_KEY)?
+    assert outcome(sig_rr("IN","MX",8,2,3600,tag_of(rsa)?,"example.com.",EX1_SIG)?,rsa,mx) == "dns: bad algorithm"
+    let k = ex1_key()?
+    assert outcome(ex1_sig()?,k,[]) == "dns: bad rrset"
+    assert outcome(ex1_sig()?,k,[rr_of(EX_MX)?, rr_of("example.com. 3600 IN A 192.0.2.1")?]) == "dns: bad rrset"
+    assert outcome(ex1_sig()?,k,[rr_of(EX_MX)?, rr_of("Example.com. 3600 IN MX 10 mail.example.com.")?]) == "dns: bad rrset"
+    assert outcome(ex1_sig()?,k,[rr_of("example.com. 3600 CH MX 10 mail.example.com.")?]) == "dns: bad rrset"
+    assert outcome(rr_of(EX_MX)?,k,mx) == "dns: no signature found"
+    assert outcome(ex1_sig()?,rr_of(EX_MX)?,mx) == "dns: bad key"
+    assert is_rrset(mx.view_of())
+}
+
+priv fn vp(inception: u32, expiration: u32, utc: i64) -> bool {
+    Rrsig { type_covered: MX, algorithm: 15, labels: 2, orig_ttl: 0, expiration, inception, key_tag: 0, signer_name: ".", signature: [] }.validity_period(utc)
+}
+
+test "validity_period uses miekg's serial arithmetic" {
+    assert !vp(1438207200,1440021600,1438207199)
+    assert vp(1438207200,1440021600,1438207200)
+    assert vp(1438207200,1440021600,1440021600)
+    assert !vp(1438207200,1440021600,1440021601)
+    // Values from miekg: a period across the 2^32 wrap is not valid, and
+    // times past 2^32 or before 0 compare as they are.
+    assert !vp(4294967000,100,4294967200)
+    assert !vp(4294967000,100,4294967396)
+    assert !vp(4294967000,100,4294967397)
+    assert !vp(4294967000,100,50)
+    assert !vp(4294967000,100,4294967346)
+    assert !vp(10,20,4294967311)
+    assert !vp(10,20,-4294967281)
+    assert vp(0,4294967295,2147483648)
+    assert vp(0,4294967295,0)
+    assert !vp(0,4294967295,-1)
+    assert !vp(100,50,75)
+}
+
+test "a wildcard RRSIG verifies an expanded owner (RFC 4035 section 5.3.2)" {
+    // miekg Sign over `*.example.com. MX` with the RFC 8080 example 1 key:
+    // label count 2, so an owner of more labels hashes as the wildcard.
+    let k = ex1_key()?
+    let wsig = "5kj2firhXMhtJZ6MndLA6pOkDkn7cp4pvPxIkQYyi7J3leleNo7XJXS7ruEpUIQQH9hb8eWdXvyo4+ZzQAlVBA=="
+    for owner in ["x.y.example.com.", "a.example.com.", "*.example.com."] {
+        let sig = rr_of("$owner 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 3613 example.com. $wsig")?
+        assert outcome(sig,k,[rr_of("$owner 3600 IN MX 10 mail.example.com.")?]) == "ok"
+        match sig.data { .Rrsig(s) => assert s.is_wildcard_expansion(owner), _ => assert false }
+    }
+    for owner in ["example.com.", "x.example.org."] {
+        let sig = rr_of("$owner 3600 IN RRSIG MX 15 2 3600 1440021600 1438207200 3613 example.com. $wsig")?
+        assert outcome(sig,k,[rr_of("$owner 3600 IN MX 10 mail.example.com.")?]) == "dns: bad signature"
+    }
+    // The RFC 8080 signature is over example.com. itself: no expansion.
+    match ex1_sig()?.data { .Rrsig(s) => assert !s.is_wildcard_expansion("example.com."), _ => assert false }
+    match ex1_sig()?.data { .Rrsig(s) => assert !s.is_wildcard_expansion("."), _ => assert false }
+}
+
+test "small-order Ed25519 keys do not verify, unlike Go's ed25519" {
+    // The identity point, canonical and as y = p + 1, with the signature
+    // R = identity, S = 0: Go's ed25519.Verify (so miekg) accepts it for
+    // any message; std rejects it.
+    let mx: Vec<RR> = [rr_of(EX_MX)?]
+    for key in ["AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "7v///////////////////////////////////////38="] {
+        let k = key_rr(257,3,15,key)?
+        let sig = sig_rr("IN","MX",15,2,3600,tag_of(k)?,"example.com.","AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")?
+        assert outcome(sig,k,mx) == "dns: bad signature"
+    }
+}

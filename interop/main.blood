@@ -410,6 +410,54 @@ priv fn dnssec() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed,
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// RRSIG verification. One line per case: the hex of a message whose
+// answer section is the RRset, whose authority section's first record is
+// the RRSIG and whose additional section's first record is the key, and a
+// time in seconds since the epoch. Out: "unpackerr", or the outcome of
+// verify ("ok", the DnssecError text, "pack " and a dns.Error, "nosig" or
+// "nokey" for a missing record), a tab, the RRSIG's validity_period at the
+// time, a tab and its is_wildcard_expansion at its own owner ("-" for both
+// if there is no RRSIG).
+priv fn verify() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { fail std.Malformed { at: 0 } }
+        let wire = std.enc.hex_decode_vec(f[0])?
+        let utc = std.num.parse_i64(f[1])?
+        let m = match try dns.unpack(wire.view_of()) {
+            .Ok(m) => m
+            .Err(_) => {
+                out.push_str("unpackerr\n")
+                continue
+            }
+        }
+        if m.authority.len() == 0 { out.push_str("nosig\t-\t-\n"); continue }
+        if m.additional.len() == 0 { out.push_str("nokey\t-\t-\n"); continue }
+        let sig = m.authority[0].clone()
+        let res = try { sig.verify(m.additional[0].clone(),m.answer)?; "ok" } catch {
+            dns.DnssecError.Alg => dns.DnssecError.Alg.to_string(),
+            dns.DnssecError.Key => dns.DnssecError.Key.to_string(),
+            dns.DnssecError.NoSig => dns.DnssecError.NoSig.to_string(),
+            dns.DnssecError.Rrset => dns.DnssecError.Rrset.to_string(),
+            dns.DnssecError.Sig => dns.DnssecError.Sig.to_string(),
+            e => "pack $e",
+        }
+        out.push_str(res)
+        out.push_byte('\t')
+        match sig.data {
+            .Rrsig(s) => {
+                out.push_str(if s.validity_period(utc) { "true" } else { "false" })
+                out.push_str(if s.is_wildcard_expansion(sig.name) { "\ttrue" } else { "\tfalse" })
+            }
+            _ => out.push_str("-\t-")
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -422,6 +470,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "newrr" { new_rr()?; return }
         if mode == "zone" { zone()?; return }
         if mode == "dnssec" { dnssec()?; return }
+        if mode == "verify" { verify()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

@@ -1,0 +1,187 @@
+namespace dns
+
+// RRSIG verification (RFC 4035 section 5.3), following miekg dnssec.go
+// `RRSIG.Verify` and `RRSIG.ValidityPeriod`. Only Ed25519 (RFC 8080) has a
+// verifier so far; see `signature_check`.
+
+/// DNSSEC algorithm numbers (the IANA DNS Security Algorithm Numbers
+/// registry, RFC 4034 appendix A.1, RFC 8624) as miekg names them.
+pub const RSAMD5: u8 = 1
+pub const DH: u8 = 2
+pub const DSA: u8 = 3
+pub const RSASHA1: u8 = 5
+pub const DSANSEC3SHA1: u8 = 6
+pub const RSASHA1NSEC3SHA1: u8 = 7
+pub const RSASHA256: u8 = 8
+pub const RSASHA512: u8 = 10
+pub const ECCGOST: u8 = 12
+pub const ECDSAP256SHA256: u8 = 13
+pub const ECDSAP384SHA384: u8 = 14
+pub const ED25519: u8 = 15
+pub const ED448: u8 = 16
+pub const INDIRECT: u8 = 252
+pub const PRIVATEDNS: u8 = 253
+pub const PRIVATEOID: u8 = 254
+
+/// DNSKEY flags (RFC 4034 sections 2.1.1 and appendix A, RFC 5011
+/// section 7 for REVOKE).
+pub const SEP: u16 = 1
+pub const REVOKE: u16 = 1 << 7
+pub const ZONE: u16 = 1 << 8
+
+/// miekg's DNSSEC error values, printed as miekg prints them.
+@derive(Copy, Eq, Show)
+pub enum DnssecError {
+    /// `ErrAlg`: no verifier for the algorithm.
+    Alg,
+    /// `ErrKey`: the key does not match the signature or is malformed.
+    Key,
+    /// `ErrNoSig`: the record given as the signature is not an RRSIG.
+    NoSig,
+    /// `ErrRRset`: the records are not one RRset, or not the covered one.
+    Rrset,
+    /// `ErrSig`: the signature does not verify.
+    Sig,
+}
+
+pub fn DnssecError.to_string(e: DnssecError) -> str {
+    match e {
+        .Alg => "dns: bad algorithm",
+        .Key => "dns: bad key",
+        .NoSig => "dns: no signature found",
+        .Rrset => "dns: bad rrset",
+        .Sig => "dns: bad signature",
+    }
+}
+
+/// miekg `IsRRset`: at least one record, all with the first one's type,
+/// class and owner (compared as text, as miekg does).
+pub fn is_rrset(rrset: [RR]) -> bool {
+    if rrset.len() == 0 { return false }
+    for i in 1..rrset.len() {
+        if rrset[i].rtype() != rrset[0].rtype() || rrset[i].class != rrset[0].class || rrset[i].name != rrset[0].name { return false }
+    }
+    true
+}
+
+// ASCII case-insensitive equality, for miekg's `strings.EqualFold` on
+// names; ASCII only, where EqualFold also folds Unicode, which only
+// differs for a name holding raw non-ASCII text (wire names escape it).
+priv fn ascii_eq_fold(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+// The signed data's first part (RFC 4034 section 3.1.8.1): the RRSIG RDATA
+// without the signature, with the signer name lower-cased (miekg
+// `packSigWire`).
+priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(s.type_covered)
+    b.push_byte(s.algorithm)
+    b.push_byte(s.labels)
+    b.push_u32_be(s.orig_ttl)
+    b.push_u32_be(s.expiration)
+    b.push_u32_be(s.inception)
+    b.push_u16_be(s.key_tag)
+    b.push_bytes(name_bytes(canonical_name(s.signer_name))?.view_of())
+    b
+}
+
+priv fn ed25519_check(key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
+    if key.len() != 32 { return .Err(.Key) }
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0..32 { k[i] = key[i] }
+    match std.crypto.ed25519_verify_bytes(k,data,signature) {
+        .Valid => .Ok(())
+        .Invalid => .Err(.Sig)
+    }
+}
+
+// The verifier of an algorithm: `.None` where there is none (miekg's
+// `ErrAlg`), else the result of checking `signature` over `data` with the
+// DNSKEY public key: `.Err(.Key)` for a key that does not decode, as
+// miekg's `publicKey*` giving nil, `.Err(.Sig)` for a bad signature. A new
+// algorithm is one more arm.
+priv fn signature_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Option<Result<(), DnssecError>> {
+    match algorithm {
+        ED25519 => .Some(ed25519_check(key,data,signature))
+        _ => .None
+    }
+}
+
+/// miekg `RRSIG.Verify`: checks the RRSIG record `sig` over `rrset` with
+/// the DNSKEY (or CDNSKEY or KEY) record `key`, in miekg's order:
+/// `.Rrset` unless `rrset` is an RRset (`is_rrset`); `.Key` unless the
+/// key's tag, class, algorithm, owner (ASCII case-insensitive, against the
+/// signer name), protocol 3 and `ZONE` flag match; `.Rrset` unless the
+/// RRset's class and type are the RRSIG's class and type covered. Then the
+/// signed data (RFC 4035 section 5.3.2) is the RRSIG RDATA without the
+/// signature followed by `canonical_rrset(rrset,orig_ttl,labels)`, whose
+/// errors are passed on; then `.Alg` for an algorithm with no verifier
+/// (only `ED25519` has one; miekg also verifies RSA and ECDSA), `.Key`
+/// for a key of the wrong size and `.Sig` for a signature that does not
+/// verify. `.NoSig` if `sig` is not an RRSIG record and `.Key` if `key` is
+/// not a key.
+///
+/// As in miekg, the rest is the caller's: that the RRSIG's owner is the
+/// RRset's and the validity period (`Rrsig.validity_period`). The label
+/// count is not checked against the owner either: a count over the
+/// owner's is not rejected, though RFC 4035 section 5.3.1 calls it bogus,
+/// and one under it (`Rrsig.is_wildcard_expansion`) verifies the RRset as
+/// expanded from the wildcard, which only proves a wildcard-synthesized
+/// answer: the caller must also check the NSEC or NSEC3 denial of a closer
+/// match (RFC 4035 section 5.3.4).
+pub fn RR.verify(sig: RR, key: RR, rrset: Vec<RR>) fails { DnssecError, Error } {
+    let s = match sig.data { .Rrsig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    let k = ds_key(key) ?? fail DnssecError.Key
+    if !is_rrset(rrset.view_of()) { fail DnssecError.Rrset }
+    if s.key_tag != k.key_tag() { fail DnssecError.Key }
+    if sig.class != key.class { fail DnssecError.Key }
+    if s.algorithm != k.algorithm { fail DnssecError.Key }
+    if !ascii_eq_fold(s.signer_name,key.name) { fail DnssecError.Key }
+    if k.protocol != 3 { fail DnssecError.Key }
+    if k.flags & ZONE == 0 { fail DnssecError.Key }
+    if rrset[0].class != sig.class || rrset[0].rtype() != s.type_covered { fail DnssecError.Rrset }
+    let data = sig_wire(s)?
+    data.push_bytes(canonical_rrset(rrset,s.orig_ttl,s.labels)?.view_of())
+    let check = signature_check(s.algorithm,k.public_key.view_of(),data.view_of(),s.signature.view_of()) ?? fail DnssecError.Alg
+    match check {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+/// miekg `RRSIG.ValidityPeriod` at `utc` seconds since the epoch: whether
+/// inception <= utc <= expiration, the 32-bit times taken as they are.
+/// miekg moves each time by whole multiples of 2^31 toward `utc` (RFC 1982
+/// serial arithmetic) with the multiple truncated toward zero, so a time
+/// moves only when it is already 2^31 or more past `utc` on the side that
+/// decides the comparison, and the move keeps it there: the result is the
+/// plain comparison's. So a period across the 2^32 wrap (inception after
+/// expiration) is never valid, as in miekg. miekg's zero time, meaning
+/// now, is `valid_now`.
+pub fn Rrsig.validity_period(s: Rrsig, utc: i64) -> bool {
+    // Equal to miekg's formula: checked against it on 5 million random
+    // times in Go, and by the argument above.
+    s.inception.to_i64() <= utc && utc <= s.expiration.to_i64()
+}
+
+/// Whether the RRSIG covers a wildcard expansion at `owner`: its label
+/// count is under the owner's (RFC 4035 section 5.3.2), so `verify` hashed
+/// the owner as `*.` and the last `labels` labels.
+pub fn Rrsig.is_wildcard_expansion(s: Rrsig, owner: str) -> bool { s.labels.to_u64() < count_label(owner) }
+
+/// `validity_period` at the current wall-clock time.
+pub fn Rrsig.valid_now(s: Rrsig) -> bool needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let secs = ns / 1000000000 - if ns % 1000000000 < 0 { 1 } else { 0 }
+    s.validity_period(secs)
+}

@@ -256,6 +256,35 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     (NXT and A6 are not modelled). RFC 6840 section 5.1 lowercases the
     RRSIG signer name and drops only NSEC; like miekg, Blood does not
     lowercase RRSIG.
+- RRSIG verification: `sig.verify(key,rrset)` ports miekg's
+  `RRSIG.Verify` with its checks, order and errors (`dns.DnssecError`,
+  printed as miekg's `bad rrset`, `bad key`, `bad algorithm` and `bad
+  signature`; `no signature found` if `sig` is not an RRSIG). The signed
+  data is the RRSIG RDATA without the signature and `canonical_rrset`.
+  Only Ed25519 (algorithm 15, RFC 8080) has a verifier: other algorithms
+  give `bad algorithm`, where miekg verifies RSA and ECDSA.
+  As in miekg, the caller checks the rest: that the RRSIG's owner is the
+  RRset's, and the validity period. The label count is not checked
+  against the owner: a count over the owner's is not rejected, though RFC
+  4035 section 5.3.1 calls it bogus, and an `ok` with a count under it
+  (`Rrsig.is_wildcard_expansion(owner)`) only proves a
+  wildcard-synthesized answer, so the caller must check the NSEC or NSEC3
+  denial of a closer match (RFC 4035 section 5.3.4).
+  `Rrsig.validity_period(utc)` is miekg's `ValidityPeriod`: its serial
+  arithmetic always gives the plain inception <= utc <= expiration, so a
+  period across the 2^32 wrap is not valid; `Rrsig.valid_now()` uses the
+  wall clock. Interop (`TestVerify`) signs random RRsets with miekg and
+  Ed25519 keys, tampers with most (the signature, every RRSIG and key
+  field, the RRset), signs wildcards and verifies their expansions, and
+  compares the errors and validity with miekg's. Known divergences:
+  - A wildcard of no labels fails as a `dns.Error`, not miekg's `bad
+    rdata` (miekg cannot sign the root wildcard `*.` for this reason).
+  - miekg's RSA and ECDSA verifiers.
+  - std's Ed25519 verify is stricter than Go's: it rejects small-order
+    public keys, in canonical and non-canonical encodings, which Go
+    accepts. The identity key (`AQAA...AA=` or `7v//...38=`, y = p + 1)
+    with the signature R = identity, S = 0 verifies any message in Go and
+    miekg, and is `bad signature` here.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -441,6 +470,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, DNSSEC signing or validation, DoT or DoH.
+TSIG signing, DNSSEC signing, RSA and ECDSA verification, chain
+validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
