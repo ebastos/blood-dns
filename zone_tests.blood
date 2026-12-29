@@ -38,7 +38,6 @@ test "new_rr applies $$TTL and $$ORIGIN and refuses other directives" {
     assert parse_error("$$ORIGIN ..") == "dns: bad origin name: \"..\" at line: 1:10"
     // miekg's NewRR opens the file; new_rr has no file access.
     assert parse_error("$$INCLUDE x") == "dns: $$INCLUDE directive not allowed: \"x\" at line: 1:10"
-    assert parse_error("$$GENERATE 1-2 a A 192.0.2.1") == "dns: $$GENERATE directive not supported yet: \"1-2\" at line: 1:14"
 }
 
 test "ZoneParser carries owner, TTL and class and keeps comments" {
@@ -154,4 +153,120 @@ test "include paths follow Go's filepath.Join and Dir" {
     assert go_clean("./a/../../b/") == "../b"
     assert go_clean("/../a") == "/a"
     assert go_clean("a/..") == "."
+}
+
+test "$$GENERATE repeats its line with $$ replaced" {
+    assert zone_of("$$GENERATE 1-3 g$$ A 192.0.2.$$\n","example.") == ["g1.example.\t3600\tIN\tA\t192.0.2.1", "g2.example.\t3600\tIN\tA\t192.0.2.2", "g3.example.\t3600\tIN\tA\t192.0.2.3", "end"]
+    assert zone_of("$$GENERATE +1-+2/+1 a$$ A 192.0.2.1\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.1", "a2.example.\t3600\tIN\tA\t192.0.2.1", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.1\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.1", "a2.example.\t3600\tIN\tA\t192.0.2.1", "end"]
+    assert zone_of("$$GENERATE 1-2 @ TXT a\n","example.") == ["example.\t3600\tIN\tTXT\t\"a\"", "example.\t3600\tIN\tTXT\t\"a\"", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$. A 192.0.2.$$","") == ["a1.\t3600\tIN\tA\t192.0.2.1", "a2.\t3600\tIN\tA\t192.0.2.2", "end"]
+    // Modifiers: offset, zero-padded width and base; `$$` and `\$` are a
+    // `$`, `\\` a backslash, and any other escaped octet goes with its
+    // backslash. A `}` outside a modifier is text.
+    assert zone_of("$$GENERATE 1-2 $${0,0,o}.$${8,2,d} PTR $${0}x.\n","example.") == ["1.09.example.\t3600\tIN\tPTR\t1x.", "2.10.example.\t3600\tIN\tPTR\t2x.", "end"]
+    assert zone_of("$$GENERATE 1-1 $${0,005,x}$${0,00,d}$${-1,2,X} TXT x\n","example.") == ["00001100.example.\t3600\tIN\tTXT\t\"x\"", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$ TXT \\\\$$\n","example.") == ["a1.example.\t3600\tIN\tTXT\t\"1\"", "a2.example.\t3600\tIN\tTXT\t\"2\"", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$ TXT \\$${1}\n","example.") == ["a1.example.\t3600\tIN\tTXT\t\"$${1}\"", "a2.example.\t3600\tIN\tTXT\t\"$${1}\"", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$ TXT \\x$$y\n","example.") == ["a1.example.\t3600\tIN\tTXT\t\"1y\"", "a2.example.\t3600\tIN\tTXT\t\"2y\"", "end"]
+    assert zone_of("$$GENERATE 1-2 a$$ TXT a}$${1,2}}\n","example.") == ["a1.example.\t3600\tIN\tTXT\t\"a}02}\"", "a2.example.\t3600\tIN\tTXT\t\"a}03}\"", "end"]
+    // A backslash at the end escapes the first octet of the next copy.
+    assert zone_of("$$GENERATE 1-2 a$$ TXT x\\","example.") == ["a1.example.\t3600\tIN\tTXT\t\"x\"", "2.example.\t3600\tIN\tTXT\t\"x\"", "end"]
+    // Steps, the range limits, and offsets that wrap past the i64 range
+    // (miekg checks only the ends) or a step that does.
+    assert zone_of("$$GENERATE 1-2 a$${2147483645} A 192.0.2.1\n","example.") == ["a2147483646.example.\t3600\tIN\tA\t192.0.2.1", "a2147483647.example.\t3600\tIN\tA\t192.0.2.1", "end"]
+    assert zone_of("$$GENERATE 0-10 a$${9223372036854775802} TXT x\n","example.") == ["a9223372036854775802.example.\t3600\tIN\tTXT\t\"x\"", "a9223372036854775803.example.\t3600\tIN\tTXT\t\"x\"", "a9223372036854775804.example.\t3600\tIN\tTXT\t\"x\"", "a9223372036854775805.example.\t3600\tIN\tTXT\t\"x\"", "a9223372036854775806.example.\t3600\tIN\tTXT\t\"x\"", "a9223372036854775807.example.\t3600\tIN\tTXT\t\"x\"", "a-9223372036854775808.example.\t3600\tIN\tTXT\t\"x\"", "a-9223372036854775807.example.\t3600\tIN\tTXT\t\"x\"", "a-9223372036854775806.example.\t3600\tIN\tTXT\t\"x\"", "a-9223372036854775805.example.\t3600\tIN\tTXT\t\"x\"", "a-9223372036854775804.example.\t3600\tIN\tTXT\t\"x\"", "end"]
+    assert zone_of("$$GENERATE 1-1/9223372036854775807 a$$ TXT x\n","example.") == ["a1.example.\t3600\tIN\tTXT\t\"x\"", "end"]
+    // Tokens are joined with one blank and braces dropped, as in miekg.
+    assert zone_of("$$GENERATE 1-1 t TXT \"a b;c\"\n","example.") == ["t.example.\t3600\tIN\tTXT\t\"a b;c\"", "end"]
+    assert zone_of("$$GENERATE 1-2 ( a$$ A\n 192.0.2.$$ )\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.1", "a2.example.\t3600\tIN\tA\t192.0.2.2", "end"]
+    assert zone_of("$$GENERATE 0-0 $$\n","example.") == ["z.zone: dns: no blank before TTL: \"\\n\" at line: 1:1"]
+}
+
+test "$$GENERATE range errors are miekg's" {
+    assert zone_of("$$GENERATE 1 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad start-stop in $$GENERATE range: \"1\" at line: 1:12"]
+    assert zone_of("$$GENERATE 1- a A 192.0.2.1\n","example.") == ["z.zone: dns: bad stop in $$GENERATE range: \"1-\" at line: 1:13"]
+    assert zone_of("$$GENERATE -1-2 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad start in $$GENERATE range: \"-1-2\" at line: 1:15"]
+    assert zone_of("$$GENERATE 1-b a A 192.0.2.1\n","example.") == ["z.zone: dns: bad stop in $$GENERATE range: \"1-b\" at line: 1:14"]
+    assert zone_of("$$GENERATE 3-1 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad range in $$GENERATE range: \"3-1\" at line: 1:14"]
+    assert zone_of("$$GENERATE 1-2/0 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad step in $$GENERATE range: \"1-2/0\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2/ a A 192.0.2.1\n","example.") == ["z.zone: dns: bad step in $$GENERATE range: \"1-2/\" at line: 1:15"]
+    assert zone_of("$$GENERATE 1-2/-1 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad step in $$GENERATE range: \"1-2/-1\" at line: 1:17"]
+    assert zone_of("$$GENERATE 0-65536 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad range in $$GENERATE range: \"0-65536\" at line: 1:18"]
+    assert zone_of("$$GENERATE 1--2 a A 192.0.2.1\n","example.") == ["z.zone: dns: bad range in $$GENERATE range: \"1--2\" at line: 1:15"]
+    assert zone_of("$$GENERATE 1-2\n","example.") == ["z.zone: dns: garbage after $$GENERATE range: \"\\n\" at line: 1:13"]
+    assert zone_of("$$GENERATE 1-2","example.") == ["z.zone: dns: garbage after $$GENERATE range: \"\" at line: 0:0"]
+    assert zone_of("$$GENERATE 1-99999999999999999999 a A 192.0.2.1\n","") == ["z.zone: dns: bad stop in $$GENERATE range: \"1-99999999999999999999\" at line: 1:33"]
+    assert zone_of("$$GENERATE 9223372036854775807-9223372036854775807/9223372036854775808 a A 192.0.2.1\n","") == ["z.zone: dns: bad step in $$GENERATE range: \"9223372036854775807-9223372036854775807/9223372036854775808\" at line: 1:70"]
+    // The largest start: the step past it wraps, which ends the range.
+    assert zone_of("$$GENERATE 9223372036854775807-9223372036854775807 a$$ 1 A 192.0.2.1\n","example.") == ["a9223372036854775807.example.\t1\tIN\tA\t192.0.2.1", "end"]
+    // The last value of the widest range is at 65535 steps.
+    assert zone_of("$$GENERATE 0-131071/2 a A 192.0.2.1 $${q}\n","example.") == ["a.example.\t3600\tIN\tA\t192.0.2.1", "z.zone: dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:36"]
+    // The rest of the line is lexed before it is generated.
+    assert zone_of("$$GENERATE 1-2 a$$ A ( 192.0.2.1\n","example.") == ["z.zone: dns: bad data in $$GENERATE directive: \"unbalanced brace\" at line: 1:30"]
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.1 )\n","example.") == ["z.zone: dns: bad data in $$GENERATE directive: \"extra closing brace\" at line: 1:30"]
+}
+
+test "$$GENERATE modifier errors end the text where miekg's reader stops" {
+    assert zone_of("$$GENERATE 1-2 a$${1 A 192.0.2.1\n","example.") == ["z.zone: dns: bad modifier in $$GENERATE: \"$${1 A 192.0.2.1\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${1,2,3,4} A 192.0.2.1\n","example.") == ["z.zone: dns: bad modifier in $$GENERATE: \"$${1,2,3,4}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${1,2,n} A 192.0.2.1\n","example.") == ["z.zone: dns: bad base in $$GENERATE: \"$${1,2,n}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${x} A 192.0.2.1\n","example.") == ["z.zone: dns: bad offset in $$GENERATE: \"$${x}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${} A 192.0.2.1\n","example.") == ["z.zone: dns: bad offset in $$GENERATE: \"$${}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${1,256} A 192.0.2.1\n","example.") == ["z.zone: dns: bad width in $$GENERATE: \"$${1,256}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${-2} A 192.0.2.1\n","example.") == ["z.zone: dns: bad offset in $$GENERATE: \"$${-2}\" at line: 1:16"]
+    assert zone_of("$$GENERATE 1-2 a$${2147483646} A 192.0.2.1\n","example.") == ["z.zone: dns: bad offset in $$GENERATE: \"$${2147483646}\" at line: 1:16"]
+    // Records the lexer finished before the error come first; the token
+    // it cut short is lost, so an A record before it has no RDATA.
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.1 $${q}\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.1", "z.zone: dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:30"]
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.$${q}\n","example.") == ["a1.example.\t3600\tIN\tA\t", "z.zone: dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:28"]
+    // A generated record that fails is placed in the generated text.
+    assert zone_of("$$GENERATE 1-3 a$$ A 192.0.2.$${254}\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.255", "z.zone: dns: bad A A: \"192.0.2.256\" at line: 2:16"]
+}
+
+test "$$GENERATE lines get TTL 3600, no owner and no nested $$GENERATE" {
+    assert zone_of("$$TTL 60\n$$GENERATE 1-2 h$$ A 192.0.2.$$\nx A 192.0.2.9\n","example.") == ["h1.example.\t3600\tIN\tA\t192.0.2.1", "h2.example.\t3600\tIN\tA\t192.0.2.2", "x.example.\t60\tIN\tA\t192.0.2.9", "end"]
+    assert zone_of("a 1 A 192.0.2.1\n$$GENERATE 1-2 \tA 192.0.2.$$\n","example.") == ["a.example.\t1\tIN\tA\t192.0.2.1", "z.zone: dns: not a TTL: \"192.0.2.1\" at line: 1:11"]
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.$$","") == ["z.zone: dns: bad owner name: \"a1\" at line: 1:3"]
+    // $ORIGIN and $TTL from a generated line end with it.
+    assert zone_of("$$GENERATE 1-2 \\$$ORIGIN o$$\nx A 192.0.2.1\n","example.") == ["z.zone: dns: missing TTL with no previous value: \"A\" at line: 2:4"]
+    assert zone_of("$$GENERATE 1-2 \\$$TTL 5$$\nx A 192.0.2.1\n","example.") == ["z.zone: dns: missing TTL with no previous value: \"A\" at line: 2:4"]
+    assert zone_of("$$GENERATE 1-2 a$$ A 192.0.2.$$ ; c\nb A 192.0.2.3 ; d\n","example.") == ["a1.example.\t3600\tIN\tA\t192.0.2.1", "a2.example.\t3600\tIN\tA\t192.0.2.2", "z.zone: dns: missing TTL with no previous value: \"A\" at line: 2:4"]
+    assert zone_of("$$GENERATE 1-2 \\$$GENERATE 1-2 x A 192.0.2.1\n","example.") == ["z.zone: dns: nested $$GENERATE directive not allowed: \"1-2\" at line: 1:14"]
+}
+
+test "$$GENERATE passes the $$INCLUDE state on" {
+    provide { std.sys.MemFs, dns.ZoneFiles.Fs } {
+        std.sys.Fs.make_dir_all("/tmp/gzz/z")?
+        std.sys.Fs.write("/tmp/gzz/z/gen.zone",std.bytes.of_str("g A 192.0.2.7 ; gc\n$$GENERATE 7-8 h$$ TXT $$\n"))?
+        let text = "$$TTL 9\n$$GENERATE 1-2 \\$$INCLUDE gen.zone o$$\nz A 192.0.2.1\n"
+        let zp = ZoneParser.new(text,"example.","/tmp/gzz/z/top.zone")
+        zp.set_include_allowed(true)
+        // The included file takes the generated line's TTL and origin, and
+        // may have a $GENERATE of its own.
+        assert zone_rows(move zp) == [
+            "g.o1.example.\t3600\tIN\tA\t192.0.2.7 ; gc",
+            "h7.o1.example.\t3600\tIN\tTXT\t\"7\"",
+            "h8.o1.example.\t3600\tIN\tTXT\t\"8\"",
+            "g.o2.example.\t3600\tIN\tA\t192.0.2.7 ; gc",
+            "h7.o2.example.\t3600\tIN\tTXT\t\"7\"",
+            "h8.o2.example.\t3600\tIN\tTXT\t\"8\"",
+            "z.example.\t9\tIN\tA\t192.0.2.1",
+            "end",
+        ]
+        let zp = ZoneParser.new(text,"example.","/tmp/gzz/z/top.zone")
+        assert zone_rows(move zp) == ["/tmp/gzz/z/top.zone: dns: $$INCLUDE directive not allowed: \"gen.zone\" at line: 1:18"]
+    }
+}
+
+test "new_rr gives the first $$GENERATE record" {
+    assert parse_error("$$GENERATE 1-3 g$$ A 192.0.2.$$") == "ok g1.\t3600\tIN\tA\t192.0.2.1"
+    assert parse_error("$$TTL 5\n$$GENERATE 1-2 g$$ A 192.0.2.$$") == "ok g1.\t3600\tIN\tA\t192.0.2.1"
+    assert parse_error("$$GENERATE 1-2 ") == "none"
+    // miekg's ReadRR also returns an error the lexer reached reading it.
+    assert parse_error("$$GENERATE 1-3 g$$ A 192.0.2.1 $${q}") == "dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:30"
+    assert parse_error("$$GENERATE 1-3 g$$ A 192.0.2.1 $${q}\n") == "dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:30"
+    assert parse_error("$$GENERATE 1-2 g$$ TXT x $${q}") == "dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:24"
+    assert parse_error("$$GENERATE 1-3 g$$ A 192.0.2.$${q}") == "dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:28"
+    assert parse_error("$$GENERATE 1-2 \\$$GENERATE 1-2 x A 192.0.2.1") == "dns: nested $$GENERATE directive not allowed: \"1-2\" at line: 1:14"
 }

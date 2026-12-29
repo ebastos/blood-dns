@@ -442,7 +442,12 @@ var newRREdges = []string{
 	"$TTL 300", "$TTL 300\na. A 1.2.3.4", "$TTL 1h\na. A 1.2.3.4", "$TTL x", "$TTL 300 junk", "$TTL", "$TTL\t( 300 )\na. A 1.2.3.4",
 	"$ORIGIN example.\nwww A 1.2.3.4", "$ORIGIN example\n@ A 1.2.3.4", "$ORIGIN ..", "$ORIGIN a. b", "$ORIGIN ; c\nx A 1.2.3.4",
 	"$INCLUDE no-such.zone", "$INCLUDE no-such.zone a.", "$INCLUDE /no/such.zone", "$INCLUDE", "$INCLUDE ;", "$FOO 1",
-	"$GENERATE 1-2 a A 1.2.3.4", "$GENERATE", "a. 20 A 1.2.3.4\n$TTL 30\nb. A 1.2.3.4",
+	"$ORIGIN example.\\\nwww A 1.2.3.4", "$ORIGIN example.\\\n; c", "$INCLUDE / /\\", "a. NSEC3 1 1 12 AB OU03F8 CNAME TKEY TA TYPE234 NS", "$GENERATE 1-2 a A 1.2.3.4", "$GENERATE", "a. 20 A 1.2.3.4\n$TTL 30\nb. A 1.2.3.4",
+	"$GENERATE 1-3 g$ A 192.0.2.$", "$GENERATE 1-3 g$ A 192.0.2.1 ${q}", "$GENERATE 1-3 g$ A 192.0.2.${q}", "$TTL 5\n$GENERATE 1-2 g$ A 192.0.2.$",
+	"$GENERATE 1-2 \\$GENERATE 1-2 x A 192.0.2.1", "$GENERATE 1-2 \\$INCLUDE x", "$GENERATE 1-2 \\$ORIGIN o\nx A 1.2.3.4", "$GENERATE 1-2 \\$TTL 5",
+	"$GENERATE 0-3/2 ${1,3,x}.${-1,2,X} TXT \\x\\\\ \\$ $$ ${0,0,o}", "$GENERATE 5-7 a$ 60 CH TXT x ; c", "$GENERATE 1-2 a${1,2,n} A 1.2.3.4",
+	"$GENERATE 1-2", "$GENERATE 1-2 ", "$GENERATE 3-1 a A 1.2.3.4", "$GENERATE 1-2/0 a A 1.2.3.4", "$GENERATE 1-2 ( a$ A\n 1.2.3.$ )", "$GENERATE 1-2 a$ TXT x\\",
+	"$GENERATE 1-2 a${2147483646} A 1.2.3.4", "$GENERATE 0-10 a${9223372036854775802} TXT x", "$GENERATE 1-2 a$ A ( 1.2.3.4", "$GENERATE 1-3 a$ A 1.2.3.${254}",
 	"a. DS 60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118", "a. DS 60485 rsasha1 1 2BB183AF5F22588179A53B0A98631FAD1A292118",
 	"a. DS 60485 ſ 1 2B", "a. DS 60485 RSASHA256 1 2B ( 18 3A )", "a. DS 60485 x 1 2B", "a. DS 70000 5 1 2B", "a. DS 1 256 1 2B",
 	"a. DS 1 5 256 2B", "a. DS 1 5 1 2G", "a. DS 1 5 1 2", "a. DS 1 5 1", "a. DS 1 5", "a. DS", "a. CDS 1 5 1 ab", "a. DLV x 5 1 ab",
@@ -809,9 +814,9 @@ func splitError(text string) (msg, tok string, line, col int, ok bool) {
 }
 
 // unsupported says whether Blood's error is one of its "not supported yet"
-// refusals: a type with no text parser yet, or $GENERATE.
+// refusals: a type with no text parser yet.
 func unsupported(msg string) bool {
-	return strings.HasSuffix(msg, " presentation format not supported yet") || msg == "$GENERATE directive not supported yet"
+	return strings.HasSuffix(msg, " presentation format not supported yet")
 }
 
 // decodeError says whether msg is a Go hex, base64 or base32 decoding
@@ -1020,7 +1025,7 @@ func amtrelayDiscovery(rr dns.RR) bool {
 type nameField struct{ name, message string }
 
 // nameMessages are the errors for the domain names the parsers read.
-var nameMessages = map[string]bool{"bad owner name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
+var nameMessages = map[string]bool{"bad owner name": true, "bad origin name": true, "bad NS Ns": true, "bad CNAME Target": true, "bad PTR Ptr": true,
 	"bad DNAME Target": true, "bad MX Mx": true, "bad SOA Ns": true, "bad SOA Mbox": true, "bad SRV Target": true,
 	"bad RP Mbox": true, "bad RP Txt": true, "bad AFSDB Hostname": true, "bad NAPTR Replacement": true, "bad SVCB Target": true,
 	"bad RRSIG SignerName": true, "bad NSEC NextDomain": true, "bad MB Mb": true, "bad MD Md": true, "bad MF Mf": true,
@@ -1110,6 +1115,40 @@ func rrNames(rr dns.RR) []nameField {
 func refusedName(rr dns.RR, msg, tok string) bool {
 	for _, f := range rrNames(rr) {
 		if f.message == msg && (f.name == tok || f.name == tok+".") && (badNameEscape(f.name) || !dns.IsFqdn(f.name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// emptyHashed says whether rr is an NSEC3 whose next hashed owner text is
+// not empty but decodes to no octets (a final group of 1, 3 or 6 base32
+// characters, which Go drops).
+func emptyHashed(rr dns.RR) bool {
+	n, ok := rr.(*dns.NSEC3)
+	if !ok || n.NextDomain == "" {
+		return false
+	}
+	b, err := base32.HexEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(n.NextDomain))
+	return err == nil && len(b) == 0
+}
+
+// readsDirectory says whether msg is Go's error reading a directory that
+// a field of c names, as miekg's $INCLUDE gives.
+func readsDirectory(c, msg string) bool {
+	for _, f := range strings.Fields(c) {
+		if msg == "read "+filepath.Clean(f)+": is a directory" {
+			return true
+		}
+	}
+	return false
+}
+
+// originUsed says whether a name in rr ends with origin, as miekg appends
+// it.
+func originUsed(rr dns.RR, origin string) bool {
+	for _, f := range rrNames(rr) {
+		if strings.HasSuffix(f.name, "."+dns.Fqdn(origin)) {
 			return true
 		}
 	}
@@ -1341,6 +1380,13 @@ func TestNewRR(t *testing.T) {
 						continue
 					}
 				}
+				if bMsg, bTok, _, _, ok := splitError(blood); ok && bMsg == "bad origin name" && badNameEscape(bTok) && readsDirectory(c, err.Error()) {
+					// An $INCLUDE origin with a name escape Blood refuses:
+					// miekg takes it, opens the directory and fails reading
+					// it with Go's bare error.
+					counts["name escape first"]++
+					continue
+				}
 				bMsg, bTok, bLine, bCol, bOK := splitError(blood)
 				_, gTok, gLine, gCol, gOK := splitError(err.Error())
 				switch {
@@ -1377,6 +1423,12 @@ func TestNewRR(t *testing.T) {
 				counts["refused"]++
 			}
 		case rr == nil:
+			if bMsg, bTok, _, _, ok := splitError(blood); f[0] == "err" && ok && bMsg == "bad origin name" && badNameEscape(bTok) {
+				// Blood refuses an $ORIGIN with a name escape (a README
+				// divergence); miekg takes it, and no record uses it.
+				counts["name escape"]++
+				continue
+			}
 			if f[0] != "none" {
 				t.Errorf("%q: miekg gives no record, Blood gives %s", c, rows[i])
 			}
@@ -1404,6 +1456,9 @@ func TestNewRR(t *testing.T) {
 				bMsg, bTok, _, _, _ := splitError(blood)
 				switch {
 				case refusedName(rr, bMsg, bTok):
+					counts["name escape"]++
+				case bMsg == "bad origin name" && badNameEscape(bTok) && originUsed(rr, bTok):
+					// As above, for an $ORIGIN miekg appends to a name.
 					counts["name escape"]++
 				case bMsg == "bad RFC3597 Rdata for "+dns.TypeToString[rr.Header().Rrtype] && zeroFilled(c, rr):
 					// RDATA ending between fields: Blood's unpack refuses it,
@@ -1551,6 +1606,12 @@ func TestNewRR(t *testing.T) {
 				// has a raw octet (a newline, say) in a name, which its
 				// lexer does not read back; Blood's text escapes it.
 				counts["unpackable text"]++
+			} else if emptyHashed(model) && f[3] == "differs" && goRoundTrip(model) {
+				// A next hashed owner of 1, 3 or 6 base32 characters
+				// decodes to no octets, which Blood prints as nothing (as
+				// miekg prints an empty one from the wire), so the reparse
+				// reads the type list there. miekg keeps and prints the text.
+				counts["empty next hashed"]++
 			} else if wantSame := goRoundTrip(model); (f[3] == "same") != wantSame {
 				t.Errorf("%q: Blood reparses its text %s, miekg same=%v", c, f[3], wantSame)
 			}

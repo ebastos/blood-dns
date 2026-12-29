@@ -85,8 +85,8 @@ func zoneLines(r *rand.Rand, n int, includes []string) string {
 			lines = append(lines, "$ORIGIN "+[]string{"sub", "other.example.", "a.b.c.", "@"}[r.Intn(4)])
 		case k == 4 && len(includes) > 0:
 			lines = append(lines, "$INCLUDE "+includes[r.Intn(len(includes))]+[]string{"", " inc.example.", " rel", " @", "\t; c"}[r.Intn(5)])
-		case k == 5 && r.Intn(4) == 0:
-			lines = append(lines, "$GENERATE 1-3 g$ A 192.0.2.$")
+		case k == 5:
+			lines = append(lines, zoneGenerate(r, includes))
 		default:
 			lines = append(lines, zoneRecord(r, r.Intn(1000)))
 		}
@@ -94,9 +94,44 @@ func zoneLines(r *rand.Rand, n int, includes []string) string {
 	return strings.Join(lines, "\n") + []string{"\n", "", "\n\n"}[r.Intn(3)]
 }
 
+// zoneGenerate is a $GENERATE line: ranges good and bad, and owners and
+// RDATA with modifiers, escapes and directives, some of them bad.
+func zoneGenerate(r *rand.Rand, includes []string) string {
+	ranges := []string{"1-3", "0-4/2", "+1-2", "7-7", "1-4/3", "0-65535/65535", "0-65536", "3-1", "1-", "-1-2", "1-2/0", "1-2/", "x", "1-2-3"}
+	owners := []string{"g$", "${1,3,x}.h", "@", "${-1}x", "a$.b.", "x\\$", "$$y$", "", "${0,2,X}-${2,0,o}", "z${1", "w${-2}", "v${1,256}", "u${0,1,n}", "t${2147483647}"}
+	rdata := []string{"A 192.0.2.$", "TXT \"v $ ${1,4,d}\" \\$ \\\\x", "CNAME c${2}", "PTR p$.example.", "MX $ m${0,3}", "A 192.0.2.${250}",
+		"TXT ${1,2,q}", "AAAA 2001:db8::${0,4,x}", "A ( 192.0.2.$\n )", "TXT x\\", "A 192.0.2.1 ${,}", "A 192.0.2.${x}"}
+	var b strings.Builder
+	b.WriteString("$GENERATE " + ranges[r.Intn(len(ranges))] + " ")
+	switch r.Intn(10) {
+	case 0:
+		b.WriteString("\\$ORIGIN o$.g.")
+	case 1:
+		b.WriteString("\\$TTL $")
+	case 2:
+		b.WriteString("\\$GENERATE 1-2 n A 192.0.2.1")
+	case 3:
+		if len(includes) > 0 {
+			b.WriteString("\\$INCLUDE " + includes[r.Intn(len(includes))] + []string{"", " o$"}[r.Intn(2)])
+			break
+		}
+		fallthrough
+	default:
+		b.WriteString(owners[r.Intn(len(owners))] + " ")
+		for _, f := range [][]string{{"", "", "60 ", "1h "}, {"", "", "IN ", "CH "}} {
+			b.WriteString(f[r.Intn(len(f))])
+		}
+		b.WriteString(rdata[r.Intn(len(rdata))])
+	}
+	if r.Intn(4) == 0 {
+		b.WriteString(" ; gen")
+	}
+	return b.String()
+}
+
 func zoneMutate(r *rand.Rand, s string) string {
 	b := []byte(s)
-	alphabet := " \t\n;()\"$@.a1"
+	alphabet := " \t\n;()\"$@.a1{},"
 	for n := 1 + r.Intn(3); n > 0; n-- {
 		switch r.Intn(3) {
 		case 0:
@@ -189,14 +224,7 @@ func zoneErrorBucket(blood string, gold zoneRow) string {
 			return "include directory"
 		}
 	}
-	if !ok || msg != "$GENERATE directive not supported yet" {
-		return ""
-	}
-	// $GENERATE comes with the next change. The rows before it agreed;
-	// from here miekg gives the records it generates, the end, or an error
-	// (later on, or in a generated record, where miekg counts lines from 1
-	// of the generated text).
-	return "generate"
+	return ""
 }
 
 func TestZoneParser(t *testing.T) {

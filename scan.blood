@@ -101,12 +101,30 @@ priv struct Lexer {
     owner: bool = true,
     next_l: bool = false,
     eol: bool = false,
+    // A $GENERATE sub parser reads `gen` instead of `src`; the error that
+    // stopped it, if any, waits in `read_err` (miekg zlexer.readErr).
+    generated: bool = false,
+    gen: GenReader = GenReader {},
+    read_err: Option<ParseError> = .None,
 }
 
 priv fn Lexer.read_byte(mut z: Lexer) -> Option<u8> {
-    if z.at >= z.src.len() { return .None }
-    let c = z.src.byte(z.at)
-    z.at += 1
+    let c: u8 = 0
+    if z.generated {
+        if z.read_err.is_some() { return .None }
+        match try { gen_read(mut z.gen)? } {
+            .Ok(.Some(b)) => { c = b }
+            .Ok(.None) => return .None
+            .Err(e) => {
+                z.read_err = .Some(e.clone())
+                return .None
+            }
+        }
+    } else {
+        if z.at >= z.src.len() { return .None }
+        c = z.src.byte(z.at)
+        z.at += 1
+    }
     // The line count moves on with the octet after a newline, so a token
     // that a newline ends is reported on its own line.
     if z.eol {
@@ -153,8 +171,10 @@ priv fn parse_uint_from(s: str, from: u64, max: u64) -> Option<u64> {
     for i in from..s.len() {
         let c = s.byte(i)
         if !digit(c) { return .None }
-        v = v*10 + (c-'0').to_u64()
-        if v > max { return .None }
+        let d = (c-'0').to_u64()
+        // v*10 + d > max, without overflowing when max is near 2^64.
+        if d > max || v > (max - d) / 10 { return .None }
+        v = v*10 + d
     }
     .Some(v)
 }
@@ -443,6 +463,8 @@ priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
             z.space = false
         }
     }
+    // No token follows a read error, not even the one it cut short.
+    if z.read_err.is_some() { return (Lex {}, false) }
     let ret: Option<Lex> = .None
     if !text.is_empty() {
         z.l.value = .String
@@ -492,14 +514,16 @@ priv struct Scanner {
     h: Header = Header {},
     include_allowed: bool = false,
     include_depth: u8 = 0,
+    generate_disallowed: bool = false,
 }
 
 // What Scanner.step found: a record, an $INCLUDE to read (the file name as
-// written, the origin for it, and the name's token for errors), or the end
-// of the input.
+// written, the origin for it, and the name's token for errors), the sub
+// parser of a $GENERATE line, or the end of the input.
 priv enum Step {
     Record { rr: RR },
     Include { path: str, origin: str, l: Lex },
+    Generate { sub: Scanner },
     Done,
 }
 
@@ -530,8 +554,9 @@ priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
 //   4. owner CLASS RRTYPE            (TTL omitted)
 //   5. owner CLASS TTL RRTYPE
 //
-// and the $TTL, $ORIGIN and $INCLUDE directives. An $INCLUDE that passes
-// miekg's checks is returned for the caller to read; $GENERATE fails.
+// and the $TTL, $ORIGIN, $INCLUDE and $GENERATE directives. An $INCLUDE
+// that passes miekg's checks is returned for the caller to read, and a
+// $GENERATE line as the sub parser that reads its records.
 priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
     let st: State = .OwnerDir
     while true {
@@ -666,11 +691,15 @@ priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
                 st = .DirGenerate
             }
             .DirGenerate => {
+                if p.generate_disallowed { fail p.error("nested $$GENERATE directive not allowed",l) }
                 if l.value != .String { fail p.error("expecting $$GENERATE value, not this...",l) }
-                fail p.error("$$GENERATE directive not supported yet",l)
+                return p.generate(l)?
             }
         }
     }
+    // A $GENERATE modifier error ends the generated text early; it shows
+    // once its records are read (miekg's subNext and Err).
+    if p.c.read_err is .Some(e) { fail e.clone() }
     // An input with no records is not an error.
     .Done
 }
@@ -695,6 +724,35 @@ priv fn Scanner.include(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
     if !p.include_allowed { fail p.error("$$INCLUDE directive not allowed",l) }
     if p.include_depth >= MAX_INCLUDE_DEPTH { fail p.error("too deeply nested $$INCLUDE",l) }
     .Include { path: l.token.clone(), origin, l: l.clone() }
+}
+
+// miekg ZoneParser.generate: `l` is the range. The rest of the line, as
+// the lexer gives its tokens (blanks as one space), is read again by a
+// sub parser with the origin, file and $INCLUDE state of this one, a
+// default TTL of 3600 and no owner, and no $GENERATE of its own.
+priv fn Scanner.generate(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
+    let r = gen_range(l.token) catch { e => fail p.error(e.message,l) }
+    let (b, ok) = p.c.lex()
+    if !ok || b.value != .Blank { fail p.error("garbage after $$GENERATE range",b) }
+    let text = std.bytes.Bytes.new()
+    while true {
+        let (t, more) = p.c.lex()
+        if !more { break }
+        if t.err { fail p.error("bad data in $$GENERATE directive",t) }
+        if t.value == .Newline { break }
+        text.push_str(t.token)
+    }
+    let gen = GenReader { s: text_of(text), cur: r.start, start: r.start, end: r.end, step: r.step, file: p.file.clone(), lex: b }
+    let sub = Scanner {
+        c: Lexer { src: "", generated: true, gen },
+        origin: p.origin.clone(),
+        file: p.file.clone(),
+        default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }),
+        include_allowed: p.include_allowed,
+        include_depth: p.include_depth,
+        generate_disallowed: true,
+    }
+    .Generate { sub }
 }
 
 // The RDATA of the record whose header is in `p.h`; `l` is the token after
@@ -733,16 +791,18 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 /// base32hex fields are decoded here, failing with Go's error text where
 /// miekg fails at pack. `$TTL` and `$ORIGIN` apply to the records after
 /// them, as in `ZoneParser`; `$INCLUDE` fails with "$INCLUDE directive not
-/// allowed", where miekg reads the file, and `$GENERATE` with "$GENERATE
-/// directive not supported yet".
+/// allowed", where miekg reads the file. `$GENERATE` gives its first
+/// record, as in miekg, and fails if a bad `${...}` modifier was reached
+/// while reading it.
 pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
     // The lexer needs a closing newline.
     let text = if !s.is_empty() && !s.ends_with("\n") { "$s\n" } else { s.clone() }
-    let p = Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) }
-    match p.step()? {
-        .Record { rr } => .Some(rr)
-        _ => .None
-    }
+    let zp = ZoneParser { cur: Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) } }
+    let rr = zp.next()?
+    // miekg ReadRR returns Err after the first record, which includes a
+    // $GENERATE modifier error its lexer has already run into.
+    if zp.cur.c.read_err is .Some(e) { fail e.clone() }
+    rr
 }
 
 // miekg toAbsoluteName: `@` is the origin, an absolute name stays as it

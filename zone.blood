@@ -45,8 +45,16 @@ pub layer dns.ZoneFiles.Fs: dns.ZoneFiles needs { std.sys.Fs } {
 /// value, else the last explicit TTL, else the `set_default_ttl` value)
 /// but starts with no owner, and its own `$TTL`, explicit TTLs and
 /// `$ORIGIN` end with it. Files are read
-/// through `dns.ZoneFiles` (see `next_including`). `$GENERATE` fails with
-/// "$GENERATE directive not supported yet".
+/// through `dns.ZoneFiles` (see `next_including`).
+///
+/// `$GENERATE start-stop[/step] text` repeats `text` once per value, as
+/// miekg's generate.go does: `$` is the value, `${offset,width,base}` adds
+/// `offset` and prints it zero-padded to `width` in base `d`, `o`, `x` or
+/// `X`, and `$$` or `\$` is a `$`. The generated lines are parsed with the
+/// directive's origin, file and `$INCLUDE` state, but with a default TTL
+/// of 3600, no owner and no nested `$GENERATE`; their errors count lines
+/// from 1 of the generated text. A bad modifier fails once the records
+/// before it are read.
 pub struct ZoneParser {
     cur: Scanner,
     parents: Vec<Scanner> = [],
@@ -112,6 +120,10 @@ pub fn ZoneParser.next_including(mut zp: ZoneParser) -> Option<RR> needs { dns.Z
             }
             .Ok(s) => match s {
                 .Record { rr } => return .Some(rr)
+                .Generate { sub } => {
+                    let parent = std.mem.replace(mut zp.cur,sub)
+                    zp.parents.push(parent)
+                }
                 .Done => {
                     // The input ended: back to the including file, if any.
                     let parent = zp.parents.pop() catch { std.NotFound { .. } => return .None }

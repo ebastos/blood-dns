@@ -137,8 +137,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   value. `$TTL` and `$ORIGIN` apply to the records after them, as in
   miekg (a lone `$TTL` or `$ORIGIN` line gives no record); `$INCLUDE`
   fails with `$INCLUDE directive not allowed`, where miekg's `NewRR` reads
-  the file, and `$GENERATE` fails with
-  `$GENERATE directive not supported yet` for now.
+  the file. `$GENERATE` gives its first record, as in miekg's `NewRR`,
+  and fails if reading it reached a bad `${...}` modifier.
   `dns.string_to_ttl` ports `stringToTTL`. For every type it parses
   `new_rr(rr.to_string()) == rr`, except with empty RDATA, a TKEY (it
   prints as a comment), an X25 address with a blank, `;`, `(` or `)` (it
@@ -146,8 +146,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   text is ambiguous, as in miekg), an unknown or reserved key name in SVCB
   mandatory (it is key 65535, which prints as nothing), type 0 or 65535 in
   a type bitmap or as an RRSIG or SIG type covered (they print as `None`
-  and `Reserved`, which do not parse) or an NSEC3 with an empty next hashed
-  owner and types (its first type reads back as the owner), and interop
+  and `Reserved`, which do not parse) or an NSEC3 with types and an empty
+  next hashed owner (from the wire, or from text of 1, 3 or 6 base32
+  characters, which decodes to no octets: its first type reads back as the
+  owner, where miekg keeps and prints the text), and interop
   checks new_rr against miekg on random record text, edge cases and
   mutations: same accept/reject, errors, wire and text. Known divergences:
   names get canonical escapes, and a name escape the packer refuses (`\1x`,
@@ -192,13 +194,24 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   included file inherits the whole default-TTL state (the `$TTL` value,
   else the last explicit TTL, else the `set_default_ttl` value) but not the
   owner, and its own `$TTL`, explicit TTLs and `$ORIGIN` end with it.
-  `$GENERATE` fails with `$GENERATE directive not supported yet` for now.
+  `$GENERATE start-stop[/step] text` repeats the text once per value with
+  `$` replaced, as miekg's generate.go does: `${offset,width,base}` with
+  base `d`, `o`, `x` or `X` (no `n`, as in miekg v1.1.57), `$$` and `\$`
+  for a `$`, its range and modifier errors, and modifier errors raised
+  where its reader meets them, after the records before. The generated
+  lines are parsed with the directive's origin, file and `$INCLUDE` state,
+  but with a default TTL of 3600, no owner and no nested `$GENERATE`; their
+  errors count lines from 1 of the generated text.
   Interop compares random zone files, mutated or not, with includes
-  (nested, absolute, relative with `..`, missing, recursive), against
-  miekg's `ZoneParser`: records, wire, text, comments and errors with
-  file:line:col. Known divergence: an `$INCLUDE` of a directory fails to
-  open with `is a directory`, where miekg opens it and fails with Go's bare
-  `read` error.
+  (nested, absolute, relative with `..`, missing, recursive) and
+  `$GENERATE` lines, against miekg's `ZoneParser`: records, wire, text,
+  comments and errors with file:line:col. Known divergence: an `$INCLUDE`
+  of a directory fails to open with `is a directory`, where miekg opens it
+  and fails with Go's bare `read` error.
+- A relative name that the origin makes longer than 255 octets (an owner,
+  a name in RDATA, an `$ORIGIN` or an `$INCLUDE` origin) is refused with
+  its field's bad-name error, where miekg's `toAbsoluteName` does not
+  check the length and takes it, failing only when it is packed.
 - Reading an `$INCLUDE` file is host access, which this package does not
   take (its `caps` stay `.Net`, `.Clock` and `.Random`). `next()` needs
   nothing and fails such an include with miekg's open error and
@@ -397,7 +410,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, system search domains, `$GENERATE` in zone files,
-transfers, dynamic updates, TSIG signing, DNSSEC validation, DoT or DoH.
+resolution, caching, system search domains, transfers, dynamic updates,
+TSIG signing, DNSSEC validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.

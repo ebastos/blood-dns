@@ -1,0 +1,187 @@
+namespace dns
+
+// $GENERATE, ported from miekg/dns v1.1.57 generate.go: the range of the
+// directive, and the reader that repeats the rest of its line once per
+// value with `$` replaced. Scanner.generate in scan.blood ties them to the
+// grammar; the text is parsed by a sub parser over this reader.
+
+// miekg generateReader: `s` (the line after the range, as the lexer gave
+// its tokens) once per value from `start` to `end` in steps of `step`,
+// each copy ending in a newline. `lex` is the blank after the range, which
+// error positions count from.
+priv struct GenReader {
+    s: str = "",
+    si: u64 = 0,
+    cur: i64 = 0,
+    start: i64 = 0,
+    end: i64 = 0,
+    step: i64 = 1,
+    out: Vec<u8> = [],
+    out_at: u64 = 0,
+    escape: bool = false,
+    eof: bool = false,
+    file: str = "",
+    lex: Lex = Lex {},
+}
+
+// miekg generateReader.parseError: the token runs from the `$` to `end`
+// in `s`, and the column moves on by its offset there. Errors are sticky.
+priv fn GenReader.parse_error(mut r: GenReader, message: str, end: u64) -> ParseError {
+    r.eof = true
+    ParseError { file: r.file.clone(), message: message.clone(), token: r.s[r.si-1..end].clone(), line: r.lex.line, column: r.lex.column + r.si }
+}
+
+// miekg generateReader.ReadByte: the next octet, `.None` at the end. As in
+// miekg, a backslash escapes the octet after it: `\$` is a `$` and `\\` a
+// backslash, but any other escaped octet is dropped with the backslash.
+// `$$` is a `$`, and a lone `$` the current value; `${offset,width,base}`
+// adds `offset` and prints in base `d`, `o`, `x` or `X`, zero-padded to
+// `width`.
+priv fn GenReader.read(mut r: GenReader) -> Option<u8> fails { ParseError } {
+    loop {
+        if r.eof { return .None }
+        if r.out_at < r.out.len() {
+            let b = r.out[r.out_at]
+            r.out_at += 1
+            return .Some(b)
+        }
+        if r.si >= r.s.len() {
+            r.si = 0
+            r.cur = wrapping_add(r.cur,r.step)
+            r.eof = r.cur > r.end || r.cur < 0
+            return .Some('\n')
+        }
+        let si = r.si
+        r.si += 1
+        let c = r.s.byte(si)
+        if c == '\\' {
+            if r.escape {
+                r.escape = false
+                return .Some('\\')
+            }
+            r.escape = true
+            continue
+        }
+        if c != '$' {
+            if r.escape {
+                r.escape = false
+                continue
+            }
+            return .Some(c)
+        }
+        if r.escape {
+            r.escape = false
+            return .Some('$')
+        }
+        if si+1 >= r.s.len() {
+            r.put(go_format_int(r.cur,0,'d'))
+            continue
+        }
+        if r.s.byte(si+1) == '$' {
+            r.si += 1
+            return .Some('$')
+        }
+        let m = GenMod {}
+        if r.s.byte(si+1) == '{' {
+            let rest = r.s[si+2..r.s.len()].clone()
+            let sep = rest.find("}") catch { _ => fail r.parse_error("bad modifier in $$GENERATE",r.s.len()) }
+            m = mod_to_printf(rest[0..sep].clone()) catch { e => fail r.parse_error(e.message,si+3+sep) }
+            if wrapping_add(r.start,m.offset) < 0 || wrapping_add(r.end,m.offset) > 2147483647 {
+                fail r.parse_error("bad offset in $$GENERATE",si+3+sep)
+            }
+            r.si += 2 + sep
+        }
+        r.put(go_format_int(wrapping_add(r.cur,m.offset),m.width,m.base))
+    }
+}
+
+priv fn GenReader.put(mut r: GenReader, text: str) {
+    r.out = std.bytes.of_str(text)
+    r.out_at = 0
+}
+
+// GenReader.read for the lexer in scan.blood.
+priv fn gen_read(mut r: GenReader) -> Option<u8> fails { ParseError } { r.read()? }
+
+// miekg's message for a bad modifier or range.
+priv struct GenError { message: str }
+
+// A `${offset,width,base}` modifier.
+@derive(Copy)
+priv struct GenMod { offset: i64 = 0, width: u64 = 0, base: u8 = 'd' }
+
+// miekg modToPrintf: offset, then optional width and base; the error is
+// miekg's message.
+priv fn mod_to_printf(s: str) -> GenMod fails { GenError } {
+    let parts: Vec<str> = []
+    for p in s.split(",") { parts.push(p.clone()) }
+    if parts.len() > 3 { fail GenError { message: "bad modifier in $$GENERATE" } }
+    let width_str = if parts.len() > 1 { parts[1].clone() } else { "0" }
+    let base_str = if parts.len() > 2 { parts[2].clone() } else { "d" }
+    if base_str != "o" && base_str != "d" && base_str != "x" && base_str != "X" { fail GenError { message: "bad base in $$GENERATE" } }
+    let offset = parse_int(parts[0]) ?? fail GenError { message: "bad offset in $$GENERATE" }
+    let width = parse_uint(width_str,255) ?? fail GenError { message: "bad width in $$GENERATE" }
+    GenMod { offset, width, base: base_str.byte(0) }
+}
+
+// Go fmt's %d, %o, %x and %X with the 0 flag and `width`: the sign comes
+// before the zeros.
+priv fn go_format_int(v: i64, width: u64, base: u8) -> str {
+    let radix: u64 = if base == 'o' { 8 } else if base == 'd' { 10 } else { 16 }
+    let digits = if base == 'X' { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let neg = v < 0
+    // The magnitude, also of the smallest i64.
+    let n: u64 = if neg { (wrapping_add(v,1) * -1).to_u64() + 1 } else { v.to_u64() }
+    let rev: Vec<u8> = []
+    loop {
+        rev.push(digits.byte(n % radix))
+        n /= radix
+        if n == 0 { break }
+    }
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte('-') }
+    let used = rev.len() + if neg { 1 } else { 0 }
+    while used < width {
+        out.push_byte('0')
+        used += 1
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    text_of(out)
+}
+
+// Go strconv.ParseInt(s, 10, 64): an optional sign and at least one digit.
+priv fn parse_int(s: str) -> Option<i64> {
+    let neg = s.starts_with("-")
+    let from: u64 = if neg || s.starts_with("+") { 1 } else { 0 }
+    let max: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let v = parse_uint_from(s,from,max)?
+    if !neg { return .Some(v.to_i64()) }
+    if v == 9223372036854775808 { return .Some(-9223372036854775807 - 1) }
+    .Some(-v.to_i64())
+}
+
+@overflow(wrap)
+priv fn wrapping_add(a: i64, b: i64) -> i64 { a + b }
+
+// miekg's $GENERATE range, `start-stop[/step]`, or its error message.
+@derive(Copy)
+priv struct GenRange { start: i64, end: i64, step: i64 }
+
+priv fn gen_range(token: str) -> GenRange fails { GenError } {
+    let t = token.clone()
+    let step: i64 = 1
+    if (try t.find("/")).ok() is .Some(i) {
+        step = parse_int(t[i+1..t.len()].clone()) ?? fail GenError { message: "bad step in $$GENERATE range" }
+        if step <= 0 { fail GenError { message: "bad step in $$GENERATE range" } }
+        t = t[0..i].clone()
+    }
+    let dash = t.find("-") catch { _ => fail GenError { message: "bad start-stop in $$GENERATE range" } }
+    let start = parse_int(t[0..dash].clone()) ?? fail GenError { message: "bad start in $$GENERATE range" }
+    let end = parse_int(t[dash+1..t.len()].clone()) ?? fail GenError { message: "bad stop in $$GENERATE range" }
+    if end < 0 || start < 0 || end < start || (end-start)/step > 65535 { fail GenError { message: "bad range in $$GENERATE range" } }
+    GenRange { start, end, step }
+}
