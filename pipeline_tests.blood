@@ -1,0 +1,491 @@
+namespace dns
+
+// TCP pipelining (Pipeline, a Blood extra) in the sim. One task plays
+// both sides: the server's end is a Conn too, which reads the queries
+// and writes replies in whatever order a test scripts. The interop suite
+// runs the same against a miekg server that replies from goroutines.
+
+priv fn pl_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5340) }
+
+// Random draws that start the free-ID probe at 0xfffe.
+priv layer dns.PlRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let v: Vec<u8> = []
+        for i in 0..n { v.push(if i == 1 { 0xfe } else { 0xff }) }
+        v
+    }
+}
+
+// `ms` milliseconds from now.
+priv fn pl_in(ms: u64) -> Option<u64> needs { std.sys.Clock } { .Some(std.sys.Clock.now()+ms*1000000) }
+
+// The milliseconds since `start`.
+priv fn pl_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now()-start)/1000000 }
+
+// An outcome as text: the reply's ID, first answer name and rcode, or
+// the failure.
+priv fn pl_text(o: PipelineOutcome) -> str {
+    match o {
+        .Reply(ex) => {
+            let name = if ex.message.answer.len() > 0 { ex.message.answer[0].name.clone() } else { "-" }
+            "${ex.message.id} $name ${ex.message.rcode()}"
+        }
+        .Io(e) => "io ${e.kind}"
+        .Conn(e) => e.to_string()
+        .Dns(e) => "unpack $e"
+        .Tsig(e) => e.to_string()
+    }
+}
+
+// Each event as "ticket: outcome".
+priv fn pl_events(v: [PipelineEvent]) -> str {
+    let out: Vec<str> = []
+    for e in v { out.push("${e.ticket}: ${pl_text(e.outcome)}") }
+    std.text.join(out,"|")
+}
+
+// The next event of `p` as text, or "none".
+priv fn pl_next(mut p: Pipeline, until: Option<u64>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
+    match p.next(until) {
+        .Some(e) => pl_events([e][..])
+        .None => "none"
+    }
+}
+
+// The answer to the query packet `q`: its ID and question, and an A
+// record for its name.
+priv fn pl_answer(q: [u8]) -> Msg fails { Error } {
+    let m = unpack(q)?
+    let r = Msg.reply(m,NOERROR)
+    if m.question.len() == 1 { r.answer.push(RR { name: m.question[0].name.clone(), ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) }) }
+    r
+}
+
+// Reads `n` queries on the server's end `s`.
+priv fn pl_queries(mut s: Conn, n: u64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let v: Vec<Vec<u8>> = []
+    for _ in 0..n { v.push(s.read_packet()?) }
+    v
+}
+
+// Writes the answers to `queries[i]` for each i of `order`.
+priv fn pl_reply(mut s: Conn, queries: [Vec<u8>], order: [u64]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error } {
+    for i in order { let _ = s.write(pl_answer(queries[i].view_of())?.pack()?.view_of())? }
+}
+
+// A pipeline to the sim server at pl_addr (with up to `max` queries in
+// flight), and the server's end of it.
+priv fn pl_open(l: std.os.Fd, max: u64) -> (Pipeline, Conn) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    let c = dial(.Tcp,pl_addr())?
+    let s = std.sys.Net.accept(l) catch { e => { c.close_quiet(); fail e } }
+    let server = Conn.new(move s,.Tcp) catch { e => { c.close_quiet(); fail e } }
+    let p = Pipeline.new(move c,max) catch { e => { server.close_quiet(); fail e } }
+    (p, server)
+}
+
+test "pipeline matches replies sent in another order by ID" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        for (id, name) in [(1u16, "a."), (2, "b."), (3, "c.")] { v.push("${p.send(Msg.query(id,name,A),pl_in(1000))?}") }
+        v.push("${p.outstanding()}")
+        let q = pl_queries(mut s,3)?
+        pl_reply(mut s,q[..],[2u64, 0, 1][..])?
+        for _ in 0..3u64 { v.push(pl_next(mut p,.None)) }
+        v.push("${p.outstanding()}")
+        v.push(pl_next(mut p,.None))
+        v.push(pl_events(p.shutdown()[..]))
+        v
+    }
+    assert std.text.join(out,",") == "0,1,2,3,2: 3 c. 0,0: 1 a. 0,1: 2 b. 0,0,none,"
+}
+
+test "pipeline picks a free ID and returns the reply with the query's" {
+    let out = provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        // Three queries with ID 7 and two with 0xffff: the ID taken, the
+        // probe starts at a random point (0xfffe here) and wraps to 0.
+        for name in ["a.", "b.", "c."] { let _ = p.send(Msg.query(7,name,A),pl_in(1000))? }
+        let _ = p.send(Msg.query(8,"d.",A),pl_in(1000))?
+        let _ = p.send(Msg.query(0xffff,"e.",A),pl_in(1000))?
+        let _ = p.send(Msg.query(0xffff,"f.",A),pl_in(1000))?
+        let q = pl_queries(mut s,6)?
+        for packet in q { v.push("${std.bytes.load_u16_be(packet.view_of(),0)}") }
+        pl_reply(mut s,q[..],[5u64, 4, 3, 2, 1, 0][..])?
+        for _ in 0..6u64 { v.push(pl_next(mut p,.None)) }
+        v.push(pl_events(p.shutdown()[..]))
+        v
+    }
+    assert std.text.join(out,",") == "7,65534,65535,8,0,1,5: 65535 f. 0,4: 65535 e. 0,3: 8 d. 0,2: 7 c. 0,1: 7 b. 0,0: 7 a. 0,"
+}
+
+test "pipeline times out a lost reply alone and drops it if it comes late" {
+    let out = provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        let start = std.sys.Clock.now()
+        let _ = p.send(Msg.query(1,"lost.",A),pl_in(100))?
+        let _ = p.send(Msg.query(2,"slow.",A),pl_in(5000))?
+        let _ = p.send(Msg.query(3,"never.",A),.None)?
+        let q = pl_queries(mut s,3)?
+        // The first query times out at its deadline; the others wait.
+        v.push("${pl_next(mut p,.None)} ${pl_ms(start)}")
+        // `until` ends a wait with nothing due.
+        v.push("${pl_next(mut p,pl_in(50))} ${pl_ms(start)}")
+        // A query with ID 1 again goes out as another (0xfffe): 1 is
+        // retired.
+        let _ = p.send(Msg.query(1,"again.",A),pl_in(5000))?
+        let again = pl_queries(mut s,1)?
+        v.push("${std.bytes.load_u16_be(again[0].view_of(),0)}")
+        // A reply with ID 1 to another question leaves 1 retired.
+        let other = pl_answer(q[0].view_of())?
+        other.question[0].name = "other."
+        let _ = s.write(other.pack()?.view_of())?
+        pl_reply(mut s,q[..],[1u64][..])?
+        // Its elapsed time is from the send to the read, at 150ms.
+        v.push(match p.next(.None) { .Some(e) => match e.outcome { .Reply(ex) => "${e.ticket}: ${ex.message.question[0].name} ${ex.elapsed_ns/1000000}", o => pl_text(o) }, .None => "none" })
+        let _ = p.send(Msg.query(1,"still.",A),pl_in(5000))?
+        let still = pl_queries(mut s,1)?
+        v.push("${std.bytes.load_u16_be(still[0].view_of(),0)}")
+        // The late reply to 1 is dropped, and un-retires 1.
+        pl_reply(mut s,q[..],[0u64][..])?
+        pl_reply(mut s,again[..],[0u64][..])?
+        v.push(pl_next(mut p,.None))
+        let _ = p.send(Msg.query(1,"free.",A),pl_in(5000))?
+        let free = pl_queries(mut s,1)?
+        v.push("${std.bytes.load_u16_be(free[0].view_of(),0)}")
+        v.push("${p.outstanding()}")
+        v.push(pl_events(p.shutdown()[..]))
+        v
+    }
+    assert std.text.join(out,",") == "0: i/o timeout 100,none 150,65534,1: slow. 150,65535,3: 1 again. 0,1,3,2: use of closed network connection|4: use of closed network connection|5: use of closed network connection"
+}
+
+// The server ends the connection after `replies` of `n` queries
+// (after `trailer`, if not empty, cut inside a frame), or resets it if
+// `reset`; the events, the state after, a later send, and shutdown.
+priv fn pl_end(l: std.os.Fd, n: u64, replies: [u64], trailer: [u8], reset: bool) -> str
+    needs { std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let (p, s) = pl_open(l,8)?
+    defer s.close_quiet()
+    defer { let _ = p.close() }
+    let v: Vec<str> = []
+    for i in 0..n { let _ = p.send(Msg.query(1,"${i}.",A),if i == 0 { .None } else { pl_in(1000) })? }
+    let q = pl_queries(mut s,n)?
+    pl_reply(mut s,q[..],replies)?
+    if trailer.len() > 0 { let _ = std.sys.Net.send(s.fd,trailer)? }
+    if reset { std.sim.Env.set_net_faults(std.sim.NetFaults { reset_one_in: 1 }) } else { std.sys.Net.shutdown_write(s.fd)? }
+    for _ in 0..n+1 { v.push(pl_next(mut p,.None)) }
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    v.push("${p.is_closed()} ${p.outstanding()}")
+    v.push(match send_outcome(mut p,Msg.query(1,"late.",A),.None) { .Err(e) => pl_text(e), .Ok(t) => "sent $t" })
+    v.push(pl_events(p.shutdown()[..]))
+    std.text.join(v,",")
+}
+
+test "pipeline gives every waiter the error when the server closes or resets" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let none: Vec<u64> = []
+        [
+            pl_end(l,3,[1u64][..],[],false)?,
+            pl_end(l,2,none[..],[0u8, 40, 1][..],false)?,
+            pl_end(l,2,none[..],[],true)?,
+        ]
+    }
+    // Every query outstanding gets the failure, in the order sent.
+    assert out[0] == "1: 1 1. 0,0: EOF,2: EOF,none,true 0,use of closed network connection,"
+    assert out[1] == "0: unexpected EOF,1: unexpected EOF,none,true 0,use of closed network connection,"
+    assert out[2] == "0: io Connection reset by peer,1: io Connection reset by peer,none,true 0,use of closed network connection,"
+}
+
+test "pipeline bounds the queries in flight and shuts down every waiter" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let udp = std.sys.bind_udp(pl_addr())?
+        defer std.sys.Net.close_quiet(move udp)
+        let v: Vec<str> = []
+        let (p, s) = pl_open(l,2)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        v.push("${p.max}")
+        for name in ["a.", "b.", "c."] { v.push(match send_outcome(mut p,Msg.query(1,name,A),pl_in(100)) { .Ok(t) => "$t", .Err(e) => pl_text(e) }) }
+        let q = pl_queries(mut s,2)?
+        pl_reply(mut s,q[..],[1u64][..])?
+        v.push(pl_next(mut p,.None))
+        // A last record of type TSIG with no TSIG RDATA: no ticket.
+        let bad = Msg.query(1,"t.",A)
+        bad.additional.push(RR { name: "key.", class: ANY, data: .Unknown { code: TSIG, bytes: [1u8] } })
+        v.push(match send_outcome(mut p,bad,.None) { .Ok(t) => "$t", .Err(e) => pl_text(e) })
+        // A deadline already past: no ticket.
+        v.push(match send_outcome(mut p,Msg.query(1,"d.",A),pl_in(0)) { .Ok(t) => "$t", .Err(e) => pl_text(e) })
+        let _ = p.send(Msg.query(1,"e.",A),.None)?
+        // The first query times out, which frees its slot too.
+        v.push(pl_next(mut p,.None))
+        let _ = p.send(Msg.query(1,"f.",A),.None)?
+        v.push("${p.outstanding()} ${p.is_closed()}")
+        v.push(pl_events(p.shutdown()[..]))
+        v.push("${p.outstanding()} ${p.is_closed()}")
+        v.push(match send_outcome(mut p,Msg.query(1,"g.",A),.None) { .Ok(t) => "$t", .Err(e) => pl_text(e) })
+        v.push(pl_events(p.shutdown()[..]))
+        // The server reads EOF after the queries.
+        v.push("${pl_queries(mut s,2)?.len()}")
+        v.push(packet_outcome(mut s))
+        // At least 1 and at most PIPELINE_MAX in flight.
+        let (one, s1) = pl_open(l,0)?
+        defer s1.close_quiet()
+        defer { let _ = one.close() }
+        let (most, s2) = pl_open(l,99999)?
+        defer s2.close_quiet()
+        defer { let _ = most.close() }
+        v.push("${one.max} ${most.max}")
+        // Over UDP, the Conn is closed.
+        v.push(match try Pipeline.new(dial(.Udp,pl_addr())?,4) { .Ok(u) => { let _ = u.close(); "ok" }, .Err(e) => e.to_string() })
+        v
+    }
+    assert std.text.join(out,",") == "2,0,1,dns: too many outstanding queries,1: 1 b. 0,dns: TSIG not last RR in additional,i/o timeout,0: i/o timeout,2 false,2: use of closed network connection|3: use of closed network connection,0 true,use of closed network connection,,2,EOF,1 1024,dns: pipelining needs tcp"
+}
+
+test "pipeline fails every waiter in a cancelled scope" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None, std.tasks.Tasks.Deterministic } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        let _ = p.send(Msg.query(1,"a.",A),.None)?
+        let _ = p.send(Msg.query(2,"b.",A),pl_in(1000))?
+        scope {
+            std.tasks.scope_token().cancel()
+            v.push(match send_outcome(mut p,Msg.query(3,"c.",A),.None) { .Ok(t) => "$t", .Err(e) => pl_text(e) })
+            v.push(pl_next(mut p,.None))
+            v.push(pl_next(mut p,.None))
+            v.push(pl_next(mut p,.None))
+        }
+        v.push(match send_outcome(mut p,Msg.query(3,"c.",A),.None) { .Ok(t) => "$t", .Err(e) => pl_text(e) })
+        v
+    }
+    assert std.text.join(out,",") == "operation was canceled,0: operation was canceled,1: operation was canceled,none,use of closed network connection"
+}
+
+// The answer to the query packet `q`, signed with the request MAC
+// `mac` if `sign`.
+priv fn pl_signed(q: [u8], mac: [u8], sign: bool) -> Vec<u8> needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
+    let r = pl_answer(q)?
+    if !sign { return r.pack()? }
+    r.set_tsig("key.",HMAC_SHA256,300,0)
+    let (w, _) = r.tsig_generate_with(mac,false,now_seconds())?
+    w
+}
+
+// The MAC of the signed query packet `q`.
+priv fn pl_mac(q: [u8]) -> Vec<u8> fails { Error } {
+    let rr = unpack(q)?.tsig() ?? return []
+    (tsig_of(rr) ?? zero_tsig()).mac
+}
+
+test "pipeline signs each query alone and verifies each reply against its own MAC" {
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let out = provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.Hmac(key) } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        for (id, name, sign) in [(10u16, "a.", true), (11, "b.", true), (12, "c.", false), (13, "d.", true), (14, "e.", true), (10, "f.", true)] {
+            let m = Msg.query(id,name,A)
+            if sign { m.set_tsig("key.",HMAC_SHA256,300,0) }
+            let _ = p.send(m,pl_in(1000))?
+        }
+        let q = pl_queries(mut s,6)?
+        // f. collides with a.: it goes out as another ID (0xfffe), signed
+        // with it as its original ID, which signing writes into the
+        // header.
+        v.push("${std.bytes.load_u16_be(q[5].view_of(),0)} ${(tsig_of(unpack(q[5].view_of())?.tsig() ?? return assert false) ?? zero_tsig()).orig_id}")
+        let macs: Vec<Vec<u8>> = []
+        for packet in q { macs.push(pl_mac(packet.view_of())?) }
+        // Each query has its own MAC: none is chained into the next.
+        v.push("${macs[0] != macs[1] && macs[1].len() == 32 && macs[2].len() == 0}")
+        // b. with its MAC; a. with b.'s; c. unsigned; d. unsigned after a
+        // signed query; e. signed for c. (no request MAC); then a. with
+        // its own. A reply that fails its checks is dropped: the query
+        // waits for another, and at its deadline fails with the error.
+        let replies: Vec<Vec<u8>> = [
+            pl_signed(q[1].view_of(),macs[1].view_of(),true)?,
+            pl_signed(q[0].view_of(),macs[1].view_of(),true)?,
+            pl_signed(q[2].view_of(),[],false)?,
+            pl_signed(q[3].view_of(),[],false)?,
+            pl_signed(q[4].view_of(),[],true)?,
+            pl_signed(q[5].view_of(),macs[5].view_of(),true)?,
+            pl_signed(q[0].view_of(),macs[0].view_of(),true)?,
+        ]
+        let start = std.sys.Clock.now()
+        for r in replies { let _ = s.write(r.view_of())? }
+        for _ in 0..4u64 { v.push(pl_next(mut p,.None)) }
+        v.push("${pl_ms(start)}")
+        for _ in 0..2u64 { v.push(pl_next(mut p,.None)) }
+        v.push("${pl_ms(start)}")
+        v
+    }
+    assert std.text.join(out,",") == "65534 65534,true,1: 11 b. 0,2: 12 c. 0,5: 10 f. 0,0: 10 a. 0,0,3: dns: no signature found,4: dns: bad signature,1000"
+}
+
+test "pipeline exchange_all keeps the bound and returns outcomes in query order" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,2)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let queries: Vec<Msg> = [Msg.query(1,"a.",A), Msg.query(2,"b.",A), Msg.query(3,"c.",A), Msg.query(4,"lost.",A)]
+        // The replies come before the queries go: to 2, then 1, then 3.
+        // 3 is read only once 2's reply has freed a slot and it is sent.
+        for i in [1u64, 0, 2] { let _ = s.write(pl_answer(queries[i].pack()?.view_of())?.pack()?.view_of())? }
+        let start = std.sys.Clock.now()
+        let got = p.exchange_all(queries[..],[pl_in(1000), pl_in(1000), pl_in(1000), pl_in(100)][..])
+        let v: Vec<str> = []
+        for o in got { v.push(pl_text(o)) }
+        v.push("${pl_ms(start)}")
+        v.push("${pl_queries(mut s,4)?.len()}")
+        v
+    }
+    assert std.text.join(out,",") == "1 a. 0,2 b. 0,3 c. 0,i/o timeout,100,4"
+}
+
+test "pipeline matches replies on the question and drops the others" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        let start = std.sys.Clock.now()
+        for (id, name) in [(1u16, "a."), (2, "b."), (3, "c."), (4, "d."), (5, "\\101.")] { let _ = p.send(Msg.query(id,name,A),pl_in(1000))? }
+        let q = pl_queries(mut s,5)?
+        let frames: Vec<Vec<u8>> = []
+        // To a.: for another name, the query itself (QR clear), for
+        // AAAA, for class CH, with two questions, with another opcode
+        // (NOTIFY).
+        let r = pl_answer(q[0].view_of())?
+        r.question[0].name = "x."
+        frames.push(r.pack()?)
+        frames.push(q[0].clone())
+        let r = pl_answer(q[0].view_of())?
+        r.question[0].qtype = AAAA
+        frames.push(r.pack()?)
+        let r = pl_answer(q[0].view_of())?
+        r.question[0].qclass = CH
+        frames.push(r.pack()?)
+        let r = pl_answer(q[0].view_of())?
+        r.question.push(r.question[0].clone())
+        frames.push(r.pack()?)
+        let r = pl_answer(q[0].view_of())?
+        r.flags = r.flags | 0x2000
+        frames.push(r.pack()?)
+        // To c.: cut inside its question, which fails to unpack.
+        let r = pl_answer(q[2].view_of())?.pack()?
+        frames.push(r.view_range(0,14).to_vec())
+        // To d.: the same with QR clear, not taken for a reply at all.
+        let r = pl_answer(q[3].view_of())?.pack()?
+        let cut = r.view_range(0,14).to_vec()
+        cut[2] = cut[2] & 0x7f
+        frames.push(cut)
+        // To b., with its name in another case; to a. with no question.
+        let r = pl_answer(q[1].view_of())?
+        r.question[0].name = "B."
+        frames.push(r.pack()?)
+        let r = pl_answer(q[0].view_of())?
+        r.question.clear()
+        frames.push(r.pack()?)
+        // To \101. (e.), with the name as it unpacks.
+        frames.push(pl_answer(q[4].view_of())?.pack()?)
+        for w in frames { let _ = s.write(w.view_of())? }
+        v.push(pl_next(mut p,.None))
+        v.push(pl_next(mut p,.None))
+        v.push(pl_next(mut p,.None))
+        v.push("${pl_next(mut p,pl_in(500))} ${pl_ms(start)}")
+        // c. fails at its deadline with why its reply was refused.
+        v.push("${pl_next(mut p,.None)} ${pl_ms(start)}")
+        v.push(pl_next(mut p,.None))
+        v
+    }
+    assert std.text.join(out,",") == "1: 2 b. 0,0: 1 a. 0,4: 5 e. 0,none 500,2: unpack Error.ShortPacket 1000,3: i/o timeout"
+}
+
+test "pipeline forgets the oldest retired ID past the cap" {
+    let out = provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,2)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        // RETIRED_MAX+1 queries time out, IDs 0 to RETIRED_MAX: 0 is
+        // forgotten, 1 is still retired.
+        let timeouts: u64 = 0
+        for k in 0..RETIRED_MAX+1 {
+            let _ = p.send(Msg.query(k.to_u16(),"r.",A),pl_in(1))?
+            if p.next(.None) is .Some(e) { if e.outcome is .Conn(.Timeout) { timeouts += 1 } }
+        }
+        v.push("$timeouts ${p.retired.len()}")
+        let _ = p.send(Msg.query(0,"a.",A),pl_in(1000))?
+        let _ = p.send(Msg.query(1,"b.",A),pl_in(1000))?
+        let q = pl_queries(mut s,RETIRED_MAX+3)?
+        v.push("${std.bytes.load_u16_be(q[RETIRED_MAX+1].view_of(),0)} ${std.bytes.load_u16_be(q[RETIRED_MAX+2].view_of(),0)}")
+        v
+    }
+    assert std.text.join(out,",") == "1025 1024,0 65534"
+}
+
+// The answer to the query packet `q` with `n` A records.
+priv fn pl_big(q: [u8], n: u64) -> Vec<u8> fails { Error } {
+    let r = pl_answer(q)?
+    for _ in 1..n { r.answer.push(r.answer[0].clone()) }
+    r.pack()?
+}
+
+test "pipeline reads replies while a write waits" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,8)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let v: Vec<str> = []
+        // The server answers one query at a time with large replies; the
+        // socket is often not writable (EAGAIN), and each wait reads the
+        // replies the server has written.
+        for i in 0..8u64 {
+            std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+            let _ = p.send(Msg.query(i.to_u16()+1,"${i}.",A),pl_in(5000))?
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            let q = pl_queries(mut s,1)?
+            let _ = s.write(pl_big(q[0].view_of(),2000)?.view_of())?
+        }
+        v.push("${p.due.len()} ${p.buf.len() < 65537}")
+        let ok: u64 = 0
+        for _ in 0..8u64 { if p.next(.None) is .Some(e) { if e.outcome is .Reply(_) { ok += 1 } } }
+        v.push("$ok")
+        v
+    }
+    assert std.text.join(out,",") == "3 true,8"
+}

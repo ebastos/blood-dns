@@ -1,0 +1,458 @@
+namespace dns
+
+/// The most queries a `Pipeline` keeps outstanding, whatever its
+/// `max_outstanding`.
+pub const PIPELINE_MAX: u64 = 1024
+
+// The most IDs of timed-out queries a `Pipeline` keeps retired, oldest
+// dropped first. With `PIPELINE_MAX` outstanding too, a free ID is
+// always left.
+priv const RETIRED_MAX: u64 = 1024
+
+/// How a pipelined query ended: its reply, or why it has none. A
+/// failure is what `Client.exchange_with_conn` fails with: a socket
+/// error (`.Io`), a `ConnError` (`.Timeout` past its deadline, `.Eof`
+/// and `.UnexpectedEof` if the server closes, `.Closed` after
+/// `Pipeline.close`, `.Canceled` in a cancelled scope), or, at its
+/// deadline, the unpack (`.Dns`) or TSIG (`.Tsig`) failure of the last
+/// reply refused for it.
+pub enum PipelineOutcome {
+    Reply(Exchange),
+    Io(std.sys.IoError),
+    Conn(ConnError),
+    Dns(Error),
+    Tsig(TsigError),
+}
+
+/// The outcome of the query `Pipeline.send` returned `ticket` for.
+pub struct PipelineEvent { pub ticket: u64, pub outcome: PipelineOutcome }
+
+// A query written and not yet answered.
+priv struct Pending {
+    ticket: u64,
+    // The ID on the wire, and the query's own.
+    id: u16,
+    query_id: u16,
+    deadline: Option<u64>,
+    sent: u64,
+    // What a reply must match: the question (names normalized) and the
+    // opcode bits of the flags.
+    question: Vec<Question>,
+    opcode: u16,
+    // The request MAC and key of a signed query (see Conn.write_msg).
+    mac: Vec<u8>,
+    pin: Option<TsigPin>,
+    // Why the last reply that matched was refused, given at the
+    // deadline instead of `.Timeout`.
+    last: Option<PipelineOutcome>,
+}
+
+// The ID of a query that timed out, and what its late reply matches.
+priv struct Retired {
+    id: u16,
+    question: Vec<Question>,
+    opcode: u16,
+}
+
+/// Blood extra (miekg has none): TCP pipelining (RFC 7766 section 6.2.1.1),
+/// several queries in flight on one TCP `Conn`, their replies taken in
+/// whatever order they come. One task owns the pipeline and drives it:
+/// `send` writes a query and returns its ticket, and `next` waits for
+/// the next outcome, a reply or a failure, for any ticket. A query `send`
+/// accepts should get one outcome, from `next` or `shutdown`.
+/// - A reply is matched by ID, then QR, opcode and question (RFC 7766
+///   section 7; the name in any case, and any question if the reply
+///   has none). One that does not match, or a frame under the 12-octet
+///   header, is dropped. A matching reply that fails to unpack or its
+///   TSIG checks is dropped too, and the query waits on; at its
+///   deadline it fails with that error rather than `.Timeout`.
+/// - Each query has its own deadline: past it, `next` gives it
+///   `.Timeout` and the others go on. Its ID is retired, so a late reply
+///   is not taken for a later query's.
+/// - The ID on the wire is the query's own unless that is outstanding or
+///   retired; then it is the first free one from a random point. The
+///   reply is returned with the query's ID.
+/// - A query whose last record is TSIG is signed alone (as
+///   `Conn.write_msg` signs it), and its reply is verified against its
+///   own MAC and key (as `Conn.verify_msg`).
+/// - At most `max_outstanding` queries are outstanding (sent, their
+///   outcome not yet taken from `next`; 1 to `PIPELINE_MAX`); `send`
+///   fails `.Busy` beyond.
+/// - While a write waits for the socket, `send` reads the replies that
+///   have come, so a server that answers one query at a time is not
+///   left waiting for its replies to be read.
+/// - If the connection fails (the server closes or resets it, a write
+///   fails, or the scope is cancelled), the outstanding queries get the
+///   failure, and later sends fail `.Closed`. `shutdown` gives them
+///   `.Closed`; `close` also closes the socket.
+pub linear struct Pipeline {
+    conn: Conn,
+    max: u64,
+    pending: Vec<Pending>,
+    // Queries timed out, oldest first.
+    retired: Vec<Retired>,
+    // Octets read and not yet a whole frame.
+    buf: std.bytes.Bytes,
+    // Outcomes due, oldest first.
+    due: std.VecDeque<PipelineEvent>,
+    closed: bool,
+    tickets: u64,
+    // When the socket was last read from.
+    read_at: u64,
+}
+
+/// A pipeline over the TCP connection `conn`, which it owns, with up to
+/// `max_outstanding` queries in flight (at least 1, at most
+/// `PIPELINE_MAX`). A UDP `conn` is closed and fails `.NotTcp`.
+pub fn Pipeline.new(move conn: Conn, max_outstanding: u64) -> Pipeline needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
+    if conn.transport != .Tcp { conn.close_quiet(); fail ConnError.NotTcp }
+    let max = std.num.min(std.num.max(max_outstanding,1),PIPELINE_MAX)
+    Pipeline { conn, max, pending: [], retired: [], buf: std.bytes.Bytes.new(), due: std.VecDeque.new(), closed: false, tickets: 0, read_at: 0 }
+}
+
+/// The queries sent and not yet given an outcome by `next`.
+pub fn Pipeline.outstanding(p: Pipeline) -> u64 { p.pending.len()+p.due.len() }
+
+/// Whether the connection has failed or the scope was cancelled: `send`
+/// then fails `.Closed`.
+pub fn Pipeline.is_closed(p: Pipeline) -> bool { p.closed }
+
+/// Writes `m` and returns its ticket, for its outcome from `next`. The
+/// query must be answered by `deadline` (`std.sys.Clock.now()`
+/// nanoseconds; `.None` waits forever), and is written within it. Fails,
+/// with no outcome to come, `.Closed` once the connection has failed,
+/// `.Canceled` in a cancelled scope, `.Busy` with `outstanding()` at the
+/// bound, `.Timeout` with `deadline` past, `.MessageTooLarge`, or with
+/// the error packing or signing `m` (a malformed TSIG record fails
+/// `.NotLast`, as signing does), or `.RandomUnavailable` if a free ID
+/// is needed and there are no random bytes. While the write waits for
+/// the socket, replies that come are read and matched. A write that
+/// fails (or times out) may leave part of a frame on the stream, so it
+/// fails the pipeline: `send` fails with the error, and the outstanding
+/// queries get it too.
+pub fn Pipeline.send(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    match send_outcome(mut p,m,deadline) {
+        .Ok(t) => t
+        .Err(e) => match e {
+            .Io(io) => fail io
+            .Conn(c) => fail c
+            .Dns(d) => fail d
+            .Tsig(t) => fail t
+            .Reply(_) => fail ConnError.Closed
+        }
+    }
+}
+
+// `p.send`, with its failure as a value.
+priv fn send_outcome(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> Result<u64, PipelineOutcome>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } {
+    if p.closed { return .Err(.Conn(.Closed)) }
+    if std.tasks.scope_cancelled() { return .Err(.Conn(.Canceled)) }
+    p.expire()
+    if p.outstanding() >= p.max { return .Err(.Conn(.Busy)) }
+    if (try check_deadline(deadline)) is .Err(e) { return .Err(.Conn(e)) }
+    let q = m.clone()
+    q.id = match (try p.free_id(m.id)) {
+        .Ok(id) => id
+        .Err(e) => return .Err(.Dns(e))
+    }
+    // Signing writes the TSIG record's original ID into the header
+    // (RFC 8945 section 4.2), so it must be the ID on the wire too.
+    if q.tsig() is .Some(rr) {
+        let t = tsig_of(rr) ?? return .Err(.Tsig(.NotLast))
+        t.orig_id = q.id
+        q.additional[q.additional.len()-1].data = .Tsig(t)
+    }
+    let (packet, mac, pin) = sign_query(q,p.conn.compress)?
+    if packet.len() > 65535 { return .Err(.Conn(.MessageTooLarge)) }
+    let question: Vec<Question> = []
+    for x in m.question { question.push(Question { name: normalize_name(x.name) ?? x.name.clone(), qtype: x.qtype, qclass: x.qclass }) }
+    let sent = std.sys.Clock.now()
+    if p.write_frame(packet.view_of(),deadline) is .Some(e) {
+        p.fail_all(e)
+        return .Err(e)
+    }
+    let ticket = p.tickets
+    p.tickets += 1
+    p.pending.push(Pending { ticket, id: q.id, query_id: m.id, deadline, sent, question, opcode: m.flags & OPCODE_BITS, mac, pin, last: .None })
+    .Ok(ticket)
+}
+
+// The opcode bits of the header flags.
+priv const OPCODE_BITS: u16 = 0x7800
+
+// `q` packed, and signed if its last record is TSIG (as
+// Conn.write_msg signs it), with the request MAC and key.
+priv fn sign_query(q: Msg, compress: bool) -> Result<(Vec<u8>, Vec<u8>, Option<TsigPin>), PipelineOutcome> needs { std.sys.Clock, dns.TsigProvider } {
+    try {
+        try {
+            match q.tsig() {
+                .Some(rr) => {
+                    let (packet, mac) = tsig_generate_packed(q,[],false,now_seconds(),compress)?
+                    .Ok((packet, mac, .Some(TsigPin.of(rr))))
+                }
+                .None => .Ok((q.pack(compress)?, [], .None))
+            }
+        } catch {
+            Error.ShortPacket => .Err(.Dns(.ShortPacket))
+            Error.InvalidName => .Err(.Dns(.InvalidName))
+            Error.BadPointer => .Err(.Dns(.BadPointer))
+            Error.InvalidRecord => .Err(.Dns(.InvalidRecord))
+            Error.InvalidMessage => .Err(.Dns(.InvalidMessage))
+            Error.TooLarge => .Err(.Dns(.TooLarge))
+            Error.Timeout => .Err(.Dns(.Timeout))
+            Error.Mismatch => .Err(.Dns(.Mismatch))
+            Error.Truncated => .Err(.Dns(.Truncated))
+            Error.InvalidTimeout => .Err(.Dns(.InvalidTimeout))
+            Error.RandomUnavailable => .Err(.Dns(.RandomUnavailable))
+            e => fail e
+        }
+    } catch { e => .Err(.Tsig(e)) }
+}
+
+// The reply `p` to a query with the request MAC `mac` and key `pin`,
+// checked as Conn.verify_msg checks it.
+priv fn check_reply(p: [u8], mac: [u8], pin: Option<TsigPin>) -> Result<Msg, PipelineOutcome> needs { std.sys.Clock, dns.TsigProvider } {
+    try {
+        try { .Ok(verify_reply(p,mac,pin)?) } catch {
+            Error.ShortPacket => .Err(.Dns(.ShortPacket))
+            Error.InvalidName => .Err(.Dns(.InvalidName))
+            Error.BadPointer => .Err(.Dns(.BadPointer))
+            Error.InvalidRecord => .Err(.Dns(.InvalidRecord))
+            Error.InvalidMessage => .Err(.Dns(.InvalidMessage))
+            Error.TooLarge => .Err(.Dns(.TooLarge))
+            Error.Timeout => .Err(.Dns(.Timeout))
+            Error.Mismatch => .Err(.Dns(.Mismatch))
+            Error.Truncated => .Err(.Dns(.Truncated))
+            Error.InvalidTimeout => .Err(.Dns(.InvalidTimeout))
+            Error.RandomUnavailable => .Err(.Dns(.RandomUnavailable))
+            e => fail e
+        }
+    } catch { e => .Err(.Tsig(e)) }
+}
+
+// Writes `packet` as a frame by `deadline`; the failure, if any. While
+// the socket is not writable, it reads what replies it can: a server
+// that answers one query at a time may be waiting for its replies to be
+// read before it reads more queries (RFC 7766 section 6.2.1.1). They
+// are taken as they come, so the buffer holds at most one partial frame.
+priv fn Pipeline.write_frame(mut p: Pipeline, packet: [u8], deadline: Option<u64>) -> Option<PipelineOutcome>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
+    let b = std.bytes.Bytes.with_capacity(2+packet.len())
+    b.push_u16_be(packet.len().to_u16())
+    b.push_bytes(packet)
+    let pos: u64 = 0
+    while pos < b.len() {
+        let sent = std.sys.Net.send_from(p.conn.fd,b,pos) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                try { conn_wait_rw(mut p.conn,deadline)? } catch {
+                    std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
+                    e => return .Some(.Conn(e))
+                }
+                // A wake already past: a read that does not wait.
+                if p.read(.Some(0)) is .Some(e) { return .Some(e) }
+                while p.take_frame() {}
+                continue
+            }
+            std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
+        }
+        pos += sent
+    }
+    .None
+}
+
+/// The next outcome, waiting for one until `until` (`.None`: as long as
+/// a query is outstanding). `.None` if no query is outstanding, or none
+/// ends by `until`. Outcomes come as they happen: replies as they are
+/// read, timeouts at their deadlines, and, once the connection fails,
+/// that failure for every outstanding query in the order they were sent.
+pub fn Pipeline.next(mut p: Pipeline, until: Option<u64>) -> Option<PipelineEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
+    loop {
+        if p.due.pop_front() is .Some(e) { return .Some(e) }
+        if p.pending.len() == 0 { return .None }
+        if std.tasks.scope_cancelled() { p.fail_all(.Conn(.Canceled)); continue }
+        if p.take_frame() { continue }
+        p.expire()
+        if p.due.len() > 0 { continue }
+        if until is .Some(u) { if std.sys.Clock.now() >= u { return .None } }
+        if p.read(earliest_of(until,p.first_deadline())) is .Some(e) { p.fail_all(e) }
+    }
+}
+
+/// Shuts the pipeline down without releasing the socket: returns the
+/// outcomes not yet taken with `next` (those due, then `.Closed`, Go's
+/// `use of closed network connection`, for each query still waiting, in
+/// the order sent), ends the write side (the server reads EOF), and
+/// later sends fail `.Closed`. Again, it returns nothing.
+pub fn Pipeline.shutdown(mut p: Pipeline) -> Vec<PipelineEvent> needs { std.sys.Net } {
+    if !p.closed { std.sys.Net.shutdown_write(p.conn.fd) ?? () }
+    p.fail_all(.Conn(.Closed))
+    let out: Vec<PipelineEvent> = []
+    loop {
+        let .Some(e) = p.due.pop_front() else { break }
+        out.push(e)
+    }
+    out
+}
+
+/// `shutdown`, then closes the socket.
+pub fn Pipeline.close(move p: Pipeline) -> Vec<PipelineEvent> needs { std.sys.Net, std.sys.Poll } {
+    let out = p.shutdown()
+    let Pipeline { conn, .. } = move p
+    conn.close_quiet()
+    out
+}
+
+/// Sends `queries` (the i-th answered by `deadlines[i]`, or with no
+/// deadline past the end of `deadlines`), keeping up to `max_outstanding`
+/// in flight, and returns their outcomes in the order of `queries`. A
+/// query `send` refuses gets that failure as its outcome. Outcomes still
+/// due from earlier sends are dropped.
+pub fn Pipeline.exchange_all(mut p: Pipeline, queries: [Msg], deadlines: [Option<u64>]) -> Vec<PipelineOutcome>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } {
+    let got: Vec<Option<PipelineOutcome>> = []
+    for _ in 0..queries.len() { got.push(.None) }
+    // The ticket of each query sent, and its index in `queries`.
+    let tickets: Vec<u64> = []
+    let index: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        while i < queries.len() && p.outstanding() < p.max {
+            let deadline: Option<u64> = if i < deadlines.len() { deadlines[i] } else { .None }
+            match send_outcome(mut p,queries[i],deadline) {
+                .Ok(t) => { tickets.push(t); index.push(i) }
+                .Err(e) => got.set(i,.Some(e)) ?? ()
+            }
+            i += 1
+        }
+        let .Some(e) = p.next(.None) else { if i < queries.len() { continue }; break }
+        if tickets.find_index({ t => t == e.ticket }) is .Some(k) { got.set(index[k],.Some(e.outcome)) ?? () }
+    }
+    got.map({ o => o.clone() ?? .Conn(.Closed) })
+}
+
+// The ID for a query whose own is `want`: it, unless that is
+// outstanding or retired; then the first free one from a random point.
+priv fn Pipeline.free_id(p: Pipeline, want: u16) -> u16 needs { std.sys.Random } fails { Error } {
+    if !p.taken(want) { return want }
+    let random = std.sys.Random.bytes(2) ?? fail .RandomUnavailable
+    let id = std.bytes.load_u16_be(random.view_of(),0)
+    while p.taken(id) { id = id.wrapping_add(1) }
+    id
+}
+
+// Whether `id` is outstanding or retired.
+priv fn Pipeline.taken(p: Pipeline, id: u16) -> bool {
+    p.pending.any({ q => q.id == id }) || p.retired.any({ r => r.id == id })
+}
+
+// Whether the response `r` (QR set) answers a query with `question` and
+// `opcode`, as RFC 7766 section 7 matches: with the opcode, and the
+// question if it has one.
+priv fn answers(r: Msg, question: [Question], opcode: u16) -> bool {
+    if (r.flags & OPCODE_BITS) != opcode { return false }
+    if r.question.len() == 0 { return true }
+    if r.question.len() != question.len() { return false }
+    for i in 0..question.len() {
+        let a = question[i]
+        let b = r.question[i]
+        if a.qtype != b.qtype || a.qclass != b.qclass || !a.name.eq_ignore_ascii_case(b.name) { return false }
+    }
+    true
+}
+
+// The earliest deadline of a query outstanding.
+priv fn Pipeline.first_deadline(p: Pipeline) -> Option<u64> {
+    let first: Option<u64> = .None
+    for q in p.pending { first = earliest_of(first,q.deadline) }
+    first
+}
+
+// The earlier of `a` and `b`, where `.None` is never.
+priv fn earliest_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x,y))
+        (.Some(x), .None) => .Some(x)
+        (.None, y) => y
+    }
+}
+
+// Gives `.Timeout` to the queries past their deadline, in the order
+// sent, and retires their IDs.
+priv fn Pipeline.expire(mut p: Pipeline) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < p.pending.len() {
+        let past = if p.pending[i].deadline is .Some(d) { now >= d } else { false }
+        if !past { i += 1; continue }
+        let .Some(q) = p.pending.try_remove(i) else { break }
+        p.retired.push(Retired { id: q.id, question: q.question.clone(), opcode: q.opcode })
+        if p.retired.len() > RETIRED_MAX { p.retired.drop_front(1) }
+        p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: q.last.clone() ?? .Conn(.Timeout) })
+    }
+}
+
+// Takes the first whole frame read, if any: whether there was one. A
+// reply that matches an outstanding query (ID, then `answers`) and
+// passes its checks is its outcome; one that fails them is dropped and
+// kept as the query's `last`. A matching reply to a retired query
+// un-retires its ID. Others are dropped.
+priv fn Pipeline.take_frame(mut p: Pipeline) -> bool needs { std.sys.Clock, dns.TsigProvider } {
+    if p.buf.len() < 2 { return false }
+    let n = std.bytes.load_u16_be(p.buf.view_of(),0).to_u64()
+    if p.buf.len() < 2+n { return false }
+    let packet = p.buf.view_range(2,2+n).to_vec()
+    p.buf.consume(2+n)
+    if n < 12 || (packet[2] & 0x80) == 0 { return true }
+    let id = std.bytes.load_u16_be(packet.view_of(),0)
+    let decoded: Option<Msg> = try unpack(packet.view_of())
+    let .Some(i) = p.pending.find_index({ q => q.id == id }) else {
+        let .Some(m) = decoded else { return true }
+        if p.retired.find_index({ r => r.id == id && answers(m,r.question[..],r.opcode) }) is .Some(k) { let _ = p.retired.try_remove(k) }
+        return true
+    }
+    if decoded is .Some(m) {
+        if !answers(m,p.pending[i].question[..],p.pending[i].opcode) { return true }
+    }
+    match check_reply(packet.view_of(),p.pending[i].mac.view_of(),p.pending[i].pin) {
+        .Ok(r) => {
+            let .Some(q) = p.pending.try_remove(i) else { return true }
+            r.id = q.query_id
+            let elapsed = if p.read_at > q.sent { p.read_at-q.sent } else { 0 }
+            p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: .Reply(Exchange { message: r, elapsed_ns: elapsed, transport: .Tcp }) })
+        }
+        .Err(e) => p.pending[i].last = .Some(e)
+    }
+    true
+}
+
+// Reads what the socket holds, waiting for it until `wake`; the
+// connection's failure, if any. The end of the stream is `.Eof`, or
+// `.UnexpectedEof` inside a frame, as Go's io.ReadFull ends.
+priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count = std.sys.Net.recv_upto(p.conn.fd,mut p.buf,65537) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            try { conn_wait(mut p.conn,.Readable,wake)? } catch {
+                std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
+                // Woken by `wake` or cancellation: `next` checks both.
+                ConnError.Timeout | ConnError.Canceled => return .None
+                e => return .Some(.Conn(e))
+            }
+            return .None
+        }
+        std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
+    }
+    if count > 0 { p.read_at = std.sys.Clock.now(); return .None }
+    .Some(.Conn(if p.buf.len() == 0 { .Eof } else { .UnexpectedEof }))
+}
+
+// The connection has failed with `e`: every query outstanding gets it,
+// in the order sent, and later sends fail `.Closed`.
+priv fn Pipeline.fail_all(mut p: Pipeline, e: PipelineOutcome) {
+    p.closed = true
+    p.buf.clear()
+    for q in p.pending { p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: e.clone() }) }
+    p.pending.clear()
+}

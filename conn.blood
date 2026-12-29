@@ -30,6 +30,15 @@ pub enum ConnError {
     /// read or write in a cancelled `std.tasks` scope (the counterpart of
     /// a cancelled context, see `Client.exchange_context`).
     Canceled,
+    /// Go's `net.ErrClosed` (`use of closed network connection`): a
+    /// query sent on a `Pipeline` after its connection failed, or still
+    /// waiting when it is closed.
+    Closed,
+    /// Blood extra: a `Pipeline.send` with `max_outstanding` queries in
+    /// flight.
+    Busy,
+    /// Blood extra: a `Pipeline` over a UDP `Conn`.
+    NotTcp,
 }
 
 pub fn ConnError.to_string(e: ConnError) -> str {
@@ -43,6 +52,9 @@ pub fn ConnError.to_string(e: ConnError) -> str {
         .UnknownNetwork => "unknown network",
         .NoSuitableAddress => "no suitable address found",
         .Canceled => "operation was canceled",
+        .Closed => "use of closed network connection",
+        .Busy => "dns: too many outstanding queries",
+        .NotTcp => "dns: pipelining needs tcp",
     }
 }
 
@@ -178,6 +190,12 @@ priv fn Conn.wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>
         std.sys.Poll.modify_fd(mut c.poller,c.fd.borrow(),CONN_TOKEN,std.sys.Interest.of(flag))?
         c.flag = flag
     }
+    c.poll_until(deadline)?
+}
+
+// Waits for the interest set until `deadline`.
+priv fn Conn.poll_until(mut c: Conn, deadline: Option<u64>)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
     let events: Vec<std.sys.PollEvent> = []
     loop {
         // Cancelling the scope wakes the wait with no events.
@@ -193,6 +211,24 @@ priv fn Conn.wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>
         if std.sys.Poll.wait(mut c.poller,mut events,limit)? > 0 { return }
         events.clear()
     }
+}
+
+// `Conn.wait`, for the other files of the package.
+priv fn conn_wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    c.wait(flag,deadline)?
+}
+
+// `Conn.wait` until `c` is readable or writable. `flag` is `.Edge` while
+// both are watched (Conn never watches edges), so the next `wait`
+// narrows the interest again.
+priv fn conn_wait_rw(mut c: Conn, deadline: Option<u64>)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    if c.flag != .Edge {
+        std.sys.Poll.modify_fd(mut c.poller,c.fd.borrow(),CONN_TOKEN,std.sys.Interest.of(.Readable).with(.Writable))?
+        c.flag = .Edge
+    }
+    c.poll_until(deadline)?
 }
 
 /// miekg `Conn.Write`: sends `p` as one message, and returns the octets
@@ -313,15 +349,21 @@ pub fn Conn.read_msg(mut c: Conn) -> Msg
 /// unsigned `p` fails `.NoSig`. `c` is not changed.
 pub fn Conn.verify_msg(c: Conn, p: [u8]) -> Msg
     needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
+    verify_reply(p,c.tsig_mac.view_of(),c.tsig_pin)?
+}
+
+// `Conn.verify_msg` for the request MAC `mac` and key `pin`.
+priv fn verify_reply(p: [u8], mac: [u8], pin: Option<TsigPin>) -> Msg
+    needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
     let m = unpack(p)?
     match m.tsig() {
         .Some(_) => {
-            match c.tsig_pin {
-                .Some(pin) => provide { dns.TsigProvider.Pinned(pin) } { let _ = tsig_verify_with(p,c.tsig_mac.view_of(),false,now_seconds())? }
-                .None => { let _ = tsig_verify_with(p,c.tsig_mac.view_of(),false,now_seconds())? }
+            match pin {
+                .Some(k) => provide { dns.TsigProvider.Pinned(k) } { let _ = tsig_verify_with(p,mac,false,now_seconds())? }
+                .None => { let _ = tsig_verify_with(p,mac,false,now_seconds())? }
             }
         }
-        .None => if c.tsig_pin.is_some() { fail TsigError.NoSig }
+        .None => if pin.is_some() { fail TsigError.NoSig }
     }
     m
 }

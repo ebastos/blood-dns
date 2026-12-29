@@ -48,7 +48,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Done: `Client` options (`parse_net`, `family`, `udp_size`, `timeout_ms` over the dial, read and write timeouts), `Client.dial`, `exchange_with_conn` and `exchange_once` (miekg `Exchange`). `exchange` and `lookup` stay as Blood extras. `SingleInflight` (a no-op in v1.1.57) is not ported.
    - Done: contexts (`Client.dial_context`, `exchange_context`, `exchange_with_conn_context`): a deadline, the earlier of it and each timeout, and the `std.tasks` scope's cancellation (`ConnError.Canceled`; stricter than miekg, which ignores cancellation once dialed).
    - Done: TSIG secrets on `Conn` and `Client` (the ambient `TsigProvider`; `write_msg` signs, `read_msg` verifies against the request MAC and pin, `read_stream_msg` for multi-message answers).
-   - TCP pipelining with ID matching.
+   - Done (a Blood extra; miekg has none): TCP pipelining (`Pipeline`), with replies matched by ID, QR, opcode and question (RFC 7766 section 7), refused replies dropped and reported at the deadline, reads while a write waits (no write/read deadlock with a one-at-a-time server), a deadline per query, IDs chosen around those outstanding or retired, TSIG per query, a bound on queries in flight, and every waiter failed when the connection fails or closes. It is a single-owner event loop, not a reader task, because a linear `Conn` cannot be shared with forks.
    - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.
    - Done: `ClientConfigFromReader`/`ClientConfigFromFile` (`client_config_from_bytes`, `client_config_from_file`) and `NameList` (`ClientConfig.name_list`).
    - Context-style cancellation and per-exchange deadlines.
@@ -71,7 +71,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 ## Risks to check first
 
 - Crypto and TLS support in Blood 0.0.25 stdlib. Items 4, 5 and DoT depend on it.
-- Concurrency primitives for a multi-worker server and pipelined client.
+- Concurrency primitives for a multi-worker server. The pipelined client avoids needing them; see item 6.
 
 ## Definition of done
 

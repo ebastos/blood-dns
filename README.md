@@ -892,6 +892,70 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     queries with TSIG, silent servers (deadlines) and closed ports, and
     replies shorter than their counts. Unpack errors differ in kind and
     text.
+- `dns.Pipeline` is a Blood extra; miekg has no client for it. It runs
+  TCP pipelining (RFC 7766 section 6.2.1.1): several queries in flight
+  on one TCP `Conn`, their replies taken in any order.
+  `dns.Pipeline.new(conn, max_outstanding)` takes the `Conn` (`NotTcp`,
+  `dns: pipelining needs tcp`, over UDP). One task drives it:
+  `p.send(msg, deadline)` writes a query and returns a ticket, and
+  `p.next(until)` returns the next outcome, a `PipelineEvent` with its
+  ticket and a `PipelineOutcome` (`Reply(Exchange)`, or `Io`, `Conn`,
+  `Dns` or `Tsig` with the error `exchange_with_conn` would give).
+  `p.exchange_all(queries, deadlines)` does both and returns the
+  outcomes in query order. A query `send` accepts should get one
+  outcome, from `next` or from `shutdown`.
+  - A reply is matched as RFC 7766 section 7 suggests: by ID, then QR
+    set, the opcode, and the question (the name in any case) if the
+    reply has one. Others are dropped, as are frames under 12 octets.
+  - A matching reply that fails to unpack or fails its TSIG checks is
+    dropped too, and the query waits for another. If none comes by its
+    deadline, it fails with that error rather than `Timeout`, as the
+    signed UDP exchange does.
+  - Deadlines are per query: one past its deadline gets `Timeout` and
+    the others go on. Its ID is then retired (up to 1024, the oldest
+    forgotten first), so a late reply is not taken for a later query's.
+    A late reply that matches un-retires the ID.
+  - The wire ID is the query's own unless that one is outstanding or
+    retired; then it is the first free ID from a random point (the TSIG
+    original ID too), so `send` needs `std.sys.Random`. The reply comes
+    back with the query's ID.
+  - A query whose last record is TSIG is signed alone, as `write_msg`
+    signs one. Its reply is checked against its own MAC and key, as in
+    `verify_msg`.
+  - At most `max_outstanding` queries are outstanding (sent, with the
+    outcome not yet taken from `next`; 1 to `PIPELINE_MAX`, 1024);
+    beyond that, `send` fails `Busy`
+    (`dns: too many outstanding queries`).
+  - While a write waits for the socket, `send` reads the replies that
+    have come. A server that answers one query at a time may not read
+    more until its replies are read, and without this both sides could
+    wait on each other. Whole frames are taken as they are read, so the
+    buffer holds at most one partial frame.
+  - If the server closes the connection (`Eof`, or `UnexpectedEof`
+    inside a frame) or resets it, if a write fails, or if the scope is
+    cancelled (`Canceled`), the outstanding queries get that error, in
+    the order sent. Later sends fail `Closed`, Go's
+    `use of closed network connection`. `p.shutdown()` gives the
+    waiting queries `Closed` and ends the write side; `p.close()` also
+    closes the socket.
+  - Design: there are no reader task and channels, as a linear `Conn`
+    cannot be shared with forked tasks. The pipeline is an event loop
+    that owns the socket. It keeps a buffer for partial frames and
+    waits for readable data until the earlier of `until` and the first
+    deadline. That keeps it deterministic, so it runs in the sim.
+  - Interop: `TestPipeline` runs 12 connections against a miekg TCP
+    server. Its handler returns at once and answers from a goroutine
+    after a scripted delay, because v1.1.57's `serveTCPConn` runs one
+    handler at a time per connection. Replies come in any order and
+    with duplicate query IDs. Some are dropped, late, or after a reply
+    with another ID, another question, QR clear or a short frame. Some
+    are TSIG-signed, with the query's MAC or another, or unsigned. Some
+    connections are closed or reset at a set time, and some have fewer
+    slots than queries. miekg's `TsigStatus` checks each signed query.
+    `TestPipelineBulk` sends 32 queries of about 50 KB to a miekg
+    server with 4 KB socket buffers that writes each 50 KB reply before
+    it reads on; without the reads in `send`, it stalls until the
+    deadlines.
 - `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
   handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
   framed request on an accepted socket, leaving it nonblocking. The caller

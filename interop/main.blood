@@ -1158,13 +1158,57 @@ priv fn tsig_conn_case(f: Vec<str>, mut done: Vec<str>) needs { std.sys.Net, std
     }
 }
 
+// An outcome of a pipelined query: "ok" and the uncompressed repack of
+// the reply in hex, or the failure's text, as `conn` prints it.
+priv fn pipeline_text(o: dns.PipelineOutcome) -> str {
+    match o {
+        .Reply(ex) => {
+            let w = ex.message.pack(false) catch { e => return "repack $e" }
+            "ok ${std.enc.hex_str(w.view_of())}"
+        }
+        .Io(e) => "io ${e.kind}"
+        .Conn(e) => e.to_string()
+        .Dns(e) => "unpack $e"
+        .Tsig(e) => tsig_text(e)
+    }
+}
+
+// One pipelining case: the server address, the most queries in flight,
+// the base64 TSIG secret (any key name and algorithm) or "-", then each
+// query as its hex and its deadline in milliseconds from the start
+// (comma-separated). Out: the outcomes (see pipeline_text) in query
+// order, "|"-separated.
+priv fn pipeline_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let addr = std.sys.SocketAddr.parse(f[0])?
+    let queries: Vec<dns.Msg> = []
+    let ms: Vec<u64> = []
+    for q in f[3..f.len()] {
+        let p = q.split(",")
+        if p.len() != 2 { fail std.Malformed { at: 0 } }
+        queries.push(dns.unpack(std.enc.hex_decode_vec(p[0])?.view_of())?)
+        ms.push(num(p[1])?)
+    }
+    let key = dns.TsigKey.from_base64(if f[2] == "-" { "AA==" } else { f[2] })?
+    defer key.wipe()
+    let p = dns.Pipeline.new(dns.dial(.Tcp,addr,2000)?,num(f[1])?)?
+    defer { let _ = p.close() }
+    let start = std.sys.Clock.now()
+    let deadlines: Vec<Option<u64>> = []
+    for d in ms { deadlines.push(.Some(start+d*1000000)) }
+    let got = provide { dns.TsigProvider.Hmac(key) } { p.exchange_all(queries[..],deadlines[..]) }
+    let out: Vec<str> = []
+    for o in got { out.push(pipeline_text(o)) }
+    std.text.join(out,"|")
+}
+
 // Conn cases (see conn_case), Client cases if `mode` is "client" (see
 // client_case), or TSIG cases if "tsig-conn" (see tsig_conn_case; out:
 // "ok" and the messages read, comma-separated, or those read, "|" and
 // the error), one per line. Out: its result, the ConnError or TsigError
 // text, "unpack" and the dns.Error kind, or "io" and the std.sys.IoError
 // kind.
-priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
@@ -1172,6 +1216,8 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
         let res = try {
             if mode == "client" {
                 provide { dns.TsigProvider.None } { client_case(line.split("\t"))? }
+            } else if mode == "pipeline" {
+                pipeline_case(line.split("\t"))?
             } else if mode == "conn" {
                 provide { dns.TsigProvider.None } { conn_case(line.split("\t"))? }
             } else {
@@ -1189,6 +1235,9 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
             dns.ConnError.UnknownNetwork => dns.ConnError.UnknownNetwork.to_string(),
             dns.ConnError.NoSuitableAddress => dns.ConnError.NoSuitableAddress.to_string(),
             dns.ConnError.Canceled => dns.ConnError.Canceled.to_string(),
+            dns.ConnError.Closed => dns.ConnError.Closed.to_string(),
+            dns.ConnError.Busy => dns.ConnError.Busy.to_string(),
+            dns.ConnError.NotTcp => dns.ConnError.NotTcp.to_string(),
             dns.TsigError.Sig => tsig_text(.Sig),
             dns.TsigError.Time => tsig_text(.Time),
             dns.TsigError.KeyAlg => tsig_text(.KeyAlg),
@@ -1234,7 +1283,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
         if mode == "clientconfig" { client_config()?; return }
-        if mode == "conn" || mode == "client" || mode == "tsig-conn" {
+        if mode == "conn" || mode == "client" || mode == "tsig-conn" || mode == "pipeline" {
             provide { std.tasks.PoolTasks } { conn(mode)? }
             return
         }
