@@ -1,0 +1,192 @@
+namespace dns
+
+// miekg clientconfig.go: resolv.conf(5) parsing and search-list expansion.
+
+/// miekg `ClientConfig`: what a resolv.conf(5) file says. `servers` are
+/// the `nameserver` values as written (not checked to be addresses),
+/// `search` the suffixes `name_list` appends, `port` always "53", `ndots`
+/// 0 to 15, and `timeout` (seconds) and `attempts` at least 1. Like miekg,
+/// nothing here uses `attempts`.
+pub struct ClientConfig {
+    pub servers: Vec<str> = [],
+    pub search: Vec<str> = [],
+    pub port: str = "53",
+    pub ndots: u64 = 1,
+    pub timeout: u64 = 5,
+    pub attempts: u64 = 2,
+}
+
+// bufio.Scanner's default limit: a line (with any CR, before the LF) of
+// this many octets or more stops the scan.
+priv const MAX_LINE: u64 = 65536
+
+// The length of the Go `unicode.IsSpace` character at t[i], or 0. Go
+// decodes invalid UTF-8 one octet at a time as U+FFFD, which is not a
+// space, and every space below starts with a lead octet, so matching them
+// octet by octet is the same as decoding.
+priv fn space_len(t: [u8], i: u64) -> u64 {
+    let c = t[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    let n = t.len()
+    if c == 0xc2 && i+1 < n && (t[i+1] == 0x85 || t[i+1] == 0xa0) { return 2 }
+    if i+2 >= n { return 0 }
+    let b = t[i+1]
+    let d = t[i+2]
+    // U+1680, U+3000.
+    if (c == 0xe1 && b == 0x9a && d == 0x80) || (c == 0xe3 && b == 0x80 && d == 0x80) { return 3 }
+    // U+2000 to U+200A, U+2028, U+2029, U+202F; U+205F.
+    if c == 0xe2 && b == 0x80 && (d <= 0x8a || d == 0xa8 || d == 0xa9 || d == 0xaf) && d >= 0x80 { return 3 }
+    if c == 0xe2 && b == 0x81 && d == 0x9f { return 3 }
+    0
+}
+
+// Go `strings.Fields` over t[a..b], as offset pairs into t.
+priv fn go_fields(t: [u8], a: u64, b: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = a
+    let start = a
+    let inside = false
+    while i < b {
+        let n = space_len(t[0..b],i)
+        if n == 0 {
+            if !inside { start = i; inside = true }
+            i += 1
+            continue
+        }
+        if inside { out.push((start, i)); inside = false }
+        i += n
+    }
+    if inside { out.push((start, b)) }
+    out
+}
+
+priv fn field_is(t: [u8], f: (u64, u64), word: str) -> bool {
+    let (a, b) = f
+    if b-a != word.len() { return false }
+    for k in 0..word.len() { if t[a+k] != word.byte(k) { return false } }
+    true
+}
+
+priv fn field_has_prefix(t: [u8], f: (u64, u64), word: str) -> bool {
+    let (a, b) = f
+    b-a >= word.len() && field_is(t,(a, a+word.len()),word)
+}
+
+priv const I64_MAX: u64 = 9223372036854775807
+
+// Go `strconv.Atoi` on t[a..b] with its error dropped, as the options
+// use it: 0 for bad syntax, the int64 maximum for a value out of range,
+// and 0 for any negative number, which every option clamps as it does 0.
+// Go's ParseUint stops at the digit that overflows 64 bits, so octets
+// after it are not looked at.
+priv fn option_number(t: [u8], a: u64, b: u64) -> u64 {
+    let i = a
+    if i < b && t[i] == '-' { return 0 }
+    if i < b && t[i] == '+' { i += 1 }
+    if i == b { return 0 }
+    let n: u64 = 0
+    while i < b {
+        let c = t[i]
+        if c < '0' || c > '9' { return 0 }
+        let d = (c - '0').to_u64()
+        if n >= 1844674407370955162 { return I64_MAX }
+        n = n * 10
+        if n > 18446744073709551615 - d { return I64_MAX }
+        n += d
+        i += 1
+    }
+    std.num.min(n,I64_MAX)
+}
+
+// The field as a str, or `std.Malformed` at its first octet.
+priv fn config_str(t: [u8], f: (u64, u64)) -> str fails { std.Malformed } {
+    let (a, b) = f
+    std.bytes.to_str(t[a..b]) catch { std.Malformed { .. } => fail std.Malformed { at: a } }
+}
+
+/// miekg `ClientConfigFromReader`, from the file's octets. Each line (LF
+/// ends it) is split on Go's Unicode white space, CR included; the first field picks the action and anything else is
+/// ignored, comments included (`#` and `;` lines start with no keyword,
+/// but `nameserver 192.0.2.1 # x` is fine and `nameserver #x` adds `#x`):
+/// - `nameserver X` appends X;
+/// - `domain X` sets the search list to X alone, `domain` empties it;
+/// - `search A B ...` sets it to A B ...;
+/// - `options` takes `ndots:N` (0 to 15), `timeout:N` and `attempts:N`
+///   (at least 1), N read as Go's `strconv.Atoi` reads it with its error
+///   dropped (0 if not a number, the int64 bound if out of range); other
+///   options are ignored.
+/// As in miekg, which stops at bufio.Scanner's error, a line of 65536
+/// octets or more ends the input there: what came before it is the
+/// config. Unlike Go strings, a `str` is UTF-8, so a server or search
+/// name that is not fails `std.Malformed` at the name's offset in
+/// `text`; other invalid UTF-8 (in comments, say) is fine.
+pub fn client_config_from_bytes(text: [u8]) -> ClientConfig fails { std.Malformed } {
+    let c = ClientConfig {}
+    let servers: Vec<(u64, u64)> = []
+    let search: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let end = pos
+        while end < n && text[end] != '\n' { end += 1 }
+        if end-pos >= MAX_LINE { break }
+        let next = end + 1
+        // bufio.ScanLines drops one CR before the LF, but a CR is white
+        // space to strings.Fields anyway.
+        let f = go_fields(text,pos,end)
+        pos = next
+        if f.is_empty() { continue }
+        if field_is(text,f[0],"nameserver") {
+            if f.len() > 1 { servers.push(f[1]) }
+        } else if field_is(text,f[0],"domain") {
+            search.clear()
+            if f.len() > 1 { search.push(f[1]) }
+        } else if field_is(text,f[0],"search") {
+            search.clear()
+            for k in 1..f.len() { search.push(f[k]) }
+        } else if field_is(text,f[0],"options") {
+            for k in 1..f.len() {
+                let (a, b) = f[k]
+                if field_has_prefix(text,f[k],"ndots:") {
+                    c.ndots = std.num.min(option_number(text,a+6,b),15)
+                } else if field_has_prefix(text,f[k],"timeout:") {
+                    c.timeout = std.num.max(option_number(text,a+8,b),1)
+                } else if field_has_prefix(text,f[k],"attempts:") {
+                    c.attempts = std.num.max(option_number(text,a+9,b),1)
+                }
+            }
+        }
+    }
+    for f in servers { c.servers.push(config_str(text,f)?) }
+    for f in search { c.search.push(config_str(text,f)?) }
+    c
+}
+
+/// miekg `ClientConfigFromFile`: `client_config_from_bytes` on the file at
+/// `path`, read whole into memory first (miekg reads it line by line and
+/// stops at a line of 64 KiB or more, so a huge file costs it less). A file
+/// that cannot be read fails with its `std.sys.IoError`; miekg fails only if
+/// it cannot open it, and takes a read error (a directory, say) as the end
+/// of the file.
+pub fn client_config_from_file(path: str) -> ClientConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read(path)?
+    client_config_from_bytes(text.view_of())?
+}
+
+/// miekg `NameList`: the names to query for `name`, in order. A fully
+/// qualified name is itself alone. Otherwise each search suffix is
+/// appended to the name made fully qualified (then made fully qualified
+/// itself), and the name alone comes first if it has more labels than
+/// `ndots` (`count_label`, before the final dot), else last. As in miekg,
+/// nothing is validated and lengths are not checked, so a suffix of `.`
+/// gives `name..`.
+pub fn ClientConfig.name_list(c: ClientConfig, name: str) -> Vec<str> {
+    if is_fqdn(name) { return [name.clone()] }
+    let first = count_label(name) > c.ndots
+    let full = fqdn(name)
+    let names: Vec<str> = []
+    if first { names.push(full.clone()) }
+    for s in c.search { names.push(fqdn("$full$s")) }
+    if !first { names.push(full) }
+    names
+}

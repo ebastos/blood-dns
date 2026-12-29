@@ -45,8 +45,8 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 
 6. Client parity
    - Reusable `Conn` (`Dial`, `ReadMsg`, `WriteMsg`), TCP pipelining with ID matching, configurable UDP size, net choice (udp, tcp, tcp-tls).
-   - DNS over TLS if Blood exposes TLS; otherwise note as blocked.
-   - `ClientConfigFromFile` for `/etc/resolv.conf` (nameservers, search, ndots, timeout, attempts) and name expansion with search lists.
+   - DNS over TLS: blocked. Blood 0.0.26 std has root certificates (`std.sys.TlsRoots`) and kTLS record helpers, but no TLS handshake, X.509 verification, SNI or ALPN.
+   - Done: `ClientConfigFromReader`/`ClientConfigFromFile` (`client_config_from_bytes`, `client_config_from_file`) and `NameList` (`ClientConfig.name_list`).
    - Context-style cancellation and per-exchange deadlines.
 
 7. Server parity

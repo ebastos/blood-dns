@@ -1,0 +1,87 @@
+namespace dns
+
+// Expected values come from miekg v1.1.57 `ClientConfigFromReader` and
+// `NameList` on the same text.
+
+priv fn cc(text: str) -> ClientConfig fails { std.Malformed } { client_config_from_bytes(std.bytes.of_str(text))? }
+
+priv fn cc_show(c: ClientConfig) -> str {
+    let servers = std.text.join(c.servers," ")
+    let search = std.text.join(c.search," ")
+    "[$servers] [$search] ${c.port} ${c.ndots} ${c.timeout} ${c.attempts}"
+}
+
+test "client_config_from_bytes reads resolv.conf as miekg does" {
+    let c = cc("# comment\r\n; other\r\nnameserver 192.0.2.1 # x\r\nnameserver #x\nnameserver\nsearch a.example b.example\noptions ndots:3 timeout:2 attempts:4 rotate edns0\nNAMESERVER 1.1.1.1\n  nameserver\t2001:db8::1  \n")?
+    assert cc_show(c) == "[192.0.2.1 #x 2001:db8::1] [a.example b.example] 53 3 2 4"
+    assert cc_show(cc("")?) == "[] [] 53 1 5 2"
+    // `domain` and `search` replace the list; options lines add up.
+    assert cc_show(cc("search a b c\ndomain d e\nsearch\noptions ndots:2\noptions timeout:7\n")?) == "[] [] 53 2 7 2"
+    assert cc_show(cc("search a b\ndomain d e\n")?) == "[] [d] 53 1 5 2"
+    assert cc_show(cc("search a b\ndomain\n")?) == "[] [] 53 1 5 2"
+    // A CR is white space, so CRLF and a CR inside a line both split.
+    assert cc_show(cc("nameserver a\r\r\nnameserver b\rc\n")?) == "[a b] [] 53 1 5 2"
+}
+
+test "client_config_from_bytes reads numbers as Go's strconv.Atoi" {
+    assert cc_show(cc("options ndots:+3 timeout:0 attempts:x\n")?) == "[] [] 53 3 1 1"
+    assert cc_show(cc("options ndots:-1 timeout:-5 attempts:9223372036854775808\n")?) == "[] [] 53 0 1 9223372036854775807"
+    // ParseUint stops at the digit that overflows 64 bits; 19 nines fit,
+    // so the x after them is bad syntax.
+    assert cc_show(cc("options ndots:99 timeout:99999999999999999999x attempts:9999999999999999999x\n")?) == "[] [] 53 15 9223372036854775807 1"
+    assert cc_show(cc("options ndots: timeout:+ attempts:-9223372036854775808 ndots:-99999999999999999999\n")?) == "[] [] 53 0 1 1"
+    assert cc_show(cc("options timeout:9223372036854775807 attempts:18446744073709551616 ndots:+-3\n")?) == "[] [] 53 0 9223372036854775807 9223372036854775807"
+    assert cc_show(cc("options NDOTS:4 ndots4 timeout:3:4\n")?) == "[] [] 53 1 1 2"
+    assert cc_show(cc("options ndots:\noptions attempts:+\n")?) == "[] [] 53 0 5 1"
+}
+
+test "client_config_from_bytes splits on Go's Unicode white space" {
+    let c = cc("nameserver\u{a0}192.0.2.1\n\u{3000}search a\u{2028}b\u{85}c\u{202f}d\u{205f}e\u{1680}f\u{2000}g\u{200a}h\u{2009}i\u{200b}j\nnameserver\u{b}\u{c}192.0.2.2\n")?
+    assert cc_show(c) == "[192.0.2.1 192.0.2.2] [a b c d e f g h i\u{200b}j] 53 1 5 2"
+    // Invalid UTF-8 is not white space: E2 80 alone is kept, and does
+    // not hide the space after it. A server that is not UTF-8 fails.
+    let bad = std.enc.hex_decode_vec("6e616d65736572766572203139322e302e322e31e280200a")?
+    let failed = try { let _ = client_config_from_bytes(bad.view_of())?; 0 } catch { std.Malformed { at } => at }
+    assert failed == 11
+    // Elsewhere it is fine, and E2 80 80 (U+2000) splits.
+    let ok = std.enc.hex_decode_vec("2320636166e90a6e616d65736572766572e28080780a")?
+    assert cc_show(client_config_from_bytes(ok.view_of())?) == "[x] [] 53 1 5 2"
+}
+
+test "client_config_from_bytes stops at a line of 65536 octets, as miekg" {
+    for len in [65534u64, 65535, 65536, 65537] {
+        let line = "nameserver ${std.text.repeat("y",len-11)}"
+        let n = if len < 65536 { 2 } else { 0 }
+        assert cc("$line\nnameserver a\n")?.servers.len() == n
+        // The CR before the LF counts.
+        assert cc("${line[0..len-1]}\r\nnameserver a\n")?.servers.len() == n
+        let m = if len < 65536 { 2 } else { 1 }
+        assert cc("nameserver z\n$line")?.servers.len() == m
+    }
+}
+
+test "name_list expands as miekg NameList" {
+    let c = ClientConfig { search: ["a.example", ".", "b"], ndots: 1 }
+    assert std.text.join(c.name_list("www")," ") == "www.a.example. www.. www.b. www."
+    assert std.text.join(c.name_list("www.example")," ") == "www.example. www.example.a.example. www.example.. www.example.b."
+    assert std.text.join(c.name_list("www.example.")," ") == "www.example."
+    assert std.text.join(c.name_list("")," ") == ".a.example. .. .b. ."
+    assert std.text.join(c.name_list(".")," ") == "."
+    assert std.text.join(c.name_list("a\\.b")," ") == "a\\.b.a.example. a\\.b.. a\\.b.b. a\\.b."
+    assert std.text.join(c.name_list("a\\.")," ") == "a\\..a.example. a\\... a\\..b. a\\.."
+    let z = ClientConfig { search: ["a.example", ".", "b"], ndots: 0 }
+    assert std.text.join(z.name_list("www")," ") == "www. www.a.example. www.. www.b."
+}
+
+test "client_config_from_file reads a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/etc/resolv.conf",std.bytes.of_str("nameserver 192.0.2.53\nsearch example.\n"))?
+        assert cc_show(client_config_from_file("/etc/resolv.conf")?) == "[192.0.2.53] [example.] 53 1 5 2"
+        let failed = try { let _ = client_config_from_file("/etc/none")?; "" } catch {
+            std.sys.IoError { kind, .. } => "$kind",
+            e => fail e,
+        }
+        assert failed == "No such file or directory"
+    }
+}

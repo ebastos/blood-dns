@@ -705,6 +705,33 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   and elapsed nanoseconds. I/O and protocol errors are failures; NXDOMAIN
   and SERVFAIL are valid responses. `addresses()` collects answer-section
   A/AAAA records, not a validated CNAME chain.
+- resolv.conf(5) parsing is ported from miekg clientconfig.go.
+  `dns.client_config_from_bytes(text)` is miekg `ClientConfigFromReader`
+  and `dns.client_config_from_file(path)` is `ClientConfigFromFile`; the
+  caller provides `std.sys.Fs`, and the file is read whole into memory.
+  Both give a `dns.ClientConfig` with miekg's fields and defaults:
+  `servers`, `search`, `port` ("53"), `ndots` (default 1, kept to 0..15),
+  `timeout` in seconds (default 5) and `attempts` (default 2); timeout
+  and attempts are at least 1. As in miekg, fields split on Go's Unicode
+  white space (CR, VT, FF, NBSP, U+2000 and so on), so CRLF needs no
+  special case. The keywords `nameserver`, `domain`, `search` and
+  `options` are case-sensitive, and a line with any other first field
+  (`#`, `;`, `sortlist`) is skipped. Option numbers parse as Go's
+  `strconv.Atoi` with its error dropped: bad syntax gives 0 and an
+  out-of-range number gives the int64 bound. A line of 65536 octets or
+  more ends the input silently, as bufio.Scanner does in miekg.
+  `config.name_list(name)` is miekg `NameList`: the names to try with
+  the search list, without validation or length checks.
+  - A server or search name that is not UTF-8 fails `std.Malformed` at
+    the start of that field, since a Blood `str` is UTF-8; miekg keeps
+    the octets in a Go string. Invalid UTF-8 elsewhere is ignored, as in
+    miekg.
+  - A file that cannot be read fails with its `std.sys.IoError`. miekg
+    fails only if it cannot open the file, and takes a later read error
+    (a directory, say) as the end of the input.
+  - Interop: `TestClientConfig` compares 600 random resolv.conf texts
+    (keywords, options, edge numbers, Unicode and invalid separators, CR
+    and CRLF, lines around 64 KiB) and their name lists with miekg.
 - `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
   handles one datagram on a bound socket. `dns.serve_tcp_once` handles one
   framed request on an accepted socket, leaving it nonblocking. The caller

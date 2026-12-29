@@ -227,6 +227,38 @@ priv fn options() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+priv fn hex_list(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(std.enc.hex_str(std.bytes.of_str(s))) }
+    "${items.len()}:${std.text.join(parts,",")}"
+}
+
+// Lines of "<hex resolv.conf>\tx<hex name>,...": the config miekg's
+// ClientConfigFromReader gives, then NameList for each name.
+priv fn client_config() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(268435456)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { fail std.Malformed { at: 0 } }
+        let text = std.enc.hex_decode_vec(f[0])?
+        let res = try {
+            let c = dns.client_config_from_bytes(text.view_of())?
+            let lists: Vec<str> = []
+            if !f[1].is_empty() {
+                // Each name is "x" and its hex, so an empty name shows.
+                for h in f[1].split(",") { lists.push(hex_list(c.name_list(hex_text(h[1..h.len()])?))) }
+            }
+            "ok\t${hex_list(c.servers)}\t${hex_list(c.search)}\t${c.port}\t${c.ndots}\t${c.timeout}\t${c.attempts}\t${std.text.join(lists,";")}"
+        } catch {
+            std.Malformed { at } => "malformed $at",
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 priv fn num(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
 
 priv fn hex_text(s: str) -> str fails { std.Malformed } { std.text.from_utf8(std.enc.hex_decode_vec(s)?) ?? fail std.Malformed { at: 0 } }
@@ -943,6 +975,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "tsig" { tsig()?; return }
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
+        if mode == "clientconfig" { client_config()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
