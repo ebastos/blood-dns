@@ -33,6 +33,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Key tag, DS digest (SHA-1/256/384), canonical RRset ordering and wire form.
    - Sign and verify RRSIG for RSA/SHA-256/512, ECDSA P-256/P-384 and Ed25519. This depends on what Blood's stdlib offers for crypto; check first and record any gap.
    - Key generation and private-key file read/write (BIND format).
+   - Scope note: signing, key generation and private-key files are Ed25519 only. RSA and ECDSA verify, but signing them waits for constant-time std primitives. Until then `sign`, `generate` and reading their BIND files return "dns: unsupported algorithm for signing".
    - NSEC/NSEC3 hashing and denial-of-existence checks.
 
 5. Transaction security

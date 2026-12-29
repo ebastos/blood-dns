@@ -1,0 +1,320 @@
+namespace dns
+
+// RRSIG signing (miekg dnssec.go `RRSIG.Sign`), key generation (miekg
+// dnssec_keygen.go `DNSKEY.Generate`) and BIND private-key files (miekg
+// dnssec_privkey.go `PrivateKeyString`, dnssec_keyscan.go `NewPrivateKey`
+// and `ReadPrivateKey`), for Ed25519 (RFC 8080) only. RSA and ECDSA
+// signing wait for constant-time primitives in std: their algorithms give
+// `.UnsupportedSigning` where miekg would sign, generate or read a key.
+
+/// A DNSSEC private key: an Ed25519 seed (RFC 8032 section 5.1.5), the one
+/// algorithm Blood signs with. The seed is a `std.crypto.Secret`, so a key
+/// is linear: it is used exactly once, by `wipe`, which zeroes the seed.
+pub linear struct PrivateKey { seed: std.crypto.Secret<[u8; 32]> }
+
+/// The Ed25519 key of the 32-octet seed `seed`, as Go's
+/// `ed25519.NewKeyFromSeed` makes it. The caller's `seed` is moved into
+/// the key and zeroed.
+pub fn PrivateKey.from_seed(mut seed: [u8; 32]) -> PrivateKey {
+    PrivateKey { seed: std.crypto.Secret.from_mut(mut seed) }
+}
+
+/// Warning: the seed, the secret itself, as a view of the key's own
+/// storage. Anything made from it (a copy, an encoding, a log line) holds
+/// the secret outside the key, and is not wiped with it.
+pub fn PrivateKey.expose_seed(p: PrivateKey) -> [u8] from { p } { p.seed.expose_bytes() }
+
+/// The public key as a DNSKEY holds it (RFC 8080 section 3): 32 octets.
+pub fn PrivateKey.public_key(p: PrivateKey) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for b in p.seed.ed25519_public() { out.push(b) }
+    out
+}
+
+/// Ends the key, zeroing its seed.
+pub fn PrivateKey.wipe(move p: PrivateKey) {
+    let PrivateKey { seed } = p
+    seed.wipe()
+}
+
+// Whether miekg signs with `algorithm` and Blood does not (yet): RSA and
+// ECDSA.
+priv fn unsupported_signing(algorithm: u8) -> bool {
+    match algorithm {
+        RSASHA1 | RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512 | ECDSAP256SHA256 | ECDSAP384SHA384 => true
+        _ => false
+    }
+}
+
+/// miekg `RRSIG.Sign`: signs `rrset` into the RRSIG record `sig` with
+/// `key`. The caller sets the RRSIG's key tag, signer name and algorithm
+/// (`.Key` if any is zero or empty) and its inception and expiration; as
+/// in miekg, `sig` then takes the first record's owner and class, the type
+/// covered, the label count (the owner's, less one if it starts with `*`)
+/// and, unless set, the original TTL, before anything else fails. The
+/// signed data is the RRSIG RDATA, its signer name lower-cased, then
+/// `canonical_rrset` (whose `dns.Error` is passed on). Then `.Alg` for an
+/// algorithm miekg does not sign with, `.UnsupportedSigning` for RSA and
+/// ECDSA, and `ED25519` is signed: Ed25519 is deterministic, so the
+/// signature is miekg's byte for byte. Like miekg, `rrset` need not be one
+/// RRset; unlike it (it panics), an empty one is `.Rrset`. `.NoSig` if
+/// `sig` is not an RRSIG record.
+pub fn RR.sign(mut sig: RR, key: PrivateKey, rrset: Vec<RR>) fails { DnssecError, Error } {
+    let s = match sig.data { .Rrsig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    if s.key_tag == 0 || s.signer_name.is_empty() || s.algorithm == 0 { fail DnssecError.Key }
+    if rrset.len() == 0 { fail DnssecError.Rrset }
+    sig.name = rrset[0].name.clone()
+    sig.class = rrset[0].class
+    if s.orig_ttl == 0 { s.orig_ttl = rrset[0].ttl }
+    s.type_covered = rrset[0].rtype()
+    // Go's uint8 conversion and decrement wrap.
+    s.labels = (count_label(rrset[0].name) & 0xff).to_u8()
+    if rrset[0].name.starts_with("*") { s.labels = s.labels.wrapping_sub(1) }
+    sig.data = .Rrsig(s.clone())
+    let data = sig_wire(s)?
+    data.push_bytes(canonical_rrset(rrset,s.orig_ttl,s.labels)?.view_of())
+    if unsupported_signing(s.algorithm) { fail DnssecError.UnsupportedSigning }
+    if s.algorithm != ED25519 { fail DnssecError.Alg }
+    let signature: Vec<u8> = Vec.new()
+    for b in key.seed.ed25519_sign_bytes(data.view_of()) { signature.push(b) }
+    s.signature = signature
+    sig.data = .Rrsig(s)
+}
+
+// miekg `Generate`'s size check: `.KeySize` for a size the algorithm does
+// not take, `.Alg` for an algorithm it does not generate, then
+// `.UnsupportedSigning` for RSA and ECDSA.
+priv fn generate_check(algorithm: u8, bits: u64) -> Result<(), DnssecError> {
+    let (lo, hi): (u64, u64) = match algorithm {
+        RSASHA1 | RSASHA256 | RSASHA1NSEC3SHA1 => (512, 4096)
+        RSASHA512 => (1024, 4096)
+        ECDSAP256SHA256 | ED25519 => (256, 256)
+        ECDSAP384SHA384 => (384, 384)
+        _ => return .Err(.Alg)
+    }
+    if bits < lo || bits > hi { return .Err(.KeySize) }
+    if algorithm != ED25519 { return .Err(.UnsupportedSigning) }
+    .Ok(())
+}
+
+/// miekg `DNSKEY.Generate`: a new private key of `bits` for the key's
+/// algorithm, whose public key is put in `k`. Only `ED25519` (256 bits)
+/// generates: `.KeySize` for another size; RSA (512 to 4096 bits, 1024 up
+/// for `RSASHA512`) and ECDSA (256 or 384) take miekg's sizes, then give
+/// `.UnsupportedSigning`; `.Alg` for other algorithms. The seed comes
+/// from the system's random source.
+pub fn Dnskey.generate(mut k: Dnskey, bits: u64) -> PrivateKey needs { std.sys.Random } fails { DnssecError, std.os.Errno } {
+    match generate_check(k.algorithm,bits) {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+    let p = PrivateKey { seed: std.crypto.Secret.ed25519_keygen()? }
+    k.public_key = p.public_key()
+    p
+}
+
+/// miekg `DNSKEY.PrivateKeyString`: the BIND private-key file of `p`,
+/// `Private-key-format: v1.3`, the key's algorithm (number and miekg name,
+/// as miekg writes it whatever the key) and `PrivateKey:` the base64 seed.
+/// Warning: the result holds the secret in a plain `str`, which nothing
+/// wipes; keep it no longer than it takes to write the file.
+pub fn Dnskey.private_key_string(k: Dnskey, p: PrivateKey) -> str {
+    let algorithm = k.algorithm
+    let name = name_of(ALGORITHM_NAMES,algorithm.to_u16()) ?? ""
+    let seed = std.enc.base64_str(p.expose_seed(),.Standard)
+    "Private-key-format: v1.3\nAlgorithm: $algorithm ($name)\nPrivateKey: $seed\n"
+}
+
+/// miekg `DNSKEY.NewPrivateKey`: `read_private_key` of `s`, with a final
+/// newline added if it has none. The copy of `s` this makes is wiped;
+/// `s` itself is the caller's to wipe.
+pub fn Dnskey.new_private_key(k: Dnskey, s: str) -> PrivateKey fails { DnssecError, ParseError } {
+    let text: Vec<u8> = Vec.with_capacity(s.len() + 1)
+    for i in 0..s.len() { text.push(s.byte(i)) }
+    if text.is_empty() || text[text.len() - 1] != '\n' { text.push('\n') }
+    defer text.wipe_in_place()
+    k.read_private_key(text.view_of(),"")?
+}
+
+/// miekg `DNSKEY.ReadPrivateKey`: the private key in the BIND file
+/// `text`, `file` naming it in a `ParseError` (a value line before any
+/// `Key:`, miekg's `no private key seen`). The lines are read as miekg's
+/// key lexer reads them: `Key: value`, the byte after the colon skipped
+/// whatever it is, `;` comments, blank lines ignored, keys matched without
+/// case (Go's `strings.ToLower`), the last of a key winning. `.PrivKey`
+/// unless `Private-key-format` is `v1.2` or `v1.3` and `Algorithm` starts
+/// with a number under 256 (up to a space). `ED25519` then reads
+/// `PrivateKey`, the base64 seed (Go's errors as `.Base64`, `.PrivKey`
+/// unless it is 32 octets); RSA and ECDSA give `.UnsupportedSigning`,
+/// other algorithms `.Alg`. As in miekg, an Ed25519 key is not checked
+/// against `k`. Unlike miekg, which returns no key and no error, a file
+/// without `PrivateKey` is `.PrivKey`, and a `ParseError` token that is not
+/// UTF-8 is shown lossily (miekg escapes its bytes). The buffers read
+/// from `text` are wiped before this returns, error or not; `text` itself
+/// is the caller's to wipe.
+pub fn Dnskey.read_private_key(k: Dnskey, text: [u8], file: str) -> PrivateKey fails { DnssecError, ParseError } {
+    let m = parse_key(text,file)?
+    defer wipe_entries(mut m)
+    let format = key_index(m.view_of(),"private-key-format") ?? fail DnssecError.PrivKey
+    let f = m[format].1.view_of()
+    if !bytes_are(f,"v1.2") && !bytes_are(f,"v1.3") { fail DnssecError.PrivKey }
+    let algorithm = match key_index(m.view_of(),"algorithm") {
+        .Some(i) => parse_u8_dec(m[i].1.view_of()) ?? fail DnssecError.PrivKey
+        .None => fail DnssecError.PrivKey
+    }
+    if unsupported_signing(algorithm) { fail DnssecError.UnsupportedSigning }
+    if algorithm != ED25519 { fail DnssecError.Alg }
+    let value = key_index(m.view_of(),"privatekey") ?? fail DnssecError.PrivKey
+    let seed = match go_base64(m[value].1.view_of()) {
+        .Ok(b) => b
+        .Err(at) => fail DnssecError.Base64 { at }
+    }
+    defer seed.wipe_in_place()
+    if seed.len() != 32 { fail DnssecError.PrivKey }
+    let secret = std.crypto.Secret.init_with([0u8; 32],{ mut s => for i in 0..32 { s[i] = seed[i] } })
+    PrivateKey { seed: secret }
+}
+
+// Zeroes every key and value of `m`.
+priv fn wipe_entries(mut m: Vec<(Vec<u8>, Vec<u8>)>) {
+    for i in 0..m.len() {
+        m[i].0.wipe_in_place()
+        m[i].1.wipe_in_place()
+    }
+}
+
+priv fn bytes_are(b: [u8], s: str) -> bool {
+    if b.len() != s.len() { return false }
+    for i in 0..b.len() { if b[i] != s.byte(i) { return false } }
+    true
+}
+
+// The index of the last `key` in `m`.
+priv fn key_index(m: [(Vec<u8>, Vec<u8>)], key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..m.len() {
+        if bytes_are(m[i].0.view_of(),key) { found = .Some(i) }
+    }
+    found
+}
+
+// miekg `ReadPrivateKey`'s algorithm: the text up to the first space, as
+// Go's `strconv.ParseUint(s, 10, 8)` takes it (decimal digits only, under
+// 256), `.None` otherwise.
+priv fn parse_u8_dec(field: [u8]) -> Option<u8> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for c in field {
+        if c == ' ' { break }
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        if n > 255 { return .None }
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    .Some(n.to_u8())
+}
+
+// Go `strings.ToLower` as far as matching ASCII keys goes: ASCII letters,
+// and the two runes Go lowers to ASCII, U+212A KELVIN SIGN to `k` and
+// U+0130 to `i`. Other bytes stay as they are; Go maps them to other
+// non-ASCII text, which matches no key either way.
+priv fn lower_key(k: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < k.len() {
+        let c = k[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push(c + 32)
+        } else if c == 0xe2 && i + 2 < k.len() && k[i + 1] == 0x84 && k[i + 2] == 0xaa {
+            out.push('k')
+            i += 2
+        } else if c == 0xc4 && i + 1 < k.len() && k[i + 1] == 0xb0 {
+            out.push('i')
+            i += 1
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}
+
+// miekg `parseKey` with its `klexer`: the keys (lower-cased) and values of
+// `text`, in order. A token is the text up to its terminator; the line and
+// column are the terminator's (or the last byte's at the end), counted as
+// klexer counts them, a newline counted at the next byte. Each token is
+// read into a buffer that never grows (as long as `text`), moved into the
+// result, and the buffers are wiped on failure.
+priv fn parse_key(text: [u8], file: str) -> Vec<(Vec<u8>, Vec<u8>)> fails { ParseError } {
+    let m: Vec<(Vec<u8>, Vec<u8>)> = []
+    let key: Vec<u8> = Vec.new()
+    let cur: Vec<u8> = Vec.with_capacity(text.len())
+    let key_mode = true
+    let comment = false
+    let line: u64 = 1
+    let column: u64 = 0
+    let eol = false
+    let tline: u64 = 0
+    let tcolumn: u64 = 0
+    let i: u64 = 0
+    // Each pass reads a byte as klexer readByte does; `skip` is the byte
+    // klexer reads after a key's colon.
+    let skip = false
+    let done = false
+    while !done {
+        let have = i < text.len()
+        if have {
+            let x = text[i]
+            i += 1
+            if eol {
+                line += 1
+                column = 0
+                eol = false
+            }
+            if x == '\n' { eol = true } else { column += 1 }
+            if skip {
+                skip = false
+                continue
+            }
+            tline = line
+            tcolumn = column
+            if x == ':' {
+                if comment || !key_mode { continue }
+                key_mode = false
+                skip = true
+                key.wipe_in_place()
+                key = std.mem.replace(mut cur,Vec.with_capacity(text.len()))
+                comment = false
+                continue
+            }
+            if x == ';' {
+                comment = true
+                continue
+            }
+            if x == '\n' {
+                comment = false
+                if key_mode && cur.is_empty() { continue }
+                key_mode = true
+            } else {
+                if !comment { cur.push(x) }
+                continue
+            }
+        } else {
+            done = true
+            if cur.is_empty() { break }
+        }
+        // A value: `cur`, at (tline, tcolumn).
+        if key.is_empty() {
+            let token = std.bytes.Bytes.from_vec(cur.clone()).into_str_lossy()
+            cur.wipe_in_place()
+            wipe_entries(mut m)
+            fail ParseError { file: file.clone(), message: "no private key seen", token, line: tline, column: tcolumn }
+        }
+        m.push((lower_key(key.view_of()), std.mem.replace(mut cur,Vec.with_capacity(text.len()))))
+        key.wipe_in_place()
+        key = Vec.new()
+        comment = false
+    }
+    m
+}

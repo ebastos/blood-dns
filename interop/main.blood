@@ -446,6 +446,10 @@ priv fn verify() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed,
             dns.DnssecError.RsaEvenModulus => dns.DnssecError.RsaEvenModulus.to_string(),
             dns.DnssecError.RsaSmallExponent => dns.DnssecError.RsaSmallExponent.to_string(),
             dns.DnssecError.RsaEvenExponent => dns.DnssecError.RsaEvenExponent.to_string(),
+            dns.DnssecError.KeySize => dns.DnssecError.KeySize.to_string(),
+            dns.DnssecError.PrivKey => dns.DnssecError.PrivKey.to_string(),
+            dns.DnssecError.UnsupportedSigning => dns.DnssecError.UnsupportedSigning.to_string(),
+            dns.DnssecError.Base64 { at } => dns.DnssecError.Base64 { at }.to_string(),
             e => "pack $e",
         }
         out.push_str(res)
@@ -457,6 +461,156 @@ priv fn verify() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed,
             }
             _ => out.push_str("-\t-")
         }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// The fields of an RRSIG record, tab-separated: owner, class, TTL, type
+// covered, algorithm, labels, original TTL, expiration, inception, key
+// tag, signer name and the hex signature.
+priv fn rrsig_fields(mut out: std.bytes.Bytes, rr: dns.RR) {
+    match rr.data {
+        .Rrsig(s) => {
+            out.push_str("${rr.name}\t${rr.class}\t${rr.ttl}\t${s.type_covered}\t${s.algorithm}\t${s.labels}\t${s.orig_ttl}\t${s.expiration}\t${s.inception}\t${s.key_tag}\t${s.signer_name}\t")
+            for b in s.signature { out.push_hex(b.to_u64(),2,.Lower) }
+        }
+        _ => out.push_str("-")
+    }
+}
+
+// RRSIG signing. One line per case: the hex of a message whose answer
+// section is the RRset and whose authority section's first record is the
+// template RRSIG, and the hex Ed25519 seed. Out: "unpackerr", "nosig" for
+// no RRSIG, or the outcome of sign ("ok", the DnssecError text or "pack "
+// and a dns.Error), a tab and the RRSIG's fields after it (rrsig_fields).
+priv fn sign() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { fail std.Malformed { at: 0 } }
+        let wire = std.enc.hex_decode_vec(f[0])?
+        let seed_bytes = std.enc.hex_decode_vec(f[1])?
+        if seed_bytes.len() != 32 { fail std.Malformed { at: 0 } }
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0..32 { seed[i] = seed_bytes[i] }
+        seed_bytes.wipe_in_place()
+        let m = match try dns.unpack(wire.view_of()) {
+            .Ok(m) => m
+            .Err(_) => {
+                out.push_str("unpackerr\n")
+                continue
+            }
+        }
+        if m.authority.len() == 0 { out.push_str("nosig\n"); continue }
+        let sig = m.authority[0].clone()
+        let key = dns.PrivateKey.from_seed(mut seed)
+        let res = try { sig.sign(key,m.answer)?; "ok" } catch {
+            dns.DnssecError.Alg => dns.DnssecError.Alg.to_string(),
+            dns.DnssecError.Key => dns.DnssecError.Key.to_string(),
+            dns.DnssecError.NoSig => dns.DnssecError.NoSig.to_string(),
+            dns.DnssecError.Rrset => dns.DnssecError.Rrset.to_string(),
+            dns.DnssecError.Sig => dns.DnssecError.Sig.to_string(),
+            dns.DnssecError.RsaVerification => dns.DnssecError.RsaVerification.to_string(),
+            dns.DnssecError.RsaEvenModulus => dns.DnssecError.RsaEvenModulus.to_string(),
+            dns.DnssecError.RsaSmallExponent => dns.DnssecError.RsaSmallExponent.to_string(),
+            dns.DnssecError.RsaEvenExponent => dns.DnssecError.RsaEvenExponent.to_string(),
+            dns.DnssecError.KeySize => dns.DnssecError.KeySize.to_string(),
+            dns.DnssecError.PrivKey => dns.DnssecError.PrivKey.to_string(),
+            dns.DnssecError.UnsupportedSigning => dns.DnssecError.UnsupportedSigning.to_string(),
+            dns.DnssecError.Base64 { at } => dns.DnssecError.Base64 { at }.to_string(),
+            e => "pack $e",
+        }
+        key.wipe()
+        out.push_str(res)
+        out.push_byte('\t')
+        rrsig_fields(mut out,sig)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// BIND private-key files. One line per case: "new" (new_private_key) or
+// "read" (read_private_key, file "f.private"), the DNSKEY's algorithm and
+// the hex file. Out: the error text, or "ok", a tab, the hex seed, a tab
+// and the hex of private_key_string for the key.
+priv fn private_key() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 3 { fail std.Malformed { at: 0 } }
+        let k = dns.Dnskey { flags: 257, protocol: 3, algorithm: std.num.parse_u64(f[1])?.to_u8(), public_key: Vec.new() }
+        let text = std.enc.hex_decode_vec(f[2])?
+        let res = try {
+            let p = if f[0] == "new" { k.new_private_key(std.bytes.Bytes.from_vec(text.clone()).into_str_lossy())? } else { k.read_private_key(text.view_of(),"f.private")? }
+            let row = std.bytes.Bytes.new()
+            row.push_str("ok\t")
+            for b in p.expose_seed() { row.push_hex(b.to_u64(),2,.Lower) }
+            row.push_byte('\t')
+            for b in std.bytes.of_str(k.private_key_string(p)) { row.push_hex(b.to_u64(),2,.Lower) }
+            p.wipe()
+            row.into_str_lossy()
+        } catch {
+            dns.DnssecError.Alg => dns.DnssecError.Alg.to_string(),
+            dns.DnssecError.Key => dns.DnssecError.Key.to_string(),
+            dns.DnssecError.NoSig => dns.DnssecError.NoSig.to_string(),
+            dns.DnssecError.Rrset => dns.DnssecError.Rrset.to_string(),
+            dns.DnssecError.Sig => dns.DnssecError.Sig.to_string(),
+            dns.DnssecError.RsaVerification => dns.DnssecError.RsaVerification.to_string(),
+            dns.DnssecError.RsaEvenModulus => dns.DnssecError.RsaEvenModulus.to_string(),
+            dns.DnssecError.RsaSmallExponent => dns.DnssecError.RsaSmallExponent.to_string(),
+            dns.DnssecError.RsaEvenExponent => dns.DnssecError.RsaEvenExponent.to_string(),
+            dns.DnssecError.KeySize => dns.DnssecError.KeySize.to_string(),
+            dns.DnssecError.PrivKey => dns.DnssecError.PrivKey.to_string(),
+            dns.DnssecError.UnsupportedSigning => dns.DnssecError.UnsupportedSigning.to_string(),
+            dns.DnssecError.Base64 { at } => dns.DnssecError.Base64 { at }.to_string(),
+            dns.ParseError { file, message, token, line, column } => dns.ParseError { file, message, token, line, column }.to_string(),
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// Key generation. One line per case: the algorithm and the size in bits.
+// Out: the error text, or "ok", a tab, the base64 public key put in the
+// DNSKEY, a tab and the hex of private_key_string for the new key.
+priv fn generate() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { fail std.Malformed { at: 0 } }
+        let k = dns.Dnskey { flags: 257, protocol: 3, algorithm: std.num.parse_u64(f[0])?.to_u8(), public_key: Vec.new() }
+        let bits = std.num.parse_u64(f[1])?
+        let res = try {
+            let p = k.generate(bits)?
+            let row = std.bytes.Bytes.new()
+            row.push_str("ok\t")
+            row.push_str(std.enc.base64_str(k.public_key.view_of(),.Standard))
+            row.push_byte('\t')
+            for b in std.bytes.of_str(k.private_key_string(p)) { row.push_hex(b.to_u64(),2,.Lower) }
+            p.wipe()
+            row.into_str_lossy()
+        } catch {
+            dns.DnssecError.Alg => dns.DnssecError.Alg.to_string(),
+            dns.DnssecError.Key => dns.DnssecError.Key.to_string(),
+            dns.DnssecError.NoSig => dns.DnssecError.NoSig.to_string(),
+            dns.DnssecError.Rrset => dns.DnssecError.Rrset.to_string(),
+            dns.DnssecError.Sig => dns.DnssecError.Sig.to_string(),
+            dns.DnssecError.RsaVerification => dns.DnssecError.RsaVerification.to_string(),
+            dns.DnssecError.RsaEvenModulus => dns.DnssecError.RsaEvenModulus.to_string(),
+            dns.DnssecError.RsaSmallExponent => dns.DnssecError.RsaSmallExponent.to_string(),
+            dns.DnssecError.RsaEvenExponent => dns.DnssecError.RsaEvenExponent.to_string(),
+            dns.DnssecError.KeySize => dns.DnssecError.KeySize.to_string(),
+            dns.DnssecError.PrivKey => dns.DnssecError.PrivKey.to_string(),
+            dns.DnssecError.UnsupportedSigning => dns.DnssecError.UnsupportedSigning.to_string(),
+            dns.DnssecError.Base64 { at } => dns.DnssecError.Base64 { at }.to_string(),
+            e => "errno $e",
+        }
+        out.push_str(res)
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out.view_of())?
@@ -475,6 +629,9 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "zone" { zone()?; return }
         if mode == "dnssec" { dnssec()?; return }
         if mode == "verify" { verify()?; return }
+        if mode == "sign" { sign()?; return }
+        if mode == "privkey" { private_key()?; return }
+        if mode == "generate" { generate()?; return }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

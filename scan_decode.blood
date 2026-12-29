@@ -21,9 +21,29 @@ priv fn is_cr_lf(c: u8) -> bool { c == '\n' || c == '\r' }
 // Go base64.StdEncoding.DecodeString: padding required, trailing bits not
 // checked, CR and LF skipped. A failure is Go's CorruptInputError text.
 priv fn base64_octets(s: str) -> Vec<u8> fails { ParseError } {
-    let src = std.bytes.of_str(s)
+    match go_base64(std.bytes.of_str(s).view_of()) {
+        .Ok(b) => b
+        .Err(at) => fail corrupt_base64(at)
+    }
+}
+
+// The decoding of `base64_octets` over bytes, or the offset of Go's
+// CorruptInputError. The output is allocated once, at its largest size,
+// and wiped on failure, so a decoded secret leaves no copy behind.
+priv fn go_base64(src: [u8]) -> Result<Vec<u8>, u64> {
+    let out = std.bytes.Bytes.with_capacity(src.len() / 4 * 3 + 3)
+    match go_base64_into(src,mut out) {
+        .None => .Ok(std.bytes.Bytes.into_vec(move out))
+        .Some(at) => {
+            out.wipe_in_place()
+            .Err(at)
+        }
+    }
+}
+
+// `go_base64` into `out`: `.None`, or the error offset.
+priv fn go_base64_into(src: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
     let n = src.len()
-    let out = std.bytes.Bytes.new()
     let si: u64 = 0
     // Go decodeQuantum, one quantum of up to four characters at a time.
     while si < n {
@@ -32,8 +52,8 @@ priv fn base64_octets(s: str) -> Vec<u8> fails { ParseError } {
         let j: u64 = 0
         while j < 4 {
             if si == n {
-                if j == 0 { return std.bytes.Bytes.into_vec(move out) }
-                fail corrupt_base64(si-j)
+                if j == 0 { return .None }
+                return .Some(si-j)
             }
             let c = src[si]
             si += 1
@@ -43,16 +63,16 @@ priv fn base64_octets(s: str) -> Vec<u8> fails { ParseError } {
                 continue
             }
             if is_cr_lf(c) { continue }
-            if c != '=' || j < 2 { fail corrupt_base64(si-1) }
+            if c != '=' || j < 2 { return .Some(si-1) }
             if j == 2 {
                 // "==": the second `=` must follow, newlines aside.
                 while si < n && is_cr_lf(src[si]) { si += 1 }
-                if si == n { fail corrupt_base64(n) }
-                if src[si] != '=' { fail corrupt_base64(si-1) }
+                if si == n { return .Some(n) }
+                if src[si] != '=' { return .Some(si-1) }
                 si += 1
             }
             while si < n && is_cr_lf(src[si]) { si += 1 }
-            if si < n { fail corrupt_base64(si) }
+            if si < n { return .Some(si) }
             dlen = j
             break
         }
@@ -61,7 +81,7 @@ priv fn base64_octets(s: str) -> Vec<u8> fails { ParseError } {
         if dlen > 2 { out.push_byte(((val >> 8) & 0xff).to_u8()) }
         if dlen > 3 { out.push_byte((val & 0xff).to_u8()) }
     }
-    std.bytes.Bytes.into_vec(move out)
+    .None
 }
 
 priv fn lower_ascii(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c+32 } else { c } }

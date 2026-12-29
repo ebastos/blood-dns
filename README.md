@@ -277,20 +277,20 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   modulus or not the PKCS #1 v1.5 encoding of the hash. RSA verification
   runs on `std.bigint`, in variable time (the inputs are public); a
   4096-bit verify takes about 0.1 ms, as in Go (measured on Apple
-  M-series). There is no RSA signing. Keys of 64 octets (about 512 bits)
-  up are taken, as RFC 3110 and miekg take them; those under 1024 bits
-  are weak, so enforce a minimum with `key.rsa_bits()` (the modulus bit
-  length of an RSA `Dnskey`, `.None` for other keys). An ECDSA key is
-  decoded as miekg's `publicKeyECDSA` does: X || Y, `bad key` unless it
-  is 64 or 96 octets. The rest is Go's `ecdsa.Verify`, so the outcome is
-  `bad signature` for a key off the curve or with a coordinate not under
-  p, for r or s not in [1, n-1], and for a signature that does not
-  verify; the signature is split in half whatever its length (r first),
-  so zero-padded halves verify, and a high s (n - s) verifies. ECDSA also
-  runs on `std.bigint` in variable time, in Jacobian coordinates with the
-  point at infinity handled: a verify takes about 0.5 ms on P-256 and 1.2
-  ms on P-384, against Go's 0.035 and 0.33 ms (measured on Apple
-  M-series). There is no ECDSA signing.
+  M-series). RSA does not sign (see below). Keys of 64 octets (about
+  512 bits) up are taken, as RFC 3110 and miekg take them; those under
+  1024 bits are weak, so enforce a minimum with `key.rsa_bits()` (the
+  modulus bit length of an RSA `Dnskey`, `.None` for other keys). An
+  ECDSA key is decoded as miekg's `publicKeyECDSA` does: X || Y, `bad key`
+  unless it is 64 or 96 octets. The rest is Go's `ecdsa.Verify`, so the
+  outcome is `bad signature` for a key off the curve or with a coordinate not
+  under p, for r or s not in [1, n-1], and for a signature that does not
+  verify; the signature is split in half whatever its length (r first), so
+  zero-padded halves verify, and a high s (n - s) verifies. ECDSA also runs
+  on `std.bigint` in variable time, in Jacobian coordinates with the point at
+  infinity handled: a verify takes about 0.5 ms on P-256 and 1.2 ms on P-384,
+  against Go's 0.035 and 0.33 ms (measured on Apple M-series). ECDSA does not
+  sign (see below).
   As in miekg, the caller checks the rest: that the RRSIG's owner is the
   RRset's, and the validity period. The label count is not checked
   against the owner: a count over the owner's is not rejected, though RFC
@@ -320,6 +320,51 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     accepts. The identity key (`AQAA...AA=` or `7v//...38=`, y = p + 1)
     with the signature R = identity, S = 0 verifies any message in Go and
     miekg, and is `bad signature` here.
+- RRSIG signing, Ed25519 only: `sig.sign(key,rrset)` ports miekg's
+  `RRSIG.Sign`. As in miekg the caller sets the RRSIG's key tag, signer
+  name and algorithm (`bad key` if any is zero or empty) and its
+  validity; `sign` fills in the owner and class of the first record, the
+  type covered, the label count (less one if the owner starts with `*`,
+  so `*x.` counts too) and the original TTL unless it is set, before
+  anything else can fail. Ed25519 is deterministic, so the signature is
+  miekg's byte for byte. RSA and ECDSA (5, 7, 8, 10, 13 and 14) give
+  `dns: unsupported algorithm for signing`: their signing needs
+  constant-time arithmetic that `std.bigint` does not offer. Other
+  algorithms give `bad algorithm`. `key.generate(bits)` is miekg's
+  `DNSKEY.Generate` for Ed25519 (256 bits, `bad key size` otherwise),
+  from the system's random source; it returns a `dns.PrivateKey` and
+  puts its public key in the `Dnskey`. RSA and ECDSA take miekg's sizes
+  and then give the same unsupported error. `key.private_key_string(p)`
+  writes miekg's BIND file (`Private-key-format: v1.3`, `Algorithm: 15
+  (ED25519)`, `PrivateKey:` the base64 seed); the result is a plain
+  `str` holding the secret, which nothing wipes.
+  The seed is kept in a `std.crypto.Secret`, so a `dns.PrivateKey` is
+  linear: consume each one with `p.wipe()`, which zeroes it (a `defer
+  p.wipe()` covers every exit). `PrivateKey.from_seed(mut seed)` zeroes
+  the caller's array; `p.expose_seed()` is a view of the secret itself,
+  and anything made from it is not wiped. The key reader wipes its own
+  copies (the parsed fields and the decoded seed), error or not.
+  `key.new_private_key(text)` and `key.read_private_key(bytes,file)`
+  read one as miekg's key lexer does: keys without case (Go's
+  `strings.ToLower`), the byte after a `:` skipped, `;` comments, the
+  last of a key winning, and miekg's `no private key seen` parse error.
+  The format must be v1.2 or v1.3 (`bad private key` otherwise). RSA and
+  ECDSA files are refused with the unsupported error. Interop
+  (`TestSign`, `TestPrivateKey`, `TestGenerate`) signs random RRsets and
+  templates with Blood and miekg from the same seeds and compares every
+  field. Blood's signatures verify in miekg. It also reads random and
+  mutated key files with both, and reads Blood's new keys back in miekg.
+  Known divergences:
+  - An empty RRset is `bad rrset`, and the RRSIG is left as it was;
+    miekg panics.
+  - A file without `PrivateKey` is `bad private key`; miekg returns no
+    key and no error.
+  - A token in a `no private key seen` error that is not UTF-8 is shown
+    lossily, a U+FFFD for each maximal invalid sequence (`\ufffd`);
+    miekg shows each byte (`\xff`). A colon's skipped byte can split a
+    rune and leave such a token.
+  - With an Ed25519 key, miekg's RSA and ECDSA algorithms fail in Go's
+    signers (or sign Ed25519ph for RSASHA512); Blood fails as above.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -505,6 +550,6 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, DNSSEC signing, chain validation, DoT or DoH.
+TSIG signing, RSA or ECDSA signing, chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.

@@ -32,6 +32,10 @@ priv fn outcome(sig: RR, key: RR, rrset: Vec<RR>) -> str {
         DnssecError.RsaEvenModulus => DnssecError.RsaEvenModulus.to_string(),
         DnssecError.RsaSmallExponent => DnssecError.RsaSmallExponent.to_string(),
         DnssecError.RsaEvenExponent => DnssecError.RsaEvenExponent.to_string(),
+        DnssecError.KeySize => DnssecError.KeySize.to_string(),
+        DnssecError.PrivKey => DnssecError.PrivKey.to_string(),
+        DnssecError.UnsupportedSigning => DnssecError.UnsupportedSigning.to_string(),
+        DnssecError.Base64 { at } => DnssecError.Base64 { at }.to_string(),
         e => "pack $e",
     }
 }

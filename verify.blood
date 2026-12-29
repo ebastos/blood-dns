@@ -52,6 +52,16 @@ pub enum DnssecError {
     RsaSmallExponent,
     /// Go `crypto/rsa`'s error for an RSA key with an even exponent.
     RsaEvenExponent,
+    /// `ErrKeySize`: a key size the algorithm does not take.
+    KeySize,
+    /// `ErrPrivKey`: a private key file that is not one, or not a key.
+    PrivKey,
+    /// Go's `base64.CorruptInputError` in a private key file, which miekg
+    /// passes on: the offset of the bad input byte.
+    Base64 { at: u64 },
+    /// Not in miekg: signing, key generation and private keys are for
+    /// Ed25519 only; RSA and ECDSA wait for constant-time primitives in std.
+    UnsupportedSigning,
 }
 
 pub fn DnssecError.to_string(e: DnssecError) -> str {
@@ -65,6 +75,10 @@ pub fn DnssecError.to_string(e: DnssecError) -> str {
         .RsaEvenModulus => "crypto/rsa: public modulus is even",
         .RsaSmallExponent => "crypto/rsa: public exponent too small or negative",
         .RsaEvenExponent => "crypto/rsa: public exponent is even",
+        .KeySize => "dns: bad key size",
+        .PrivKey => "dns: bad private key",
+        .Base64 { at } => "illegal base64 data at input byte $at",
+        .UnsupportedSigning => "dns: unsupported algorithm for signing",
     }
 }
 
