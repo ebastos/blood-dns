@@ -44,7 +44,7 @@ type connServers struct {
 	queries map[uint16][][]byte // the raw listener's queries, by ID, as read
 	addr    string              // the miekg servers
 	rawAddr string              // the raw TCP listener
-	closed  string              // a port nothing listens on, UDP or TCP
+	closed  string              // a port that refuses UDP and TCP (closedPort)
 }
 
 func (s *connServers) script(id uint16) *connCase {
@@ -122,19 +122,7 @@ func startConnServers(t *testing.T) *connServers {
 			}()
 		}
 	}()
-	// A port with no listener, UDP or TCP: the port spaces are
-	// separate, so bind both on one port, note it, close both.
-	for s.closed == "" {
-		free, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if u, err := net.ListenPacket("udp4", free.Addr().String()); err == nil {
-			s.closed = free.Addr().String()
-			u.Close()
-		}
-		free.Close()
-	}
+	s.closed = closedPort(t)
 	return s
 }
 

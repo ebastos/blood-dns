@@ -36,7 +36,7 @@ type clientServers struct {
 	mu      sync.Mutex
 	scripts map[uint16]*clientCase
 	v4, v6  string // v6 is "" without IPv6
-	closed  string // a port nothing listens on, UDP or TCP
+	closed  string // a port that refuses UDP and TCP (closedPort)
 }
 
 func (s *clientServers) script(id uint16) *clientCase {
@@ -83,19 +83,7 @@ func startClientServers(t *testing.T) *clientServers {
 		t.Fatal("no 127.0.0.1 servers")
 	}
 	s.v6 = s.serve(t, "6", "::1")
-	// A port with no listener, UDP or TCP: the port spaces are
-	// separate, so bind both on one port, note it, close both.
-	for s.closed == "" {
-		free, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if u, err := net.ListenPacket("udp4", free.Addr().String()); err == nil {
-			s.closed = free.Addr().String()
-			u.Close()
-		}
-		free.Close()
-	}
+	s.closed = closedPort(t)
 	return s
 }
 
