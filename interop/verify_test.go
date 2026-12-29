@@ -3,12 +3,16 @@ package interop
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	crand "crypto/rand"
 	"crypto/rsa"
+	"encoding/asn1"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"math/rand"
 	"strings"
@@ -139,16 +143,105 @@ func rsaPublicKey(r *rand.Rand, k *rsa.PublicKey) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-// signKey is a DNSKEY owned by name and its private key: Ed25519 or, about
-// half the time, RSA under one of the RSA algorithms.
+// ecSigner signs ECDSA as FIPS 186-5 does, with the private key d on
+// curve, for keys Go's ecdsa does not make: d = 1 (Q = G, so u1 G + u2 Q
+// adds G to itself) and d = n - 1 (Q = -G, so G + Q is the point at
+// infinity). With infinity set it signs nothing: r = -e / d mod n, so
+// that u1 G + u2 Q = (e + r d) / s G is the point at infinity, which must
+// fail (Go's Verify and Blood's jac_x find no x).
+type ecSigner struct {
+	curve    elliptic.Curve
+	d        *big.Int
+	infinity bool
+}
+
+func (e ecSigner) Public() crypto.PublicKey {
+	x, y := e.curve.ScalarBaseMult(e.d.Bytes())
+	return &ecdsa.PublicKey{Curve: e.curve, X: x, Y: y}
+}
+
+func (e ecSigner) Sign(_ io.Reader, hashed []byte, _ crypto.SignerOpts) ([]byte, error) {
+	n := e.curve.Params().N
+	z := new(big.Int).Mod(new(big.Int).SetBytes(hashed), n)
+	for {
+		k, err := crand.Int(crand.Reader, n)
+		if err != nil {
+			return nil, err
+		}
+		if k.Sign() == 0 {
+			continue
+		}
+		var r, s *big.Int
+		if e.infinity {
+			r = new(big.Int).Mul(new(big.Int).Neg(z), new(big.Int).ModInverse(e.d, n))
+			r.Mod(r, n)
+			s = k
+		} else {
+			x, _ := e.curve.ScalarBaseMult(k.Bytes())
+			r = new(big.Int).Mod(x, n)
+			s = new(big.Int).Mul(new(big.Int).ModInverse(k, n), new(big.Int).Add(z, new(big.Int).Mul(r, e.d)))
+			s.Mod(s, n)
+		}
+		if r.Sign() == 0 || s.Sign() == 0 {
+			continue
+		}
+		return asn1.Marshal(struct{ R, S *big.Int }{r, s})
+	}
+}
+
+// ecKeys are the ECDSA keys signKey signs with, on P-256 and P-384: three
+// from Go's GenerateKey, then d = 1, d = n - 1 and the infinity signer.
+var ecKeys = func() map[uint8][]crypto.Signer {
+	keys := map[uint8][]crypto.Signer{}
+	for alg, c := range map[uint8]elliptic.Curve{dns.ECDSAP256SHA256: elliptic.P256(), dns.ECDSAP384SHA384: elliptic.P384()} {
+		for i := 0; i < 3; i++ {
+			k, err := ecdsa.GenerateKey(c, crand.Reader)
+			if err != nil {
+				panic(err)
+			}
+			keys[alg] = append(keys[alg], k)
+		}
+		n1 := new(big.Int).Sub(c.Params().N, big.NewInt(1))
+		keys[alg] = append(keys[alg], ecSigner{c, big.NewInt(1), false}, ecSigner{c, n1, false}, ecSigner{c, big.NewInt(7), true})
+	}
+	return keys
+}()
+
+// isInfinityKey is whether k is the infinity signer's, whose signatures
+// never verify.
+func isInfinityKey(k *dns.DNSKEY) bool {
+	for _, keys := range ecKeys {
+		if k.PublicKey == ecPublicKey(keys[len(keys)-1].Public().(*ecdsa.PublicKey)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ecPublicKey is the RFC 6605 public key of k: X || Y, each the field size.
+func ecPublicKey(k *ecdsa.PublicKey) string {
+	size := (k.Curve.Params().BitSize + 7) / 8
+	b := append(k.X.FillBytes(make([]byte, size)), k.Y.FillBytes(make([]byte, size))...)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// signKey is a DNSKEY owned by name and its private key: Ed25519, RSA
+// under one of the RSA algorithms, or ECDSA, a third of the time each.
 func signKey(r *rand.Rand, name string) (*dns.DNSKEY, crypto.Signer) {
 	k, ed := edKey(r, name)
-	if r.Intn(2) == 0 {
+	switch r.Intn(3) {
+	case 0:
 		return k, ed
+	case 1:
+		priv := rsaKeys[r.Intn(len(rsaKeys))]
+		k.Algorithm = []uint8{dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512}[r.Intn(4)]
+		k.PublicKey = rsaPublicKey(r, &priv.PublicKey)
+		return k, priv
 	}
-	priv := rsaKeys[r.Intn(len(rsaKeys))]
-	k.Algorithm = []uint8{dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512}[r.Intn(4)]
-	k.PublicKey = rsaPublicKey(r, &priv.PublicKey)
+	k.Algorithm = []uint8{dns.ECDSAP256SHA256, dns.ECDSAP384SHA384}[r.Intn(2)]
+	pool := ecKeys[k.Algorithm]
+	priv := pool[r.Intn(len(pool))]
+	k.PublicKey = ecPublicKey(priv.Public().(*ecdsa.PublicKey))
 	return k, priv
 }
 
@@ -203,7 +296,7 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 			sig.KeyTag = k.KeyTag()
 		}
 	}
-	switch r.Intn(24) {
+	switch r.Intn(25) {
 	case 0:
 		b, _ := base64.StdEncoding.DecodeString(sig.Signature)
 		b[r.Intn(len(b))] ^= 1 << r.Intn(8)
@@ -316,7 +409,9 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 		// exponent of 1 or even) or miekg does not decode (an exponent
 		// over 2^31-1 or with a leading zero, a modulus with a leading
 		// zero or too short), or the largest exponent it takes.
-		if k.Algorithm == dns.ED25519 {
+		switch k.Algorithm {
+		case dns.RSASHA1, dns.RSASHA1NSEC3SHA1, dns.RSASHA256, dns.RSASHA512:
+		default:
 			return rrset, "none"
 		}
 		b, _ := base64.StdEncoding.DecodeString(k.PublicKey)
@@ -339,6 +434,53 @@ func tamper(r *rand.Rand, pool []dns.RR, rrset []dns.RR, sig *dns.RRSIG, k *dns.
 		k.PublicKey = base64.StdEncoding.EncodeToString(append(append([]byte{byte(len(e))}, e...), n...))
 		sig.KeyTag = k.KeyTag()
 		return rrset, "RSA key"
+	case 24:
+		// An ECDSA signature or key Go treats by value: the high s
+		// (n - s) and zero-padded halves (both, or s alone, an odd
+		// length) verify; r or s plus n, zero, or
+		// swapped, and the negated key (x, p - y), do not.
+		var c elliptic.Curve
+		switch k.Algorithm {
+		case dns.ECDSAP256SHA256:
+			c = elliptic.P256()
+		case dns.ECDSAP384SHA384:
+			c = elliptic.P384()
+		default:
+			return rrset, "none"
+		}
+		n, p := c.Params().N, c.Params().P
+		b, _ := base64.StdEncoding.DecodeString(sig.Signature)
+		size := len(b) / 2
+		rr, ss := new(big.Int).SetBytes(b[:size]), new(big.Int).SetBytes(b[size:])
+		enc := func(x, y *big.Int, l int) {
+			sig.Signature = base64.StdEncoding.EncodeToString(append(x.FillBytes(make([]byte, l)), y.FillBytes(make([]byte, l))...))
+		}
+		switch r.Intn(7) {
+		case 0:
+			enc(rr, new(big.Int).Sub(n, ss), size)
+		case 1:
+			if r.Intn(2) == 0 {
+				enc(rr, ss, size+1+r.Intn(3))
+			} else {
+				// Only s padded: an odd length whose first half is r.
+				sig.Signature = base64.StdEncoding.EncodeToString(append(rr.FillBytes(make([]byte, size)), ss.FillBytes(make([]byte, size+1))...))
+			}
+		case 2:
+			enc(new(big.Int).Add(rr, n), ss, size+1)
+		case 3:
+			enc(rr, new(big.Int).Add(ss, n), size+1)
+		case 4:
+			enc([]*big.Int{rr, big.NewInt(0)}[r.Intn(2)], []*big.Int{ss, big.NewInt(0)}[r.Intn(2)], size)
+		case 5:
+			enc(ss, rr, size)
+		default:
+			kb, _ := base64.StdEncoding.DecodeString(k.PublicKey)
+			half := len(kb) / 2
+			y := new(big.Int).Sub(p, new(big.Int).SetBytes(kb[half:]))
+			k.PublicKey = base64.StdEncoding.EncodeToString(append(kb[:half:half], y.FillBytes(make([]byte, half))...))
+			sig.KeyTag = k.KeyTag()
+		}
+		return rrset, "ECDSA value"
 	}
 	return rrset, "none"
 }
@@ -388,7 +530,9 @@ func verifyCorpus(r *rand.Rand) ([]verifyCase, map[string]int) {
 	// accepts and std does not; and the RFC 5702 section 6 examples.
 	// Then signatures with the section 6.1 private key: one with a leading
 	// zero byte, and without it; one under 2^512 - n, and plus n; and a
-	// 720-bit key's signature with only 4 FF padding bytes.
+	// 720-bit key's signature with only 4 FF padding bytes. Then the
+	// RFC 6605 section 6 examples, and signatures over their RRset whose
+	// R has an x over n, r = x - n (the key is (s R - e G) / r).
 	const rfc5702A = "www.example.net. 3600 IN A 192.0.2.91"
 	const rfc5702Key = "example.net. 3600 IN DNSKEY 256 3 8 AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk="
 	const rfc5702Sig = "www.example.net. 3600 IN RRSIG A 8 3 3600 20300101000000 20000101000000 9033 example.net. "
@@ -405,6 +549,10 @@ func verifyCorpus(r *rand.Rand) ([]verifyCase, map[string]int) {
 		{rfc5702Key, rfc5702Sig + "x5muhZPCFYsy9T4TmFbhuSr9iHSnioclfkJ/OE2igsJMrLQxpa/BWWEWkXDyvZXivcnUu9QAvKHzP1eiFB5r8w==", "www.example.net. 3600 IN A 192.0.0.1"},
 		{"example.net. 3600 IN DNSKEY 256 3 10 AwEAAdU32121RgdExpLrvyyqMpgLJHz49VtMaSNAlbOfCEJXmOURH8mhz7/b1eogVoibwDrxv0RhPpBfHu581p6od7epF6LO6r/EBNkgw8ePteDTMUVqDR/wNYBsCw==", "www.example.net. 3600 IN RRSIG A 10 3 3600 20300101000000 20000101000000 59520 example.net. IseUhGJeUG2jSrKyZS+VkpjUadcZ6zVszVA70Y04DHDupHMgPfjOKG6my8Guvvs8D6+92NpaetEyKbwlHjmXxb/eWo0l2qyzjRSpo8UztVZLVOP0rpFUphWv", rfc5702A},
 		{"example.net. 3600 IN DNSKEY 256 3 10 AwEAAdHoNTOW+et86KuJOWRDp1pndvwb6Y83nSVXXyLA3DLroROUkN6X0O6pnWnjJQujX/AyhqFDxj13tOnD9u/1kTg7cV6rklMrZDtJCQ5PCl/D7QNPsgVsMu1J2Q8gpMpztNFLpPBz1bWXjDtaR7ZQBlZ3PFY12ZTSncorffcGmhOL", "www.example.net. 3600 IN RRSIG A 10 3 3600 20300101000000 20000101000000 3740 example.net. tsb4wnjRUDnB1BUi+t6TMTXThjVnG+eCkWqjvvjhzQL1d0YRoOe0CbxrVDYd0xDtsuJRaeUw1ep94PzEWzr0iGYgZBWm/zpq+9fOuagYJRfDqfReKBzMweOLDiNa8iP5g9vMhpuv6OPlvpXwm9Sa9ZXIbNl1MBGk0fthPgxdDLw=", rfc5702A},
+		{"example.net. 3600 IN DNSKEY 257 3 13 GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==", "www.example.net. 3600 IN RRSIG A 13 3 3600 20100909100439 20100812100439 55648 example.net. qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==", "www.example.net. 3600 IN A 192.0.2.1"},
+		{"example.net. 3600 IN DNSKEY 257 3 14 xKYaNhWdGOfJ+nPrL8/arkwf2EY3MDJ+SErKivBVSum1w/egsXvSADtNJhyem5RCOpgQ6K8X1DRSEkrbYQ+OB+v8/uX45NBwY8rp65F6Glur8I/mlVNgF6W/qTI37m40", "www.example.net. 3600 IN RRSIG A 14 3 3600 20100909102025 20100812102025 10771 example.net. /L5hDKIvGDyI1fcARX3z65qrmPsVz73QD1Mr5CEqOiLP95hxQouuroGCeZOvzFaxsT8Glr74hbavRKayJNuydCuzWTSSPdz7wnqXL5bdcJzusdnI0RSMROxxwGipWcJm", "www.example.net. 3600 IN A 192.0.2.1"},
+		{"example.net. 3600 IN DNSKEY 257 3 13 NBz73b/q4lS62s77FJjTKnsgtxaksbJH6nki8HkPDg23gO2RKHNPh2yinGoimxepPQ1BT8W2Na5mDrSL9i/ADw==", "www.example.net. 3600 IN RRSIG A 13 3 3600 20100909100439 20100812100439 4242 example.net. AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPZEZWOUE3A/uPkTPfuoCsmk6qUYrS0j0irvWYNltccoQ==", "www.example.net. 3600 IN A 192.0.2.1"},
+		{"example.net. 3600 IN DNSKEY 257 3 14 xaA5/+Bzlzjt+ZlZnHq61qB5wHAPt4QtlGBETDsPDhu89sHzOJplW2Kf78e0+Vg46RjCptynrX/5RVzXJO1qM2HYcJ6nkoZqlmXaAeYVUPGgerf+NMiYtc+2+DDNGqVw", "www.example.net. 3600 IN RRSIG A 14 3 3600 20100909102025 20100812102025 4242 example.net. AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACOZknKB1M6jjvJZFUUY4T7CRupaT4//P+vWwNmWzvlSiDWFh6MX0VKiDUJkW3Ki7S", "www.example.net. 3600 IN A 192.0.2.1"},
 	} {
 		k, err := dns.NewRR(ex[0])
 		if err != nil {
@@ -506,17 +654,13 @@ func TestVerify(t *testing.T) {
 			// A wildcard of no labels, `*..`, does not pack: miekg's
 			// error is `bad rdata`, Blood's a dns.Error.
 			counts["pack"]++
-		case got == dns.ErrAlg.Error() && want != "ok" && want != got && isSignAlgorithm(k.Algorithm) && miekgEarlyChecks(sig, k, m.Answer):
-			// miekg verifies ECDSA, which Blood does not yet; the key is
-			// Ed25519's or RSA's, so miekg fails it too.
-			counts["no verifier"]++
 		case want == "ok" && got == dns.ErrSig.Error() && isWeakKey(k):
 			// std's Ed25519 rejects small-order and non-canonical keys,
 			// which Go's accepts (a README divergence).
 			counts["small-order key"]++
 		case got != want:
 			t.Errorf("%s: %v\n%v\n%v\n want %s\n  got %s", c.tamper, m.Answer, sig, k, want, got)
-		case c.tamper == "wildcard" && want != "ok":
+		case c.tamper == "wildcard" && want != "ok" && !isInfinityKey(k):
 			t.Errorf("wildcard: miekg %s: %v\n%v\n%v", want, m.Answer, sig, k)
 		default:
 			counts[c.tamper+" "+want]++
@@ -532,27 +676,6 @@ func TestVerify(t *testing.T) {
 		t.Logf("skipped %d: %s", n, what)
 	}
 	t.Logf("%d cases: %v", len(cases), counts)
-}
-
-// miekgEarlyChecks is whether miekg's Verify passes its checks before the
-// signed data and the verifier: an RRset, the key's tag, class, algorithm,
-// owner (EqualFold), protocol 3 and ZONE flag, and the RRset's class and
-// type covered.
-func miekgEarlyChecks(sig *dns.RRSIG, k *dns.DNSKEY, rrset []dns.RR) bool {
-	return dns.IsRRset(rrset) && sig.KeyTag == k.KeyTag() && sig.Hdr.Class == k.Hdr.Class &&
-		sig.Algorithm == k.Algorithm && strings.EqualFold(sig.SignerName, k.Hdr.Name) &&
-		k.Protocol == 3 && k.Flags&dns.ZONE != 0 &&
-		rrset[0].Header().Class == sig.Hdr.Class && rrset[0].Header().Rrtype == sig.TypeCovered
-}
-
-// isSignAlgorithm is whether miekg has a verifier for the algorithm that
-// Blood does not have yet: ECDSA.
-func isSignAlgorithm(alg uint8) bool {
-	switch alg {
-	case dns.ECDSAP256SHA256, dns.ECDSAP384SHA384:
-		return true
-	}
-	return false
 }
 
 // weakKeys are Ed25519 public keys of small order: the identity point

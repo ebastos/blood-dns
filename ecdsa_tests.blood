@@ -1,0 +1,85 @@
+namespace dns
+
+// RFC 6605 section 6 examples, and keys and signatures derived from them;
+// expected outcomes come from miekg v1.1.57 `RRSIG.Verify` (Go 1.26
+// crypto/ecdsa) on the same records.
+
+// The outcome of verifying the RFC 6605 `www.example.net. A 192.0.2.1`
+// RRset with `algorithm`, the base64 `key` and `signature` and the RRSIG
+// `times` (expiration and inception), the key tag being the key's.
+priv fn ec_outcome(algorithm: u8, key: str, signature: str, times: str) -> str fails { ParseError, std.Malformed } {
+    let k = rr_of("example.net. 3600 IN DNSKEY 257 3 $algorithm $key")?
+    let tag = tag_of(k)?
+    let s = rr_of("www.example.net. 3600 IN RRSIG A $algorithm 3 3600 $times $tag example.net. $signature")?
+    outcome(s,k,[rr_of("www.example.net. 3600 IN A 192.0.2.1")?])
+}
+
+test "the RFC 6605 examples verify" {
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "ok"
+    assert ec_outcome(14,"xKYaNhWdGOfJ+nPrL8/arkwf2EY3MDJ+SErKivBVSum1w/egsXvSADtNJhyem5RCOpgQ6K8X1DRSEkrbYQ+OB+v8/uX45NBwY8rp65F6Glur8I/mlVNgF6W/qTI37m40","/L5hDKIvGDyI1fcARX3z65qrmPsVz73QD1Mr5CEqOiLP95hxQouuroGCeZOvzFaxsT8Glr74hbavRKayJNuydCuzWTSSPdz7wnqXL5bdcJzusdnI0RSMROxxwGipWcJm","20100909102025 20100812102025")? == "ok"
+    // The P-256 key under algorithm 14 is the wrong length.
+    assert ec_outcome(14,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad key"
+}
+
+test "ECDSA signatures are checked as Go checks them" {
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","AKsesC2KpofpfaAikzeqiHPm8OsmviifKDM9GD9dO3qVAcDIaaz7dI2v48Uobu1mgsDrPC3GEsSMIRp7MmzoEbpc","20100909100439 20100812100439")? == "dns: bad signature"
+    // Go accepts the high s, n - s (ECDSA signatures are malleable).
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epU/N5ZRBItyUhw615ESmX0+jpHHlTtqsOjM+GMZELSQRg==","20100909100439 20100812100439")? == "ok"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad signature"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","20100909100439 20100812100439")? == "dns: bad signature"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","/////wAAAAD//////////7zm+q2nF56E87nKwvxjJVHAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad signature"
+    // miekg splits any length in half, r the first half: an odd length
+    // moves a byte into s, and zero-padded halves keep their values.
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666V","20100909100439 20100812100439")? == "dns: bad signature"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","AKsesC2KpofpfaAikzeqiHPm8OsmviifKDM9GD9dO3qVwMhprft0ja7jxShu7WaCwS5VMxhrrO2cJsFnqeuulQs=","20100909100439 20100812100439")? == "dns: bad signature"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","AKsesC2KpofpfaAikzeqiHPm8OsmviifKDM9GD9dO3qVAMDIaa37dI2u48Uobu1mgsEuVTMYa6ztnCbBZ6nrrpUL","20100909100439 20100812100439")? == "ok"
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==","AA==","20100909100439 20100812100439")? == "dns: bad signature"
+}
+
+test "ECDSA compares r with the x of u1 G + u2 Q mod n" {
+    // Crafted: R is a point whose x is over n, r = x - n, and the key is
+    // Q = (s R - e G) / r for the RFC 6605 RRset's hash e, so only the
+    // reduced x is r.
+    assert ec_outcome(13,"NBz73b/q4lS62s77FJjTKnsgtxaksbJH6nki8HkPDg23gO2RKHNPh2yinGoimxepPQ1BT8W2Na5mDrSL9i/ADw==","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPZEZWOUE3A/uPkTPfuoCsmk6qUYrS0j0irvWYNltccoQ==","20100909100439 20100812100439")? == "ok"
+    assert ec_outcome(14,"xaA5/+Bzlzjt+ZlZnHq61qB5wHAPt4QtlGBETDsPDhu89sHzOJplW2Kf78e0+Vg46RjCptynrX/5RVzXJO1qM2HYcJ6nkoZqlmXaAeYVUPGgerf+NMiYtc+2+DDNGqVw","AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACOZknKB1M6jjvJZFUUY4T7CRupaT4//P+vWwNmWzvlSiDWFh6MX0VKiDUJkW3Ki7S","20100909102025 20100812102025")? == "ok"
+}
+
+test "ECDSA keys are decoded as miekg does and checked as Go does" {
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8N","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad key"
+    assert ec_outcome(13,"xKYaNhWdGOfJ+nPrL8/arkwf2EY3MDJ+SErKivBVSum1w/egsXvSADtNJhyem5RCOpgQ6K8X1DRSEkrbYQ+OB+v8/uX45NBwY8rp65F6Glur8I/mlVNgF6W/qTI37m40","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad key"
+    // miekg only checks the length; Go fails a point off the curve, or
+    // the zero point, as a bad signature.
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAQ==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad signature"
+    // The negated point (x, p - y) is on the curve but another key.
+    assert ec_outcome(13,"GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6eekbUtUvW6FHznkj+EPyjwBhBz/ZEUBpdCOzpNv0jDy/w==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad signature"
+    assert ec_outcome(13,"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==","20100909100439 20100812100439")? == "dns: bad signature"
+}
+
+test "the ECDSA point arithmetic handles doubling and infinity" {
+    for c in [p256(), p384()] {
+        let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+        assert on_curve(c,c.gx,c.gy)?
+        let two = jac_double(c,g)?
+        assert jac_x(c,jac_add(c,g,g)?)? == jac_x(c,two)?
+        assert jac_x(c,mul_add(c,std.bigint.BigInt.one(),g,std.bigint.BigInt.one())?)? == jac_x(c,two)?
+        assert jac_x(c,mul_add(c,std.bigint.BigInt.from_u64(2),g,std.bigint.BigInt.zero())?)? == jac_x(c,two)?
+        // (n - 1) G + G and n G are at infinity; so is the sum of nothing.
+        let n1 = c.n.sub(std.bigint.BigInt.one())
+        assert jac_x(c,mul_add(c,n1,g,std.bigint.BigInt.one())?)? == .None
+        assert jac_x(c,jac_add(c,mul_add(c,n1,g,std.bigint.BigInt.zero())?,g)?)? == .None
+        assert jac_x(c,mul_add(c,std.bigint.BigInt.zero(),g,std.bigint.BigInt.zero())?)? == .None
+        assert jac_x(c,jac_double(c,infinity())?)? == .None
+        assert jac_x(c,jac_add(c,infinity(),g)?)? == .Some(c.gx.clone())
+        assert jac_x(c,jac_add(c,g,infinity())?)? == .Some(c.gx.clone())
+        // (n - 1) G is -G: the same x.
+        assert jac_x(c,mul_add(c,n1,g,std.bigint.BigInt.zero())?)? == .Some(c.gx.clone())
+        assert !on_curve(c,c.gx,c.gy.add(std.bigint.BigInt.one()))?
+        assert !on_curve(c,c.gx.add(c.p),c.gy)?
+        assert !on_curve(c,c.gx,c.gy.add(c.p))?
+        assert mod_of(inv_mod(std.bigint.BigInt.from_u64(7),c.n)?.mul(std.bigint.BigInt.from_u64(7)),c.n)? == std.bigint.BigInt.one()
+    }
+    // 2G on P-256 (SEC 2 test vectors).
+    let c = p256()
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    assert jac_x(c,jac_double(c,g)?)? == .Some(hex_int("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"))
+}

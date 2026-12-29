@@ -261,10 +261,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   printed as miekg's `bad rrset`, `bad key`, `bad algorithm` and `bad
   signature`; `no signature found` if `sig` is not an RRSIG). The signed
   data is the RRSIG RDATA without the signature and `canonical_rrset`.
-  Ed25519 (algorithm 15, RFC 8080) and RSA (5, 7, 8 and 10: RSASHA1,
-  RSASHA1NSEC3SHA1, RSASHA256 and RSASHA512, RFC 3110 and RFC 5702) have
-  verifiers; other algorithms give `bad algorithm`, where miekg also
-  verifies ECDSA. An RSA key is decoded as miekg's `publicKeyRSA` does
+  Ed25519 (algorithm 15, RFC 8080), RSA (5, 7, 8 and 10: RSASHA1,
+  RSASHA1NSEC3SHA1, RSASHA256 and RSASHA512, RFC 3110 and RFC 5702) and
+  ECDSA (13 and 14: P-256 with SHA-256 and P-384 with SHA-384, RFC 6605)
+  have verifiers, as in miekg; other algorithms give `bad algorithm`. An
+  RSA key is decoded as miekg's `publicKeyRSA` does
   (`bad key` for a key under 66 octets, an exponent length of 0 or over
   4, a leading zero octet in the exponent or modulus, a modulus under 64
   or over 512 octets, or an exponent over 2^31-1); the signature is then
@@ -279,7 +280,17 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   M-series). There is no RSA signing. Keys of 64 octets (about 512 bits)
   up are taken, as RFC 3110 and miekg take them; those under 1024 bits
   are weak, so enforce a minimum with `key.rsa_bits()` (the modulus bit
-  length of an RSA `Dnskey`, `.None` for other keys).
+  length of an RSA `Dnskey`, `.None` for other keys). An ECDSA key is
+  decoded as miekg's `publicKeyECDSA` does: X || Y, `bad key` unless it
+  is 64 or 96 octets. The rest is Go's `ecdsa.Verify`, so the outcome is
+  `bad signature` for a key off the curve or with a coordinate not under
+  p, for r or s not in [1, n-1], and for a signature that does not
+  verify; the signature is split in half whatever its length (r first),
+  so zero-padded halves verify, and a high s (n - s) verifies. ECDSA also
+  runs on `std.bigint` in variable time, in Jacobian coordinates with the
+  point at infinity handled: a verify takes about 0.5 ms on P-256 and 1.2
+  ms on P-384, against Go's 0.035 and 0.33 ms (measured on Apple
+  M-series). There is no ECDSA signing.
   As in miekg, the caller checks the rest: that the RRSIG's owner is the
   RRset's, and the validity period. The label count is not checked
   against the owner: a count over the owner's is not rejected, though RFC
@@ -291,14 +302,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   arithmetic always gives the plain inception <= utc <= expiration, so a
   period across the 2^32 wrap is not valid; `Rrsig.valid_now()` uses the
   wall clock. Interop (`TestVerify`) signs random RRsets with miekg and
-  Ed25519 or RSA keys (512 to 4096 bits, odd sizes, exponents 3 to
-  2^31-1, both RFC 3110 exponent length forms), tampers with most (the
-  signature, every RRSIG and key field, the RRset), signs wildcards and
-  verifies their expansions, and compares the errors and validity with
-  miekg's. Known divergences:
+  Ed25519, RSA (512 to 4096 bits, odd sizes, exponents 3 to 2^31-1, both
+  RFC 3110 exponent length forms) or ECDSA keys (P-256 and P-384, Q = G
+  and Q = -G, and a key d whose signatures have r = -e / d mod n, so
+  u1 G + u2 Q is the point at infinity and must fail), tampers with most
+  (the signature, every RRSIG and key field, the RRset), signs wildcards
+  and verifies their expansions, and compares the errors and validity
+  with miekg's. Known divergences:
   - A wildcard of no labels fails as a `dns.Error`, not miekg's `bad
     rdata` (miekg cannot sign the root wildcard `*.` for this reason).
-  - miekg's ECDSA verifiers.
   - Go 1.24 and later refuse RSA keys under 1024 bits with an error of
     their own unless the main module's `go` line is older than 1.24 or
     `GODEBUG=rsa1024min=0` is set; Blood keeps miekg's 512-bit minimum
@@ -493,7 +505,6 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 
 This is not a full port of miekg/dns. It does not implement recursive
 resolution, caching, system search domains, transfers, dynamic updates,
-TSIG signing, DNSSEC signing, ECDSA verification, chain validation, DoT
-or DoH.
+TSIG signing, DNSSEC signing, chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
