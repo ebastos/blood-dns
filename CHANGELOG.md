@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+The capability split, the resolver core, and the encrypted transports.
+
+- The workspace is four packages that share `namespace dns`, so the
+  `dns.*` API is unchanged while consumers grant only what they use:
+  the pure `dns` (caps `[]`: codec, zone, DNSSEC, crypto,
+  `ClientConfig` and the new resolver core), `dns.net` (client,
+  server, `SystemTransport`), `dns.dot` (RFC 7858, over `tls`/`tls.io`)
+  and `dns.doh` (RFC 8484, over `http`), each fetchable alone with
+  `blood pkg add github:ebastos/blood-dns@v0.4.0 [--path net|dot|doh]`.
+  Methods moved to their type's package (UPDATE, NOTIFY and AXFR/IXFR
+  builders, `ClientConfig.server_addrs`); the shared helpers that
+  crossed tiers became public (`response_matches`, `RR.pack`,
+  `unpack_into`, `RR.tsig`, `now_seconds`, `tsig_generate_packed`,
+  `tsig_sign_body`, `client_compress`).
+- Resolver core (pure, `resolver/`): the pluggable `QueryTransport`
+  service; `Config` with `Upstream` (UDP/TCP/DoT/DoH), res_send
+  failover semantics, EDNS/DO/CD and search/ndots; CNAME chasing with
+  cycle and hop limits; an RFC 2308-aware TTL cache on `std.SecureMap`
+  keyed by name/type/class/DO/CD; RFC 2782 SRV discovery with the
+  weighted selection a pure function of explicit draws; typed lookups;
+  concurrent batches deduplicated by canonical name and type.
+- `dns.net`: `SystemTransport` and `exchange_system`/`exchange_plain`.
+- `dns.dot`: `exchange_dot` (TLS 1.3, SNI, ALPN "dot", RFC 7858
+  framing, certificate path checked against the caller's trust store)
+  and `DotTransport` with failover across DoT upstreams. Tested against
+  a real loopback TLS 1.3 server under a pinned P-256 test PKI, and in
+  the Go interop suite against a Go `crypto/tls` server, beside
+  miekg's own DoT client.
+- `dns.doh`: `exchange_doh` (POST and GET, RFC 8484 section 4.1 ID
+  zeroing/restoration, status and media type checks) and `DohTransport`
+  with failover across endpoints; `doh_get_url`/`doh_decode_dns_param`
+  for DoH servers. Tested over `http.Client.Stub`.
+- `bdig`: `+dot[=server-name]` and `+doh[=endpoint]`, `transport=DOT`
+  and `transport=DOH` check expectations, and live DoT/DoH lines in
+  `tools/dig/checks.txt` (Cloudflare and Google, verified against the
+  public CAs).
+- Tests: 41 new (scripted transports, virtual-clock cache, SRV draws,
+  real loopback TLS, DoH stubs, SystemTransport failover, DoT interop),
+  plus two Tape properties (cache TTL laws, SRV ordering laws).
+- Documentation: README (the tiers and `blood pkg add`), AGENTS.md, the
+  API reference and its new Resolver and transports API map,
+  TESTING.md, PLAN.md and the design note
+  `docs/plans/2026-12-30-capability-tiers-and-transports.md`.
+
 ## 0.3.0 — 2026-12-30
 
 - `tools/dig`: `bdig`, a dig-like query CLI built on the client, with a

@@ -1,9 +1,20 @@
 # blood-dns API reference
 
-The complete API of the `dns` package: how each part works, every
+The complete API of the `dns` library: how each part works, every
 divergence from [miekg/dns](https://github.com/miekg/dns) v1.1.57, and
 the API map that holds every miekg/dns export to a Blood name or a
 reason it is not ported.
+
+One API, four capability tiers: the workspace is the pure `dns` package
+(the codec, zone parser, DNSSEC, crypto, `ClientConfig` and the resolver
+core; `caps: [.Clock, .Fs, .Random]`, all caller-provided services — it
+opens no socket, runs no process, spawns nothing), `dns.net` (`net/`:
+the client and server), `dns.dot` (`dot/`: DNS over TLS) and `dns.doh`
+(`doh/`: DNS over HTTPS).
+Every file declares `namespace dns`, so the names below are the same
+whatever the tier declares them; a consumer depends on the tiers it
+uses and grants only their caps. Methods live in the package of their
+type (a split made in 0.4.0; see docs/PLAN.md).
 
 The interop test `TestApiMap` (run by `make check`) enforces the map
 tables in this file against miekg/dns v1.1.57 and the Blood source: a
@@ -890,7 +901,8 @@ declare, or a not-ported row without a reason fails the suite. See
     miekg takes only the context's deadline there.
   - An address outside the `family` fails `NoSuitableAddress`; an
     IPv4-mapped IPv6 address is dialed as IPv4, as Go does.
-  - Not ported: `tcp-tls` (TLS is blocked, see docs/PLAN.md), Go's other
+  - Not ported: `tcp-tls` (a TLS stream is not a socket, so DoT is the
+    `dns.dot` tier's `DotTransport` instead; see below), Go's other
     networks (`unix`, `ip`), `Dialer`, `TLSConfig` and
     `SingleInflight`, a no-op in v1.1.57.
   - `TsigSecret` and `TsigProvider` are the `dns.TsigProvider` in scope
@@ -1398,6 +1410,89 @@ declare, or a not-ported row without a reason fails the suite. See
     miekg's `Transfer.In` and frame by frame, and one whose request
     failed (sent unsigned).
 
+- The resolver core (a Blood extra, pure, the `resolver/` directory)
+  runs over the pluggable `dns.QueryTransport` service: one query
+  message in, its matching response out. `provide` a tier's layer —
+  `dns.SystemTransport(config)` (dns.net, plain UDP/TCP),
+  `dns.DotTransport(config, roots)` (dns.dot) or
+  `dns.DohTransport(config)` (dns.doh) — or a test's scripted one.
+  - `dns.Config` carries the upstreams (`Upstream`: `.Udp`, `.Tcp`,
+    `.Dot`, `.Doh`), `timeout_ms`, `attempts` (2), `tcp_fallback`,
+    `edns` (`.Some(1232)`), `dnssec_ok`, `checking_disabled`,
+    `max_cname_hops` (8), `search` and `ndots`. `Config.default()`
+    names no servers — no silent third-party fallback; take them from
+    the system with `Config.from_system()` (resolv.conf, else
+    `127.0.0.1:53` as glibc and Go do) or `Config.from_client_config`.
+    Every transport layer runs the res_send loop per query: the
+    upstreams in order, `attempts` rounds, the next upstream on
+    SERVFAIL, REFUSED or NOTIMP or a failure, the first other reply the
+    result, and the last reply out of rounds (`exchange_system`,
+    `exchange_dot_upstreams`, `exchange_doh_upstreams` as functions, or
+    `exchange_plain` for one try with the rtt and transport of
+    `Client.exchange`).
+  - `dns.resolve_with_transport(name, qtype, config)` asks with a
+    random ID, EDNS and CD from the config, validates the reply
+    (`dns.response_matches`: ID, QR, opcode and questions, the check
+    `Client.exchange` applies), and follows the CNAME chain of the
+    answers until a reply has an answer of the type (CNAME and ANY
+    take the first reply's answers), merging every hop's answers into
+    the final message. A cycle, or a chain past `max_cname_hops`, fails
+    `TransportError.CnameLoop`; an rcode other than NOERROR is
+    returned, not failed — the typed `lookup_a/aaaa/txt/mx_with_transport`
+    are the ones that fail `TransportError.Response`. NODATA gives an
+    empty result.
+  - `dns.resolve_cached(cache, name, qtype, config)` puts the
+    `dns.Cache` in front: keys are the canonical name, type, class and
+    the DO and CD bits of the query (a DNSSEC reply never serves a
+    plain query), entries live as long as the smallest record TTL says
+    (RFC 2181 section 8) or, for NXDOMAIN and NODATA, the smaller of
+    the SOA TTL and its minimum (RFC 2308 section 5), and `get` counts
+    the TTLs down. The cache is a `std.SecureMap` — SipHash seeded from
+    the operating system's random source — because names are untrusted
+    keys; `Cache.new(config)` bounds it (`min_ttl_secs` 0 keeps
+    zero-TTL records out, `max_ttl_secs` 86400, `max_entries` 1024,
+    evicting expired then soonest-expiring).
+  - `dns.resolve_many_with_transport(queries, config)` resolves a batch
+    concurrently (`std.tasks.par_map`), deduplicated by canonical name
+    and type: identical queries share one exchange, one result per
+    input, in input order.
+  - RFC 2782 SRV discovery: `dns.srv_query_name(service, proto, domain)`
+    builds `_service._proto.domain.`, `extract_srv_targets` drops root
+    targets ("service not available"), `sort_srv_by_priority` orders
+    ascending, and `select_srv_order(targets, draws)` is the weighted
+    selection as a pure function of explicit draws;
+    `lookup_srv_with_transport` feeds it the OS random source.
+  - `dns.TransportError` is the failure of every transport and helper:
+    `Wire`, `Io`, `Random`, `Timeout`, `Mismatch`, `NoServers`,
+    `Unsupported { protocol }` (a layer given an upstream of another
+    tier's protocol), `Tls { detail }`, `Http { status, detail }`,
+    `BadServerName`, `Response { name, rcode }`, `CnameLoop`, 
+    `InvalidText`, `Protocol { detail }`, `Canceled`, with
+    `to_string()` for messages.
+- DNS over TLS 1.3 (RFC 7858) is the `dns.dot` tier over Blood's
+  `tls`/`tls.io` packages (pre-alpha, unaudited): 
+  `dns.exchange_dot(addr, server_name, roots, query, timeout_ms)` — SNI,
+  ALPN "dot", the certificate path checked against the caller's
+  `tls.TrustStore`, the 2-octet length framing of RFC 7858 section 3.4,
+  and the reply checked to answer the query — and the
+  `dns.DotTransport(config, roots)` layer for a `Config`'s `.Dot`
+  upstreams. DNS over HTTPS (RFC 8484) is the `dns.doh` tier over
+  Blood's `http` package: `dns.exchange_doh(endpoint, method, query,
+  timeout_ms)` — POST or GET (`?dns=base64url`), the outgoing ID zeroed
+  for HTTP caches and restored on the reply (RFC 8484 section 4.1), 2xx
+  and the media type checked — the `dns.DohTransport(config)` layer,
+  and `doh_get_url`/`doh_decode_dns_param` for DoH servers.
+  `bdig +dot[=name]` and `+doh[=endpoint]` are the CLI over them.
+- Helpers the tier split made public (Blood extras, once private to one
+  file): `dns.response_matches(request, response)` (the ID, QR, opcode
+  and question check), `RR.pack(rr, compress)` (one record as wire
+  bytes), `dns.unpack_into(w, question)` (`unpack` reading the questions
+  into a reused vector — the server's fast path), `RR.tsig(rr)` (the
+  TSIG RDATA of a record), `dns.now_seconds()` (the wall clock in
+  seconds), `dns.tsig_generate_packed` and `dns.tsig_sign_body` (the
+  signing halves of `Msg.tsig_generate`), and `dns.client_compress(m,
+  compress)` (whether a client packs an UPDATE compressed: never).
+
 ### Message API map
 
 The API map lists every name miekg v1.1.57 exports, in packages `dns`
@@ -1741,10 +1836,14 @@ docs/PLAN.md item 6, miekg client names and their Blood names:
 | `ClientConfigFromReader`       | `dns.client_config_from_bytes`        |
 | `ClientConfigFromFile`         | `dns.client_config_from_file`         |
 | `ClientConfig.NameList`        | `config.name_list(name)`              |
-| `Client.Net = "tcp-tls"` (DoT) | blocked: no TLS handshake in std      |
-| `DialWithTLS`                  | blocked, as `tcp-tls`                 |
-| `DialTimeoutWithTLS`           | blocked, as `tcp-tls`                 |
-| `Client.TLSConfig`             | blocked, as `tcp-tls`                 |
+| `Client.Net = "tcp-tls"` (DoT) | not ported: a TLS stream is not a     |
+|                                | socket; the dot tier's                |
+|                                | `DotTransport` and `exchange_dot`     |
+|                                | are the transport                     |
+| `DialWithTLS`                  | not ported, as `tcp-tls`              |
+| `DialTimeoutWithTLS`           | not ported, as `tcp-tls`              |
+| `Client.TLSConfig`             | not ported, as `tcp-tls` (the trust   |
+|                                | store is `exchange_dot`'s roots)      |
 | `Client.Dialer`                | not ported: a Go `net.Dialer`;        |
 |                                | `family` and the `*timeout_ms` fields |
 |                                | cover its use                         |
@@ -1755,6 +1854,61 @@ docs/PLAN.md item 6, miekg client names and their Blood names:
 
 DNS over TLS waits on a TLS handshake with X.509 verification, SNI and
 ALPN, which Blood 0.0.26's std does not have (see docs/PLAN.md item 6).
+
+### Resolver and transports API map
+
+docs/plans/2026-12-30-capability-tiers-and-transports.md: the Blood
+extras of the resolver core, the cache, SRV discovery and the encrypted
+transports. miekg has none of these (its callers drive a Client).
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| (none)                         | `dns.QueryTransport` (service),       |
+|                                | `dns.TransportError`,                 |
+|                                | `TransportError.to_string`            |
+| (none)                         | `dns.Upstream`, `Upstream.protocol`,  |
+|                                | `dns.DohMethod`, `dns.Config`,        |
+|                                | `Config.default`, `with_udp`,         |
+|                                | `with_tcp`, `with_dot`, `with_doh`,   |
+|                                | `Config.from_client_config`,          |
+|                                | `Config.from_system`                  |
+| (none)                         | `dns.response_matches`,               |
+|                                | `resolve_with_transport`,             |
+|                                | `resolve_cached`,                     |
+|                                | `lookup_a_with_transport`,            |
+|                                | `lookup_aaaa_with_transport`,         |
+|                                | `lookup_txt_with_transport`,          |
+|                                | `lookup_mx_with_transport`,           |
+|                                | `resolve_many_with_transport`         |
+| (none)                         | `dns.Cache`, `Cache.new`, `len`,      |
+|                                | `clear`, `get`, `put`, `invalidate`,  |
+|                                | `evict_expired`, `dns.CacheConfig`,   |
+|                                | `CacheConfig.default`,                |
+|                                | `dns.CacheKey`, `CacheKey.new`,       |
+|                                | `compute_cache_ttl`                   |
+| (none)                         | `dns.SrvTarget`, `srv_query_name`,    |
+|                                | `extract_srv_targets`,                |
+|                                | `sort_srv_by_priority`,               |
+|                                | `select_srv_order`,                   |
+|                                | `lookup_srv_with_transport`           |
+| (none)                         | `dns.SystemTransport`,                |
+|                                | `exchange_system`,                    |
+|                                | `exchange_plain` (dns.net)            |
+| (none)                         | `dns.exchange_dot`,                   |
+|                                | `DotTransport`,                       |
+|                                | `exchange_dot_upstreams` (dns.dot)    |
+| (none)                         | `dns.exchange_doh`,                   |
+|                                | `DohTransport`,                       |
+|                                | `exchange_doh_upstreams`,             |
+|                                | `doh_get_url`,                        |
+|                                | `doh_decode_dns_param`,               |
+|                                | `DOH_MEDIA_TYPE`,                     |
+|                                | `DOH_MAX_RESPONSE_BYTES` (dns.doh)    |
+| (none)                         | `dns.RR.pack`, `dns.unpack_into`,     |
+|                                | `RR.tsig`, `dns.now_seconds`,         |
+|                                | `dns.tsig_generate_packed`,           |
+|                                | `dns.tsig_sign_body`,                 |
+|                                | `dns.client_compress`                 |
 
 ### Server API map
 
@@ -1835,7 +1989,9 @@ docs/PLAN.md item 7, miekg server names and their Blood names:
 | `SessionUDP.*`,                | not ported: UDP sessions are internal |
 | `ReadFromSessionUDP`,          | to `serve` (`w.local_addr()` gives    |
 | `WriteToSessionUDP`            | the address)                          |
-| `Server.TLSConfig`,            | blocked, as `tcp-tls`                 |
+| `Server.TLSConfig`,            | blocked: RFC 9103 (DoT serving) is    |
+|                                | out of scope; DoT client is the dot   |
+|                                | tier                                 |
 | `ListenAndServeTLS`            |                                       |
 | `ConnectionStater.*`           | blocked, as `tcp-tls`                 |
 

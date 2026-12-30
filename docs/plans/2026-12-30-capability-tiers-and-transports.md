@@ -19,8 +19,8 @@ Design for the 0.4.0 release. Goals, in priority order:
 
 | Package | Directory | Caps | Contents |
 | --- | --- | --- | --- |
-| `dns` | `.` (root) | `[]` | wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig`, and the new pure resolver core: `Transport` service, `Config`, cache, SRV helpers, resolve-over-transport |
-| `dns.net` | `net/` | `[.Net, .Clock, .Random]` | `Conn`, `Client`, `Pipeline`, `client.resolve`/`lookup_host`, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
+| `dns` | `.` (root) | `[.Clock, .Fs, .Random]` | wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig`, and the new pure resolver core: `Transport` service, `Config`, cache, SRV helpers, resolve-over-transport |
+| `dns.net` | `net/` | `[.Clock, .Fs, .Net, .Random]` | `Conn`, `Client`, `Pipeline`, `client.resolve`/`lookup_host`, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
 | `dns.dot` | `dot/` | `[.Clock, .Fs, .Net, .Random]` | DNS over TLS 1.3 (RFC 7858) over `tls`/`tls.io` |
 | `dns.doh` | `doh/` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over `http` |
 
@@ -29,10 +29,16 @@ Rules that make this work, verified against blood 0.0.27:
 - Every file keeps `namespace dns`; a member's files are excluded from a
   member they are nested under, so `net/`, `dot/`, `doh/` are their own
   packages inside the root member's tree.
-- A pure package may declare functions with caller-provided `needs`
-  (`std.sys.Random`, `std.sys.Fs`, services); caps bound only what the
-  package itself provides. So `dns` has `caps: []` and still offers
-  `Cache.new` (`needs { std.sys.Random }`) and the `Transport` service.
+- In the workspace, a package's `caps` bound only what it provides, so
+  caller-provided `needs` (a clock, a random source, a file reader)
+  worked under `caps: []`. A **fetched** package is stricter: its
+  manifest must allow every `needs` its definitions declare, so the
+  root tier's caps are `[.Clock, .Fs, .Random]` — all three still
+  caller-provided services (no socket, no process, nothing spawned;
+  zone `$INCLUDE` and resolv.conf read through the caller's `Fs`,
+  TSIG/DNSSEC time through its `Clock`, query IDs and key generation
+  through its `Random`). Verified by fetching the committed revision
+  from a clone into a consumer package and building it.
 - `dns.net`/`dns.dot`/`dns.doh` depend on `dns` (and, for `dns.dot`,
   nothing else in the workspace — it does not need the client).
 

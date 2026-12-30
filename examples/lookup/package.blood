@@ -1,9 +1,9 @@
 Package {
     name: "lookup"
     entry: "lookup.main"
-    caps: [.Net, .Clock, .Random, .Env, .Stdio]
+    caps: [.Net, .Clock, .Fs, .Random, .Env, .Stdio]
     deps: [
-        Dep { name: "dns", caps: [] }
-        Dep { name: "dns.net", caps: [.Clock, .Net, .Random] }
+        Dep { name: "dns", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

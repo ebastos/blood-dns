@@ -8,6 +8,7 @@ original.
 ## Commands
 
 - Bind a fresh checkout to the Blood store (once per clone): `blood load .`
+  (after touching the fetched deps: `blood pkg lock`)
 - Fast loop: `blood test` (or `blood test path_tests.blood`)
 - Full gate (what CI runs): `make check` — `blood test`, the Go interop
   suite, `blood check`, `blood lint`, `lookup` and `dig` builds
@@ -20,12 +21,31 @@ original.
 
 ## Layout
 
-- `dns.blood` and `util.blood` at the root — the `dns` package's core types
-  and shared helpers; one directory per area:
+One `dns.*` API, four capability-tier packages (every file still declares
+`namespace dns`; consumers see one merged namespace by depending on the
+tiers they use):
+
+- `dns` — the root member, `caps: [.Clock, .Fs, .Random]` (all
+  caller-provided services: a fetched package's manifest must allow
+  everything its `needs` touch, and this tier opens no socket, runs no
+  process, spawns nothing): `dns.blood`, `util.blood`,
+  `clientconfig.blood` (resolv.conf) and one directory per area:
   `wire/` (codecs, names, presentation, code tables), `zone/` (zone file
-  parsing), `client/`, `serve/`, `dnssec/`, `crypto/` (field arithmetic and
-  HMAC) and `rr/` (further typed records). Each file declares
-  `namespace dns`; `*_tests.blood` sit beside their sources.
+  parsing), `rr/` (further typed records), `dnssec/` (verify, sign, TSIG,
+  SIG(0)), `crypto/` (field arithmetic and HMAC) and `resolver/` (the
+  `QueryTransport` service, `Config`, the TTL cache, SRV discovery, the
+  resolve helpers).
+- `dns.net` (`net/`, caps `[.Net, .Clock, .Random]`) — the client
+  (`Conn`, `Client`, `Pipeline`, `client.resolve`), the server (`Server`,
+  `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport`.
+- `dns.dot` (`dot/`) — DNS over TLS 1.3 over Blood's `tls`/`tls.io`
+  (pre-alpha, unaudited).
+- `dns.doh` (`doh/`) — DNS over HTTPS over Blood's `http`.
+
+`*_tests.blood` sit beside their sources; `net/test_support.blood` holds
+the net tests' private copies of the pure package's test helpers. The
+other members: `interop/` (the Go oracle and tests), `bench/`,
+`examples/lookup/`, `tools/dig/` (`bdig`, including `--check`).
 - `wire/codes.blood` — type, class, opcode and rcode code tables
 - `util.blood` — label helpers, `is_duplicate`, `dedup`, `id`
 - `interop/` — Go tests against miekg/dns v1.1.57; `interop/main.blood`
@@ -36,7 +56,9 @@ original.
   checks in `checks.txt`)
 - `docs/API.md` — API reference and the miekg/dns API map (enforced by
   `TestApiMap`); `docs/TESTING.md` — suite details; `docs/PLAN.md` —
-  design notes and history
+  design notes and history; `docs/plans/` — per-feature designs (the
+  capability split and the transports are
+  `docs/plans/2026-12-30-capability-tiers-and-transports.md`)
 
 ## Decisions
 
@@ -46,6 +68,10 @@ original.
 | Porting a miekg export? | Add its row to the matching "API map" table in `docs/API.md` and the declaration in the package | Leaving it unmapped — `TestApiMap` fails |
 | Adding a Blood-only extra (e.g. `Pipeline`, `Client.lookup`)? | Say it is a Blood extra in `docs/API.md` | Giving it a miekg-shaped name |
 | Need a helper? | Check `std` and packages first: `blood map --sig 'std.*<kw>*'`, `blood pkg search <kw>` | Hand-rolling it |
+| Code belongs to a new capability? | Put it in the tier package with that cap (`net/`, `dot/`, `doh/`), same namespace, and add the tier to the consumer's `deps` | Widening an existing tier's caps, or bloating the pure `caps: []` package |
+| A method on a type? | Declare it in the package that declares the type (the compiler refuses otherwise) | A method in another package on a foreign type |
+| Untrusted map keys? | `std.SecureMap` (seeded SipHash; the cache uses it) | `std.Map`/`std.Set`/the `cache` package (all unseeded by their own docs) |
+| Encrypted transports? | Use the caller's `tls.TrustStore`; provide `tls.Unaudited` yourself only in tests and tools | Trusting `tls`/`http` in production paths (unaudited; see SECURITY.md) |
 | Parsing untrusted wire or zone data? | Return a typed `dns.Error`; bound allocation; add fuzz-style cases | `[i]` indexing or `unwrap` on input |
 
 ## Workflows
@@ -100,7 +126,30 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
   `docs/API.md` tables and the `.blood` declarations; renaming an export or
   dropping a table row fails the suite. Change both together.
 - **A fresh clone needs `blood load .`** before the store-backed compiler
-  can build it.
+  can build it (and `blood pkg lock` after changing the tls/http deps of
+  `dot/`, `doh/`, `tools/dig` or `interop/`).
+- **The four packages share `namespace dns`, but each symbol belongs to
+  its package.** A consumer needs the tier in `deps` to reach its names
+  (`dns.Client` is `dns.net`'s); and a method must live in the type's
+  package, which is why the UPDATE/NOTIFY/AXFR builders and
+  `ClientConfig.server_addrs` moved to the root in 0.4.0.
+- **`fork` bodies must not fail.** Wrap a failing server task so its
+  errors fold into a value (report with `dbg`, wake any channel the test
+  waits on), or the fork is refused.
+- **A fetched package's `caps` must allow every `needs` it declares**
+  (a caller-provided service still needs the cap when fetched), which
+  is why the root tier is `[.Clock, .Fs, .Random]` and why `doh/`,
+  `tools/dig` and `interop/` take `tls`, `tls.io`, `http` and
+  `schedule` as direct deps.
+- **Workspace grants are bounded by the root package's caps.**
+  That is why `doh/`, `tools/dig` and `interop/` take `tls`, `tls.io`,
+  `http` and `schedule` as direct deps instead: a direct dep's authority
+  stays on its `Dep` edge, and a `Grant { via: ["http", ...] }` in
+  workspace.blood exceeds the pure root's ceiling.
+- **The tests use `std.sim` for scripted plain networks and the real
+  loopback for TLS, DoT and server tasks** (`fork` + `Host` +
+  `PoolTasks`, as `net/serve_tests.blood` and `dot/dot_tests.blood`
+  do).
 - **`interop/go.mod` stays at Go 1.23; CI pins Go 1.26.** The module's
   `go 1.23` directive keeps the GODEBUG default `rsa1024min=0` under
   Go 1.24+ toolchains, so crypto/rsa accepts RSA keys under 1024 bits as

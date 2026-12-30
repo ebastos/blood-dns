@@ -541,3 +541,70 @@ test "property: reverse_addr reverses IPv4 octets and IPv6 nibbles" (seed: u64, 
         }
     }
 }
+
+test "property: cache TTLs clamp, count down and expire on their own clock" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Random.Live } {
+        for _ in 0..20 {
+            let r = Msg.reply(Msg.query(1,"a.example.",A),NOERROR)
+            let orig: Vec<u32> = []
+            for _ in 0..1+t.pick(4) {
+                let ttl = t.uint_span(0,3600).to_u32()
+                orig.push(ttl)
+                r.answer.push(RR { name: "a.example.", ttl, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+            }
+            let cfg = CacheConfig {
+                min_ttl_secs: t.uint_span(0,10).to_u32(),
+                max_ttl_secs: t.uint_span(60,86400).to_u32(),
+                max_entries: 8,
+            }
+            let computed = compute_cache_ttl(r,cfg) ?? return assert false
+            assert computed >= cfg.min_ttl_secs && computed <= cfg.max_ttl_secs
+            let cache = Cache.new(cfg)?
+            let key = CacheKey.new("a.example",A)?
+            cache.put(key,r.clone(),0)
+            let elapsed = t.uint_span(0,computed.to_u64()+5)
+            let hit = cache.get(key,elapsed*1000000000)
+            // A zero TTL is never served; past the computed TTL the
+            // entry is gone; before it the hit has every TTL counted
+            // down by the elapsed whole seconds, at zero at most.
+            if computed == 0 || elapsed > computed.to_u64() {
+                assert hit.is_none()
+            } else if hit is .Some(h) {
+                assert h.answer.len() == orig.len()
+                for i in 0..orig.len() {
+                    let want: u32 = if elapsed >= orig[i].to_u64() { 0 } else { (orig[i].to_u64()-elapsed).to_u32() }
+                    assert h.answer[i].ttl == want
+                }
+            } else { assert false }
+        }
+    }
+}
+
+test "property: SRV selection is a stable priority-ordered permutation" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let targets: Vec<SrvTarget> = []
+        for i in 0..1+t.pick(8) {
+            targets.push(SrvTarget {
+                priority: t.uint_span(0,3).to_u16(),
+                weight: t.uint_span(0,100).to_u16(),
+                port: (i+1).to_u16(),
+                target: "t${i}.example.",
+            })
+        }
+        let draws: Vec<u64> = []
+        for _ in 0..targets.len() { draws.push(t.uint_span(0,999)) }
+        let order = select_srv_order(targets.view_of(),draws.view_of())
+        // Every target appears exactly as often as it went in.
+        assert order.len() == targets.len()
+        for i in 0..targets.len() {
+            let want: u64 = 0
+            let got: u64 = 0
+            for x in targets { if x == targets[i] { want += 1 } }
+            for x in order { if x == targets[i] { got += 1 } }
+            assert got == want
+        }
+        // Priorities never decrease, and the order is deterministic.
+        for i in 1..order.len() { assert order[i].priority >= order[i-1].priority }
+        assert select_srv_order(targets.view_of(),draws.view_of()) == order
+    }
+}

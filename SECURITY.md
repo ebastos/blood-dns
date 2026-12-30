@@ -25,8 +25,13 @@ within a few days.
 - **Pre-alpha toolchain.** blood-dns is built on Blood, which is
   pre-1.0. Blood's standard-library crypto and BLAKE3 code are unaudited.
   Do not rely on blood-dns for production security decisions yet.
-- **No transport security.** DNS over TLS and DNS over HTTPS are not
-  implemented. Plain DNS is unauthenticated; use a trusted resolver.
+- **Transport security is pre-alpha.** DNS over TLS (RFC 7858, the
+  `dns.dot` tier) and DNS over HTTPS (RFC 8484, `dns.doh`) run on
+  Blood's own `tls`, `tls.io` and `http` packages, which are pre-alpha
+  and unaudited like `std.crypto`: certificate paths are checked, but
+  do not rely on them for production security decisions. Plain DNS
+  (the `dns` and `dns.net` tiers) is unauthenticated; use a trusted
+  resolver.
 - **DNSSEC.** The library verifies RRSIGs (Ed25519, ECDSA P-256/P-384 and
   RSA) and validates NSEC/NSEC3 denial of existence, but chain validation
   and trust-anchor policy are the caller's responsibility. Signing and key

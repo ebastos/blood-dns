@@ -254,7 +254,7 @@ type bloodAPI struct {
 	consts   map[string]string          // const: its value
 }
 
-var bloodDecl = regexp.MustCompile(`^pub (?:linear )?(?:fn|struct|enum|const|service|layer|type) (?:dns\.)?([A-Za-z0-9_.]+)`)
+var bloodDecl = regexp.MustCompile(`^pub (?:linear |shareable )?(?:fn|struct|enum|const|service|layer|type) (?:dns\.)?([A-Za-z0-9_.]+)`)
 var bloodConst = regexp.MustCompile(`^pub const ([A-Z0-9_]+): [a-z0-9]+ = (.+?)\s*(//.*)?$`)
 var fieldList = regexp.MustCompile(`\{[^{}]*\}`)
 

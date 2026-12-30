@@ -99,8 +99,22 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## Risks to check first
 
-- Crypto and TLS support in Blood's stdlib. Items 4 and 5 are done; DoT is blocked on a TLS handshake (Blood 0.0.26).
+- Crypto and TLS support in Blood's stdlib. Items 4 and 5 are done; DoT
+  landed in 0.4.0 on Blood's own `tls`/`tls.io` packages (pre-alpha,
+  unaudited) as the `dns.dot` tier — `Client.Net = "tcp-tls"` stays
+  unported, a TLS stream being no socket. DoH is the `dns.doh` tier on
+  `http`.
 - Concurrency primitives for a multi-worker server. The pipelined client avoids needing them; see item 6.
+
+## History
+
+- 0.4.0: the capability split (four packages, one `namespace dns`, the
+  pure root at `caps: []`), the resolver core (`QueryTransport`,
+  `Config`, CNAME chasing, the RFC 2308 cache, RFC 2782 SRV discovery,
+  deduplicated batches), the encrypted transports (`dns.dot`, RFC 7858,
+  over tls/tls.io; `dns.doh`, RFC 8484, over http), DoT interop against
+  a Go TLS server, and `bdig` `+dot`/`+doh` with live checks. Design:
+  `docs/plans/2026-12-30-capability-tiers-and-transports.md`.
 
 ## Definition of done
 

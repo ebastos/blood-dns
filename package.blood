@@ -1,6 +1,14 @@
+/// The `dns` library's pure tier: the wire codec, names, presentation,
+/// zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto,
+/// ClientConfig and the resolver core. It opens no socket, runs no
+/// process and spawns nothing: the clock, a random source and (for
+/// $INCLUDE, resolv.conf and Config.from_system) a file reader are
+/// caller-provided services - granted here, so a consumer of the
+/// fetched package passes them on its Dep edge and can inject its own
+/// in tests.
 Package {
     name: "dns"
     version: "0.4.0"
-    caps: []
-    test_caps: [.Fs, .Random, .Scheduler]
+    caps: [.Clock, .Fs, .Random]
+    test_caps: [.Clock, .Fs, .Random, .Scheduler]
 }

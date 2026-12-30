@@ -83,6 +83,54 @@ all 1182 exports of `dns` and `dnsutil` are covered, 1064 with a Blood
 name and 118 not ported, blocked or not applicable, each with a reason
 (see the Message API map for its rules).
 
+## Resolver core, encrypted transports
+
+The pure resolver core (`resolver/`) is tested over scripted
+`QueryTransport` layers (a layer answering from a table of questions,
+in `resolver/resolve_tests.blood`): the CNAME chase (single, inline and
+multi-hop chains, cycles, the hop limit), a non-NOERROR rcode returned
+rather than failed (the typed lookups are what fail `Response`), reply
+validation (`Mismatch` for a forged ID or another question), EDNS and
+CD taken from the `Config`, the typed lookups, the batch resolution
+(deduplicated by canonical name and type — a counting layer on a
+`std.sync` atomic proves one exchange for three spellings — with
+results in input order), and `resolve_cached` on a virtual clock
+(`std.sys.Clock.Test`), TTLs counted down to the smallest TTL's expiry.
+The cache laws (`resolver/cache_tests.blood`) cover cacheability
+(RFC 2181 section 8 for positive answers, RFC 2308 section 5 for
+negative ones, neither for TC or other rcodes or a negative answer
+without a SOA), the countdown, the DO/CD/type/class part of the key,
+and the bounded eviction; two Tape properties (`property_tests.blood`,
+catalogued in `agony/property-catalog.md`) pin the TTL clamp/countdown
+and the SRV ordering laws. `resolver/srv_tests.blood` pins the RFC 2782
+weighted selection as a function of explicit draws.
+
+The transports are tested against real peers:
+
+- `dns.net` (`net/transport_tests.blood`): `SystemTransport` on the
+  loopback with forked server tasks — failover to the next upstream on
+  SERVFAIL, the last reply out of rounds, a silent server timing out,
+  `Unsupported` for an encrypted upstream, and a `resolve` that chases
+  a CNAME end to end.
+- `dns.dot` (`dot/dot_tests.blood`): a real loopback TLS 1.3 server
+  (`tls.io`'s server handshake) under a pinned P-256 test PKI — a full
+  exchange, a wrong server name failing the certificate check, a bad
+  name, a closed port, a listener that never handshakes, and
+  `DotTransport` driving a chase.
+- `dns.doh` (`doh/doh_tests.blood`): `http.Client.Stub` routes — the
+  POST wire form (`application/dns-message`, the zeroed ID on the
+  wire, RFC 8484 section 4.1, restored on the reply), the GET `?dns=`
+  parameter decoded back, non-2xx and wrong Content-Type as `Http`, a
+  stub timeout as `Timeout`, and `DohTransport` failing over from a
+  SERVFAIL endpoint to a NOERROR one while driving `resolve`. (DoH has
+  no Go interop peer: `http.Client.Live` verifies against the system
+  roots, so a test CA cannot be used.)
+- The Go interop suite (`interop/dot_test.go`): a Go `crypto/tls` 1.3
+  server wrapping miekg/dns, queried by the oracle's `dot` mode
+  (`exchange_dot` with the served CA as its trust store) and by
+  miekg's own `tcp-tls` client — the same rcode and answers, the
+  query's ID back — with a wrong server name failing both.
+
 ## Live resolver checks (`bdig`)
 
 `tools/dig` is a dig-like CLI built on the client, with a `--check` mode
