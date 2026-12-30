@@ -102,8 +102,21 @@ pub const ANSWER_TIMEOUT_MS: u32 = 60000
 /// over TCP; with both set neither is applied, as in miekg's
 /// `listenTCP`, though `SO_REUSEADDR` is always on, as Go sets it on
 /// every listener. Over UDP Blood's std cannot set either. miekg's
-/// `DecorateReader`, `DecorateWriter` and `tcp-tls` are not ported, and
-/// `TsigSecret` and `TsigProvider` are PLAN item 7f.
+/// `DecorateReader`, `DecorateWriter` and `tcp-tls` are not ported.
+///
+/// TSIG: miekg's `TsigProvider` and `TsigSecret` fields are the ambient
+/// `dns.TsigProvider` of the `serve` call (`TsigProvider.Keyring` for a
+/// `TsigSecret` map, each key held to its algorithm). As miekg's
+/// `serveDNS`, the loop verifies each request whose last additional
+/// record is TSIG before a worker runs the handler, which runs whatever
+/// the outcome and reads it from `ResponseWriter.tsig_status`; replies
+/// the handler gives a TSIG record are signed as the loop sends them
+/// (see `ResponseWriter.write_msg`), only for a request that verified,
+/// under its key. The HMACs are made on the loop's task, as the
+/// provider (its keys) cannot be shared with the workers: a worker packs
+/// the reply and sends the body (TSIG stripped) and the TSIG record, and
+/// the loop only runs the HMAC over them and appends the record, so each
+/// signed request and reply costs the loop an HMAC over it.
 pub struct Server {
     pub transport: Transport = .Udp,
     pub family: Family = .Any,
@@ -169,8 +182,11 @@ pub fn ServerControl.close(move c: ServerControl) {
 /// TCP connection was closed and each such datagram's handling ended
 /// there (its writes before the failure sent). A handler a deadline or a
 /// shutdown cut off counts too if it failed for it (a write failing
-/// `ConnError.Closed`). The failures themselves are not kept, since
-/// `serve` cannot show a handler's error type.
+/// `ConnError.Closed`). A reply the loop failed to sign (see
+/// `ResponseWriter.write_msg`) counts too, its `TsigError` or `Error`
+/// the failure, though the handler may have succeeded. The failures
+/// themselves are not kept, since `serve` cannot show a handler's error
+/// type.
 pub fn ServerControl.handler_failures(c: ServerControl) -> u64 {
     c.failures.with({ a => a.load(.SeqCst) })
 }
@@ -246,7 +262,7 @@ pub fn Server.listen(s: Server, addr: std.sys.SocketAddr) -> std.os.Fd needs { s
 
 /// miekg `ListenAndServe`: `listen` at `addr`, then `serve`.
 pub fn Server.listen_and_serve<F: std.Show>(s: Server, addr: std.sys.SocketAddr, ctl: ServerControl, handler: (mut ResponseWriter, Msg) -> Result<(), F>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
     let fd = s.listen(addr)?
     s.serve(move fd,ctl,handler,.Some(addr))?
 }
@@ -277,8 +293,10 @@ priv const WAKE_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
 /// `.AlreadyStarted`.
 ///
 /// The handler runs on `s.workers` tasks forked in the caller's
-/// `std.tasks` scope; the `accept` check and
-/// its reject replies run in the loop, before a worker is asked. A
+/// `std.tasks` scope; the `accept` check, its reject replies and the
+/// TSIG check run in the loop before a worker is asked, and the replies'
+/// MACs as the loop sends them (with the `dns.TsigProvider` of this
+/// call; see `Server`). A
 /// TCP answer streams as it is written (see `Server`). Over UDP a
 /// datagram that comes while `UDP_BACKLOG` wait for a worker is
 /// dropped, as a full socket buffer drops it.
@@ -295,7 +313,7 @@ priv const WAKE_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
 /// accepting 100 ms; any other fails `serve`, as miekg's fails on a
 /// permanent one.
 pub fn Server.serve<F: std.Show>(s: Server, move fd: std.os.Fd, ctl: ServerControl, handler: (mut ResponseWriter, Msg) -> Result<(), F>, local: Option<std.sys.SocketAddr> = .None)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
     let listeners: Vec<std.os.Fd> = []
     listeners.push(move fd)
     defer drop_listeners(move listeners)
@@ -408,8 +426,8 @@ priv struct WorkCfg {
 // frame's with the stream its answer goes back on, or a datagram's and
 // its sender.
 priv enum Job {
-    Tcp { request: Msg, sink: std.sync.Sink<StreamItem> },
-    Udp { request: Msg, peer: std.sys.SocketAddr },
+    Tcp { request: Msg, tsig: TsigState, sink: std.sync.Sink<StreamItem> },
+    Udp { request: Msg, tsig: TsigState, peer: std.sys.SocketAddr },
 }
 
 priv fn drop_job(move j: Job) {
@@ -420,9 +438,11 @@ priv fn drop_job(move j: Job) {
 }
 
 // A UDP answer back to the loop, which owns the socket.
+// Its messages are signed there, as the request's `tsig` allows.
 priv struct UdpReply {
     peer: std.sys.SocketAddr,
-    out: Vec<Vec<u8>>,
+    out: Vec<Outbound>,
+    tsig: TsigState,
     failed: bool,
 }
 
@@ -456,19 +476,21 @@ priv fn worker<F: std.Show>(jobs: std.sync.Channel<Job>, kits: std.sync.Channel<
             .None => break
         }
         match move job {
-            .Tcp { request, sink } => {
+            .Tcp { request, tsig, sink } => {
                 let w = stream_writer(cfg.local,cfg.max_queued,Stream { sink, waker: kit.waker.share() })
+                w.tsig = tsig
                 let failed = handler_failed(ctl,handler(mut w,request))
                 // False once the loop let the connection go: nothing to do.
                 let _ = end_stream(move w,failed)
             }
-            .Udp { request, peer } => {
+            .Udp { request, tsig, peer } => {
                 let w = new_writer(.Udp,cfg.local,.Some(peer),cfg.max_queued)
+                w.tsig = tsig.clone()
                 let failed = handler_failed(ctl,handler(mut w,request))
                 let out = w.out.clone()
                 drop_writer(move w)
                 // Closed once the loop has stopped: the answer is dropped.
-                let _ = kit.replies.send(UdpReply { peer, out, failed }).is_ok()
+                let _ = kit.replies.send(UdpReply { peer, out, tsig, failed }).is_ok()
                 kit.waker.wake()
             }
         }
@@ -519,7 +541,7 @@ priv fn loop_end(move end: LoopEnd) -> Option<bool> fails { std.sys.IoError, Ser
 // The UDP loop and its workers: Some(timed_out) once shut down, None
 // when cancelled.
 priv fn serve_udp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, waker: std.sys.Waker, ctl: ServerControl, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> Option<bool>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
     let n = worker_count(s)
     let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued } }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(UDP_BACKLOG)
@@ -536,7 +558,7 @@ priv fn serve_udp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut pol
 
 // Run the UDP loop with its workers.
 priv fn udp_pool<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, local: std.sys.SocketAddr, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<UdpReply>, kits: std.sync.Channel<Kit>, cfg: WorkCfg, n: u64, handler: (mut ResponseWriter, Msg) -> Result<(), F>, mut end: LoopEnd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } {
     if n == 0 {
         udp_run(s,mut listeners,mut poller,ctl,local,jobs,replies,mut end)
         // A worker blocked on a full reply channel ends too.
@@ -557,7 +579,7 @@ priv fn drop_reply(move r: UdpReply) {
 }
 
 priv fn udp_run(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, local: std.sys.SocketAddr, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<UdpReply>, mut end: LoopEnd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
     end = try { LoopEnd.Done { outcome: udp_loop(s,listeners[0],mut poller,ctl,local,jobs,replies)? } } catch {
         std.sys.IoError { kind, path } => LoopEnd.Io { e: std.sys.IoError { kind, path: path.clone() } }
         e => LoopEnd.Server { e }
@@ -572,7 +594,7 @@ priv fn udp_run(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Po
 // As miekg's, a shutdown stops the reads but waits, the socket open, for
 // the requests taken to be answered, up to its deadline.
 priv fn udp_loop(s: Server, fd: std.os.Fd, mut poller: std.sys.Poller, ctl: ServerControl, local: std.sys.SocketAddr, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<UdpReply>) -> Option<bool>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ServerError } {
     let size = if s.udp_size == 0 { MIN_MSG_SIZE.to_u64() } else { s.udp_size.to_u64() }
     let max_queued = if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued }
     let events: Vec<std.sys.PollEvent> = []
@@ -625,16 +647,17 @@ priv fn udp_loop(s: Server, fd: std.os.Fd, mut poller: std.sys.Poller, ctl: Serv
                 let w = new_writer(.Udp,local,.Some(peer.addr),max_queued)
                 let (_, screened) = respond_screen(buf.view_range(0,n),mut w,s.accept)
                 let out = w.out.clone()
+                let tsig = w.tsig.clone()
                 drop_writer(move w)
                 let request = match move screened {
                     .Some(r) => r
                     .None => {
                         // A reject reply, sent here, or nothing.
-                        send_datagrams_quiet(fd,peer.addr,out)
+                        send_datagrams_quiet(fd,ctl,peer.addr,no_tsig(),out)
                         continue
                     }
                 }
-                match jobs.try_send(.Udp { request, peer: peer.addr }) {
+                match jobs.try_send(.Udp { request, tsig, peer: peer.addr }) {
                     .Ok(_) => pending += 1
                     // Every worker busy and UDP_BACKLOG waiting: dropped.
                     .Err(.Full { item }) => drop_job(move item)
@@ -648,13 +671,13 @@ priv fn udp_loop(s: Server, fd: std.os.Fd, mut poller: std.sys.Poller, ctl: Serv
 // Send the answers the workers have made. A failed handler's writes go
 // out; with `stop` it then fails `.HandlerFailed`.
 // The replies taken are returned.
-priv fn send_replies(fd: std.os.Fd, ctl: ServerControl, replies: std.sync.Channel<UdpReply>, stop: bool) -> u64 needs { std.sys.Net } fails { ServerError } {
+priv fn send_replies(fd: std.os.Fd, ctl: ServerControl, replies: std.sync.Channel<UdpReply>, stop: bool) -> u64 needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } fails { ServerError } {
     let taken: u64 = 0
     loop {
         match replies.try_recv() {
             .Ok(r) => {
                 taken += 1
-                send_datagrams_quiet(fd,r.peer,r.out)
+                send_datagrams_quiet(fd,ctl,r.peer,r.tsig,r.out)
                 if r.failed && stop { stop_failed(ctl)? }
             }
             .Err(_) => return taken
@@ -679,9 +702,16 @@ priv fn handler_failed<F: std.Show>(ctl: ServerControl, ran: Result<(), F>) -> b
 }
 
 // Each datagram as the socket takes it, without waiting: from one it
-// refuses on, the answer is dropped.
-priv fn send_datagrams_quiet(fd: std.os.Fd, to: std.sys.SocketAddr, out: Vec<Vec<u8>>) needs { std.sys.Net } {
-    for packet in out {
+// refuses on, the answer is dropped. Each is signed as it goes, as the
+// request's `tsig` allows; from one that fails to sign on, the answer
+// is dropped too, the failure counted.
+priv fn send_datagrams_quiet(fd: std.os.Fd, ctl: ServerControl, to: std.sys.SocketAddr, tsig: TsigState, out: Vec<Outbound>) needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } {
+    let chain = tsig_chain(tsig,false)
+    for o in out {
+        let packet = match seal_text(mut chain,o,std.u64.MAX) {
+            .Ok(p) => p
+            .Err(e) => { note_failure(ctl,e); return }
+        }
         let sent = try std.sys.Net.send_to(fd,to,packet.view_of())
         if sent is .Err(_) { return }
     }
@@ -717,6 +747,10 @@ priv struct TcpConn {
     close_after: bool,
     // Its handler failed with stop_on_handler_failure.
     fatal: bool,
+    // The answer's TSIG MAC chain, and whether a message of it failed to
+    // sign: the rest is dropped.
+    // The answer's TSIG.
+    tsig: TsigChain,
 }
 
 // The TCP settings, defaults applied, in nanoseconds.
@@ -753,7 +787,7 @@ priv const ACCEPT_PAUSE_NS: u64 = 100000000
 // The TCP loop and its workers: Some(timed_out) once shut down, None
 // when cancelled.
 priv fn serve_tcp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, waker: std.sys.Waker, ctl: ServerControl, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> Option<bool>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
     let lim = tcp_limits(s,local)
     let n = worker_count(s)
     let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued } }
@@ -773,7 +807,7 @@ priv fn serve_tcp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut pol
 
 // Run the TCP loop with its workers.
 priv fn tcp_pool<F: std.Show>(mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, jobs: std.sync.Channel<Job>, kits: std.sync.Channel<Kit>, cfg: WorkCfg, n: u64, handler: (mut ResponseWriter, Msg) -> Result<(), F>, mut end: LoopEnd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } {
     if n == 0 {
         // The connections (and so their streams) close as tcp_loop
         // returns, which ends a worker's wait on a stalled client.
@@ -790,7 +824,7 @@ priv fn tcp_pool<F: std.Show>(mut listeners: Vec<std.os.Fd>, mut poller: std.sys
 }
 
 priv fn tcp_run(mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, jobs: std.sync.Channel<Job>, mut end: LoopEnd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
     end = try { LoopEnd.Done { outcome: tcp_loop(mut listeners,mut poller,ctl,lim,jobs)? } } catch {
         std.sys.IoError { kind, path } => LoopEnd.Io { e: std.sys.IoError { kind, path: path.clone() } }
         e => LoopEnd.Server { e }
@@ -806,7 +840,7 @@ priv fn shut_down(ctl: ServerControl, end: LoopEnd) {
 }
 
 priv fn tcp_loop(mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, jobs: std.sync.Channel<Job>) -> Option<bool>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ServerError } {
     let conns: Vec<TcpConn> = []
     defer drop_conns(move conns)
     let accepting = true
@@ -918,7 +952,7 @@ priv fn accept_ready(l: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Tc
         next += 1
         let reg = try std.sys.Poll.register_fd(mut poller,peer.borrow(),std.sys.Token { raw: token },std.sys.Interest.of(.Readable))
         if reg is .Err(_) { std.sys.Net.close_quiet(move peer); continue }
-        conns.push(TcpConn { fd: peer, token, input: std.bytes.Bytes.with_capacity(2), need: 2, out: std.bytes.Bytes.new(), sent: 0, deadline: std.sys.Clock.now()+lim.read_ns, answer_deadline: 0, queries: 0, stream: .None, want: WANT_READ, close_after: false, fatal: false })
+        conns.push(TcpConn { fd: peer, token, input: std.bytes.Bytes.with_capacity(2), need: 2, out: std.bytes.Bytes.new(), sent: 0, deadline: std.sys.Clock.now()+lim.read_ns, answer_deadline: 0, queries: 0, stream: .None, want: WANT_READ, close_after: false, fatal: false, tsig: tsig_chain(no_tsig(),true) })
     }
     false
 }
@@ -952,6 +986,7 @@ priv fn drop_conn(move c: TcpConn) needs { std.sys.Net } {
 priv fn drop_item(move item: StreamItem) {
     match move item {
         .Frame { .. } => ()
+        .Signed { .. } => ()
         .End { .. } => ()
     }
 }
@@ -998,9 +1033,9 @@ priv fn set_want(mut c: TcpConn, mut poller: std.sys.Poller, want: u8) needs { s
 
 // An event on the connection with `token`, if still open.
 priv fn conn_ready(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, ctl: ServerControl, token: u64, lim: TcpLimits, jobs: std.sync.Channel<Job>, stopping: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { ServerError } {
     let i = find_conn(conns,token) ?? return
-    let keep = if answering(conns[i]) { advance(mut conns[i],mut poller,lim,stopping) } else { read_conn(mut conns[i],mut poller,lim,jobs,stopping) }
+    let keep = if answering(conns[i]) { advance(mut conns[i],mut poller,ctl,lim,stopping) } else { read_conn(mut conns[i],mut poller,ctl,lim,jobs,stopping) }
     if !keep { close_fatal(mut conns,mut poller,ctl,i)? }
 }
 
@@ -1014,20 +1049,20 @@ priv fn close_fatal(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, ctl: Se
 
 // Move on the connections whose handler runs: take what they wrote.
 priv fn pump_streams(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, stopping: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServerError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { ServerError } {
     let i = conns.len()
     while i > 0 {
         i -= 1
         if conns[i].stream.is_none() { continue }
-        let keep = advance(mut conns[i],mut poller,lim,stopping)
+        let keep = advance(mut conns[i],mut poller,ctl,lim,stopping)
         if !keep { close_fatal(mut conns,mut poller,ctl,i)? }
     }
 }
 
 // Read what is there of the frame; once whole, hand it to a worker.
 // False to close: the stream ended or failed.
-priv fn read_conn(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits, jobs: std.sync.Channel<Job>, stopping: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn read_conn(mut c: TcpConn, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, jobs: std.sync.Channel<Job>, stopping: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
     loop {
         let got = try std.sys.Net.recv_upto(c.fd,mut c.input,c.need-c.input.len())
         let n = match got {
@@ -1058,15 +1093,24 @@ priv fn read_conn(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits, jo
         .Some(r) => r
         .None => {
             // A reject reply, sent from here, or nothing.
-            for frame in w.out { queue_frame(mut c,frame.view_of(),lim) }
+            for o in w.out {
+                match o {
+                    .Wire { data } => queue_frame(mut c,data.view_of(),lim)
+                    .Signed { .. } => ()
+                }
+            }
             drop_writer(move w)
             if stopping || (lim.limit != -1 && c.queries >= lim.limit) { c.close_after = true }
-            return advance(mut c,mut poller,lim,stopping)
+            return advance(mut c,mut poller,ctl,lim,stopping)
         }
     }
+    let tsig = w.tsig.clone()
     drop_writer(move w)
+    // Each request's answer chains from its own MAC, the full variables
+    // first.
+    c.tsig = tsig_chain(tsig,true)
     let ch: std.sync.Channel<StreamItem> = std.sync.Channel.new(STREAM_DEPTH)
-    let job = Job.Tcp { request, sink: ch.sink() }
+    let job = Job.Tcp { request, tsig, sink: ch.sink() }
     let old = std.mem.replace(mut c.stream,.Some(ch))
     match move old {
         .Some(o) => o.close_drain({ move item => drop_item(move item) })
@@ -1087,14 +1131,14 @@ priv fn read_conn(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits, jo
 // Take the frames the worker has streamed while under a frame waits to
 // be sent, and send what the socket takes. False to close: a failed
 // send, or the answer sent with `close_after`.
-priv fn advance(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits, stopping: bool) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn advance(mut c: TcpConn, mut poller: std.sys.Poller, ctl: ServerControl, lim: TcpLimits, stopping: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
     loop {
         // Whether the stream was seen empty: past that, the worker wakes
         // the loop for what it sends.
         let empty = false
         while c.out.len()-c.sent < 65537 && c.stream.is_some() {
-            if !take_item(mut c,lim,stopping) {
+            if !take_item(mut c,ctl,lim,stopping) {
                 empty = true
                 break
             }
@@ -1147,14 +1191,34 @@ priv fn queue_frame(mut c: TcpConn, data: [u8], lim: TcpLimits) needs { std.sys.
 }
 
 // Take one item of the stream: false if none is there.
-priv fn take_item(mut c: TcpConn, lim: TcpLimits, stopping: bool) -> bool needs { std.sys.Clock } {
+priv fn take_item(mut c: TcpConn, ctl: ServerControl, lim: TcpLimits, stopping: bool) -> bool needs { std.sys.Clock, dns.TsigProvider } {
     let got = match c.stream {
         .Some(ch) => ch.try_recv()
         .None => return false
     }
     match move got {
         .Ok(.Frame { data }) => {
+            c.tsig.messages += 1
             queue_frame(mut c,data.view_of(),lim)
+            true
+        }
+        .Ok(.Signed { body, rr }) => {
+            match seal_text(mut c.tsig,.Signed { body, rr },65535) {
+                .Ok(p) => queue_frame(mut c,p.view_of(),lim)
+                .Err(e) => {
+                    // The chain is broken: the rest of the answer is
+                    // dropped, the handler's later writes fail Closed,
+                    // and the connection is closed once what came before
+                    // is sent.
+                    note_failure(ctl,e)
+                    c.close_after = true
+                    let ch = c.stream.take()
+                    match move ch {
+                        .Some(o) => o.close_drain({ move item => drop_item(move item) })
+                        .None => ()
+                    }
+                }
+            }
             true
         }
         .Ok(.End { failed, closed, hijacked }) => {

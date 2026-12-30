@@ -62,6 +62,11 @@ pub enum TsigError {
     /// (`TsigProvider.Pinned`), even for a key that is held. miekg has no
     /// such check; its text is miekg's `ErrKey`.
     BadKey,
+    /// Blood's server only (miekg has no such check): a reply it will not
+    /// sign, as that would make a MAC for a request that did not verify
+    /// (see `ResponseWriter.write_msg`), or a BADKEY or BADSIG record
+    /// (no MAC) after the first message of an answer.
+    Refused,
 }
 
 pub fn TsigError.to_string(e: TsigError) -> str {
@@ -77,6 +82,7 @@ pub fn TsigError.to_string(e: TsigError) -> str {
         .EmptyKey => "dns: empty TSIG secret",
         .Secret => "dns: no secrets defined",
         .BadKey => "dns: bad key",
+        .Refused => "dns: TSIG signing refused",
     }
 }
 
@@ -415,26 +421,42 @@ priv fn tsig_generate_packed(m: Msg, request_mac: [u8], timers_only: bool, now: 
     let n = m.additional.len()
     if n == 0 || m.additional[n-1].rtype() != TSIG { fail TsigError.NotLast }
     let rr = m.additional[n-1].clone()
-    let stub = tsig_of(rr) ?? fail TsigError.NotLast
+    let _ = tsig_of(rr) ?? fail TsigError.NotLast
     let body = m.clone()
     body.additional.truncate(n-1)
-    let wire = body.pack(compress)?
+    tsig_sign_body(body.pack(compress)?,rr,request_mac,timers_only,now,false)?
+}
+
+// Sign `body`, a message packed without its TSIG record, with the TSIG
+// record `rr` (its stub): the signed message and its MAC. With
+// `skip_unsigned`, a BADKEY or BADSIG record, which has no MAC, is
+// added without laying out the data a MAC would be over (which fails
+// `.HexOverflow` for a 1-octet request MAC, as in miekg).
+priv fn tsig_sign_body(move body: Vec<u8>, rr: RR, request_mac: [u8], timers_only: bool, now: u64, skip_unsigned: bool) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
+    let stub = tsig_of(rr) ?? fail TsigError.NotLast
+    if body.len() < 12 { fail Error.ShortPacket }
+    let wire = move body
     if stub.time_signed == 0 { stub.time_signed = now }
     if stub.fudge == 0 { stub.fudge = TSIG_FUDGE }
+    let count = be16(wire.view_of(),10)
     set_u16_at(mut wire,0,stub.orig_id)
-    let data = tsig_buffer(wire.view_of(),rr.name,rr.ttl,stub,request_mac,timers_only)?
     let t = stub.clone()
     t.time_signed = 0
     t.mac = []
-    if stub.error != BADKEY && stub.error != BADSIG {
-        t.mac = dns.TsigProvider.generate(RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(stub.clone()) },data.view_of())?
-        t.time_signed = stub.time_signed
+    let no_mac = stub.error == BADKEY || stub.error == BADSIG
+    if !(no_mac && skip_unsigned) {
+        let data = tsig_buffer(wire.view_of(),rr.name,rr.ttl,stub,request_mac,timers_only)?
+        if !no_mac {
+            t.mac = dns.TsigProvider.generate(RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(stub.clone()) },data.view_of())?
+            t.time_signed = stub.time_signed
+        }
     }
     let mac = t.mac.clone()
     let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
     put_record(mut e,RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(t) })?
     for b in e.buf.view_of() { wire.push(b) }
-    set_u16_at(mut wire,10,n.to_u16())
+    if count == 0xffff { fail Error.TooLarge }
+    set_u16_at(mut wire,10,count+1)
     (wire, mac)
 }
 

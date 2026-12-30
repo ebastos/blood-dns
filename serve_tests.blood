@@ -38,7 +38,7 @@ priv fn sv_answer(mut w: ResponseWriter, r: Msg) needs { std.sys.Clock } fails {
 }
 
 // What serve returned, as text.
-priv fn sv_serve(s: Server, move fd: std.os.Fd, ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn sv_serve(s: Server, move fd: std.os.Fd, ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } {
     s.serve(move fd,ctl,{ w, r => try sv_handle(mut w,r) },.Some(std.sys.SocketAddr.localhost(0))) catch {
         std.sys.IoError { kind, .. } => return "io $kind"
         ServerError.HandlerFailed => return ServerError.HandlerFailed.to_string()
@@ -471,7 +471,7 @@ priv fn sv_slow_client(ctl: ServerControl, transport: Transport) -> str needs { 
     "$out ${sv_stop(ctl,0)}"
 }
 
-priv fn sv_slow_run(s: Server) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+priv fn sv_slow_run(s: Server) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, ConnError, ServerError } {
     let transport = s.transport
     let ctl = ServerControl.new()
     defer ctl.close()
@@ -524,7 +524,7 @@ priv fn sv_stream_client(ctl: ServerControl, pause_ms: u64) -> str needs { std.s
     "$out ${sv_stop(ctl,0)}"
 }
 
-priv fn sv_stream(pause_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError, ConnError } {
+priv fn sv_stream(pause_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, ServerError, ConnError } {
     // No frame fits, but max_queued caps no stream: the 6.5 MB answer
     // streams, STREAM_DEPTH frames queued at most.
     let s = Server { transport: .Tcp, max_queued: 100 }
@@ -583,7 +583,7 @@ priv fn sv_busy_client(ctl: ServerControl, timeout_ms: u32) -> str needs { std.s
     "$out ${sv_stop(ctl,0)}"
 }
 
-priv fn sv_busy_run(timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+priv fn sv_busy_run(timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, ConnError, ServerError } {
     let s = Server { transport: .Tcp }
     let ctl = ServerControl.new()
     defer ctl.close()
@@ -637,7 +637,7 @@ priv fn sv_fail_client(ctl: ServerControl, then: bool) -> str needs { std.sys.Ne
     "$out ${sv_stop(ctl,0)}"
 }
 
-priv fn sv_fail_run(s: Server, then: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+priv fn sv_fail_run(s: Server, then: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, ConnError, ServerError } {
     let ctl = ServerControl.new()
     defer ctl.close()
     let fd = s.listen(std.sys.SocketAddr.localhost(0))?
@@ -992,7 +992,7 @@ priv fn sv_udp_busy_client(ctl: ServerControl, timeout_ms: u32) -> str needs { s
     "$out ${sv_stop(ctl,0)}"
 }
 
-priv fn sv_udp_busy_run(timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+priv fn sv_udp_busy_run(timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, ConnError, ServerError } {
     let s = Server { transport: .Udp }
     let ctl = ServerControl.new()
     defer ctl.close()

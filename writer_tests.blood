@@ -11,6 +11,14 @@ priv fn wr_answer(m: Msg) -> Msg {
     r
 }
 
+// A queued message's octets; empty for one to be signed.
+priv fn wr_wire(o: Outbound) -> Vec<u8> {
+    match o {
+        .Wire { data } => data.clone()
+        .Signed { .. } => []
+    }
+}
+
 test "writes after close fail with miekg's messages" {
     let w = wr_new(.Udp)
     defer drop_writer(move w)
@@ -46,7 +54,7 @@ test "write counts the TCP prefix and caps a frame at 65535 octets" {
     let small: Vec<u8> = [9, 8]
     assert t.write(small.view_of())? == 4
     // Queued unframed; respond_tcp_once frames them.
-    assert t.out.len() == 2 && t.out[1] == small
+    assert t.out.len() == 2 && wr_wire(t.out[1]) == small
 }
 
 test "write_msg packs without compression unless asked" {
@@ -55,9 +63,9 @@ test "write_msg packs without compression unless asked" {
     defer drop_writer(move w)
     w.write_msg(wr_answer(q))?
     w.write_msg(wr_answer(q),true)?
-    assert w.out[0] == wr_answer(q).pack(false)?
-    assert w.out[1] == wr_answer(q).pack(true)?
-    assert w.out[1].len() < w.out[0].len()
+    assert wr_wire(w.out[0]) == wr_answer(q).pack(false)?
+    assert wr_wire(w.out[1]) == wr_answer(q).pack(true)?
+    assert wr_wire(w.out[1]).len() < wr_wire(w.out[0]).len()
 }
 
 test "the writer reports the addresses it was given" {
@@ -148,7 +156,7 @@ priv fn wr_drain(client: std.os.Fd, want: u64) -> Vec<Msg> needs { std.sys.Net, 
 
 test "respond_udp_once sends every write in order and reports close and hijack" {
     let q = Msg.query(5,"a.example.",A)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move server)
         let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -171,7 +179,7 @@ test "respond_udp_once sends every write in order and reports close and hijack" 
 
 test "respond_udp_once sends a failed handler's writes, then fails" {
     let q = Msg.query(5,"a.example.",A)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move server)
         let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -195,7 +203,7 @@ test "respond_udp_once sends a failed handler's writes, then fails" {
 test "respond_udp_once caps the queue at max_queued" {
     let q = Msg.query(5,"a.example.",A)
     let one = wr_answer(q).pack(false)?.len()
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move server)
         let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -214,7 +222,7 @@ test "respond_udp_once caps the queue at max_queued" {
 test "respond_udp_once sends the reject reply without running the handler" {
     let q = Msg.query(5,"a.example.",A)
     q.flags = q.flags | (UPDATE << 11)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dns.TsigProvider.None } {
         let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move server)
         let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?

@@ -26,6 +26,7 @@ priv fn stream_verify_text(mut s: TsigStream, w: [u8], now: u64) -> str needs { 
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
         TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
         e => "unpack $e",
     }
 }
@@ -44,6 +45,7 @@ priv fn stream_sign_text(mut s: TsigStream, m: Msg, now: u64) -> str needs { dns
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
         TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
         e => "unpack $e",
     }
 }

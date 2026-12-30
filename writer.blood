@@ -54,7 +54,7 @@ pub linear struct ResponseWriter {
     local: std.sys.SocketAddr,
     remote: Option<std.sys.SocketAddr>,
     // The datagrams or frame payloads to send, in order.
-    out: Vec<Vec<u8>>,
+    out: Vec<Outbound>,
     // The octets `out` will send (TCP prefixes included), and the cap.
     queued: u64,
     max_queued: u64,
@@ -62,7 +62,55 @@ pub linear struct ResponseWriter {
     hijacked: bool,
     // Over TCP from Server.serve: the frames go to the loop as written.
     stream: Option<Stream>,
+    // The request's TSIG status, and the MAC its answer chains from.
+    tsig: TsigState,
 }
+
+// A message to send: its octets, or one to sign where it is sent (the
+// `TsigProvider` is not the worker's), in order with the others: packed
+// without its TSIG record, and that record (no MAC yet).
+priv enum Outbound {
+    Wire { data: Vec<u8> },
+    Signed { body: Vec<u8>, rr: RR },
+}
+
+// What the server found of a request's TSIG: `status` for
+// `tsig_status`; and, if its MAC verified (status `.None` or `.Time`),
+// the MAC its answer chains from, its key and algorithm (`pin`), the
+// only ones its answer may be signed with, and its time signed and
+// fudge, for a BADTIME answer. A request that did not verify (or had no
+// TSIG) has none of them: no answer to it is signed.
+priv struct TsigState {
+    status: Option<TsigError>,
+    mac: Vec<u8>,
+    pin: Option<TsigPin>,
+    time_signed: u64,
+    fudge: u16,
+}
+
+priv fn no_tsig() -> TsigState { TsigState { status: .None, mac: [], pin: .None, time_signed: 0, fudge: 0 } }
+
+// An answer's TSIG as it is sent: the MAC the next signed message
+// chains from, the request's pin (dropped by a BADKEY or BADSIG message,
+// after which nothing more is signed), its time and fudge, and the
+// messages sent so far. Over TCP every message after the first is signed
+// timers-only (RFC 8945 section 5.3.1); over UDP each has the full
+// variables, as miekg's.
+priv struct TsigChain {
+    mac: Vec<u8>,
+    pin: Option<TsigPin>,
+    time_signed: u64,
+    fudge: u16,
+    tcp: bool,
+    messages: u64,
+}
+
+priv fn tsig_chain(st: TsigState, tcp: bool) -> TsigChain {
+    TsigChain { mac: st.mac.clone(), pin: st.pin.clone(), time_signed: st.time_signed, fudge: st.fudge, tcp, messages: 0 }
+}
+
+// The octets a signed message's MAC may add, at most: HMAC-SHA512's.
+priv const TSIG_MAC_ROOM: u64 = 64
 
 /// The default `max_queued` of the `respond_` calls: 4 MiB.
 pub const MAX_QUEUED: u64 = 4194304
@@ -77,6 +125,8 @@ pub const STREAM_DEPTH: u64 = 4
 priv enum StreamItem {
     // A frame's payload, unprefixed.
     Frame { data: Vec<u8> },
+    // A message to sign, chaining the answer's MAC (as `Outbound`).
+    Signed { body: Vec<u8>, rr: RR },
     // The handler returned.
     End { failed: bool, closed: bool, hijacked: bool },
 }
@@ -89,11 +139,11 @@ priv linear struct Stream {
 }
 
 priv fn new_writer(transport: Transport, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, max_queued: u64 = MAX_QUEUED) -> ResponseWriter {
-    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .None }
+    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .None, tsig: no_tsig() }
 }
 
 priv fn stream_writer(local: std.sys.SocketAddr, max_queued: u64, move stream: Stream) -> ResponseWriter {
-    ResponseWriter { transport: .Tcp, local, remote: .None, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .Some(stream) }
+    ResponseWriter { transport: .Tcp, local, remote: .None, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .Some(stream), tsig: no_tsig() }
 }
 
 // Free a writer, its writes left unsent.
@@ -121,8 +171,8 @@ priv fn end_stream(move w: ResponseWriter, failed: bool) -> bool {
         .None => return false
     }
     let open = true
-    for packet in out {
-        if open { open = st.sink.send(.Frame { data: packet.clone() }).is_ok() }
+    for o in out {
+        if open { open = st.sink.send(stream_item(o)).is_ok() }
     }
     if open { open = st.sink.send(.End { failed, closed, hijacked }).is_ok() }
     st.waker.wake()
@@ -148,11 +198,87 @@ pub fn ResponseWriter.remote_addr(w: ResponseWriter) -> Option<std.sys.SocketAdd
 /// miekg `WriteMsg`: pack `m` and `write` it, with compression only if
 /// asked (miekg packs with `m.Compress`, false unless set). It fails
 /// `.WriteMsgAfterClose` after `close`.
+///
+/// If the last additional record of `m` is TSIG (`Msg.set_tsig`), `m` is
+/// signed as miekg's server signs it (`tsig_generate_with`), with the
+/// ambient `TsigProvider` of the `serve` or `respond_` call, chaining the
+/// request's MAC, then each signed message's, through the answer. Over
+/// TCP every message of an answer after the first (an AXFR's) is signed
+/// with the timers alone, as RFC 8945 section 5.3.1 and miekg's
+/// `Transfer.Out` have it (miekg leaves that to the handler's
+/// `TsigTimersOnly(true)`); over UDP each has the full variables. A
+/// time signed of 0 is the time it is signed. The handler adds the
+/// record; nothing is signed unless it does.
+///
+/// RFC 8945 section 5.3, stricter than miekg: a MAC is made only for a
+/// request whose MAC verified (`tsig_status` `.None`, or `.Time`, whose
+/// BADTIME answer is signed), and only with its key and algorithm
+/// (`TsigProvider.Pinned`, `.BadKey` otherwise). Otherwise the reply is
+/// refused (`TsigError.Refused`), as is a MAC for an unsigned request:
+/// miekg signs with whatever key the handler names, chaining the MAC of
+/// a request that failed, which makes it a signing oracle. A record
+/// whose error is BADKEY or BADSIG goes with no MAC (RFC 8945 section
+/// 5.3.2) whatever the request, but only as the first message of an
+/// answer (it would reset the chain), and nothing after it is signed.
+/// A BADTIME record with time signed 0 is given the request's time
+/// signed and fudge (if its own is 0) and, if its other data is empty,
+/// the server's time as 48 bits (RFC 8945 section 5.2.3).
+///
+/// The message is packed here, so packing errors are the handler's, but
+/// the MAC is made where the message is sent, as the provider cannot
+/// reach a worker task: by the `respond_` call once the handler returns
+/// (which fails with the provider's error, or `.Refused`, the messages
+/// before it sent), or by the server loop as it takes the message, which
+/// on failure sends no more of the answer and counts it in
+/// `ServerControl.handler_failures` with its error (it never stops a
+/// server with `stop_on_handler_failure`, as a cut connection does
+/// not); over TCP the connection then closes once what came before is
+/// sent, and the handler's later writes fail `ConnError.Closed`. A signed
+/// message counts its octets and 64 more (`TSIG_MAC_ROOM`, HMAC-SHA512's
+/// MAC) toward `max_queued`, and over TCP fails `ConnError.MessageTooLarge`
+/// if they pass 65535. A custom `TsigProvider` whose MACs are longer
+/// fails over TCP past 65535 octets when signed, and over UDP is not
+/// checked: such a datagram may be longer than counted.
 pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = false) fails { Error, WriterError, ConnError } {
     if w.closed { fail WriterError.WriteMsgAfterClose }
-    let packet = m.pack(compress)?
-    let _ = w.write(packet.view_of())?
+    let n = m.additional.len()
+    let signed = n > 0 && m.additional[n-1].rtype() == TSIG && tsig_of(m.additional[n-1]).is_some()
+    if !signed {
+        let packet = m.pack(compress)?
+        let _ = w.write(packet.view_of())?
+        return
+    }
+    let rr = m.additional[n-1].clone()
+    let body = m.clone()
+    body.additional.truncate(n-1)
+    let packed = body.pack(compress)?
+    // The record less its MAC, encoded here so its errors are the
+    // handler's too.
+    let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+    put_record(mut e,rr)?
+    let len = packed.len()+e.buf.len()
+    if w.transport is .Tcp && len+TSIG_MAC_ROOM > 65535 { fail ConnError.MessageTooLarge }
+    let _ = w.put(.Signed { body: packed, rr },len,TSIG_MAC_ROOM)?
 }
+
+/// miekg `TsigStatus`: `.None` if the request had no TSIG record last in
+/// its additional section, or if it verified (`tsig_verify_with`, at the
+/// wall-clock time, with the ambient `TsigProvider` of the `serve` or
+/// `respond_` call, before the handler runs); otherwise why not. The
+/// handler runs in any case, as in miekg, so check the status before
+/// trusting a signed request (`r.tsig().is_some()` and `tsig_status()`
+/// `.None`), and answer a failed one as RFC 8945 section 5.3.2 says
+/// (NOTAUTH with the TSIG error BADSIG, BADKEY or BADTIME).
+///
+/// Stricter than miekg: the default `TsigProvider.None` checks too, so a
+/// signed request to a server with no keys is `.Secret`, where miekg,
+/// with neither `TsigSecret` nor `TsigProvider`, skips the check and
+/// reports nil, as for a verified one. As in miekg the key's name and
+/// algorithm come from the request (use `TsigProvider.Keyring`, which
+/// holds each key to its algorithm), and there is no replay check: the
+/// same request verifies again within its fudge (300 seconds by
+/// default) of its time signed.
+pub fn ResponseWriter.tsig_status(w: ResponseWriter) -> Option<TsigError> { w.tsig.status }
 
 /// miekg `Write`: send `data` as it is, returning the octets it sends
 /// (over TCP, the 2-octet prefix too, as Go's `Write` counts them). Over
@@ -164,28 +290,132 @@ pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = 
 /// and fails `ConnError.Closed` once the loop has let the connection go.
 pub fn ResponseWriter.write(mut w: ResponseWriter, data: [u8]) -> u64 fails { WriterError, ConnError } {
     if w.closed { fail WriterError.WriteAfterClose }
+    w.put(.Wire { data: data.to_vec() },data.len(),0)?
+}
+
+// Queue or stream `o`, of `len` octets and up to `room` more once sent
+// (a MAC): the octets it sends, as `write` counts them.
+priv fn ResponseWriter.put(mut w: ResponseWriter, move o: Outbound, len: u64, room: u64) -> u64 fails { WriterError, ConnError } {
     let n = match w.transport {
-        .Udp => data.len()
+        .Udp => len
         .Tcp => {
-            if data.len() > 65535 { fail ConnError.MessageTooLarge }
-            data.len()+2
+            if len > 65535 { fail ConnError.MessageTooLarge }
+            len+2
         }
     }
     match w.stream {
         .Some(st) => {
             // Not queued, so not capped: waits while the loop holds
             // STREAM_DEPTH frames unsent.
-            let sent = st.sink.send(.Frame { data: data.to_vec() }).is_ok()
+            let sent = st.sink.send(stream_item(o)).is_ok()
             st.waker.wake()
             if !sent { fail ConnError.Closed }
             return n
         }
         .None => ()
     }
-    if n > w.max_queued-w.queued { fail WriterError.QueueFull }
-    w.out.push(data.to_vec())
-    w.queued += n
+    if w.max_queued-w.queued < n || w.max_queued-w.queued-n < room { fail WriterError.QueueFull }
+    w.out.push(move o)
+    w.queued += n+room
     n
+}
+
+priv fn stream_item(o: Outbound) -> StreamItem {
+    match o {
+        .Wire { data } => .Frame { data: data.clone() }
+        .Signed { body, rr } => .Signed { body: body.clone(), rr: rr.clone() }
+    }
+}
+
+// The octets of `o`, the next message of the answer whose TSIG is `c`:
+// a `Signed` one signed with the `TsigProvider` at `now`, if it may be
+// (see `ResponseWriter.write_msg`).
+priv fn seal(mut c: TsigChain, o: Outbound, now: u64) -> Vec<u8> needs { dns.TsigProvider } fails { TsigError, Error } {
+    let first = c.messages == 0
+    c.messages += 1
+    match o {
+        .Wire { data } => data.clone()
+        .Signed { body, rr } => {
+            let t = tsig_of(rr) ?? fail TsigError.NotLast
+            let no_mac = t.error == BADKEY || t.error == BADSIG
+            if no_mac && !first { fail TsigError.Refused }
+            if !no_mac && c.pin.is_none() { fail TsigError.Refused }
+            if t.error == BADTIME && t.time_signed == 0 {
+                t.time_signed = c.time_signed
+                if t.fudge == 0 { t.fudge = c.fudge }
+                if t.other.is_empty() { t.other = u48_bytes(now) }
+            }
+            let stub = RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(t) }
+            let timers = c.tcp && !first
+            let (wire, mac) = match c.pin {
+                .Some(pin) => provide { dns.TsigProvider.Pinned(pin) } { tsig_sign_body(body.clone(),stub,c.mac.view_of(),timers,now,true)? }
+                .None => tsig_sign_body(body.clone(),stub,[],timers,now,true)?
+            }
+            if no_mac { c.pin = .None }
+            c.mac = mac
+            wire
+        }
+    }
+}
+
+// `v` as 48 bits, big-endian.
+priv fn u48_bytes(v: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..6u64 { b.push(((v >> (40-8*i)) & 0xff).to_u8()) }
+    b
+}
+
+// `seal`, a message over `limit` octets failing too (`Error.TooLarge`),
+// its failure as its text.
+priv fn seal_text(mut c: TsigChain, o: Outbound, limit: u64) -> Result<Vec<u8>, str> needs { dns.TsigProvider, std.sys.Clock } {
+    try {
+        try {
+            let p = seal(mut c,o,now_seconds())?
+            if p.len() > limit { fail Error.TooLarge }
+            .Ok(p)
+        } catch {
+            Error.ShortPacket => .Err("${Error.ShortPacket}")
+            Error.InvalidName => .Err("${Error.InvalidName}")
+            Error.BadPointer => .Err("${Error.BadPointer}")
+            Error.InvalidRecord => .Err("${Error.InvalidRecord}")
+            Error.InvalidMessage => .Err("${Error.InvalidMessage}")
+            Error.TooLarge => .Err("${Error.TooLarge}")
+            Error.Timeout => .Err("${Error.Timeout}")
+            Error.Mismatch => .Err("${Error.Mismatch}")
+            Error.Truncated => .Err("${Error.Truncated}")
+            Error.InvalidTimeout => .Err("${Error.InvalidTimeout}")
+            Error.RandomUnavailable => .Err("${Error.RandomUnavailable}")
+            e => fail e
+        }
+    } catch { e => .Err("$e") }
+}
+
+// The request's TSIG, as miekg's `serveDNS` checks it: none unless its
+// last additional record is TSIG; then verified against no request MAC
+// at the wall-clock time. Only a request whose MAC verified (`.None`, or
+// `.Time`, whose BADTIME answer is signed with it, RFC 8945 section
+// 5.3.2) keeps its MAC and key for its answer; miekg keeps the MAC
+// whatever the outcome.
+priv fn check_tsig(wire: [u8], request: Msg) -> TsigState needs { dns.TsigProvider, std.sys.Clock } {
+    let rr = request.tsig() ?? return no_tsig()
+    let t = tsig_of(rr) ?? zero_tsig()
+    let status: Option<TsigError> = try {
+        try {
+            let _ = tsig_verify_with(wire,[],false,now_seconds())?
+            .None
+        } catch {
+            // Not reached: `request` is `wire` decoded.
+            Error.ShortPacket | Error.InvalidName | Error.BadPointer | Error.InvalidRecord | Error.InvalidMessage | Error.TooLarge | Error.Timeout | Error.Mismatch | Error.Truncated | Error.InvalidTimeout | Error.RandomUnavailable => .Some(TsigError.Sig)
+            e => fail e
+        }
+    } catch { e => .Some(e) }
+    let verified = match status {
+        .None => true
+        .Some(.Time) => true
+        .Some(_) => false
+    }
+    if !verified { return TsigState { status, mac: [], pin: .None, time_signed: 0, fudge: 0 } }
+    TsigState { status, mac: t.mac.clone(), pin: .Some(TsigPin.of(rr)), time_signed: t.time_signed, fudge: t.fudge }
 }
 
 /// miekg `Close`: no more writes. Over UDP it leaves the socket alone,
@@ -226,8 +456,16 @@ pub struct Served {
 /// then stops the sends, and the handler's failure is the one raised. A send that fails
 /// fails the call, after the writes before it went out, and the
 /// `Served` is lost.
+///
+/// TSIG as on `Server.serve`: a request whose last additional record is
+/// TSIG is verified with the ambient `dns.TsigProvider` before the
+/// handler runs (`ResponseWriter.tsig_status`), and the replies given a
+/// TSIG record are signed as they are sent (`ResponseWriter.write_msg`);
+/// one that fails to sign (or is refused, `TsigError.Refused`) fails
+/// the call with its `TsigError` or
+/// `Error`, like a send that fails.
 pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> () fails E, accept: Option<fn(Header) -> MsgAcceptAction> = .None, max_queued: u64 = MAX_QUEUED) -> Served
-    needs { std.sys.Net } fails { std.sys.IoError, Error, E } {
+    needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError, E } {
     let buf = std.bytes.Bytes.new()
     let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
     let w = new_writer(.Udp,local,.Some(peer.addr),max_queued)
@@ -236,13 +474,14 @@ pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut 
     // A failed handler's writes are sent before its failure is raised,
     // as well as they go: the handler's failure is the one raised.
     let sent = false
-    defer if !sent { send_datagrams(fd,peer.addr,w.out) ?? () }
+    let chain = tsig_chain(w.tsig,false)
+    defer if !sent { send_datagrams(fd,peer.addr,mut chain,w.out) ?? () }
     match move request {
         .Some(r) => handler(mut w,r)?
         .None => ()
     }
     sent = true
-    send_datagrams(fd,peer.addr,w.out)?
+    send_datagrams(fd,peer.addr,mut chain,w.out)?
     Served { action, closed: w.closed, hijacked: w.hijacked }
 }
 
@@ -254,7 +493,7 @@ pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut 
 /// too; on `Served.closed` or `.hijacked` the caller is to read no more
 /// requests from the connection.
 pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, handler: (mut ResponseWriter, Msg) -> () fails E, accept: Option<fn(Header) -> MsgAcceptAction> = .None, max_queued: u64 = MAX_QUEUED) -> Served
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error, E } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError, E } {
     if timeout_ms == 0 { fail .InvalidTimeout }
     let timeout = timeout_ms.to_u64()*1000000
     std.sys.Net.set_nonblocking(fd,true)?
@@ -266,39 +505,50 @@ pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAdd
     let (action, request) = respond_screen(input.view_of(),mut w,accept)
     // As in respond_udp_once.
     let sent = false
-    defer if !sent { send_frames(fd,mut wt,timeout,w.out) ?? () }
+    let chain = tsig_chain(w.tsig,true)
+    defer if !sent { send_frames(fd,mut wt,timeout,mut chain,w.out) ?? () }
     match move request {
         .Some(r) => handler(mut w,r)?
         .None => ()
     }
     sent = true
-    send_frames(fd,mut wt,timeout,w.out)?
+    send_frames(fd,mut wt,timeout,mut chain,w.out)?
     Served { action, closed: w.closed, hijacked: w.hijacked }
 }
 
 // Screen `wire`: the action taken, and the request if the handler is
-// to run; a reject reply is queued.
-priv fn respond_screen(wire: [u8], mut w: ResponseWriter, accept: Option<fn(Header) -> MsgAcceptAction>) -> (MsgAcceptAction, Option<Msg>) {
+// to run, its TSIG checked into `w`; a reject reply is queued.
+priv fn respond_screen(wire: [u8], mut w: ResponseWriter, accept: Option<fn(Header) -> MsgAcceptAction>) -> (MsgAcceptAction, Option<Msg>) needs { dns.TsigProvider, std.sys.Clock } {
     match move screen(wire,accept) {
         .Silent => (.Ignore, .None)
         .Unsent { action } => (action, .None)
         .Reply { action, wire: reply } => {
             // Sent as miekg's WriteMsg sends it, outside the cap.
-            w.out.push(reply)
+            w.out.push(.Wire { data: reply })
             (action, .None)
         }
-        .Handle { request } => (.Accept, .Some(request))
+        .Handle { request } => {
+            w.tsig = check_tsig(wire,request)
+            (.Accept, .Some(request))
+        }
     }
 }
 
-priv fn send_datagrams(fd: std.os.Fd, to: std.sys.SocketAddr, out: Vec<Vec<u8>>) needs { std.sys.Net } fails { std.sys.IoError } {
-    for packet in out { let _ = std.sys.Net.send_to(fd,to,packet.view_of())? }
+// Send the datagrams, each signed if it is to be as it goes.
+priv fn send_datagrams(fd: std.os.Fd, to: std.sys.SocketAddr, mut chain: TsigChain, out: Vec<Outbound>) needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError } {
+    for o in out {
+        let packet = seal(mut chain,o,now_seconds())?
+        let _ = std.sys.Net.send_to(fd,to,packet.view_of())?
+    }
 }
 
 // Write the frames, within `timeout` from now: the handler's time is not
 // the writes'.
-priv fn send_frames(fd: std.os.Fd, mut wt: Waiter, timeout: u64, out: Vec<Vec<u8>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+priv fn send_frames(fd: std.os.Fd, mut wt: Waiter, timeout: u64, mut chain: TsigChain, out: Vec<Outbound>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError } {
     wt.deadline = std.sys.Clock.now()+timeout
-    for packet in out { write_frame(fd,mut wt,packet.view_of())? }
+    for o in out {
+        let packet = seal(mut chain,o,now_seconds())?
+        write_frame(fd,mut wt,packet.view_of())?
+    }
 }

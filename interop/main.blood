@@ -105,7 +105,7 @@ priv fn failed_line(log: Vec<str>) -> str {
 // respond_script, printing the port and then a served_line for each.
 // Over TCP a closed or hijacked connection is closed and the next
 // accepted.
-priv fn responder(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.Error, dns.ConnError } {
+priv fn responder(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, dns.TsigProvider } fails { std.sys.IoError, dns.Error, dns.ConnError, dns.TsigError } {
     let addr = std.sys.SocketAddr.localhost(0)
     let fd = if tcp { std.sys.Net.listen(addr,std.sys.ListenOptions {})? } else { std.sys.Net.socket(.V4,.Datagram)? }
     defer std.sys.Net.close_quiet(move fd)
@@ -204,7 +204,7 @@ priv fn loop_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> ne
 
 priv fn loop_arg(i: u64) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.arg(i) ?? "0")).ok() ?? 0 }
 
-priv fn loop_serve(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dns.ServerError } {
+priv fn loop_serve(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, dns.ServerError } {
     s.serve(move fd,ctl,{ w, q => loop_result(mut w,q) },.Some(std.sys.SocketAddr.localhost(0)))?
     "ok"
 }
@@ -212,7 +212,7 @@ priv fn loop_serve(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) ->
 // serve-loop <udp|tcp> <max_tcp_queries> <read_ms> <idle_ms> <udp_size>
 // [max_queued] [workers]: a dns.Server on loopback running loop_handle, printing the port, a
 // line per request, the shutdown lines and "served <result>".
-priv fn server_loop() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dns.ConnError, dns.ServerError } {
+priv fn server_loop() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, dns.ConnError, dns.ServerError } {
     let s = dns.Server {
         transport: if (std.sys.Env.arg(1) ?? "") == "tcp" { .Tcp } else { .Udp },
         family: .Ipv4,
@@ -234,6 +234,101 @@ priv fn server_loop() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.P
         stopped = t.join_ok()
     }
     std.sys.Stdio.write_out("${stopped}served $served\n")?
+}
+
+// The zone's SOA, first and last in serve-tsig's AXFR (serial 1).
+priv fn tsig_serve_soa(name: str) -> dns.RR {
+    dns.RR { name: name.clone(), ttl: 60, data: .Soa(dns.Soa { ns: "ns.$name", mbox: "h.$name", serial: 1, refresh: 2, retry: 3, expire: 4, minimum: 5 }) }
+}
+
+// serve-tsig's handler, as servetsig_test.go's miekg one: an `axfr<n>.`
+// name gets n messages of one A record each (the SOA first and last),
+// signed under the request's key if its tsig_status is none (each later
+// one timers-only, as miekg's Transfer.Out has it); any other a NOERROR
+// reply whose TXT is the status ("nil" or its error), signed if it
+// verified, NOTAUTH with TSIG error BADTIME (signed) or BADKEY or BADSIG
+// (no MAC, RFC 8945 section 5.3.2) if not; forge.* signed regardless.
+priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool fails { dns.Error, dns.WriterError, dns.ConnError } {
+    if r.question.len() != 1 { return true }
+    let name = r.question[0].name
+    let status = w.tsig_status()
+    let key = r.tsig()
+    let algorithm = match key { .Some(rr) => match rr.data { .Tsig(t) => t.algorithm.clone(), _ => "" }, .None => "" }
+    if name.starts_with("axfr") {
+        let n = (try std.num.parse_u64(name[4..name.find(".") ?? 4])).ok() ?? 0
+        for i in 0..n {
+            let m = dns.Msg.reply(r,dns.NOERROR)
+            if i == 0 { m.answer.push(tsig_serve_soa(name)) }
+            m.answer.push(dns.RR { name: name.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000200 + (i & 0xff).to_u32())) })
+            if i+1 == n { m.answer.push(tsig_serve_soa(name)) }
+            match key { .Some(rr) => if status.is_none() { m.set_tsig(rr.name,algorithm,300,0) }, .None => () }
+            w.write_msg(m)?
+        }
+        return true
+    }
+    let text = match status { .Some(e) => e.to_string(), .None => "nil" }
+    let m = dns.Msg.reply(r,dns.NOERROR)
+    m.answer.push(dns.RR { name: name.clone(), ttl: 0, data: .Txt([std.bytes.of_str(text)]) })
+    match key {
+        .Some(rr) => {
+            let error: u16 = match status {
+                .None => 0
+                .Some(.Time) => dns.BADTIME
+                .Some(.Secret) | .Some(.BadKey) => dns.BADKEY
+                .Some(_) => dns.BADSIG
+            }
+            // forge.: signed whatever the status (the loop refuses a
+            // MAC for a request that failed, RFC 8945 5.3).
+            if name.starts_with("forge.") { error = 0 }
+            if error != 0 { m.flags = (m.flags & 0xfff0) | dns.NOTAUTH }
+            // A BADTIME reply's time, fudge and other data are left to the
+            // loop (the request's time and fudge, the server's time).
+            let fudge: u16 = if error == dns.BADTIME { 0 } else { 300 }
+            let t = dns.Tsig { algorithm: algorithm.clone(), time_signed: 0, fudge, mac: [], orig_id: m.id, error, other: [] }
+            m.additional.push(dns.RR { name: rr.name.clone(), class: dns.ANY, ttl: 0, data: .Tsig(t) })
+        }
+        .None => ()
+    }
+    w.write_msg(m)?
+    true
+}
+
+priv fn tsig_serve_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> {
+    if tsig_serve_ok(mut w,q) ?? false { return .Ok(()) }
+    .Err("tsig_serve_ok failed")
+}
+
+priv fn tsig_serve_run(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, dns.ServerError } {
+    s.serve(move fd,ctl,{ w, q => tsig_serve_result(mut w,q) },.Some(std.sys.SocketAddr.localhost(0)))?
+    "ok"
+}
+
+// serve-tsig <udp|tcp> <base64 secret>: a dns.Server on loopback with a
+// keyring of key. (hmac-sha256) running tsig_serve_ok, printing the
+// port, the shutdown lines and "served <result> <handler failures>".
+priv fn server_tsig() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, dns.TsigError, dns.ServerError, dns.ConnError } {
+    let s = dns.Server { transport: if (std.sys.Env.arg(1) ?? "") == "tcp" { .Tcp } else { .Udp }, family: .Ipv4 }
+    let ring = dns.TsigKeyring.new()
+    let key = dns.TsigKey.from_base64(std.sys.Env.arg(2) ?? "") catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("key.",dns.HMAC_SHA256,move key) catch {
+        e => { ring.wipe(); fail e }
+    }
+    defer ring.wipe()
+    let ctl = dns.ServerControl.new()
+    defer ctl.close()
+    let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+    let served = ""
+    let stopped = ""
+    provide { dns.TsigProvider.Keyring(ring) } {
+        scope {
+            let t = fork { loop_stopper(ctl) }
+            served = tsig_serve_run(s,move fd,ctl) ?? "failed"
+            stopped = t.join_ok()
+        }
+    }
+    std.sys.Stdio.write_out("${stopped}served $served ${ctl.handler_failures()} ${ctl.last_handler_failure()}\n")?
 }
 
 priv fn round_trip() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
@@ -1012,6 +1107,7 @@ priv fn tsig() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error, std.M
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
             dns.TsigError.BadKey => tsig_text(.BadKey),
+            dns.TsigError.Refused => tsig_text(.Refused),
             dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
             dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
             dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
@@ -1072,6 +1168,7 @@ priv fn stream_verify_case(f: Vec<str>) -> str fails { dns.TsigError, dns.Error,
                 dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
                 dns.TsigError.Secret => tsig_text(.Secret),
                 dns.TsigError.BadKey => tsig_text(.BadKey),
+                dns.TsigError.Refused => tsig_text(.Refused),
                 dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
                 dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
                 dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
@@ -1103,6 +1200,7 @@ priv fn tsig_stream() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
             dns.TsigError.BadKey => tsig_text(.BadKey),
+            dns.TsigError.Refused => tsig_text(.Refused),
             e => fail e,
         }
         out.push_str(res)
@@ -1499,6 +1597,7 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
             dns.TsigError.EmptyKey => tsig_text(.EmptyKey),
             dns.TsigError.Secret => tsig_text(.Secret),
             dns.TsigError.BadKey => tsig_text(.BadKey),
+            dns.TsigError.Refused => tsig_text(.Refused),
             dns.Error.ShortPacket => "unpack ShortPacket", dns.Error.InvalidName => "unpack InvalidName",
             dns.Error.BadPointer => "unpack BadPointer", dns.Error.InvalidRecord => "unpack InvalidRecord",
             dns.Error.InvalidMessage => "unpack InvalidMessage", dns.Error.TooLarge => "unpack TooLarge",
@@ -1511,7 +1610,7 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, std.Malformed, std.Overflow } {
+pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -1546,11 +1645,15 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         }
         if mode == "respond-udp" || mode == "respond-tcp" {
             let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
-            responder(mode == "respond-tcp",count)?
+            provide { dns.TsigProvider.None } { responder(mode == "respond-tcp",count)? }
+            return
+        }
+        if mode == "serve-tsig" {
+            provide { std.tasks.PoolTasks } { server_tsig()? }
             return
         }
         if mode == "serve-loop" {
-            provide { std.tasks.PoolTasks } { server_loop()? }
+            provide { std.tasks.PoolTasks, dns.TsigProvider.None } { server_loop()? }
             return
         }
         if mode == "serve-udp" || mode == "serve-tcp" {

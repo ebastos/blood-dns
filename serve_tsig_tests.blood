@@ -1,0 +1,516 @@
+namespace dns
+
+// TSIG on Server.serve: the loop verifies each signed request with the
+// ambient TsigProvider (here a keyring holding key. for hmac-sha256)
+// and signs the replies whose handler set a TSIG record.
+
+// The tests' handler, as RFC 8945 section 5.3 has a server answer: a
+// reply whose TXT record is the request's tsig_status ("none" or its
+// error), for a signed request with a TSIG record under its key: no
+// error if it verified, BADTIME (NOTAUTH, time and fudge left to the
+// loop) if late, else BADKEY or BADSIG (NOTAUTH, no MAC). The names:
+// - `axfr.example.` answers 3 messages so.
+// - `sign.example.` signs whatever the request (unsigned: under key.).
+// - `pin.example.` signs under key2., held but not the request's key;
+//   `other.example.` under other., not held.
+// - `others.example.` answers 42 messages, the second under other.
+// - `badmid.example.` answers 2, the second with BADSIG (no MAC).
+// - `badfirst.example.` answers 2, the first with BADSIG (no MAC).
+// - `mixed.example.` writes an unsigned message raw, then the reply.
+// - `compress.example.` packs the reply compressed.
+// - `big<k>.example.` pads the reply's TXT to 65535+k octets with
+//   TSIG_MAC_ROOM; one past (MessageTooLarge over TCP) is answered
+//   unsigned with TTL 77.
+// - `room<k>.example.` follows the reply with a raw write that leaves
+//   k octets short of ST_QUEUED queued (the signed reply counting
+//   TSIG_MAC_ROOM for its MAC).
+priv fn st_handle(mut w: ResponseWriter, r: Msg) fails { Error } {
+    st_answer(mut w,r) catch {
+        Error.InvalidName => fail Error.InvalidName
+        // A write after the loop closed the connection; Mismatch
+        // stands for it (st_handle fails only Error).
+        ConnError.Closed => fail Error.Mismatch
+        // Not expected: a write the tests do not make.
+        _ => fail Error.TooLarge
+    }
+}
+
+priv fn st_answer(mut w: ResponseWriter, r: Msg) fails { Error, WriterError, ConnError } {
+    if r.question.len() != 1 { return }
+    let name = r.question[0].name
+    let st = w.tsig_status()
+    let status = match st {
+        .Some(e) => e.to_string()
+        .None => "none"
+    }
+    if name == "mixed.example." {
+        let m = Msg.reply(r,NOERROR)
+        m.answer.push(RR { name: name.clone(), ttl: 99, data: .Txt([std.bytes.of_str("raw")]) })
+        let _ = w.write(m.pack(false)?.view_of())?
+    }
+    let n: u64 = if name == "axfr.example." { 3 } else if name == "others.example." { 42 } else if name == "badmid.example." || name == "badfirst.example." { 2 } else { 1 }
+    let (key, algorithm) = match r.tsig() {
+        .Some(rr) => (rr.name.clone(), (tsig_of(rr) ?? zero_tsig()).algorithm)
+        .None => ("key.", HMAC_SHA256)
+    }
+    for i in 0..n {
+        let m = Msg.reply(r,NOERROR)
+        m.answer.push(RR { name: name.clone(), ttl: i.to_u32(), data: .Txt([std.bytes.of_str(status)]) })
+        let error: u16 = match st {
+            .None => 0
+            .Some(.Time) => BADTIME
+            .Some(.Secret) | .Some(.BadKey) => BADKEY
+            .Some(_) => BADSIG
+        }
+        if name == "sign.example." { error = 0 }
+        if name == "badmid.example." && i == 1 { error = BADSIG }
+        if name == "badfirst.example." && i == 0 { error = BADSIG }
+        let k = if name == "other.example." || (name == "others.example." && i == 1) { "other." } else if name == "pin.example." { "key2." } else { key.clone() }
+        if r.tsig().is_some() || name == "sign.example." {
+            if error != 0 { m.flags = (m.flags & 0xfff0) | NOTAUTH }
+            let t = Tsig { algorithm: algorithm.clone(), time_signed: 0, fudge: if error == BADTIME { 0 } else { 300 }, mac: [], orig_id: m.id, error, other: [] }
+            m.additional.push(RR { name: k, class: ANY, ttl: 0, data: .Tsig(t) })
+        }
+        if name.starts_with("big") {
+            // Padded so the signed message and TSIG_MAC_ROOM come to
+            // 65535+k octets.
+            let k = (try std.num.parse_u64(name[3..name.find(".") ?? 3])).ok() ?? 0
+            let left = 65535-TSIG_MAC_ROOM+k-m.pack(false)?.len()
+            let parts: Vec<Vec<u8>> = [std.bytes.of_str(status)]
+            while left > 0 {
+                let c = if left < 256 { left } else { 256 }
+                parts.push(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(c-1)))
+                left -= c
+            }
+            m.answer[0] = RR { name: name.clone(), ttl: 0, data: .Txt(parts) }
+            try { w.write_msg(m,false)? } catch {
+                ConnError.MessageTooLarge => {
+                    let u = Msg.reply(r,NOERROR)
+                    u.answer.push(RR { name: name.clone(), ttl: 77, data: .Txt([std.bytes.of_str("too large")]) })
+                    w.write_msg(u,false)?
+                }
+                e => fail e
+            }
+            continue
+        }
+        let p = m.pack(false)?.len()
+        w.write_msg(m,name == "compress.example.")?
+        if name.starts_with("room") {
+            let k = (try std.num.parse_u64(name[4..name.find(".") ?? 4])).ok() ?? 0
+            let _ = w.write(std.bytes.Bytes.zeroed(ST_QUEUED-p-TSIG_MAC_ROOM+k).view_of())?
+        }
+    }
+}
+
+// The max_queued of the room tests.
+priv const ST_QUEUED: u64 = 1000
+
+// A signed query for `name` under `key` and `algorithm`, signed at
+// `skew` seconds from now, with `fudge`.
+priv fn st_query(id: u16, name: str, key: str, algorithm: str, skew: i64, fudge: u16 = 300) -> Msg needs { std.sys.Clock } {
+    let q = Msg.query(id,name,A)
+    let now = now_seconds().to_i64()
+    q.set_tsig(key,algorithm,fudge,(now+skew).to_u64())
+    q
+}
+
+// A reply as text: its rcode, its TXT and its TSIG: "unsigned" if it
+// has none, "err=<error> nomac" if it has no MAC, for NOTAUTH (which
+// tsig_verify refuses) the error, whether its time signed is the
+// request's (`time`), whether its other data is the server's time now
+// as 48 bits and its MAC's length; otherwise whether it verifies under
+// the test key against `mac`.
+priv fn st_reply(p: [u8], mac: [u8], time: u64) -> str needs { std.sys.Clock } {
+    let m = unpack(p) catch { e => return "unpack $e" }
+    let txt = if m.answer.len() > 0 { match m.answer[0].data { .Txt(parts) => (std.text.from_utf8_slice(parts[0].view_of()) ?? "?"), _ => "?" } } else { "-" }
+    let t = match m.tsig() {
+        .Some(rr) => tsig_of(rr) ?? zero_tsig()
+        .None => return "${m.rcode()}/$txt/unsigned"
+    }
+    if t.mac.is_empty() { return "${m.rcode()}/$txt/err=${t.error} nomac" }
+    if m.rcode() == NOTAUTH {
+        let now = now_seconds()
+        let other: u64 = 0
+        for b in t.other { other = (other << 8) | b.to_u64() }
+        let fresh = t.other.len() == 6 && other+2 >= now && other <= now+2
+        return "${m.rcode()}/$txt/err=${t.error} time=${t.time_signed == time} fudge=${t.fudge} other=$fresh mac=${t.mac.len()}"
+    }
+    // A compressed reply (unpacked and packed again it grows) is marked.
+    let mark = if (m.pack(false) ?? []).len() > p.len() { "/compressed" } else { "" }
+    "${m.rcode()}/$txt/${tsig_outcome(p,TSIG_TEST_SECRET,mac,false,now_seconds())}$mark"
+}
+
+// The time signed of `q`'s TSIG record, 0 if none.
+priv fn st_time(q: Msg) -> u64 {
+    match q.tsig() {
+        .Some(rr) => (tsig_of(rr) ?? zero_tsig()).time_signed
+        .None => 0
+    }
+}
+
+// Send `q` signed with the ambient provider and describe the reply.
+priv fn st_ask(mut c: Conn, q: Msg) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    c.write_msg(q)?
+    let p = c.read_packet()?
+    st_reply(p.view_of(),c.tsig_request_mac(),st_time(q))
+}
+
+// A query whose MAC is cut to one octet (a BADSIG; a 1-octet request MAC
+// makes miekg's MAC data fail HexOverflow).
+priv fn st_short_mac(id: u16) -> Vec<u8> needs { std.sys.Clock, dns.TsigProvider } fails { TsigError, Error } {
+    let (wire, _) = st_query(id,"a.example.","key.",HMAC_SHA256,0).tsig_generate_with([],false,now_seconds())?
+    let m = unpack(wire.view_of())?
+    let last = m.additional.len()-1
+    let t = tsig_of(m.additional[last]) ?? zero_tsig()
+    t.mac = [t.mac[0]]
+    m.additional[last] = RR { name: m.additional[last].name.clone(), class: ANY, ttl: 0, data: .Tsig(t) }
+    m.pack(false)?
+}
+
+// A request the server answers with a reply it will not sign: over TCP
+// on its own connection, which the server closes ("EOF"); over UDP the
+// reply is dropped, so the next one read is that of a good request.
+priv fn st_refused(addr: std.sys.SocketAddr, tcp: bool, q: Msg, secret: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let c = dial(if tcp { .Tcp } else { .Udp },addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    let key = TsigKey.from_base64(secret)?
+    defer key.wipe()
+    let good = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer good.wipe()
+    provide { dns.TsigProvider.Hmac(key) } { c.write_msg(q)? }
+    if tcp {
+        return try { let _ = c.read_packet()?; "read" } catch {
+            ConnError.Eof => ConnError.Eof.to_string()
+            e => fail e
+        }
+    }
+    provide { dns.TsigProvider.Hmac(good) } { c.write_msg(st_query(99,"a.example.","key.",HMAC_SHA256,0))? }
+    let m = unpack(c.read_packet()?.view_of())?
+    "id=${m.id}"
+}
+
+priv fn st_steps(ctl: ServerControl, tcp: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let addr = sv_addr(ctl)
+    let c = dial(if tcp { .Tcp } else { .Udp },addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    let out: Vec<str> = []
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let wrong = TsigKey.from_base64(ST_WRONG)?
+    defer wrong.wipe()
+    provide { dns.TsigProvider.Hmac(key) } {
+        out.push(st_ask(mut c,st_query(1,"a.example.","key.",HMAC_SHA256,0))?)
+        out.push(st_ask(mut c,st_query(2,"a.example.","nokey.",HMAC_SHA256,0))?)
+        out.push(st_ask(mut c,st_query(3,"a.example.","key.",HMAC_SHA1,0))?)
+        out.push(st_ask(mut c,st_query(4,"a.example.","key.",HMAC_SHA256,-301,200))?)
+        out.push(st_ask(mut c,st_query(5,"a.example.","key.",HMAC_SHA256,300))?)
+        out.push(st_ask(mut c,Msg.query(6,"a.example.",A))?)
+        out.push(st_ask(mut c,st_query(8,"compress.example.","key.",HMAC_SHA256,0))?)
+        // A 1-octet MAC: BADSIG, sent with no MAC.
+        let _ = c.write(st_short_mac(9)?.view_of())?
+        out.push(st_reply(c.read_packet()?.view_of(),[],0))
+    }
+    provide { dns.TsigProvider.Hmac(wrong) } {
+        out.push(st_ask(mut c,st_query(7,"a.example.","key.",HMAC_SHA256,0))?)
+    }
+    // Replies the server will not sign (RFC 8945 section 5.3): after a
+    // bad MAC, an unknown key or an unsigned request, or under a key not
+    // the request's (even one held).
+    out.push(st_refused(addr,tcp,st_query(10,"sign.example.","key.",HMAC_SHA256,0),ST_WRONG)?)
+    out.push(st_refused(addr,tcp,st_query(11,"sign.example.","nokey.",HMAC_SHA256,0),TSIG_TEST_SECRET)?)
+    out.push(st_refused(addr,tcp,Msg.query(12,"sign.example.",A),TSIG_TEST_SECRET)?)
+    out.push(st_refused(addr,tcp,st_query(13,"pin.example.","key.",HMAC_SHA256,0),TSIG_TEST_SECRET)?)
+    std.text.join(out," ")
+}
+
+// Another secret: the request's MAC is bad.
+priv const ST_WRONG: str = "pRZgBrBvI4NAHZYhxmhs/Q=="
+
+priv fn st_client(ctl: ServerControl, tcp: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // A failure shows as the answers missing.
+    let out = st_steps(ctl,tcp) ?? "failed"
+    "$out ${sv_stop(ctl,0)}"
+}
+
+// Run a TSIG server on loopback with `client` against it: "<client> |
+// <serve> <failures> <last failure>".
+priv fn st_serve(s: Server, move fd: std.os.Fd, ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, dns.TsigProvider } {
+    s.serve(move fd,ctl,{ w, r => try st_handle(mut w,r) },.Some(std.sys.SocketAddr.localhost(0))) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    "served"
+}
+
+// The server's keyring: key. and key2. (another secret) for
+// hmac-sha256.
+priv fn st_ring() -> TsigKeyring fails { TsigError, Error } {
+    let ring = TsigKeyring.new()
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("key.",HMAC_SHA256,move key) catch {
+        e => { ring.wipe(); fail e }
+    }
+    let key2 = TsigKey.from_base64(ST_WRONG) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("key2.",HMAC_SHA256,move key2) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring
+}
+
+priv fn st_run(tcp: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError, ConnError, TsigError, Error } {
+    let s = Server { transport: if tcp { .Tcp } else { .Udp } }
+    let ctl = ServerControl.new()
+    defer ctl.close()
+    let ring = st_ring()?
+    defer ring.wipe()
+    let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+    let text = ""
+    provide { dns.TsigProvider.Keyring(ring) } {
+        scope {
+            let t = fork { st_client(ctl,tcp) }
+            let served = st_serve(s,move fd,ctl)
+            text = "${t.join_ok()} | $served ${ctl.handler_failures()}"
+        }
+    }
+    text
+}
+
+// The answers: verified and signed; an unknown key (miekg's ErrSecret,
+// BADKEY); key. under another algorithm (Blood's keyring: BADKEY, where
+// miekg's TsigSecret verifies it under that algorithm); 301 s early
+// (BADTIME, checked after the MAC, signed at the request's time and
+// fudge with the server's time as other data); 300 s late (within the
+// fudge); unsigned (no status); compressed; a 1-octet MAC and one made
+// with another secret (BADSIG). The handler runs for each, as in miekg.
+// Then the four refused, each counted as a handler failure.
+priv const ST_ANSWERS: str = "0/none/ok 9/dns: no secrets defined/err=17 nomac 9/dns: bad key/err=17 nomac 9/dns: bad time/err=18 time=true fudge=200 other=true mac=32 0/none/ok 0/none/unsigned 0/none/ok/compressed 9/dns: bad signature/err=16 nomac 9/dns: bad signature/err=16 nomac"
+
+test "a TCP server verifies TSIG requests and signs the replies" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } { st_run(true)? }
+    assert out == "$ST_ANSWERS EOF EOF EOF EOF stopped | served 4"
+}
+
+test "a UDP server verifies TSIG requests and signs the replies" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } { st_run(false)? }
+    assert out == "$ST_ANSWERS id=99 id=99 id=99 id=99 stopped | served 4"
+}
+
+// Read a stream answer to `name` on a new connection: each message as
+// "<ttl>:<signed>" (verified as a TsigStream, timers-only after the
+// first), until `n` are read or the server closes the connection.
+priv fn st_stream(addr: std.sys.SocketAddr, name: str, n: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let out: Vec<str> = []
+    provide { dns.TsigProvider.Hmac(key) } {
+        c.write_msg(st_query(1,name,"key.",HMAC_SHA256,0))?
+        let s = c.tsig_stream()
+        for _ in 0..n {
+            let got = try { let m = c.read_stream_msg(mut s)?; "${m.answer[0].ttl}:${m.tsig().is_some()}" } catch {
+                ConnError.Eof => ConnError.Eof.to_string()
+                TsigError.Sig => TsigError.Sig.to_string()
+                TsigError.NoSig => TsigError.NoSig.to_string()
+                TsigError.Auth => TsigError.Auth.to_string()
+                TsigError.Time => TsigError.Time.to_string()
+                e => fail e
+            }
+            let eof = got == "EOF" || got.starts_with("dns:")
+            out.push(got)
+            if eof { break }
+        }
+        out.push("run=${s.unsigned_run()}")
+    }
+    std.text.join(out," ")
+}
+
+// A signed AXFR of 3 messages (each chained, the later ones
+// timers-only); a raw unsigned message, then a signed one, timers-only
+// after it; an answer whose second message has BADSIG (no MAC, which
+// only an answer's first may have); one whose first has BADSIG (NOTAUTH,
+// which the client refuses) and whose second, signed, the server will
+// not chain on no MAC (counted); and one whose second message the
+// server will not sign (under a key not the request's): the first is
+// sent, nothing after it, the failures counted, the connection closed
+// and the handler's later writes failing Closed (so it fails too).
+priv fn st_axfr_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let addr = sv_addr(ctl)
+    let out: Vec<str> = []
+    out.push(st_stream(addr,"axfr.example.",3)?)
+    out.push(st_stream(addr,"mixed.example.",2)?)
+    out.push(st_stream(addr,"badmid.example.",2)?)
+    out.push(st_stream(addr,"badfirst.example.",2)?)
+    out.push(st_stream(addr,"others.example.",42)?)
+    std.text.join(out," | ")
+}
+
+priv fn st_axfr_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = st_axfr_steps(ctl) ?? "failed"
+    "$out ${sv_stop(ctl,1000)}"
+}
+
+priv fn st_axfr_run(stop: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ServerError, ConnError, TsigError, Error } {
+    let s = Server { transport: .Tcp, stop_on_handler_failure: stop }
+    let ctl = ServerControl.new()
+    defer ctl.close()
+    let ring = st_ring()?
+    defer ring.wipe()
+    let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+    let text = ""
+    provide { dns.TsigProvider.Keyring(ring) } {
+        scope {
+            let t = fork { if stop { st_stop_client(ctl) } else { st_axfr_client(ctl) } }
+            let served = st_serve(s,move fd,ctl)
+            text = "${t.join_ok()} | $served ${ctl.handler_failures()} ${ctl.last_handler_failure()}"
+        }
+    }
+    text
+}
+
+test "a signed TCP stream chains its MACs, timers-only after the first" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } { st_axfr_run(false)? }
+    assert out == "0:true 1:true 2:true run=0 | 99:false 0:true run=0 | 0:true EOF run=0 | dns: bad authentication run=0 | 0:true EOF run=0 stopped | served 4 Error.Mismatch"
+}
+
+// With stop_on_handler_failure a reply the loop will not sign does not
+// stop the server, as a connection it cuts does not: the next request
+// is answered.
+priv fn st_stop_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let addr = sv_addr(ctl)
+    let first = st_refused(addr,true,st_query(1,"pin.example.","key.",HMAC_SHA256,0),TSIG_TEST_SECRET) ?? "failed"
+    let next = st_stream(addr,"a.example.",1) ?? "failed"
+    "$first $next ${sv_stop(ctl,1000)}"
+}
+
+test "a signing failure does not stop a server with stop_on_handler_failure" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } { st_axfr_run(true)? }
+    assert out == "EOF 0:true run=0 stopped | served 1 TsigError.BadKey"
+}
+
+// With the default TsigProvider.None a signed request is not taken as
+// verified (miekg with no secrets reports nil).
+priv fn st_none_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let c = dial(.Udp,sv_addr(ctl))?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    provide { dns.TsigProvider.Hmac(key) } { st_ask(mut c,st_query(1,"a.example.","key.",HMAC_SHA256,0))? }
+}
+
+priv fn st_none_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = st_none_steps(ctl) ?? "failed"
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "a server with no TSIG provider reports signed requests unverified" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Udp }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { st_none_client(ctl) }
+            let served = st_serve(s,move fd,ctl)
+            text = "${t.join_ok()} | $served"
+        }
+        text
+    }
+    assert out == "9/dns: no secrets defined/err=17 nomac stopped | served"
+}
+
+// respond_udp_once with TSIG: the request is verified and the reply
+// signed with its MAC; a reply signed under a key not held fails the
+// call, as a send that fails does.
+priv fn st_respond(name: str, queued: u64 = MAX_QUEUED) -> str needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError } {
+    let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move server)
+    let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move client)
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+    let (wire, mac) = st_query(1,name,"key.",HMAC_SHA256,0).tsig_generate_with([],false,now_seconds())?
+    let _ = std.sys.Net.send_to(client,at,wire.view_of())?
+    let s = respond_udp_once(server,at,{ w, r => st_handle(mut w,r)? },.None,queued) catch {
+        TsigError.BadKey => return TsigError.BadKey.to_string()
+        // st_handle's QueueFull.
+        Error.TooLarge => return "full"
+        e => fail e
+    }
+    // Each datagram of an answer is verified with the full variables,
+    // chained on the one before.
+    let n: u64 = if name == "axfr.example." { 3 } else { 1 }
+    let out = "${s.action}"
+    let prev = mac
+    for _ in 0..n {
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(client,mut b,65535)?
+        out = "$out ${st_reply(b.view_of(),prev.view_of(),0)}"
+        let m = unpack(b.view_of())?
+        prev = match m.tsig() { .Some(rr) => (tsig_of(rr) ?? zero_tsig()).mac, .None => [] }
+    }
+    out
+}
+
+test "respond_udp_once verifies a TSIG request and signs the reply" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, dns.TsigProvider.Keyring(ring) } { "${st_respond("a.example.")?} ${st_respond("other.example.")?} ${st_respond("axfr.example.")?}" }
+    assert out == "MsgAcceptAction.Accept 0/none/ok dns: bad key MsgAcceptAction.Accept 0/none/ok 0/none/ok 0/none/ok"
+}
+
+// A signed write_msg counts TSIG_MAC_ROOM octets for its MAC against
+// max_queued: a raw write that fills the queue to it fits, one octet
+// more does not.
+test "a signed write leaves room for its MAC in the queue" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, dns.TsigProvider.Keyring(ring) } { "${st_respond("room0.example.",ST_QUEUED)?} ${st_respond("room1.example.",ST_QUEUED)?}" }
+    assert out == "MsgAcceptAction.Accept 0/none/ok full"
+}
+
+// respond_tcp_once with TSIG: the answer chains from the request's MAC
+// (read as a TsigStream: a raw message first makes the next
+// timers-only); a reply signed under another key fails the call.
+priv fn st_respond_tcp(name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let c = dial(.Tcp,at)?
+    defer c.close_quiet()
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    c.set_deadline(ctx_deadline(2000))
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    provide { dns.TsigProvider.Hmac(key) } { c.write_msg(st_query(1,name,"key.",HMAC_SHA256,0))? }
+    let s = respond_tcp_once(peer,2000,at,.None,{ w, r => st_handle(mut w,r)? }) catch {
+        TsigError.BadKey => return TsigError.BadKey.to_string()
+        e => fail e
+    }
+    let out = "${s.action}"
+    provide { dns.TsigProvider.Hmac(key) } {
+        let st = c.tsig_stream()
+        let n: u64 = if name == "mixed.example." { 2 } else { 1 }
+        for _ in 0..n {
+            let m = c.read_stream_msg(mut st)?
+            out = "$out ${m.answer[0].ttl}:${m.tsig().is_some()}"
+        }
+    }
+    out
+}
+
+test "respond_tcp_once verifies a TSIG request and signs the reply" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, dns.TsigProvider.Keyring(ring) } { "${st_respond_tcp("a.example.")?} ${st_respond_tcp("mixed.example.")?} ${st_respond_tcp("pin.example.")?} ${st_respond_tcp("big0.example.")?} ${st_respond_tcp("big1.example.")?}" }
+    assert out == "MsgAcceptAction.Accept 0:true MsgAcceptAction.Accept 99:false 0:true dns: bad key MsgAcceptAction.Accept 0:true MsgAcceptAction.Accept 77:false"
+}

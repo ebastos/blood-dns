@@ -25,6 +25,7 @@ priv fn tsig_outcome(msg: [u8], secret: str, request_mac: [u8], timers_only: boo
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
         TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
         e => "unpack $e",
     }
 }
@@ -58,6 +59,7 @@ priv fn tsig_sign_outcome(m: Msg, secret: str, request_mac: [u8], timers_only: b
         TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
         TsigError.Secret => TsigError.Secret.to_string(),
         TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
         e => "unpack $e",
     }
 }
@@ -419,4 +421,20 @@ test "tsig records counted past the end of the message as miekg" {
     let extra = w.clone()
     extra[11] += 1
     assert tsig_outcome(extra.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"
+}
+
+// A BADKEY or BADSIG record has no MAC: the server's signing skips the
+// request MAC for it (a 1-octet one too, which makes miekg's MAC data,
+// and tsig_generate_packed's, fail HexOverflow).
+test "a BADSIG reply skips the request MAC when the server signs it" {
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let m = tsig_request(HMAC_SHA256,BADSIG,[])
+    let body = m.clone()
+    body.additional.truncate(0)
+    let rr = m.additional[0].clone()
+    let (w, mac) = provide { dns.TsigProvider.Hmac(key) } { tsig_sign_body(body.pack(false)?,rr,[7u8][..],false,TSIG_TEST_TIME,true)? }
+    let skip = "${w.len() > 0} ${mac.len()}"
+    let full = provide { dns.TsigProvider.Hmac(key) } { try { let _ = tsig_sign_body(body.pack(false)?,rr,[7u8][..],false,TSIG_TEST_TIME,false)?; "ok" } catch { TsigError.HexOverflow => "hex overflow", e => fail e } }
+    assert "$skip $full" == "true 0 hex overflow"
 }

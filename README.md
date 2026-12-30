@@ -1121,9 +1121,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   one TCP listener (`Server.listen`, then `serve`; `listen_and_serve`
   does both). A poll loop owns every socket and `workers` tasks
   (`dns.WORKERS`, 8, if 0; at most `dns.MAX_WORKERS`, 64) run the
-  handler, so `serve` needs `std.tasks.Tasks`. Fields that are 0 take
-  miekg's defaults: `udp_size` 512, read and write timeouts 2 s, idle
-  timeout 8 s, `max_tcp_queries` 128 (-1 for no limit).
+  handler, so `serve` needs `std.tasks.Tasks` (and `dns.TsigProvider`,
+  below). Fields that are 0 take miekg's defaults: `udp_size` 512, read
+  and write timeouts 2 s, idle timeout 8 s, `max_tcp_queries` 128 (-1
+  for no limit).
   - A `dns.ServerControl` is made per `serve` and given to the tasks
     that may stop it: `wait_started` is miekg's `NotifyStartedFunc`,
     `shutdown(timeout_ms)` its `Shutdown` and `ShutdownContext`. A
@@ -1189,6 +1190,72 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     frame and a partial one included) and shutdown.
     `TestServerLoopConcurrent` runs 8 clients at once, a slow handler
     beside quick ones and a 4 MB streamed answer on both servers.
+- TSIG on the server (miekg's `TsigSecret` and `TsigProvider`): `serve`,
+  `listen_and_serve`, `respond_udp_once` and `respond_tcp_once` need the
+  `dns.TsigProvider` in scope (`TsigProvider.Keyring(ring)` for a map
+  of secrets, `TsigProvider.None` for none), as a service default is
+  not provided by itself.
+  - A request with TSIG last is verified (RFC 8945 section 5.2, time
+    after MAC, the request's fudge) before the handler runs, and the
+    handler runs whatever the outcome: `w.tsig_status()` is miekg's
+    `TsigStatus`, `.None` if it verified or has no TSIG, else the
+    `TsigError` (`.Secret` for an unknown key, `.Sig` for a bad or
+    truncated MAC, `.Time` outside the fudge).
+  - A `write_msg` of a message with TSIG last (`m.set_tsig(name,alg,
+    fudge,0)`; 0 is now) is signed as it is sent, chained on the
+    request's MAC, then on each signed reply's; over TCP, after the
+    first message of an answer the rest are signed timers-only (RFC
+    8945 section 5.3.1), as miekg's `Transfer.Out` asks with
+    `TsigTimersOnly(true)`; UDP datagrams keep the full variables. A
+    TSIG error of BADKEY or BADSIG goes out with no MAC (section
+    5.3.2), and so with no request MAC needed. `write` (raw octets) is
+    sent unsigned, as in miekg.
+  - The request's MAC is kept only if it verified or failed on time
+    alone (`.None` or `.Time`, the BADTIME reply needing it). The loop
+    refuses to sign (`TsigError.Refused`) a reply with a MAC for a
+    request that did not verify, or one with no MAC (BADKEY, BADSIG)
+    after an answer's first message, and signs under the request's key
+    and algorithm only (a pin): another key name is refused as BADKEY.
+    So a handler cannot make the server a signing oracle (RFC 8945
+    section 5.3).
+  - A BADTIME reply with time signed 0 is given the request's time
+    signed and (if 0) fudge, and the server's 48-bit time as other
+    data (section 5.2.3).
+  - The pack is tried in `write_msg`, so its errors are the handler's
+    (over TCP a message with no room for a MAC fails `MessageTooLarge`,
+    as in miekg); the workers send the packed body and the TSIG record
+    to the loop, which holds the keys (a worker cannot reach a linear
+    key) and only runs the HMAC and appends the record. A signing
+    failure (a refusal, or a key the provider lacks) drops the rest of
+    the answer and counts as a handler failure (overwriting
+    `last_handler_failure`, never stopping the server under
+    `stop_on_handler_failure`); over TCP it closes the connection, so
+    the handler's later writes fail `Closed`.
+  - A signed message counts 64 octets for its MAC (HMAC-SHA512's)
+    toward `max_queued`. A custom provider's MAC can be longer: over
+    TCP the signed message still fails past 65535 octets, but over UDP
+    nothing checks it, so the datagram may be longer than counted.
+  - Differences: under `TsigProvider.None` a signed request's status
+    is `.Secret`, where miekg without `TsigSecret` reports nil and
+    leaves replies unsigned. The keyring pins each key's algorithm: a
+    request under another one is `.BadKey` (BADKEY), where miekg's
+    `TsigSecret` verifies it under the request's algorithm. Keyring
+    names compare case-insensitively (`KEY.` is `key.`), miekg's map
+    exactly. miekg signs any reply with TSIG last, chaining even a
+    failed request's MAC. A BADKEY or BADSIG reply to a 1-octet MAC
+    is sent (miekg's `TsigGenerate` fails `HexOverflow`). Timers-only
+    is automatic (no `TsigTimersOnly`), and each request starts a
+    fresh chain. Neither keeps a replay cache: a signed request
+    verifies again within its fudge. Section 5.2's FORMERR cases (a
+    TSIG not last, say) reach the handler as unsigned (`.None`), as
+    in miekg.
+  - `TestServeTsig` sends good, in-fudge, late, early, unknown-key,
+    bad-MAC, truncated-MAC, unsigned, other-algorithm, hmac-md5,
+    upper-case-key and forged (a handler signing a failed request's
+    reply) requests (each twice) over UDP and TCP to Blood's server
+    and miekg's, and `TestServeTsigAxfr` reads a signed AXFR with
+    miekg's `Transfer.In` and frame by frame, and one whose request
+    failed (sent unsigned).
 
 ### Client API map
 
@@ -1281,7 +1348,9 @@ PLAN item 7, miekg server names and their Blood names, so far:
 |                                | `ctl.last_handler_failure()`          |
 | `DecorateReader`, `...Writer`  | not ported                            |
 | `Listener`, `PacketConn`       | the `fd` given to `serve`             |
-| `TsigStatus`, `TsigTimersOnly` | PLAN item 7f (TSIG on the server)     |
+| `TsigSecret`, `TsigProvider`   | the `dns.TsigProvider` in scope       |
+| `TsigStatus`                   | `w.tsig_status()`                     |
+| `TsigTimersOnly`               | automatic after the first message     |
 | `ConnectionStater`             | blocked, as `tcp-tls`                 |
 
 ## Verification
