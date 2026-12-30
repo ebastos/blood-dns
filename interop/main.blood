@@ -9,7 +9,19 @@ priv fn answer(request: dns.Msg) -> dns.Msg {
     m
 }
 
-priv fn server(tcp: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+priv fn action_name(a: dns.MsgAcceptAction) -> str {
+    match a {
+        .Accept => "accept"
+        .Reject => "reject"
+        .Ignore => "ignore"
+        .RejectNotImplemented => "notimp"
+    }
+}
+
+// Serve `count` requests (argument 1, default 1) with the default accept
+// function, on one UDP socket or one accepted TCP connection, printing
+// the port and then the action taken for each.
+priv fn server(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
     let addr = std.sys.SocketAddr.localhost(0)
     let fd = if tcp { std.sys.Net.listen(addr,std.sys.ListenOptions {})? } else { std.sys.Net.socket(.V4,.Datagram)? }
     defer std.sys.Net.close_quiet(move fd)
@@ -18,9 +30,15 @@ priv fn server(tcp: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.
     if tcp {
         let peer = std.sys.Net.accept(fd)?
         defer std.sys.Net.close_quiet(move peer)
-        dns.serve_tcp_once(peer,2000,{ q => answer(q) })?
+        for _ in 0..count {
+            let a = dns.serve_tcp_once(peer,2000,{ q => answer(q) })?
+            std.sys.Stdio.write_out("${action_name(a)}\n")?
+        }
     } else {
-        dns.serve_udp_once(fd,{ q => answer(q) })?
+        for _ in 0..count {
+            let a = dns.serve_udp_once(fd,{ q => answer(q) })?
+            std.sys.Stdio.write_out("${action_name(a)}\n")?
+        }
     }
 }
 
@@ -1293,7 +1311,11 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
             reply(std.num.min(code,0xfff).to_u16())?
             return
         }
-        if mode == "serve-udp" || mode == "serve-tcp" { server(mode == "serve-tcp")?; return }
+        if mode == "serve-udp" || mode == "serve-tcp" {
+            let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
+            server(mode == "serve-tcp",count)?
+            return
+        }
         let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
         let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 0 } }
         let result = client.lookup(addr,mode,dns.A) catch {

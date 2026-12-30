@@ -1005,10 +1005,34 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   by the server's `max_size`) with `truncate`: it keeps the records that
   fit, sets TC if any were dropped, keeps OPT, and sends a reply that fits
   uncompressed without compression. It fails with `TooLarge` if the header,
-  question and OPT alone exceed the limit. A request that unpacks only in
-  part (a header alone, say, as `unpack` takes it) reaches the handler; a
-  miekg-style `MsgAcceptFunc` filter comes with the server work (PLAN
-  item 7). See [the test server](interop/main.blood).
+  question and OPT alone exceed the limit. See
+  [the test server](interop/main.blood).
+- Both serve helpers screen a request as miekg's server does, before the
+  handler runs, and return the `dns.MsgAcceptAction` taken:
+  - Under 12 octets: no reply (`Ignore`). A TCP frame of any length is
+    read, where the client fails one under 12 octets.
+  - Otherwise the accept function (`.None` is `dns.default_msg_accept`,
+    miekg's `DefaultMsgAcceptFunc`; or `.Some(f)` with a
+    `fn(dns.Header) -> dns.MsgAcceptAction`) sees the 12-octet header.
+  - `default_msg_accept` ignores responses, answers NOTIMP for opcodes
+    other than QUERY and NOTIFY, and FORMERR for other than one
+    question, or over 1 answer, 1 authority or 2 additional records.
+  - An accepted request is unpacked and handed to the handler; a header
+    alone is a request with no sections. One that fails to unpack gets
+    FORMERR instead.
+  - The reject reply is miekg's: QR set, opcode QUERY (the request's for
+    NOTIMP), AA and Z clear, TC, RD, RA, AD and CD kept, the questions
+    read before a failed unpack kept, the other sections dropped, packed
+    uncompressed.
+  - One difference: `unpack` fails OPT outside the additional section,
+    two OPTs, or OPT with a name other than the root (RFC 6891 section
+    6.1.1), so those get FORMERR, where miekg's handler gets them.
+    `TestServerAccept` checks a case of each against miekg.
+  - Two more differences: the handler's reply must match the request
+    (ID, QR, opcode and question, as the client checks replies), or the
+    helper fails `Mismatch` and sends nothing; miekg sends what the
+    handler writes. And the UDP helper reads up to 65535 octets, where
+    miekg's server reads `UDPSize`, 512 by default, and drops the rest.
 
 ### Client API map
 
@@ -1047,6 +1071,22 @@ PLAN item 6, miekg client names and their Blood names:
 
 DNS over TLS waits on a TLS handshake with X.509 verification, SNI and
 ALPN, which Blood 0.0.26's std does not have (see PLAN item 6).
+
+### Server API map
+
+PLAN item 7, miekg server names and their Blood names, so far:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `Header`                       | `dns.Header`                          |
+| `MsgAcceptFunc`                | `fn(dns.Header) -> MsgAcceptAction`   |
+| `DefaultMsgAcceptFunc`         | `dns.default_msg_accept`              |
+| `MsgAcceptAction`, `MsgAccept` | `dns.MsgAcceptAction`, `.Accept`      |
+| `MsgReject`, `MsgIgnore`       | `.Reject`, `.Ignore`                  |
+| `MsgRejectNotImplemented`      | `.RejectNotImplemented`               |
+| `Server.MsgAcceptFunc`         | `accept` on `serve_udp_once` and      |
+|                                | `serve_tcp_once`                      |
+| `MsgInvalidFunc`               | not in v1.1.57 (added later)          |
 
 ## Verification
 

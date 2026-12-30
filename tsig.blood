@@ -496,7 +496,8 @@ pub fn tsig_verify_with(msg: [u8], request_mac: [u8], timers_only: bool, now: u6
     let r = Reader { w: msg, pos: 12 }
     if ar == 0 { fail TsigError.NoSig }
     if (flags & 0xf) == NOTAUTH { fail TsigError.Auth }
-    let _ = questions(mut r,qd)?
+    let skipped: Vec<Question> = []
+    questions(mut r,qd,mut skipped)?
     let _ = section(mut r,an)?
     let _ = section(mut r,ns)?
     let at: u64 = r.pos

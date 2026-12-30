@@ -58,6 +58,8 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - Long-running `Server` with `ListenAndServe`, `ActivateAndServe`, graceful `Shutdown`, worker pool, read/write timeouts.
    - `ServeMux` with `HandleFunc` and longest-suffix zone matching; `ResponseWriter` with `WriteMsg`, `LocalAddr`, `RemoteAddr`, `Hijack`.
    - `MsgAcceptFunc` filtering, TSIG secret maps, TCP idle timeouts and multiple queries per connection.
+   - Done: `MsgAcceptFunc`, `DefaultMsgAcceptFunc`, `MsgAcceptAction` and `Header`, applied by `serve_udp_once` and `serve_tcp_once` as miekg's `serveDNS` applies them (no reply under 12 octets, miekg's FORMERR and NOTIMP replies, questions kept from a failed unpack). They return the action taken. One bucket: OPT outside the additional section, two OPTs, or OPT with a name other than the root fails `unpack` (RFC 6891 section 6.1.1), so it gets FORMERR where miekg's handler gets it. `MsgInvalidFunc` is not in v1.1.57.
+   - Concurrency model: forks can own a socket, so a worker fork can run a handler on an accepted `Fd` passed to it through a `std.sync.Channel`. Forks cannot share a linear `Conn` or `Fd`.
 
 8. Zone transfers, NOTIFY and UPDATE
    - `Transfer` for AXFR/IXFR, both inbound (`In`) and outbound (`Out`), with TSIG on each envelope.

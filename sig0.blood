@@ -115,7 +115,8 @@ pub fn sig0_verify_at(msg: [u8], key: RR, now: u64) -> RR fails { DnssecError, E
     let ns = be16(msg,8)
     let ar = be16(msg,10)
     let r = Reader { w: msg, pos: 12 }
-    let _ = questions(mut r,qd)?
+    let skipped: Vec<Question> = []
+    questions(mut r,qd,mut skipped)?
     let _ = section(mut r,an)?
     let _ = section(mut r,ns)?
     if ar == 0 { fail DnssecError.NoSig }

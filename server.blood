@@ -18,36 +18,163 @@ pub fn udp_reply(request: Msg, response: Msg, max_size: u16 = 1232) -> Vec<u8> f
     packet
 }
 
-// Shared by both transports: decode, reject responses, run the handler and
-// check the handler answered the question it was asked.
-priv fn handle(wire: [u8], handler: Msg -> Msg) -> (Msg, Msg) fails { Error } {
-    let request = unpack(wire)?
-    if request.is_response() { fail .InvalidMessage }
-    let response = handler(request)
-    if !matches(request,response) { fail .Mismatch }
-    (request, response)
+/// miekg `Header`: the 12-octet message header, as a `MsgAcceptFunc`
+/// sees it before the rest of the message is unpacked.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub id: u16,
+    pub bits: u16,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
 }
 
-/// Handle one datagram on a caller-owned bound UDP socket.
-pub fn serve_udp_once(fd: std.os.Fd, handler: Msg -> Msg)
+/// miekg `MsgAcceptAction`: what the server does with a request, given
+/// its header. `serve_udp_once` and `serve_tcp_once` return the action
+/// taken.
+@derive(Copy, Eq, Show)
+pub enum MsgAcceptAction {
+    /// Unpack it and run the handler. A request that does not unpack is
+    /// rejected instead.
+    Accept,
+    /// Reply FORMERR.
+    Reject,
+    /// Send nothing back.
+    Ignore,
+    /// Reply NOTIMP.
+    RejectNotImplemented,
+}
+
+/// miekg `DefaultMsgAcceptFunc`. It ignores responses (QR set), rejects
+/// opcodes other than QUERY and NOTIFY as not implemented, and rejects
+/// with FORMERR other than exactly one question, more than one answer
+/// (a NOTIFY may carry a SOA), more than one authority record (an IXFR
+/// request may carry a SOA; miekg's comment says none, its code one) or
+/// more than two additional records.
+pub fn default_msg_accept(dh: Header) -> MsgAcceptAction {
+    if (dh.bits & QR) != 0 { return .Ignore }
+    let opcode = (dh.bits & OPCODE_MASK) >> 11
+    if opcode != QUERY && opcode != NOTIFY { return .RejectNotImplemented }
+    if dh.qdcount != 1 { return .Reject }
+    if dh.ancount > 1 { return .Reject }
+    if dh.nscount > 1 { return .Reject }
+    if dh.arcount > 2 { return .Reject }
+    .Accept
+}
+
+// The header of `w`, or none under 12 octets (miekg's unpackMsgHdr).
+priv fn read_header(w: [u8]) -> Option<Header> {
+    if w.len() < 12 { return .None }
+    .Some(Header { id: be16(w,0), bits: be16(w,2), qdcount: be16(w,4), ancount: be16(w,6), nscount: be16(w,8), arcount: be16(w,10) })
+}
+
+// miekg serveDNS's reply to a rejected request: SetRcodeFormatError
+// (FORMERR, opcode QUERY, QR set, AA clear, ID kept), Z cleared, and for
+// NOTIMP the request's opcode back. TC, RD, RA, AD and CD are kept from
+// the request, as are the questions read before a failed unpack; the
+// other sections are dropped.
+priv fn reject_reply(dh: Header, move question: Vec<Question>, not_implemented: bool) -> Msg {
+    let kept = dh.bits & (TC | RD | RA | AD | CD)
+    let flags = if not_implemented { QR | kept | (dh.bits & OPCODE_MASK) | NOTIMP } else { QR | kept | FORMERR }
+    Msg { id: dh.id, flags, question }
+}
+
+// What miekg's serveDNS does with `wire` before its handler runs.
+priv enum Screened {
+    // Run the handler on the request.
+    Handle { request: Msg },
+    // Send this reject reply; the action is Reject or RejectNotImplemented.
+    Reply { action: MsgAcceptAction, wire: Vec<u8> },
+    // Send nothing: under 12 octets, or the accept function said Ignore.
+    Silent,
+}
+
+priv fn screen(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction>) -> Screened fails { Error } {
+    let dh = read_header(wire) ?? return .Silent
+    let action = match accept {
+        .Some(f) => f(dh)
+        .None => default_msg_accept(dh)
+    }
+    let question: Vec<Question> = []
+    let not_implemented = match action {
+        .Ignore => return .Silent
+        .RejectNotImplemented => true
+        .Reject => false
+        .Accept => {
+            let got: Option<Msg> = try unpack_into(wire,mut question)
+            match move got {
+                .Some(request) => return .Handle { request }
+                .None => false
+            }
+        }
+    }
+    let action: MsgAcceptAction = if not_implemented { .RejectNotImplemented } else { .Reject }
+    // miekg's WriteMsg packs it without compression.
+    let reply = reject_reply(dh,move question,not_implemented).pack(false)?
+    .Reply { action, wire: reply }
+}
+
+// One frame of any length, as miekg's readTCP reads it; the client's
+// read_frame fails one under 12 octets, the server ignores it.
+priv fn read_request_frame(fd: std.os.Fd, mut w: Waiter) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let header = read_exact(fd,mut w,2)?
+    let n = std.bytes.load_u16_be(header.view_of(),0).to_u64()
+    read_exact(fd,mut w,n)?
+}
+
+// Run the handler and check it answered the question it was asked.
+priv fn answer_request(request: Msg, handler: Msg -> Msg) -> Msg fails { Error } {
+    let response = handler(request)
+    if !matches(request,response) { fail .Mismatch }
+    response
+}
+
+/// Handle one datagram on a caller-owned bound UDP socket, as miekg's
+/// server does. `accept` (miekg `MsgAcceptFunc`; `.None` is
+/// `default_msg_accept`, as a nil one is in miekg) sees the header first;
+/// a datagram under 12 octets gets no reply.
+pub fn serve_udp_once(fd: std.os.Fd, handler: Msg -> Msg, accept: Option<fn(Header) -> MsgAcceptAction> = .None) -> MsgAcceptAction
     needs { std.sys.Net } fails { std.sys.IoError, Error } {
     let buf = std.bytes.Bytes.new()
     let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
-    let (request, response) = handle(buf.view_of(),handler)?
-    let wire = udp_reply(request,response)?
-    let _ = std.sys.Net.send_to(fd,peer.addr,wire.view_of())?
+    match move screen(buf.view_of(),accept)? {
+        .Silent => .Ignore
+        .Reply { action, wire } => {
+            let _ = std.sys.Net.send_to(fd,peer.addr,wire.view_of())?
+            action
+        }
+        .Handle { request } => {
+            let response = answer_request(request,handler)?
+            let wire = udp_reply(request,response)?
+            let _ = std.sys.Net.send_to(fd,peer.addr,wire.view_of())?
+            .Accept
+        }
+    }
 }
 
-/// Handle one frame on a caller-owned connected TCP socket, left nonblocking.
-pub fn serve_tcp_once(fd: std.os.Fd, timeout_ms: u32, handler: Msg -> Msg)
+/// Handle one frame on a caller-owned connected TCP socket, left
+/// nonblocking, with `accept` as in `serve_udp_once`.
+pub fn serve_tcp_once(fd: std.os.Fd, timeout_ms: u32, handler: Msg -> Msg, accept: Option<fn(Header) -> MsgAcceptAction> = .None) -> MsgAcceptAction
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
     if timeout_ms == 0 { fail .InvalidTimeout }
     let deadline = std.sys.Clock.now()+timeout_ms.to_u64()*1000000
     std.sys.Net.set_nonblocking(fd,true)?
     let w = open_waiter(fd,deadline)?
     defer close_waiter(mut w)
-    let input = read_frame(fd,mut w)?
-    let (_, response) = handle(input.view_of(),handler)?
-    let wire = response.pack()?
-    write_frame(fd,mut w,wire.view_of())?
+    let input = read_request_frame(fd,mut w)?
+    match move screen(input.view_of(),accept)? {
+        .Silent => .Ignore
+        .Reply { action, wire } => {
+            write_frame(fd,mut w,wire.view_of())?
+            action
+        }
+        .Handle { request } => {
+            let response = answer_request(request,handler)?
+            let wire = response.pack()?
+            write_frame(fd,mut w,wire.view_of())?
+            .Accept
+        }
+    }
 }

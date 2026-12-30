@@ -492,7 +492,7 @@ priv struct TtlState { ttl: u32, by_directive: bool }
 
 // The record header being built; miekg keeps it across records so a line
 // that omits the owner inherits it.
-priv struct Header { name: str = "", rrtype: u16 = 0, class: u16 = IN, ttl: u32 = 0 }
+priv struct EntryHeader { name: str = "", rrtype: u16 = 0, class: u16 = IN, ttl: u32 = 0 }
 
 // miekg's header grammar states (zExpectOwnerDir and the rest).
 @derive(Copy, Eq)
@@ -511,7 +511,7 @@ priv struct Scanner {
     origin: str,
     file: str = "",
     default_ttl: Option<TtlState> = .None,
-    h: Header = Header {},
+    h: EntryHeader = EntryHeader {},
     include_allowed: bool = false,
     include_depth: u8 = 0,
     generate_disallowed: bool = false,

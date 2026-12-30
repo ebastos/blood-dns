@@ -522,15 +522,14 @@ priv fn section(mut r: Reader, count: u16) -> Vec<RR> fails { Error } {
 // `count` questions, as miekg's `unpackQuestion` reads them: one that
 // ends after its name has type and class 0, after its type class 0, and
 // one octet of class is dropped (class 0). A missing name is an error.
-priv fn questions(mut r: Reader, count: u16) -> Vec<Question> fails { Error } {
-    let out: Vec<Question> = []
+// They go into `out` as they are read (see `unpack_into`).
+priv fn questions(mut r: Reader, count: u16, mut out: Vec<Question>) fails { Error } {
     for _ in 0..count.to_u64() {
         let name = r.name()?
         let qtype: u16 = if r.pos == r.w.len() { 0 } else { r.u16()? }
         let qclass: u16 = if r.pos+2 <= r.w.len() { r.u16()? } else { r.pos = r.w.len(); 0 }
         out.push(Question { name, qtype, qclass })
     }
-    out
 }
 
 /// miekg `Msg.Unpack`: the message `w`. Octets after the last record
@@ -538,6 +537,14 @@ priv fn questions(mut r: Reader, count: u16) -> Vec<Question> fails { Error } {
 /// `questions` and `section`), as in miekg. Over 65535 octets is
 /// `.TooLarge`.
 pub fn unpack(w: [u8]) -> Msg fails { Error } {
+    let question: Vec<Question> = []
+    unpack_into(w,mut question)?
+}
+
+// `unpack`, with the questions read into `question` as they come, which
+// keeps those read before a failure (miekg's server answers FORMERR
+// with them).
+priv fn unpack_into(w: [u8], mut question: Vec<Question>) -> Msg fails { Error } {
     if w.len() > 65535 { fail .TooLarge }
     let r = Reader { w, pos: 0 }
     let id = r.u16()?
@@ -549,12 +556,12 @@ pub fn unpack(w: [u8]) -> Msg fails { Error } {
     // A header alone is a message with no sections, whatever its counts,
     // as in miekg (9.9.9.9 sends REFUSED so).
     if r.pos == w.len() { return Msg { id, flags } }
-    let question = questions(mut r,qd)?
+    questions(mut r,qd,mut question)?
     let answer = section(mut r,an)?
     let authority = section(mut r,ns)?
     let additional = section(mut r,ar)?
     // Bytes after the last record are ignored, as miekg's Unpack does.
-    let m = Msg { id, flags, question, answer, authority, additional }
+    let m = Msg { id, flags, question: question.clone(), answer, authority, additional }
     validate_edns(m)?
     m
 }

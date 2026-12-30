@@ -1,0 +1,136 @@
+namespace dns
+
+// A header with `bits` and the counts given, as default_msg_accept sees it.
+priv fn sv_header(bits: u16, qd: u16, an: u16, ns: u16, ar: u16) -> Header {
+    Header { id: 7, bits, qdcount: qd, ancount: an, nscount: ns, arcount: ar }
+}
+
+priv fn sv_never(dh: Header) -> MsgAcceptAction { .Accept }
+
+priv fn sv_ignore(dh: Header) -> MsgAcceptAction { .Ignore }
+
+priv fn sv_reject_all(dh: Header) -> MsgAcceptAction { .RejectNotImplemented }
+
+// The first `n` octets of `w`.
+priv fn sv_cut(w: Vec<u8>, n: u64) -> Vec<u8> {
+    let out = w.clone()
+    out.truncate(n)
+    out
+}
+
+// The reply screen sends for `wire`, unpacked; fails the test otherwise.
+priv fn sv_reply(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction> = .None) -> (MsgAcceptAction, Msg) fails { Error } {
+    match move screen(wire,accept)? {
+        .Reply { action, wire: reply } => (action, unpack(reply.view_of())?)
+        _ => fail .InvalidMessage
+    }
+}
+
+test "default_msg_accept follows miekg's limits" {
+    assert default_msg_accept(sv_header(RD,1,1,1,2)) == .Accept
+    assert default_msg_accept(sv_header(NOTIFY << 11,1,1,0,0)) == .Accept
+    assert default_msg_accept(sv_header(QR,1,0,0,0)) == .Ignore
+    // QR is checked before the opcode.
+    assert default_msg_accept(sv_header(QR | (UPDATE << 11),1,0,0,0)) == .Ignore
+    assert default_msg_accept(sv_header(UPDATE << 11,1,0,0,0)) == .RejectNotImplemented
+    assert default_msg_accept(sv_header(IQUERY << 11,1,0,0,0)) == .RejectNotImplemented
+    assert default_msg_accept(sv_header(STATUS << 11,0,0,0,0)) == .RejectNotImplemented
+    assert default_msg_accept(sv_header(0,0,0,0,0)) == .Reject
+    assert default_msg_accept(sv_header(0,2,0,0,0)) == .Reject
+    assert default_msg_accept(sv_header(0,1,2,0,0)) == .Reject
+    // miekg's comment says no authority records; its code takes one.
+    assert default_msg_accept(sv_header(0,1,0,2,0)) == .Reject
+    assert default_msg_accept(sv_header(0,1,0,0,3)) == .Reject
+}
+
+test "screen ignores what is under 12 octets or the accept function ignores" {
+    let short: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert match screen(short.view_of(),.None)? { .Silent => true, _ => false }
+    let empty: Vec<u8> = []
+    assert match screen(empty.view_of(),.None)? { .Silent => true, _ => false }
+    let response = Msg.reply(Msg.query(9,"a.example.",A),NOERROR).pack()?
+    assert match screen(response.view_of(),.None)? { .Silent => true, _ => false }
+    let query = Msg.query(9,"a.example.",A).pack()?
+    assert match screen(query.view_of(),.Some(sv_ignore))? { .Silent => true, _ => false }
+}
+
+test "screen hands an accepted request to the handler" {
+    let q = Msg.query(9,"a.example.",A)
+    let wire = q.pack()?
+    let got = match move screen(wire.view_of(),.None)? { .Handle { request } => request, _ => fail Error.InvalidMessage }
+    assert got == q
+    // A header alone is a request with no sections, as unpack takes it.
+    let header = sv_cut(wire,12)
+    let alone = match move screen(header.view_of(),.None)? { .Handle { request } => request, _ => fail Error.InvalidMessage }
+    assert alone.question.len() == 0 && alone.id == 9
+    // A custom accept function sees responses too.
+    let response = Msg.reply(q,NOERROR).pack()?
+    assert match screen(response.view_of(),.Some(sv_never))? { .Handle { .. } => true, _ => false }
+}
+
+test "a rejected request gets FORMERR with the header bits miekg keeps" {
+    // QUERY, AA TC RD RA Z AD CD set, rcode 3, two questions.
+    let q = Msg { id: 0x1234, flags: AA | TC | RD | RA | 0x0040 | AD | CD | 3, question: [Question { name: "a.example.", qtype: A }, Question { name: "b.example.", qtype: A }] }
+    let (action, m) = sv_reply(q.pack(false)?.view_of())?
+    assert action == .Reject
+    assert m.id == 0x1234
+    assert m.flags == QR | TC | RD | RA | AD | CD | FORMERR
+    // Not unpacked, so no question is kept.
+    assert m.question.len() == 0 && m.answer.len() == 0 && m.additional.len() == 0
+}
+
+test "a request that fails to unpack keeps the questions read before" {
+    let q = Msg.query(5,"a.example.",A)
+    q.answer.push(RR { name: "a.example.", ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    let wire = q.pack(false)?
+    // Cut inside the answer: the question is read, the answer is not.
+    let cut = sv_cut(wire,wire.len()-2)
+    let (action, m) = sv_reply(cut.view_of())?
+    assert action == .Reject
+    assert m.flags == QR | RD | FORMERR
+    assert m.question == q.question && m.answer.len() == 0
+    // Cut inside the question name: nothing is kept.
+    let early = sv_cut(wire,14)
+    let (_, none) = sv_reply(early.view_of())?
+    assert none.question.len() == 0
+    // An OPT in the answer section, which unpack fails (a bucket: miekg
+    // hands it to the handler).
+    let opt = Msg.query(6,"a.example.",A)
+    opt.set_edns()
+    let bad = opt.pack(false)?
+    // ANCOUNT 1, ARCOUNT 0: the OPT record moves to the answer section.
+    bad[7] = 1
+    bad[11] = 0
+    let (_, kept) = sv_reply(bad.view_of())?
+    assert kept.question == opt.question && kept.rcode() == FORMERR
+    // An OPT named x. rather than the root.
+    let named = Msg.query(8,"a.example.",A).pack(false)?
+    named[11] = 1
+    for b in [1u8, 0x78, 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0] { named.push(b) }
+    let (_, x) = sv_reply(named.view_of())?
+    assert x.id == 8 && x.question.len() == 1 && x.rcode() == FORMERR
+}
+
+test "the reject reply is packed without compression" {
+    // Accepted with two questions of one name, cut in the answer.
+    let q = Msg { id: 3, question: [Question { name: "a.example.", qtype: A }, Question { name: "a.example.", qtype: AAAA }] }
+    q.answer.push(RR { name: "a.example.", ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    let wire = q.pack(false)?
+    let cut = sv_cut(wire,wire.len()-1)
+    let reply = match move screen(cut.view_of(),.Some(sv_never))? { .Reply { wire, .. } => wire, _ => fail Error.InvalidMessage }
+    let want = Msg { id: 3, flags: QR | FORMERR, question: q.question.clone() }
+    assert reply == want.pack(false)?
+}
+
+test "a request rejected as not implemented keeps its opcode" {
+    let q = Msg.query(5,"a.example.",A)
+    q.set_opcode(UPDATE)
+    let (action, m) = sv_reply(q.pack()?.view_of())?
+    assert action == .RejectNotImplemented
+    assert m.flags == QR | RD | (UPDATE << 11) | NOTIMP
+    assert m.question.len() == 0
+    // A custom function's NOTIMP, on a query that would be accepted.
+    let ok = Msg.query(5,"a.example.",A)
+    let (custom, n) = sv_reply(ok.pack()?.view_of(),.Some(sv_reject_all))?
+    assert custom == .RejectNotImplemented && n.opcode() == QUERY && n.rcode() == NOTIMP
+}
