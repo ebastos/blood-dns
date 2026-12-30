@@ -1350,272 +1350,8 @@ func TestNewRR(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for i, c := range valid {
-		f := strings.Split(rows[i], "\t")
-		var blood string
-		if f[0] == "err" {
-			msg, _ := hex.DecodeString(f[1])
-			blood = string(msg)
-			if msg, _, _, _, ok := splitError(blood); ok && unsupported(msg) {
-				counts["unsupported"]++
-				continue
-			}
-		}
-		rr, err := dns.NewRR(c)
-		switch {
-		case err != nil:
-			if f[0] != "err" {
-				t.Errorf("%q: miekg refuses (%v), Blood gives %s", c, err, rows[i])
-			} else if blood != err.Error() {
-				if bMsg, bTok, bLine, bCol, ok := splitError(blood); ok && bMsg == "$INCLUDE directive not allowed" {
-					// new_rr refuses $INCLUDE where miekg's NewRR opens the
-					// file (a README divergence): at the same file token.
-					if _, gTok, gLine, gCol, ok := splitError(err.Error()); ok && strings.HasPrefix(err.Error(), "dns: failed to open `") && gTok == bTok && gLine == bLine && gCol == bCol {
-						counts["include refused"]++
-						continue
-					}
-					// A directory opens, and miekg fails reading it with
-					// Go's bare error.
-					if err.Error() == "read "+filepath.Clean(bTok)+": is a directory" {
-						counts["include refused"]++
-						continue
-					}
-				}
-				if bMsg, bTok, _, _, ok := splitError(blood); ok && bMsg == "bad origin name" && badNameEscape(bTok) && readsDirectory(c, err.Error()) {
-					// An $INCLUDE origin with a name escape Blood refuses:
-					// miekg takes it, opens the directory and fails reading
-					// it with Go's bare error.
-					counts["name escape first"]++
-					continue
-				}
-				bMsg, bTok, bLine, bCol, bOK := splitError(blood)
-				_, gTok, gLine, gCol, gOK := splitError(err.Error())
-				switch {
-				case !bOK || !gOK:
-					t.Errorf("%q error\n want %s\n  got %s", c, err, blood)
-				case strings.HasPrefix(bMsg, "bad RFC3597 Rdata for ") && bTok == gTok && bLine == gLine && bCol == gCol:
-					// miekg reports its unpack error for typed RFC 3597 data,
-					// at the same token.
-					counts["unpack message"]++
-				case bMsg == "bad L32 Locator" && isIPv6(bTok) && (gLine > bLine || gLine == bLine && gCol >= bCol):
-					// Blood refuses an IPv6 locator (a README divergence)
-					// before miekg's later error.
-					counts["L32 IPv6"]++
-				case blood == aplFamilyASCII(err.Error()):
-					// Go quotes a non-ASCII family with strconv.Quote, which
-					// keeps printable Unicode; Blood escapes all non-ASCII (a
-					// README divergence).
-					counts["APL family not ASCII"]++
-				case bMsg == "bad origin name" && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && strings.HasPrefix(err.Error(), "dns: failed to open `") && gLine == bLine && gCol < bCol:
-					// An $INCLUDE origin with a name escape Blood refuses:
-					// miekg takes it and fails opening the file, whose
-					// token comes first.
-					counts["name escape first"]++
-				case nameMessages[bMsg] && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && (gLine > bLine || gLine == bLine && gCol >= bCol ||
-					bMsg != "bad owner name" && strings.TrimSpace(gTok) == ""):
-					// Blood refuses the name before miekg's later error. That
-					// error is at or after Blood's token, or is a missing field
-					// miekg reports at the blank before the RDATA.
-					counts["name escape first"]++
-				default:
-					t.Errorf("%q error\n want %s\n  got %s", c, err, blood)
-				}
-			} else {
-				counts["refused"]++
-			}
-		case rr == nil:
-			if bMsg, bTok, _, _, ok := splitError(blood); f[0] == "err" && ok && bMsg == "bad origin name" && badNameEscape(bTok) {
-				// Blood refuses an $ORIGIN with a name escape (a README
-				// divergence); miekg takes it, and no record uses it.
-				counts["name escape"]++
-				continue
-			}
-			if f[0] != "none" {
-				t.Errorf("%q: miekg gives no record, Blood gives %s", c, rows[i])
-			}
-			counts["none"]++
-		default:
-			if fixed := nsec3Lengths(rr); fixed != nil {
-				// miekg packs a hash length of 20 whatever the hash
-				// decodes to, and a salt length from the salt text's
-				// length as a uint8; Blood packs the lengths decoded (a
-				// README divergence). The rest is judged on the record
-				// with those lengths.
-				counts["NSEC3 lengths"]++
-				rr = fixed
-			}
-			if fixed := tkeyLengths(rr); fixed != nil {
-				// miekg packs TKEY's key and other-data lengths as
-				// written; Blood packs the decoded ones (a README
-				// divergence).
-				counts["TKEY lengths"]++
-				rr = fixed
-			}
-			want, perr := packAnswer(rr)
-			if f[0] == "err" {
-				caa, isCAA := rr.(*dns.CAA)
-				bMsg, bTok, _, _, _ := splitError(blood)
-				switch {
-				case refusedName(rr, bMsg, bTok):
-					counts["name escape"]++
-				case bMsg == "bad origin name" && badNameEscape(bTok) && originUsed(rr, bTok):
-					// As above, for an $ORIGIN miekg appends to a name.
-					counts["name escape"]++
-				case bMsg == "bad RFC3597 Rdata for "+dns.TypeToString[rr.Header().Rrtype] && zeroFilled(c, rr):
-					// RDATA ending between fields: Blood's unpack refuses it,
-					// miekg's zeroes the rest (a README divergence).
-					counts["short RDATA"]++
-				case perr != nil && decodeError(bMsg) && strings.HasSuffix(perr.Error(), bMsg):
-					// miekg keeps hex and base64 as text and fails to pack
-					// it with the same error.
-					counts["decoded early"]++
-				case decodeError(bMsg) && isTKEY(rr) && tkeyDecodeError(rr) == bMsg:
-					// As above, but miekg's pack may fail first on the
-					// algorithm name, which it keeps as written.
-					counts["decoded early"]++
-				case isCAA && !utf8.Valid(unescapeString(caa.Tag)) && (bMsg == "bad CAA Tag" || bMsg == "bad RFC3597 Rdata for CAA"):
-					counts["CAA tag not UTF-8"]++
-				case bMsg == "bad L32 Locator" && l32IPv6(rr):
-					// An IPv6 locator, which miekg packs as 0.0.0.0 (a
-					// README divergence).
-					counts["L32 IPv6"]++
-				default:
-					t.Errorf("%q: miekg parses %q, Blood refuses: %s", c, rr.String(), blood)
-				}
-				continue
-			}
-			if f[0] != "ok" {
-				t.Errorf("%q: miekg parses %q, Blood gives %s", c, rr.String(), rows[i])
-				continue
-			}
-			if perr != nil {
-				want = "packerr"
-			}
-			platform := platformFloat(c, rr, f[1])
-			switch {
-			case f[1] == want:
-			case (oversized(rr) || amtrelayDiscovery(rr) || tkeyAlgorithmEscape(rr) && perr == nil) && f[1] == "packerr":
-				// A salt or next hashed owner over 255 octets, which
-				// miekg packs with its length wrapped, or an AMTRELAY
-				// gateway with the D bit, which miekg leaves out: Blood
-				// refuses to pack either (README divergences). With no
-				// wire to agree on, only the text is judged.
-				if oversized(rr) {
-					counts["over 255 octets"]++
-				} else if tkeyAlgorithmEscape(rr) {
-					// A TKEY algorithm is kept as written, as in miekg, and
-					// Blood's pack refuses a name escape miekg's packs.
-					counts["TKEY algorithm escape"]++
-				} else {
-					counts["AMTRELAY D gateway"]++
-				}
-				if text, _ := hex.DecodeString(f[2]); string(text) != rr.String() && string(text) != canonicalText(rr).String() {
-					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
-				}
-				counts["parsed"]++
-				continue
-			case platform:
-				// miekg's LOC altitude depends on the platform's float
-				// arithmetic; Blood matches amd64 (a README divergence).
-				counts["platform float"]++
-				counts["parsed"]++
-				continue
-			case tkeyRelative(rr) && perr != nil && f[1] == fqdnTKEYWire(rr):
-				// miekg refuses to pack a relative TKEY algorithm name;
-				// Blood packs it as absolute, as for any name: the wire
-				// miekg packs for the absolute algorithm.
-				counts["TKEY relative algorithm"]++
-			case rr.Header().Rrtype == dns.TypeOPT && rr.Header().Name != "." && f[1] == "packerr":
-				// Blood packs OPT only with the root as owner.
-				counts["OPT owner"]++
-			case rr.Header().Name == "" && f[1] == "packerr":
-				// No owner: miekg packs the empty name as the root.
-				counts["empty owner"]++
-			case zeroRdata(rr) && strings.HasSuffix(f[1], "0000") && len(f[1]) < len(want):
-				// miekg packs the zero fields; Blood an empty RDATA.
-				counts["update packs empty"]++
-			default:
-				t.Errorf("%q wire\n want %s\n  got %s", c, want, f[1])
-			}
-			// NULL data that is not UTF-8 is a known text divergence (see the
-			// README): Blood prints it in RFC 3597 form, miekg as raw bytes.
-			// The round trip is judged on the unpacked record, Blood's model.
-			u := unpacked(rr)
-			model := rr
-			if u != nil {
-				model = u
-			}
-			if s := svcbOf(rr); s != nil && u != nil {
-				// Blood keeps the pairs and mandatory keys in the order
-				// written, as miekg's parse does; its unpack sorts them.
-				m := dns.Copy(rr)
-				m.Header().Name = u.Header().Name
-				svcbOf(m).Target = svcbOf(u).Target
-				model = m
-			}
-			if b := bitmapOf(rr); b != nil && u != nil {
-				// Blood keeps a type bitmap's types as written, repeats
-				// and all, as miekg's parse does; its unpack sorts them
-				// and drops repeats.
-				m := dns.Copy(u)
-				*bitmapOf(m) = append([]uint16(nil), *b...)
-				model = m
-			}
-			null, isNull := rr.(*dns.NULL)
-			rawNull := isNull && !utf8.ValidString(null.Data)
-			// A TKEY keeps its algorithm as written, unlike its unpacked
-			// form, and prints its decoded key and other data in lower
-			// case: canonicalText (the "hm\\#ac." edge).
-			if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() &&
-				(!isTKEY(rr) || string(text) != canonicalText(rr).String()) {
-				if u == nil && f[1] == "packerr" {
-					// Neither packs it (a string over 255 octets, an empty
-					// owner), so miekg's text keeps the escapes as written;
-					// Blood's are canonical.
-					counts["unpackable text"]++
-				} else if _, rest, _ := strings.Cut(rr.String(), "\t"); u == nil && zeroRdata(rr) && strings.HasSuffix(string(text), "\t"+rest) {
-					// No RDATA: miekg's zero fields do not unpack (SOA's
-					// empty names), so only the owner's escapes differ.
-					counts["unpackable text"]++
-				} else {
-					t.Errorf("%q text\n want %q\n  got %q", c, rr.String(), text)
-				}
-			}
-			caa, isCAA := model.(*dns.CAA)
-			uri, isURI := model.(*dns.URI)
-			if f[3] == "unsupported" {
-				counts["reparse unsupported"]++
-			} else if isCAA && strings.Contains(caa.Value, "\\") || isURI && strings.Contains(uri.Target, "\\") {
-				// The text of a CAA value or URI target octet `\` is
-				// ambiguous (miekg prints it bare and its repack reads
-				// escapes in the value).
-				counts["octet backslash"]++
-			} else if _, perr := packAnswer(model); reservedMandatory(model) && f[3] == "differs" && perr != nil && goRoundTrip(model) {
-				// A reserved key (65535, from an unknown name) in
-				// mandatory prints as nothing, so the reparse loses it.
-				// miekg packs 65535 fine, but this record does not pack
-				// (a repeated key), so goRoundTrip compares the text,
-				// which reads the same.
-				counts["mandatory reserved key"]++
-			} else if zeroRdata(rr) && f[3] == "differs" && goRoundTrip(model) {
-				// No RDATA is the RFC 2136 empty value, whose text is not
-				// that value but the zero fields' (a README divergence):
-				// CERT prints "0 0 0 ", HINFO "" "", and so on.
-				counts["empty RDATA reparse"]++
-			} else if u == nil && f[1] == "packerr" && f[3] == "same" && rawNameOctet(rr) && !goRoundTrip(model) {
-				// Unpackable, so there is no canonical model: miekg's text
-				// has a raw octet (a newline, say) in a name, which its
-				// lexer does not read back; Blood's text escapes it.
-				counts["unpackable text"]++
-			} else if emptyHashed(model) && f[3] == "differs" && goRoundTrip(model) {
-				// A next hashed owner of 1, 3 or 6 base32 characters
-				// decodes to no octets, which Blood prints as nothing (as
-				// miekg prints an empty one from the wire), so the reparse
-				// reads the type list there. miekg keeps and prints the text.
-				counts["empty next hashed"]++
-			} else if wantSame := goRoundTrip(model); (f[3] == "same") != wantSame {
-				t.Errorf("%q: Blood reparses its text %s, miekg same=%v", c, f[3], wantSame)
-			}
-			counts["parsed"]++
+		for _, e := range judgeNewRR(c, rows[i], counts) {
+			t.Error(e)
 		}
 	}
 	for i := range corpus {
@@ -1625,4 +1361,277 @@ func TestNewRR(t *testing.T) {
 		}
 	}
 	t.Logf("%d strings (%d corpus, %d edges, fuzz): %v", len(valid), len(corpus), len(newRREdges), counts)
+}
+
+// judgeNewRR judges Blood's new_rr row for c against miekg's NewRR,
+// counting the buckets it lands in, and gives the divergences outside them.
+func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
+	f := strings.Split(row, "\t")
+	var blood string
+	if f[0] == "err" {
+		msg, _ := hex.DecodeString(f[1])
+		blood = string(msg)
+		if msg, _, _, _, ok := splitError(blood); ok && unsupported(msg) {
+			counts["unsupported"]++
+			return
+		}
+	}
+	rr, err := dns.NewRR(c)
+	switch {
+	case err != nil:
+		if f[0] != "err" {
+			errs = append(errs, fmt.Sprintf("%q: miekg refuses (%v), Blood gives %s", c, err, row))
+		} else if blood != err.Error() {
+			if bMsg, bTok, bLine, bCol, ok := splitError(blood); ok && bMsg == "$INCLUDE directive not allowed" {
+				// new_rr refuses $INCLUDE where miekg's NewRR opens the
+				// file (a README divergence): at the same file token.
+				if _, gTok, gLine, gCol, ok := splitError(err.Error()); ok && strings.HasPrefix(err.Error(), "dns: failed to open `") && gTok == bTok && gLine == bLine && gCol == bCol {
+					counts["include refused"]++
+					return
+				}
+				// A directory opens, and miekg fails reading it with
+				// Go's bare error.
+				if err.Error() == "read "+filepath.Clean(bTok)+": is a directory" {
+					counts["include refused"]++
+					return
+				}
+			}
+			if bMsg, bTok, _, _, ok := splitError(blood); ok && bMsg == "bad origin name" && badNameEscape(bTok) && readsDirectory(c, err.Error()) {
+				// An $INCLUDE origin with a name escape Blood refuses:
+				// miekg takes it, opens the directory and fails reading
+				// it with Go's bare error.
+				counts["name escape first"]++
+				return
+			}
+			bMsg, bTok, bLine, bCol, bOK := splitError(blood)
+			_, gTok, gLine, gCol, gOK := splitError(err.Error())
+			switch {
+			case !bOK || !gOK:
+				errs = append(errs, fmt.Sprintf("%q error\n want %s\n  got %s", c, err, blood))
+			case strings.HasPrefix(bMsg, "bad RFC3597 Rdata for ") && bTok == gTok && bLine == gLine && bCol == gCol:
+				// miekg reports its unpack error for typed RFC 3597 data,
+				// at the same token.
+				counts["unpack message"]++
+			case bMsg == "bad L32 Locator" && isIPv6(bTok) && (gLine > bLine || gLine == bLine && gCol >= bCol):
+				// Blood refuses an IPv6 locator (a README divergence)
+				// before miekg's later error.
+				counts["L32 IPv6"]++
+			case blood == aplFamilyASCII(err.Error()):
+				// Go quotes a non-ASCII family with strconv.Quote, which
+				// keeps printable Unicode; Blood escapes all non-ASCII (a
+				// README divergence).
+				counts["APL family not ASCII"]++
+			case bMsg == "bad origin name" && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && strings.HasPrefix(err.Error(), "dns: failed to open `") && gLine == bLine && gCol < bCol:
+				// An $INCLUDE origin with a name escape Blood refuses:
+				// miekg takes it and fails opening the file, whose
+				// token comes first.
+				counts["name escape first"]++
+			case nameMessages[bMsg] && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && (gLine > bLine || gLine == bLine && gCol >= bCol ||
+				bMsg != "bad owner name" && strings.TrimSpace(gTok) == ""):
+				// Blood refuses the name before miekg's later error. That
+				// error is at or after Blood's token, or is a missing field
+				// miekg reports at the blank before the RDATA.
+				counts["name escape first"]++
+			default:
+				errs = append(errs, fmt.Sprintf("%q error\n want %s\n  got %s", c, err, blood))
+			}
+		} else {
+			counts["refused"]++
+		}
+	case rr == nil:
+		if bMsg, bTok, _, _, ok := splitError(blood); f[0] == "err" && ok && bMsg == "bad origin name" && badNameEscape(bTok) {
+			// Blood refuses an $ORIGIN with a name escape (a README
+			// divergence); miekg takes it, and no record uses it.
+			counts["name escape"]++
+			return
+		}
+		if f[0] != "none" {
+			errs = append(errs, fmt.Sprintf("%q: miekg gives no record, Blood gives %s", c, row))
+		}
+		counts["none"]++
+	default:
+		if fixed := nsec3Lengths(rr); fixed != nil {
+			// miekg packs a hash length of 20 whatever the hash
+			// decodes to, and a salt length from the salt text's
+			// length as a uint8; Blood packs the lengths decoded (a
+			// README divergence). The rest is judged on the record
+			// with those lengths.
+			counts["NSEC3 lengths"]++
+			rr = fixed
+		}
+		if fixed := tkeyLengths(rr); fixed != nil {
+			// miekg packs TKEY's key and other-data lengths as
+			// written; Blood packs the decoded ones (a README
+			// divergence).
+			counts["TKEY lengths"]++
+			rr = fixed
+		}
+		want, perr := packAnswer(rr)
+		if f[0] == "err" {
+			caa, isCAA := rr.(*dns.CAA)
+			bMsg, bTok, _, _, _ := splitError(blood)
+			switch {
+			case refusedName(rr, bMsg, bTok):
+				counts["name escape"]++
+			case bMsg == "bad origin name" && badNameEscape(bTok) && originUsed(rr, bTok):
+				// As above, for an $ORIGIN miekg appends to a name.
+				counts["name escape"]++
+			case bMsg == "bad RFC3597 Rdata for "+dns.TypeToString[rr.Header().Rrtype] && zeroFilled(c, rr):
+				// RDATA ending between fields: Blood's unpack refuses it,
+				// miekg's zeroes the rest (a README divergence).
+				counts["short RDATA"]++
+			case perr != nil && decodeError(bMsg) && strings.HasSuffix(perr.Error(), bMsg):
+				// miekg keeps hex and base64 as text and fails to pack
+				// it with the same error.
+				counts["decoded early"]++
+			case decodeError(bMsg) && isTKEY(rr) && tkeyDecodeError(rr) == bMsg:
+				// As above, but miekg's pack may fail first on the
+				// algorithm name, which it keeps as written.
+				counts["decoded early"]++
+			case isCAA && !utf8.Valid(unescapeString(caa.Tag)) && (bMsg == "bad CAA Tag" || bMsg == "bad RFC3597 Rdata for CAA"):
+				counts["CAA tag not UTF-8"]++
+			case bMsg == "bad L32 Locator" && l32IPv6(rr):
+				// An IPv6 locator, which miekg packs as 0.0.0.0 (a
+				// README divergence).
+				counts["L32 IPv6"]++
+			default:
+				errs = append(errs, fmt.Sprintf("%q: miekg parses %q, Blood refuses: %s", c, rr.String(), blood))
+			}
+			return
+		}
+		if f[0] != "ok" {
+			errs = append(errs, fmt.Sprintf("%q: miekg parses %q, Blood gives %s", c, rr.String(), row))
+			return
+		}
+		if perr != nil {
+			want = "packerr"
+		}
+		platform := platformFloat(c, rr, f[1])
+		switch {
+		case f[1] == want:
+		case (oversized(rr) || amtrelayDiscovery(rr) || tkeyAlgorithmEscape(rr) && perr == nil) && f[1] == "packerr":
+			// A salt or next hashed owner over 255 octets, which
+			// miekg packs with its length wrapped, or an AMTRELAY
+			// gateway with the D bit, which miekg leaves out: Blood
+			// refuses to pack either (README divergences). With no
+			// wire to agree on, only the text is judged.
+			if oversized(rr) {
+				counts["over 255 octets"]++
+			} else if tkeyAlgorithmEscape(rr) {
+				// A TKEY algorithm is kept as written, as in miekg, and
+				// Blood's pack refuses a name escape miekg's packs.
+				counts["TKEY algorithm escape"]++
+			} else {
+				counts["AMTRELAY D gateway"]++
+			}
+			if text, _ := hex.DecodeString(f[2]); string(text) != rr.String() && string(text) != canonicalText(rr).String() {
+				errs = append(errs, fmt.Sprintf("%q text\n want %q\n  got %q", c, rr.String(), text))
+			}
+			counts["parsed"]++
+			return
+		case platform:
+			// miekg's LOC altitude depends on the platform's float
+			// arithmetic; Blood matches amd64 (a README divergence).
+			counts["platform float"]++
+			counts["parsed"]++
+			return
+		case tkeyRelative(rr) && perr != nil && f[1] == fqdnTKEYWire(rr):
+			// miekg refuses to pack a relative TKEY algorithm name;
+			// Blood packs it as absolute, as for any name: the wire
+			// miekg packs for the absolute algorithm.
+			counts["TKEY relative algorithm"]++
+		case rr.Header().Rrtype == dns.TypeOPT && rr.Header().Name != "." && f[1] == "packerr":
+			// Blood packs OPT only with the root as owner.
+			counts["OPT owner"]++
+		case rr.Header().Name == "" && f[1] == "packerr":
+			// No owner: miekg packs the empty name as the root.
+			counts["empty owner"]++
+		case zeroRdata(rr) && strings.HasSuffix(f[1], "0000") && len(f[1]) < len(want):
+			// miekg packs the zero fields; Blood an empty RDATA.
+			counts["update packs empty"]++
+		default:
+			errs = append(errs, fmt.Sprintf("%q wire\n want %s\n  got %s", c, want, f[1]))
+		}
+		// NULL data that is not UTF-8 is a known text divergence (see the
+		// README): Blood prints it in RFC 3597 form, miekg as raw bytes.
+		// The round trip is judged on the unpacked record, Blood's model.
+		u := unpacked(rr)
+		model := rr
+		if u != nil {
+			model = u
+		}
+		if s := svcbOf(rr); s != nil && u != nil {
+			// Blood keeps the pairs and mandatory keys in the order
+			// written, as miekg's parse does; its unpack sorts them.
+			m := dns.Copy(rr)
+			m.Header().Name = u.Header().Name
+			svcbOf(m).Target = svcbOf(u).Target
+			model = m
+		}
+		if b := bitmapOf(rr); b != nil && u != nil {
+			// Blood keeps a type bitmap's types as written, repeats
+			// and all, as miekg's parse does; its unpack sorts them
+			// and drops repeats.
+			m := dns.Copy(u)
+			*bitmapOf(m) = append([]uint16(nil), *b...)
+			model = m
+		}
+		null, isNull := rr.(*dns.NULL)
+		rawNull := isNull && !utf8.ValidString(null.Data)
+		// A TKEY keeps its algorithm as written, unlike its unpacked
+		// form, and prints its decoded key and other data in lower
+		// case: canonicalText (the "hm\\#ac." edge).
+		if text, _ := hex.DecodeString(f[2]); !rawNull && string(text) != rr.String() && (u == nil || svcbOf(rr) != nil || bitmapOf(rr) != nil || string(text) != u.String()) && string(text) != model.String() &&
+			(!isTKEY(rr) || string(text) != canonicalText(rr).String()) {
+			if u == nil && f[1] == "packerr" {
+				// Neither packs it (a string over 255 octets, an empty
+				// owner), so miekg's text keeps the escapes as written;
+				// Blood's are canonical.
+				counts["unpackable text"]++
+			} else if _, rest, _ := strings.Cut(rr.String(), "\t"); u == nil && zeroRdata(rr) && strings.HasSuffix(string(text), "\t"+rest) {
+				// No RDATA: miekg's zero fields do not unpack (SOA's
+				// empty names), so only the owner's escapes differ.
+				counts["unpackable text"]++
+			} else {
+				errs = append(errs, fmt.Sprintf("%q text\n want %q\n  got %q", c, rr.String(), text))
+			}
+		}
+		caa, isCAA := model.(*dns.CAA)
+		uri, isURI := model.(*dns.URI)
+		if f[3] == "unsupported" {
+			counts["reparse unsupported"]++
+		} else if isCAA && strings.Contains(caa.Value, "\\") || isURI && strings.Contains(uri.Target, "\\") {
+			// The text of a CAA value or URI target octet `\` is
+			// ambiguous (miekg prints it bare and its repack reads
+			// escapes in the value).
+			counts["octet backslash"]++
+		} else if _, perr := packAnswer(model); reservedMandatory(model) && f[3] == "differs" && perr != nil && goRoundTrip(model) {
+			// A reserved key (65535, from an unknown name) in
+			// mandatory prints as nothing, so the reparse loses it.
+			// miekg packs 65535 fine, but this record does not pack
+			// (a repeated key), so goRoundTrip compares the text,
+			// which reads the same.
+			counts["mandatory reserved key"]++
+		} else if zeroRdata(rr) && f[3] == "differs" && goRoundTrip(model) {
+			// No RDATA is the RFC 2136 empty value, whose text is not
+			// that value but the zero fields' (a README divergence):
+			// CERT prints "0 0 0 ", HINFO "" "", and so on.
+			counts["empty RDATA reparse"]++
+		} else if u == nil && f[1] == "packerr" && f[3] == "same" && rawNameOctet(rr) && !goRoundTrip(model) {
+			// Unpackable, so there is no canonical model: miekg's text
+			// has a raw octet (a newline, say) in a name, which its
+			// lexer does not read back; Blood's text escapes it.
+			counts["unpackable text"]++
+		} else if emptyHashed(model) && f[3] == "differs" && goRoundTrip(model) {
+			// A next hashed owner of 1, 3 or 6 base32 characters
+			// decodes to no octets, which Blood prints as nothing (as
+			// miekg prints an empty one from the wire), so the reparse
+			// reads the type list there. miekg keeps and prints the text.
+			counts["empty next hashed"]++
+		} else if wantSame := goRoundTrip(model); (f[3] == "same") != wantSame {
+			errs = append(errs, fmt.Sprintf("%q: Blood reparses its text %s, miekg same=%v", c, f[3], wantSame))
+		}
+		counts["parsed"]++
+	}
+	return errs
 }

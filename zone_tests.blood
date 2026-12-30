@@ -270,3 +270,12 @@ test "new_rr gives the first $$GENERATE record" {
     assert parse_error("$$GENERATE 1-3 g$$ A 192.0.2.$${q}") == "dns: bad offset in $$GENERATE: \"$${q}\" at line: 1:28"
     assert parse_error("$$GENERATE 1-2 \\$$GENERATE 1-2 x A 192.0.2.1") == "dns: nested $$GENERATE directive not allowed: \"1-2\" at line: 1:14"
 }
+
+test "a relative name the origin makes over 255 octets is refused" {
+    // miekg's toAbsoluteName does not check the length (README).
+    let rel = "${"y".repeat(63)}.${"y".repeat(63)}.${"y".repeat(63)}.${"y".repeat(60)}"
+    assert zone_of("$rel 60 A 192.0.2.1\n","a.") == ["z.zone: dns: bad owner name: \"$rel\" at line: 1:253"]
+    assert zone_of("$rel 60 A 192.0.2.1\n",".") == ["$rel.\t60\tIN\tA\t192.0.2.1", "end"]
+    // A $$GENERATE of relative $$ORIGINs chains them until too long.
+    assert zone_of("$$GENERATE 0-99 \\$$ORIGIN o$$.g\n","example.") == ["z.zone: dns: bad origin name: \"o42.g\" at line: 43:13"]
+}

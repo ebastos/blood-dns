@@ -1,0 +1,203 @@
+namespace dns
+
+// Fuzz-style tests: random and mutated wire through unpack, and random
+// zone text through ZoneParser and new_rr. Each input must give a value
+// or an error, never a trap. interop/fuzz_test.go runs the same
+// generators at scale and checks Blood against miekg.
+
+// A xorshift64 generator, so the cases are the same on every run.
+@derive(Copy)
+priv struct FuzzRng { s: u64 }
+
+priv fn FuzzRng.next(mut r: FuzzRng) -> u64 {
+    r.s = r.s ^ (r.s << 13)
+    r.s = r.s ^ (r.s >> 7)
+    r.s = r.s ^ (r.s << 17)
+    r.s
+}
+
+// A value in 0..n, for n > 0.
+priv fn FuzzRng.below(mut r: FuzzRng, n: u64) -> u64 { r.next() % n }
+
+priv fn FuzzRng.byte(mut r: FuzzRng) -> u8 { (r.next() & 255).to_u8() }
+
+// Record lines of many types, as seeds for wire and zone text.
+priv fn fuzz_record_texts() -> Vec<str> {
+    [
+        "a.example. 60 IN SOA ns.example. mbox.example. 1 2 3 4 5",
+        "a.example. NAPTR 100 10 \"S\" \"SIP+D2U\" \"!^.*$$!sip:x@example.!\" _sip._udp.example.",
+        "a.example. RRSIG A 13 2 300 20250101000000 20240101000000 12345 example. AAAA",
+        "a.example. NSEC3 1 1 10 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG",
+        "a.example. HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQb1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D rvs.example.",
+        "a.example. SVCB 1 svc.example. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1",
+        "a.example. AMTRELAY 10 0 3 relay.example.",
+        "a.example. IPSECKEY 10 2 2 2001:db8::1 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
+        "a.example. CAA 0 issue \"ca.example\"",
+        "a.example. TXT \"a\" \"b c\"",
+        "a.example. LOC 52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m",
+        "a.example. NSEC3PARAM 1 0 10 AABB",
+        "a.example. APL 1:192.0.2.0/24 !2:2001:db8::/32",
+        "www 300 IN A 192.0.2.1",
+        "mail MX 10 mx",
+        "@ NS ns1",
+        "\tAAAA 2001:db8::1",
+        "$$TTL 300",
+        "$$ORIGIN sub",
+        "$$GENERATE 1-3 h$$ A 192.0.2.$$",
+    ]
+}
+
+// Packed messages to mutate: the wire fixture, compressed and not, and
+// answers holding records of many types.
+priv fn fuzz_seeds() -> Vec<Vec<u8>> fails { Error, std.Malformed, ParseError } {
+    let m = fixture()?
+    let seeds: Vec<Vec<u8>> = [m.pack()?, m.pack(false)?]
+    for t in fuzz_record_texts() {
+        let a = Msg.query(7,"a.example",A)
+        match new_rr(t)? {
+            .Some(rr) => a.answer.push(rr)
+            .None => {}
+        }
+        // Lines without an owner do not pack; they seed only zone text.
+        match try a.pack() {
+            .Ok(w) => seeds.push(w)
+            .Err(_) => {}
+        }
+        match try a.pack(false) {
+            .Ok(w) => seeds.push(w)
+            .Err(_) => {}
+        }
+    }
+    seeds
+}
+
+// One random edit of `w`: flip, set, insert or delete an octet, cut the
+// end, change a 16-bit field (a count or a length) or plant a pointer.
+priv fn fuzz_mutate(mut r: FuzzRng, w: Vec<u8>) -> Vec<u8> fails { std.NotFound } {
+    let out = w.clone()
+    if out.is_empty() { return [r.byte()] }
+    let i = r.below(out.len())
+    match r.below(7) {
+        0 => out[i] = out[i] ^ (1 << (r.below(8))).to_u8()
+        1 => out[i] = r.byte()
+        2 => out.insert(i,r.byte())?
+        3 => { let _ = out.remove(i)? }
+        4 => out.truncate(i)
+        5 => {
+            if i+1 < out.len() {
+                let vs: Vec<u64> = [0, 1, 2, 255, 65535, r.below(65536)]
+                let v = vs[r.below(6)]
+                out[i] = ((v >> 8) & 255).to_u8()
+                out[i+1] = (v & 255).to_u8()
+            }
+        }
+        _ => {
+            if i+1 < out.len() {
+                let p = r.below(out.len())
+                out[i] = (192 | ((p >> 8) & 63)).to_u8()
+                out[i+1] = (p & 255).to_u8()
+            }
+        }
+    }
+    out
+}
+
+test "unpack gives a message or an error for random and mutated wire" {
+    let seeds = fuzz_seeds()?
+    assert seeds.len() > 30
+    let r = FuzzRng { s: 9 }
+    let ok: u64 = 0
+    let errs: u64 = 0
+    for n in 0..3000 {
+        let w: Vec<u8> = []
+        if n % 10 == 0 {
+            for _ in 0..r.below(64) { w.push(r.byte()) }
+        } else {
+            w = seeds[r.below(seeds.len())].clone()
+            for _ in 0..1+r.below(4) { w = fuzz_mutate(mut r,w)? }
+        }
+        match try unpack(w.view_of()) {
+            .Ok(m) => {
+                ok += 1
+                // What unpack takes packs, or fails to, without a trap;
+                // what packs unpacks again to the same message and text.
+                match try m.pack(false) {
+                    .Ok(p) => {
+                        let back = unpack(p.view_of())?
+                        assert back.to_string() == m.to_string()
+                        assert back == m
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => errs += 1
+        }
+    }
+    // Both outcomes are reached, so the mutations are neither all
+    // harmless nor all fatal.
+    assert ok > 300 && errs > 300
+}
+
+// Zone pieces to string together at random: names, numbers, types,
+// directives, quotes, escapes, parentheses, comments and blanks.
+priv fn fuzz_zone_tokens() -> Vec<str> {
+    [
+        "a", "www", "@", "*.w", "x.example.", ".", "..", "\\.", "\\065", "\\256", "\\", "o$$.g",
+        "0", "60", "255", "256", "65535", "4294967296", "1h", "2W", "300s",
+        "IN", "CH", "HS", "ANY", "NONE", "CLASS9", "TYPE99",
+        "A", "AAAA", "NS", "MX", "SOA", "TXT", "SRV", "CAA", "PTR", "NAPTR", "SVCB", "HTTPS",
+        "LOC", "NSEC", "NSEC3", "RRSIG", "DS", "DNSKEY", "TLSA", "HIP", "AMTRELAY", "APL",
+        "192.0.2.1", "2001:db8::1", "AABB", "abcd", "issue", "alpn=h2", "\\#", "\\# 2 abcd",
+        "$$TTL", "$$ORIGIN", "$$INCLUDE", "$$GENERATE", "1-3", "$${1,2,x}", "$${0,3}",
+        "\"", "\"\"", "\"a b\"", "\"a\\\"b\"", "(", ")", ";c", "; note",
+        " ", "  ", "\t", "\n", "\n ", "\n\t",
+    ]
+}
+
+test "the zone parser and new_rr give records or an error for random text" {
+    let toks = fuzz_zone_tokens()
+    let lines = fuzz_record_texts()
+    let origins: Vec<str> = ["example.", "a.b.", "", ".", "example"]
+    let r = FuzzRng { s: 19 }
+    let records: u64 = 0
+    let errs: u64 = 0
+    for _ in 0..1500 {
+        let text = ""
+        if r.below(3) == 0 {
+            for _ in 0..1+r.below(40) {
+                text = "$text${toks[r.below(toks.len())]}"
+                if r.below(3) == 0 { text = "$text " }
+            }
+        } else {
+            // Record lines with some words replaced, dropped or added.
+            // The parser has no default TTL, so most zones set one.
+            if r.below(4) > 0 { text = "$$TTL 300\n" }
+            for _ in 0..1+r.below(8) {
+                let words = std.text.split_whitespace(lines[r.below(lines.len())])
+                let edits = if r.below(4) == 0 { 1+r.below(3) } else { 0 }
+                for _ in 0..edits {
+                    let at = r.below(words.len())
+                    match r.below(3) {
+                        0 => words[at] = toks[r.below(toks.len())].clone()
+                        1 => { let _ = words.remove(at)? }
+                        _ => words.insert(at,toks[r.below(toks.len())].clone())?
+                    }
+                    if words.is_empty() { words.push("a") }
+                }
+                for w in words { text = "$text$w " }
+                text = "$text\n"
+            }
+        }
+        let origin = origins[r.below(origins.len())]
+        let rows = zone_of(text,origin)
+        for row in rows {
+            if row == "end" {} else if row.starts_with("z.zone: dns: ") { errs += 1 } else { records += 1 }
+        }
+        match try new_rr(text) {
+            .Ok(.Some(rr)) => { let _ = rr.to_string() }
+            .Ok(.None) => {}
+            .Err(e) => { let _ = e.to_string() }
+        }
+    }
+    assert records > 600 && errs > 600
+}

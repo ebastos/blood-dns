@@ -664,6 +664,48 @@ priv fn names() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// zone-fuzz: a line per case, "<origin hex>\t<zone text hex>", and a line
+// out for each: per record "R<uncompressed wire hex, or packerr>,<text
+// hex>", then "END" or "E<error text hex>", tab-separated. Includes are
+// off (miekg's default); at most 1000 records are read per case.
+priv fn zone_fuzz() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(268435456)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() != 2 { fail std.Malformed { at: 0 } }
+        let zp = dns.ZoneParser.new(hex_text(f[1])?,hex_text(f[0])?,"fuzz.zone")
+        let n: u64 = 0
+        while n < 1000 {
+            n += 1
+            match try zp.next() {
+                .Ok(.Some(rr)) => {
+                    out.push_byte('R')
+                    let m = dns.Msg { id: 0, additional: [rr.clone()] }
+                    match try m.pack(false) {
+                        .Ok(wire) => for b in wire { out.push_hex(b.to_u64(),2,.Lower) }
+                        .Err(_) => out.push_str("packerr")
+                    }
+                    out.push_byte(',')
+                    push_text_hex(mut out,rr.to_string())
+                    out.push_byte('\t')
+                }
+                .Ok(.None) => {
+                    out.push_str("END")
+                    break
+                }
+                .Err(e) => {
+                    out.push_byte('E')
+                    push_text_hex(mut out,e.to_string())
+                    break
+                }
+            }
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 // util: a line per case, tab-separated, out a line each.
 // - "n <name hex> <other hex> <k>": split, next_label and prev_label at
 //   k, add_origin and trim_domain_name of the name under the other,
@@ -1943,6 +1985,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "wire" { round_trip()?; return }
         if mode == "names" { names()?; return }
         if mode == "util" { util()?; return }
+        if mode == "zone-fuzz" { zone_fuzz()?; return }
         if mode == "names-wire" { names_wire()?; return }
         if mode == "truncate" { truncate()?; return }
         if mode == "present" { present()?; return }
