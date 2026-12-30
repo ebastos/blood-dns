@@ -543,7 +543,9 @@ test "property: reverse_addr reverses IPv4 octets and IPv6 nibbles" (seed: u64, 
 }
 
 test "property: cache TTLs clamp, count down and expire on their own clock" (seed: u64, mut t: std.Tape) {
-    provide { std.sys.Random.Live } {
+    // A sim random source: the property runs on the vm engine, which
+    // cannot reach the host's.
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom } {
         for _ in 0..20 {
             let r = Msg.reply(Msg.query(1,"a.example.",A),NOERROR)
             let orig: Vec<u32> = []
@@ -564,10 +566,11 @@ test "property: cache TTLs clamp, count down and expire on their own clock" (see
             cache.put(key,r.clone(),0)
             let elapsed = t.uint_span(0,computed.to_u64()+5)
             let hit = cache.get(key,elapsed*1000000000)
-            // A zero TTL is never served; past the computed TTL the
-            // entry is gone; before it the hit has every TTL counted
-            // down by the elapsed whole seconds, at zero at most.
-            if computed == 0 || elapsed > computed.to_u64() {
+            // A zero TTL is never served; at or past the computed TTL
+            // the entry is gone (a TTL of T is valid for [0, T)); before
+            // it the hit has every TTL counted down by the elapsed whole
+            // seconds, at zero at most.
+            if computed == 0 || elapsed >= computed.to_u64() {
                 assert hit.is_none()
             } else if hit is .Some(h) {
                 assert h.answer.len() == orig.len()

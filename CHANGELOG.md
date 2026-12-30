@@ -43,9 +43,11 @@ The capability split, the resolver core, and the encrypted transports.
   and `transport=DOH` check expectations, and live DoT/DoH lines in
   `tools/dig/checks.txt` (Cloudflare and Google, verified against the
   public CAs).
-- Tests: 41 new (scripted transports, virtual-clock cache, SRV draws,
-  real loopback TLS, DoH stubs, SystemTransport failover, DoT interop),
-  plus two Tape properties (cache TTL laws, SRV ordering laws).
+- Tests: 38 new (scripted transports, virtual-clock cache, SRV draws,
+  real loopback TLS, DoH stubs, SystemTransport failover, DoT interop,
+  the bdig flag parser), plus two Tape properties (cache TTL laws, SRV
+  ordering laws) whose fuzzing pinned the cache's [0, T) expiry
+  boundary.
 - Documentation: README (the tiers and `blood pkg add`), AGENTS.md, the
   API reference and its new Resolver and transports API map,
   TESTING.md, PLAN.md and the design note
