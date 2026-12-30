@@ -24,34 +24,60 @@ consumer grants only what it uses:
 
 | Package | Directory | Caps | What it holds |
 | --- | --- | --- | --- |
-| `dns` | `.` | `[.Clock, .Fs, .Random]` | the pure library: wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig` (resolv.conf), and the resolver core — the `QueryTransport` service, `Config`, the RFC 2308-aware TTL cache, RFC 2782 SRV discovery, CNAME chasing and batch resolution. It opens no socket, runs no process, spawns nothing: the clock, a random source and a file reader (zone `$INCLUDE`, resolv.conf) are caller-provided services, injectable in tests (`Clock.Test`, `MemFs`, a sim random) |
-| `dns.net` | `net/` | `[.Net, .Clock, .Fs, .Random]` | `Conn`, `Client`, TCP pipelining, the stub resolver, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
-| `dns.dot` | `dot/` | `[.Clock, .Fs, .Net, .Random]` | DNS over TLS 1.3 (RFC 7858) over Blood's `tls`/`tls.io` |
-| `dns.doh` | `doh/` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over Blood's `http` |
+| `dns` | `pkg/dns` | `[.Clock, .Fs, .Random, .Scheduler]` | the pure library: wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig` (resolv.conf), and the resolver core — the `QueryTransport` service, `Config`, the RFC 2308-aware TTL cache, RFC 2782 SRV discovery, CNAME chasing and batch resolution. It opens no socket, runs no process: the clock, a random source, a file reader (zone `$INCLUDE`, resolv.conf) and a task pool (`resolve_many`) are caller-provided services, injectable in tests (`Clock.Test`, `MemFs`, a sim random) |
+| `dns.net` | `pkg/net` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | `Conn`, `Client`, TCP pipelining, the stub resolver, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
+| `dns.dot` | `pkg/dot` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 (RFC 7858) over Blood's `tls`/`tls.io` |
+| `dns.doh` | `pkg/doh` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over Blood's `http` |
 
 Blood resolves symbols across packages by dependency, not by namespace,
 so `dns.Client` from `dns.net` and `dns.pack` from `dns` are one API to
-a consumer that depends on both. Add the tiers you need:
+a consumer that depends on both.
+
+The pure library is a fetched package — the whole codec, zone parser,
+DNSSEC and resolver core with no network capability:
 
 ```sh
-blood pkg add github:ebastos/blood-dns@v0.4.0            # the pure library
-blood pkg add github:ebastos/blood-dns@v0.4.0 --path net # + client and server
-blood pkg add github:ebastos/blood-dns@v0.4.0 --path dot # + DNS over TLS
-blood pkg add github:ebastos/blood-dns@v0.4.0 --path doh # + DNS over HTTPS
+blood pkg add github:ebastos/blood-dns@v0.4.0 --path pkg/dns
 ```
-
-and list them as deps (the caps of the tier, nothing more):
 
 ```blood
 // package.blood
 deps: [
-    Dep { name: "dns", caps: [.Clock, .Fs, .Random] }
-    Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random] }
+    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.4.0", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
 ]
 ```
 
-The pure tier's caps are all caller-provided services — a test can
-`provide { std.sys.Clock.Test, std.sys.MemFs }` and inject them.
+Its caps are all caller-provided services — a test can
+`provide { std.sys.Clock.Test, std.sys.MemFs }` and inject them. (A
+fetched package's manifest must allow every service its functions ask
+for, which is the whole list above; nothing there is a socket, a
+process or a printer.)
+
+The other tiers are consumed as workspace members, not fetched
+packages: Blood requires a *fetched* package to declare the namespace
+its name says (`dns.net` declaring `namespace dns` is refused), and the
+tiers share `namespace dns` so the API reads as one library. Take them
+by cloning this repo into your workspace:
+
+```blood
+// your workspace.blood, blood-dns checked out beside your app
+Workspace { members: ["app", "blood-dns/pkg/*"] }
+
+// app/package.blood
+deps: [
+    Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }
+    Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    Dep { name: "dns.dot", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    Dep { name: "dns.doh", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+]
+```
+
+(the release tarball carries `workspace.blood`, `package.lock` and
+`pkg/` for exactly this). `dns.dot` and `dns.doh` additionally take
+Blood's `tls`, `tls.io` (and, for DoH, `http`/`schedule`) as direct
+deps; those packages are pre-alpha and unaudited, which is why the
+encrypted transports are a separate tier instead of everyone paying
+for them.
 
 `dns.dot` and `dns.doh` also take `tls`, `tls.io` (and, for DoH,
 `http`/`schedule`) as direct deps; Blood's crypto/TLS packages are
@@ -133,12 +159,12 @@ bin/lookup 1.1.1.1:53 example.org
 
 ## Use from another Blood application
 
-Prefer `blood pkg add` above (a Git tag; every tier fetches alone). For
-local development, put the library and your app in one Blood workspace:
-copy the tier directories you need (`dns.blood`, `util.blood`,
+Fetch the pure library with `blood pkg add` as above; the tiers are
+workspace members, so put this checkout (or its release tarball) beside
+your app and list the tiers you use in your workspace, as above. The
+directories: `pkg/dns/` holds `dns.blood`, `util.blood`,
 `clientconfig.blood` and `wire/`, `zone/`, `rr/`, `dnssec/`, `crypto/`,
-`resolver/` for the pure one, plus `net/`, `dot/`, `doh/` as you use
-them) into a member, or depend on this checkout by path.
+`resolver/`; `pkg/net/`, `pkg/dot/` and `pkg/doh/` hold the tiers.
 
 A query, with the resolver core over the system's servers:
 

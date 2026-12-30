@@ -136,11 +136,15 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
 - **`fork` bodies must not fail.** Wrap a failing server task so its
   errors fold into a value (report with `dbg`, wake any channel the test
   waits on), or the fork is refused.
-- **A fetched package's `caps` must allow every `needs` it declares**
-  (a caller-provided service still needs the cap when fetched), which
-  is why the root tier is `[.Clock, .Fs, .Random]` and why `doh/`,
-  `tools/dig` and `interop/` take `tls`, `tls.io`, `http` and
-  `schedule` as direct deps.
+- **Fetched packages are stricter than workspace members.** Their
+  `caps` must allow every `needs` they declare (a caller-provided
+  service still needs the cap), their workspace dependencies must be
+  subdirectories of the repository, and they may only declare the
+  namespace their name says. That is why `pkg/dns` is
+  `[.Clock, .Fs, .Random, .Scheduler]`, why the tiers live under
+  `pkg/`, why only the pure tier is a fetched package — and why
+  `pkg/doh/`, `tools/dig` and `interop/` take `tls`, `tls.io`, `http`
+  and `schedule` as direct deps.
 - **Workspace grants are bounded by the root package's caps.**
   That is why `doh/`, `tools/dig` and `interop/` take `tls`, `tls.io`,
   `http` and `schedule` as direct deps instead: a direct dep's authority

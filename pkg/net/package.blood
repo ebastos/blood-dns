@@ -6,7 +6,7 @@
 Package {
     name: "dns.net"
     version: "0.4.0"
-    caps: [.Clock, .Fs, .Net, .Random]
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
-    deps: [Dep { name: "dns", caps: [.Clock, .Fs, .Random] }]
+    deps: [Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }]
 }

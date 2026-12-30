@@ -4,18 +4,23 @@
 
 The capability split, the resolver core, and the encrypted transports.
 
-- The workspace is four packages that share `namespace dns`, so the
-  `dns.*` API is unchanged while consumers grant only what they use:
-  the pure `dns` (caps `[]`: codec, zone, DNSSEC, crypto,
-  `ClientConfig` and the new resolver core), `dns.net` (client,
-  server, `SystemTransport`), `dns.dot` (RFC 7858, over `tls`/`tls.io`)
-  and `dns.doh` (RFC 8484, over `http`), each fetchable alone with
-  `blood pkg add github:ebastos/blood-dns@v0.4.0 [--path net|dot|doh]`.
-  Methods moved to their type's package (UPDATE, NOTIFY and AXFR/IXFR
-  builders, `ClientConfig.server_addrs`); the shared helpers that
-  crossed tiers became public (`response_matches`, `RR.pack`,
-  `unpack_into`, `RR.tsig`, `now_seconds`, `tsig_generate_packed`,
-  `tsig_sign_body`, `client_compress`).
+- The workspace is four packages under `pkg/` that share
+  `namespace dns`, so the `dns.*` API is unchanged while consumers
+  grant only what they use: the pure `dns` (caps
+  `[.Clock, .Fs, .Random, .Scheduler]`, all caller-provided services —
+  codec, zone, DNSSEC, crypto, `ClientConfig` and the new resolver
+  core; it opens no socket), `dns.net` (client, server,
+  `SystemTransport`), `dns.dot` (RFC 7858, over `tls`/`tls.io`) and
+  `dns.doh` (RFC 8484, over `http`). The pure library is a fetched
+  package — `blood pkg add github:ebastos/blood-dns@v0.4.0 --path
+  pkg/dns` (verified against a committed revision from a clone); the
+  other tiers are workspace members, because Blood requires a fetched
+  package to declare the namespace its name says. Methods moved to
+  their type's package (UPDATE, NOTIFY and AXFR/IXFR builders,
+  `ClientConfig.server_addrs`); the shared helpers that crossed tiers
+  became public (`response_matches`, `RR.pack`, `unpack_into`,
+  `RR.tsig`, `now_seconds`, `tsig_generate_packed`, `tsig_sign_body`,
+  `client_compress`).
 - Resolver core (pure, `resolver/`): the pluggable `QueryTransport`
   service; `Config` with `Upstream` (UDP/TCP/DoT/DoH), res_send
   failover semantics, EDNS/DO/CD and search/ndots; CNAME chasing with

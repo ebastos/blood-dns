@@ -85,9 +85,9 @@ name and 118 not ported, blocked or not applicable, each with a reason
 
 ## Resolver core, encrypted transports
 
-The pure resolver core (`resolver/`) is tested over scripted
+The pure resolver core (`pkg/dns/resolver/`) is tested over scripted
 `QueryTransport` layers (a layer answering from a table of questions,
-in `resolver/resolve_tests.blood`): the CNAME chase (single, inline and
+in `pkg/dns/resolver/resolve_tests.blood`): the CNAME chase (single, inline and
 multi-hop chains, cycles, the hop limit), a non-NOERROR rcode returned
 rather than failed (the typed lookups are what fail `Response`), reply
 validation (`Mismatch` for a forged ID or another question), EDNS and
@@ -96,28 +96,28 @@ CD taken from the `Config`, the typed lookups, the batch resolution
 `std.sync` atomic proves one exchange for three spellings — with
 results in input order), and `resolve_cached` on a virtual clock
 (`std.sys.Clock.Test`), TTLs counted down to the smallest TTL's expiry.
-The cache laws (`resolver/cache_tests.blood`) cover cacheability
+The cache laws (`pkg/dns/resolver/cache_tests.blood`) cover cacheability
 (RFC 2181 section 8 for positive answers, RFC 2308 section 5 for
 negative ones, neither for TC or other rcodes or a negative answer
 without a SOA), the countdown, the DO/CD/type/class part of the key,
-and the bounded eviction; two Tape properties (`property_tests.blood`,
+and the bounded eviction; two Tape properties (`pkg/dns/property_tests.blood`,
 catalogued in `agony/property-catalog.md`) pin the TTL clamp/countdown
-and the SRV ordering laws. `resolver/srv_tests.blood` pins the RFC 2782
+and the SRV ordering laws. `pkg/dns/resolver/srv_tests.blood` pins the RFC 2782
 weighted selection as a function of explicit draws.
 
 The transports are tested against real peers:
 
-- `dns.net` (`net/transport_tests.blood`): `SystemTransport` on the
+- `dns.net` (`pkg/net/transport_tests.blood`): `SystemTransport` on the
   loopback with forked server tasks — failover to the next upstream on
   SERVFAIL, the last reply out of rounds, a silent server timing out,
   `Unsupported` for an encrypted upstream, and a `resolve` that chases
   a CNAME end to end.
-- `dns.dot` (`dot/dot_tests.blood`): a real loopback TLS 1.3 server
+- `dns.dot` (`pkg/dot/dot_tests.blood`): a real loopback TLS 1.3 server
   (`tls.io`'s server handshake) under a pinned P-256 test PKI — a full
   exchange, a wrong server name failing the certificate check, a bad
   name, a closed port, a listener that never handshakes, and
   `DotTransport` driving a chase.
-- `dns.doh` (`doh/doh_tests.blood`): `http.Client.Stub` routes — the
+- `dns.doh` (`pkg/doh/doh_tests.blood`): `http.Client.Stub` routes — the
   POST wire form (`application/dns-message`, the zeroed ID on the
   wire, RFC 8484 section 4.1, restored on the reply), the GET `?dns=`
   parameter decoded back, non-2xx and wrong Content-Type as `Http`, a

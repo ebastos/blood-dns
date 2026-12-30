@@ -19,10 +19,10 @@ Design for the 0.4.0 release. Goals, in priority order:
 
 | Package | Directory | Caps | Contents |
 | --- | --- | --- | --- |
-| `dns` | `.` (root) | `[.Clock, .Fs, .Random]` | wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig`, and the new pure resolver core: `Transport` service, `Config`, cache, SRV helpers, resolve-over-transport |
-| `dns.net` | `net/` | `[.Clock, .Fs, .Net, .Random]` | `Conn`, `Client`, `Pipeline`, `client.resolve`/`lookup_host`, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
-| `dns.dot` | `dot/` | `[.Clock, .Fs, .Net, .Random]` | DNS over TLS 1.3 (RFC 7858) over `tls`/`tls.io` |
-| `dns.doh` | `doh/` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over `http` |
+| `dns` | `pkg/dns/` | `[.Clock, .Fs, .Random, .Scheduler]` | wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig`, and the new pure resolver core: `Transport` service, `Config`, cache, SRV helpers, resolve-over-transport |
+| `dns.net` | `pkg/net/` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | `Conn`, `Client`, `Pipeline`, `client.resolve`/`lookup_host`, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
+| `dns.dot` | `pkg/dot/` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 (RFC 7858) over `tls`/`tls.io` |
+| `dns.doh` | `pkg/doh/` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over `http` |
 
 Rules that make this work, verified against blood 0.0.27:
 
@@ -33,7 +33,7 @@ Rules that make this work, verified against blood 0.0.27:
   caller-provided `needs` (a clock, a random source, a file reader)
   worked under `caps: []`. A **fetched** package is stricter: its
   manifest must allow every `needs` its definitions declare, so the
-  root tier's caps are `[.Clock, .Fs, .Random]` — all three still
+  root tier's caps are `[.Clock, .Fs, .Random, .Scheduler]` — all four still
   caller-provided services (no socket, no process, nothing spawned;
   zone `$INCLUDE` and resolv.conf read through the caller's `Fs`,
   TSIG/DNSSEC time through its `Clock`, query IDs and key generation
@@ -42,10 +42,18 @@ Rules that make this work, verified against blood 0.0.27:
 - `dns.net`/`dns.dot`/`dns.doh` depend on `dns` (and, for `dns.dot`,
   nothing else in the workspace — it does not need the client).
 
-Publishing: the root member is fetchable as `blood pkg add
-github:ebastos/blood-dns@vX.Y.Z` (no `--path`), the others with
-`--path net`, `--path dot`, `--path doh`. Consumers grant exactly the
-caps of the tier they use; the pure codec tier grants nothing.
+Publishing, as the compiler actually enforces it (verified by fetching
+a committed revision from a clone into a consumer package): a fetched
+package's manifest must allow every `needs` its definitions declare, its
+workspace dependencies must be subdirectories of the repository, and it
+may only declare the namespace its name says. So the tiers live under
+`pkg/`, the pure tier declares `[.Clock, .Fs, .Random, .Scheduler]`
+(all caller-provided services) and is fetched with `blood pkg add
+github:ebastos/blood-dns@vX.Y.Z --path pkg/dns`; the other tiers are
+workspace members (`Workspace { members: ["app", "blood-dns/pkg/*"] }`),
+because `dns.net` declaring `namespace dns` is refused when fetched —
+the price of one API namespace. A consumer that wants the network
+tiers clones or vendors the tarball into its workspace.
 
 Dependencies on Blood's own packages (`tls`, `tls.io`, `http`) are new
 for 0.4.0 and live only in `dns.dot` and `dns.doh`. They are pre-alpha

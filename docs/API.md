@@ -1410,7 +1410,7 @@ declare, or a not-ported row without a reason fails the suite. See
     miekg's `Transfer.In` and frame by frame, and one whose request
     failed (sent unsigned).
 
-- The resolver core (a Blood extra, pure, the `resolver/` directory)
+- The resolver core (a Blood extra, pure, `pkg/dns/resolver/`)
   runs over the pluggable `dns.QueryTransport` service: one query
   message in, its matching response out. `provide` a tier's layer —
   `dns.SystemTransport(config)` (dns.net, plain UDP/TCP),
