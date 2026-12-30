@@ -1033,6 +1033,42 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     helper fails `Mismatch` and sends nothing; miekg sends what the
     handler writes. And the UDP helper reads up to 65535 octets, where
     miekg's server reads `UDPSize`, 512 by default, and drops the rest.
+- `dns.ServeMux<H>` is miekg's `ServeMux`: `handle(pattern, h)`,
+  `handle_remove(pattern)` and `match_handler(name, qtype)`, with
+  patterns and names compared as `canonical_name`, label by label (an
+  escaped dot is not a label end). The longest zone wins, but a DS query
+  goes to the parent zone if that is registered too; the root zone `.`
+  is the fallback, and as in miekg it also beats any match for DS. An
+  empty pattern is a contract trap, where miekg panics.
+  `canonical_name` lowers ASCII letters only, as miekg's `CanonicalName`
+  does (not Go's `strings.ToLower`): `É` keeps its case, so `ÉX.` and
+  `éx.` are different zones.
+  - A handler is any value the caller dispatches on, since Blood stores
+    only closures that capture nothing: `mux.serve(request, dispatch)`
+    calls `dispatch(h, request)` with the handler matched for the first
+    question, or answers REFUSED as miekg's `handleRefused` does
+    (`set_reply`, then `set_rcode(REFUSED)`) with no question or match.
+  - The dispatch itself may capture. With an enum of zones:
+
+    ```blood
+    enum Zone { Org, Net }
+    let mux: dns.ServeMux<Zone> = dns.ServeMux.new()
+    mux.handle("example.org.",.Org)
+    mux.handle("example.net.",.Net)
+    let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
+        .Org => org_answer(m,org_state)
+        .Net => net_answer(m,net_state)
+    } }) })?
+    ```
+
+  - `match_handler` and `serve` clone the matched handler, so keep `H`
+    small and cheap to clone (an enum, an index or a `HandlerFunc`),
+    with large state captured by the dispatch instead.
+  - `dns.HandlerFunc { f }` wraps a `fn(Msg) -> Msg`, with
+    `handle_func(pattern, f)` and `serve_func(request)`. Pass it to a
+    serve helper as `{ q => mux.serve_func(q) }`.
+  - `TestServeMux` runs random handle, remove and serve scripts against
+    miekg's `ServeMux`, comparing the handler matched and the reply.
 
 ### Client API map
 
@@ -1087,6 +1123,16 @@ PLAN item 7, miekg server names and their Blood names, so far:
 | `Server.MsgAcceptFunc`         | `accept` on `serve_udp_once` and      |
 |                                | `serve_tcp_once`                      |
 | `MsgInvalidFunc`               | not in v1.1.57 (added later)          |
+| `ServeMux`, `NewServeMux()`    | `dns.ServeMux<H>`, `ServeMux.new()`   |
+| `ServeMux.Handle`              | `mux.handle(pattern, h)`              |
+| `ServeMux.HandleFunc`          | `mux.handle_func(pattern, f)`         |
+| `ServeMux.HandleRemove`        | `mux.handle_remove(pattern)`          |
+| `ServeMux.ServeDNS`            | `mux.serve(request, dispatch)`,       |
+|                                | `mux.serve_func(request)`             |
+| `Handler`, `HandlerFunc`       | any `H` with a dispatch closure,      |
+|                                | `dns.HandlerFunc { f }`               |
+| `DefaultServeMux`, `Handle`,   | not ported: no package-level mutable  |
+| `HandleFunc`, `HandleRemove`   | state; make a `ServeMux` and pass it  |
 
 ## Verification
 

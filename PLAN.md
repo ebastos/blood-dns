@@ -59,6 +59,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
    - `ServeMux` with `HandleFunc` and longest-suffix zone matching; `ResponseWriter` with `WriteMsg`, `LocalAddr`, `RemoteAddr`, `Hijack`.
    - `MsgAcceptFunc` filtering, TSIG secret maps, TCP idle timeouts and multiple queries per connection.
    - Done: `MsgAcceptFunc`, `DefaultMsgAcceptFunc`, `MsgAcceptAction` and `Header`, applied by `serve_udp_once` and `serve_tcp_once` as miekg's `serveDNS` applies them (no reply under 12 octets, miekg's FORMERR and NOTIMP replies, questions kept from a failed unpack). They return the action taken. One bucket: OPT outside the additional section, two OPTs, or OPT with a name other than the root fails `unpack` (RFC 6891 section 6.1.1), so it gets FORMERR where miekg's handler gets it. `MsgInvalidFunc` is not in v1.1.57.
+   - Done: `ServeMux` (`dns.ServeMux<H>`, with `handle`, `handle_func`, `handle_remove`, `match_handler`, `serve` and `serve_func`) and `HandlerFunc`, matching miekg's longest-zone, DS-to-parent and root-fallback rules and its REFUSED reply. Handlers are values the caller dispatches on, because Blood stores only capture-free closures. `DefaultServeMux` and the package-level `Handle` functions are not ported (no package-level mutable state).
    - Concurrency model: forks can own a socket, so a worker fork can run a handler on an accepted `Fd` passed to it through a `std.sync.Channel`. Forks cannot share a linear `Conn` or `Fd`.
 
 8. Zone transfers, NOTIFY and UPDATE

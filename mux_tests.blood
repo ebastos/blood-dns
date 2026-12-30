@@ -1,0 +1,141 @@
+namespace dns
+
+// A mux whose handlers are the zone names as registered.
+priv fn mx_zones(patterns: Vec<str>) -> ServeMux<str> {
+    let mux: ServeMux<str> = ServeMux.new()
+    for p in patterns { mux.handle(p,p.clone()) }
+    mux
+}
+
+priv fn mx_match(mux: ServeMux<str>, name: str, qtype: u16 = A) -> str {
+    mux.match_handler(name,qtype) ?? "-"
+}
+
+priv fn mx_example(request: Msg) -> Msg {
+    let m = Msg.reply(request,NOERROR)
+    m.flags = m.flags | AA
+    m
+}
+
+test "match_handler picks the longest zone, case-insensitively" {
+    let mux = mx_zones(["example.org", "WWW.Example.ORG.", "org."])
+    assert mx_match(mux,"www.example.org.") == "WWW.Example.ORG."
+    assert mx_match(mux,"A.WWW.EXAMPLE.ORG") == "WWW.Example.ORG."
+    assert mx_match(mux,"mail.example.org.") == "example.org"
+    assert mx_match(mux,"example.org.") == "example.org"
+    assert mx_match(mux,"other.org.") == "org."
+    assert mx_match(mux,"org.") == "org."
+    // Labels, not suffixes: xexample.org. is in org., not example.org.
+    assert mx_match(mux,"xexample.org.") == "org."
+    assert mx_match(mux,"example.net.") == "-"
+    assert mx_match(mux,".") == "-"
+    assert mx_match(mux,"") == "-"
+}
+
+test "match_handler sends DS to the parent zone" {
+    let mux = mx_zones(["example.org.", "sub.example.org."])
+    assert mx_match(mux,"sub.example.org.",DS) == "example.org."
+    assert mx_match(mux,"sub.example.org.",DNSKEY) == "sub.example.org."
+    // With no parent registered, the child takes it.
+    let child = mx_zones(["sub.example.org."])
+    assert mx_match(child,"sub.example.org.",DS) == "sub.example.org."
+}
+
+test "the root zone is the fallback, and beats any match for DS" {
+    let mux = mx_zones([".", "example.org."])
+    assert mx_match(mux,"example.net.") == "."
+    assert mx_match(mux,"www.example.org.") == "example.org."
+    assert mx_match(mux,"www.example.org.",DS) == "."
+    assert mx_match(mux,"") == "."
+}
+
+test "an escaped dot does not end a label" {
+    let mux = mx_zones(["b.example.", "a\\.b.example."])
+    assert mx_match(mux,"x.a\\.b.example.") == "a\\.b.example."
+    assert mx_match(mux,"a\\.b.example.") == "a\\.b.example."
+    assert mx_match(mux,"c\\.b.example.") == "-"
+    // An escaped backslash before the dot leaves the dot a separator.
+    assert mx_match(mux,"a\\\\.b.example.") == "b.example."
+}
+
+test "handle replaces and handle_remove unregisters by canonical name" {
+    let mux = mx_zones(["example.org."])
+    mux.handle("EXAMPLE.org","second")
+    assert mx_match(mux,"www.example.org.") == "second"
+    mux.handle_remove("Example.Org.")
+    assert mx_match(mux,"www.example.org.") == "-"
+    // Removing a zone that is not there is a no-op.
+    mux.handle_remove("example.net.")
+}
+
+test "serve dispatches on the match and refuses the rest" {
+    let mux: ServeMux<HandlerFunc> = ServeMux.new()
+    mux.handle_func("example.org.",mx_example)
+    let q = Msg.query(7,"www.example.org.",A)
+    let r = mux.serve_func(q)
+    assert ((r.flags & AA) != 0) && r.rcode() == NOERROR && r.id == 7
+    let other = Msg.query(8,"example.net.",A)
+    other.flags = other.flags | CD | AD
+    let refused = mux.serve_func(other)
+    assert refused.id == 8 && refused.rcode() == REFUSED && (refused.flags & AA) == 0
+    // miekg's handleRefused: SetReply copies RD and CD for QUERY, not AD.
+    assert refused.flags == QR | RD | CD | REFUSED
+    assert refused.question == other.question
+    let empty = Msg { id: 9, flags: RD }
+    let none = mux.serve_func(empty)
+    assert none.flags == QR | RD | REFUSED && none.question.len() == 0
+}
+
+test "serve refuses with the first question and the request's opcode" {
+    let mux: ServeMux<str> = ServeMux.new()
+    let q = Msg { id: 3, flags: (NOTIFY << 11) | RD, question: [Question { name: "a.", qtype: SOA }, Question { name: "b.", qtype: A }] }
+    let r = mux.serve(q,{ _, m => Msg.reply(m,NOERROR) })
+    // Not QUERY, so RD is not copied.
+    assert r.flags == QR | (NOTIFY << 11) | REFUSED
+    assert r.question == [q.question[0].clone()]
+}
+
+test "serve matches on the first question only" {
+    let mux = mx_zones(["example.org."])
+    let q = Msg { id: 4, question: [Question { name: "a.example.org.", qtype: A }, Question { name: "a.example.net.", qtype: A }] }
+    let r = mux.serve(q,{ _, m => Msg.reply(m,NOERROR) })
+    assert r.rcode() == NOERROR && r.question.len() == 2
+    let swapped = Msg { id: 4, question: [q.question[1].clone(), q.question[0].clone()] }
+    assert mux.serve(swapped,{ _, m => Msg.reply(m,NOERROR) }).rcode() == REFUSED
+}
+
+// The README's example: an enum of zones, with a dispatch that captures.
+@derive(Copy, Eq)
+priv enum MxZone { Org, Net }
+
+test "an enum of zones dispatches through a capturing closure" {
+    let mux: ServeMux<MxZone> = ServeMux.new()
+    mux.handle("example.org.",.Org)
+    mux.handle("example.net.",.Net)
+    let ttl: u32 = 300
+    let org = mux.serve(Msg.query(1,"www.example.org.",A),{ z, m => match z {
+        .Org => mx_zone_answer(m,std.sys.Ipv4Addr.from_bits(0xc0000201),ttl)
+        .Net => mx_zone_answer(m,std.sys.Ipv4Addr.from_bits(0xc0000202),ttl)
+    } })
+    assert org.answer.len() == 1 && org.answer[0].ttl == 300
+    assert org.answer[0].data == Data.A(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    let net = mux.serve(Msg.query(2,"www.example.net.",A),{ z, m => match z {
+        .Org => mx_zone_answer(m,std.sys.Ipv4Addr.from_bits(0xc0000201),ttl)
+        .Net => mx_zone_answer(m,std.sys.Ipv4Addr.from_bits(0xc0000202),ttl)
+    } })
+    assert net.answer[0].data == Data.A(std.sys.Ipv4Addr.from_bits(0xc0000202))
+}
+
+priv fn mx_zone_answer(m: Msg, ip: std.sys.Ipv4Addr, ttl: u32) -> Msg {
+    let r = Msg.reply(m,NOERROR)
+    r.answer.push(RR { name: m.question[0].name.clone(), ttl, data: .A(ip) })
+    r
+}
+
+test "canonical names lower only ASCII letters" {
+    let mux = mx_zones(["ÉXAMPLE.org."])
+    // É is not A-Z, so it keeps its case, as in miekg's CanonicalName.
+    assert mx_match(mux,"ÉXAMPLE.ORG.") == "ÉXAMPLE.org."
+    assert mx_match(mux,"éxample.org.") == "-"
+    assert canonical_name("ÄB.Ü.") == "Äb.Ü."
+}

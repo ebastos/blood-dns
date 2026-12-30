@@ -1,0 +1,108 @@
+namespace dns
+
+/// miekg `ServeMux`: a request multiplexer that picks the handler whose
+/// zone most closely matches the request's question name. A handler is
+/// any value `H` the caller dispatches on, such as a `HandlerFunc`, an
+/// enum of zones, or an index into the caller's own state, because Blood
+/// stores only closures that capture nothing. `ServeMux.serve` runs the
+/// match and the caller's dispatch, and the dispatch itself may capture:
+///
+///     enum Zone { Org, Net }
+///     let mux: ServeMux<Zone> = ServeMux.new()
+///     mux.handle("example.org.",.Org)
+///     mux.handle("example.net.",.Net)
+///     let _ = serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
+///         .Org => org_answer(m,org_state)
+///         .Net => net_answer(m,net_state)
+///     } }) })?
+///
+/// The matched handler is cloned, so keep `H` small and cheap to clone
+/// (an enum, an index, a `HandlerFunc`), with large state captured by
+/// the dispatch. Patterns and names compare as `canonical_name`, which
+/// lowers ASCII letters only, as miekg's `CanonicalName` does.
+///
+/// Like miekg's, it is DNSSEC aware: a DS query goes to the parent zone
+/// if that is registered too, else to the child. miekg's mutex has no
+/// counterpart; a `ServeMux` is a plain value.
+pub struct ServeMux<H> {
+    z: std.Map<str, H>,
+}
+
+/// miekg `NewServeMux`: an empty `ServeMux`.
+pub fn ServeMux.new<H>() -> ServeMux<H> {
+    ServeMux { z: std.Map.new() }
+}
+
+/// miekg `ServeMux.Handle`: register `handler` for the zone `pattern`,
+/// matched as `canonical_name(pattern)`, replacing one registered for
+/// that zone. An empty pattern is a contract trap, as it panics in miekg.
+pub fn ServeMux.handle<H>(mut mux: ServeMux<H>, pattern: str, move handler: H) requires !pattern.is_empty() {
+    mux.z.insert(canonical_name(pattern),move handler)
+}
+
+/// miekg `HandlerFunc`: a function as a `ServeMux` handler. It answers
+/// the request with a reply, as the serve helpers' handlers do.
+@derive(Copy)
+pub struct HandlerFunc {
+    pub f: fn(Msg) -> Msg,
+}
+
+/// miekg `ServeMux.HandleFunc`: `handle` for a mux of functions.
+pub fn ServeMux.handle_func(mut mux: ServeMux<HandlerFunc>, pattern: str, f: fn(Msg) -> Msg) requires !pattern.is_empty() {
+    mux.handle(pattern,HandlerFunc { f })
+}
+
+/// miekg `ServeMux.HandleRemove`: unregister the zone `pattern`. An empty
+/// pattern is a contract trap, as it panics in miekg.
+pub fn ServeMux.handle_remove<H>(mut mux: ServeMux<H>, pattern: str) requires !pattern.is_empty() {
+    let _ = mux.z.remove(canonical_name(pattern))
+}
+
+/// miekg's `ServeMux.match`: the handler for the longest registered zone
+/// that `name` is in or under, compared as `canonical_name(name)`. For a
+/// DS query the shortest such zone (the parent) wins instead. The root
+/// zone `.` is the fallback when nothing else matches; as in miekg, it
+/// also beats a match for a DS query of any other name.
+pub fn ServeMux.match_handler<H: std.Clone>(mux: ServeMux<H>, name: str, qtype: u16) -> Option<H> {
+    let q = canonical_name(name)
+    let found: Option<H> = .None
+    let off: u64 = 0
+    loop {
+        if mux.z.get_cloned_str(q[off..q.len()]) is .Some(h) {
+            if qtype != DS { return .Some(h) }
+            found = .Some(h)
+        }
+        let (next, end) = next_label(q,off)
+        if end { break }
+        off = next
+    }
+    if mux.z.get_cloned_str(".") is .Some(h) { return .Some(h) }
+    found
+}
+
+/// miekg `ServeMux.ServeDNS`: run `dispatch` with the handler matched for
+/// the request's first question, or answer REFUSED (miekg's
+/// `handleRefused`: `set_reply`, then `set_rcode(REFUSED)`) if there is no
+/// question or no match.
+pub fn ServeMux.serve<H: std.Clone>(mux: ServeMux<H>, request: Msg, dispatch: (H, Msg) -> Msg) -> Msg {
+    if request.question.is_empty() { return refused_reply(request) }
+    let q = request.question[0]
+    match mux.match_handler(q.name,q.qtype) {
+        .Some(h) => dispatch(h,request)
+        .None => refused_reply(request)
+    }
+}
+
+/// `serve` for a mux of functions (`handle_func`): call the matched one.
+pub fn ServeMux.serve_func(mux: ServeMux<HandlerFunc>, request: Msg) -> Msg {
+    // A fn's result may hold its argument, so the dispatch copies it.
+    mux.serve(request,{ h, m => (h.f)(m).clone() })
+}
+
+// miekg's handleRefused: a fresh message made the reply, REFUSED.
+priv fn refused_reply(request: Msg) -> Msg {
+    let m = Msg { id: 0 }
+    m.set_reply(request)
+    m.set_rcode(REFUSED)
+    m
+}

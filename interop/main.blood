@@ -214,6 +214,44 @@ priv fn names() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// ServeMux ops, one per line, tab-separated: "+ pattern" handles the
+// pattern (its handler is the pattern as given), "- pattern" removes it,
+// and "? id flags qtype name..." serves a request with those questions.
+// Out, per request: the matched pattern ("-" if none), a tab, and the hex
+// of the reply ("packfail" if it does not pack). A matched handler
+// answers as the test server does.
+// A u16 field of the mux script; anything else fails the run.
+priv fn mux_num(s: str) -> u16 fails { std.Malformed, std.Overflow } {
+    let n = num(s)?
+    if n > 0xffff { fail std.Overflow {} }
+    n.to_u16()
+}
+
+priv fn mux() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    let m: dns.ServeMux<str> = dns.ServeMux.new()
+    for line in input.lines() {
+        let parts = line.split("\t")
+        if parts[0] == "+" { m.handle(parts[1],parts[1].clone()); continue }
+        if parts[0] == "-" { m.handle_remove(parts[1]); continue }
+        let qtype = mux_num(parts[3])?
+        let request = dns.Msg { id: mux_num(parts[1])?, flags: mux_num(parts[2])? }
+        for i in 4..parts.len() { request.question.push(dns.Question { name: parts[i].clone(), qtype }) }
+        let matched = if request.question.is_empty() { "-" } else {
+            m.match_handler(request.question[0].name,qtype) ?? "-"
+        }
+        let reply = m.serve(request,{ _, q => answer(q) })
+        out.push_str("$matched\t")
+        match try reply.pack(false) {
+            .Ok(wire) => { for b in wire { out.push_hex(b.to_u64(),2,.Lower) } }
+            .Err(_) => out.push_str("packfail")
+        }
+        out.push_str("\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 // One typed option per line: a kind and its fields, tab-separated, with
 // octets and text in hex and an address as 4 or 16 octets. Out: the hex of
 // a message holding just that option in OPT (or "refused" if pack fails),
@@ -1306,6 +1344,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
             return
         }
         if mode == "set-reply" { set_reply()?; return }
+        if mode == "mux" { mux()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
             reply(std.num.min(code,0xfff).to_u16())?
