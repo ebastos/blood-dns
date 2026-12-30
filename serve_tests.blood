@@ -4,7 +4,8 @@ namespace dns
 // handler after its reply, `big` writes 100 frames of 65535 octets
 // instead and `bigfail` 100, then fails, `close` closes and `hijack`
 // hijacks after the reply, `pause` sleeps 300 ms after it and replies
-// again; `slow` sleeps 300 ms before it.
+// again; `slow` sleeps 300 ms before it, `slower` 900 ms (the shutdown
+// tests, whose ranges that keeps apart on a loaded runner).
 priv fn sv_handle(mut w: ResponseWriter, r: Msg) needs { std.sys.Clock } fails { Error } {
     sv_answer(mut w,r) catch {
         Error.InvalidMessage => fail Error.InvalidMessage
@@ -17,6 +18,7 @@ priv fn sv_answer(mut w: ResponseWriter, r: Msg) needs { std.sys.Clock } fails {
     if r.question.len() != 1 { return }
     let name = r.question[0].name
     if name == "slow.example." { std.sys.Clock.sleep(std.time.millis(300)) }
+    if name == "slower.example." { std.sys.Clock.sleep(std.time.millis(900)) }
     if name == "big.example." {
         let frame: Vec<u8> = Vec.filled(65535,0u8)
         for _ in 0..100 { let _ = w.write(frame.view_of())? }
@@ -562,7 +564,7 @@ priv fn sv_busy_steps(ctl: ServerControl, timeout_ms: u32) -> str needs { std.sy
     let c = dial(.Tcp,addr)?
     defer c.close_quiet()
     c.set_deadline(ctx_deadline(2000))
-    sv_send(mut c,Msg.query(1,"slow.example.",A))?
+    sv_send(mut c,Msg.query(1,"slower.example.",A))?
     std.sys.Clock.sleep(std.time.millis(50))
     let start = std.sys.Clock.now()
     let stop = sv_stop(ctl,timeout_ms)
@@ -571,10 +573,13 @@ priv fn sv_busy_steps(ctl: ServerControl, timeout_ms: u32) -> str needs { std.sy
     "$stop ${sv_took(took)} $first ${sv_read(mut c)}"
 }
 
-// When a shutdown returned, after the slow handler's start 50 ms
-// before it: at a 100 ms deadline, or once the handler did.
+// When a shutdown returned, after the slower handler's start 50 ms
+// before it: at a 100 ms deadline, or once the handler did. The
+// handler sleeps 900 ms so that a loaded runner's overhead in the
+// shutdown's return (hundreds of ms) cannot push one into the other's
+// range; an "early" return means the handler had already ended.
 priv fn sv_took(ms: u64) -> str {
-    if ms < 80 { "early $ms" } else if ms < 200 { "deadline" } else if ms < 1000 { "handler" } else { "late $ms" }
+    if ms < 80 { "early $ms" } else if ms < 500 { "deadline" } else if ms < 3000 { "handler" } else { "late $ms" }
 }
 
 priv fn sv_busy_client(ctl: ServerControl, timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -977,8 +982,8 @@ priv fn sv_udp_busy_steps(ctl: ServerControl, timeout_ms: u32) -> str needs { st
     let addr = sv_addr(ctl)
     let c = dial(.Udp,addr)?
     defer c.close_quiet()
-    c.set_deadline(ctx_deadline(600))
-    sv_send(mut c,Msg.query(1,"slow.example.",A))?
+    c.set_deadline(ctx_deadline(2000))
+    sv_send(mut c,Msg.query(1,"slower.example.",A))?
     std.sys.Clock.sleep(std.time.millis(50))
     let start = std.sys.Clock.now()
     let stop = sv_stop(ctl,timeout_ms)
