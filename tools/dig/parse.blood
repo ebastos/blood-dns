@@ -31,6 +31,13 @@ pub struct Opts {
     pub show_additional: bool = true,
     pub show_stats: bool = true,
     pub timeout_ms: u32 = 3000,
+    /// DNS over TLS (RFC 7858): `+dot`, or `+dot=server-name` for the
+    /// SNI name (an IP address of `@server` when empty).
+    pub dot: bool = false,
+    pub dot_server_name: str = "",
+    /// DNS over HTTPS (RFC 8484): `+doh`, or `+doh=endpoint`.
+    pub doh: bool = false,
+    pub doh_endpoint: str = "",
 }
 
 @derive(Copy, Eq)
@@ -51,7 +58,8 @@ pub struct Check {
 /// A reply and how it came, as the matcher sees it.
 pub struct Reply {
     pub msg: dns.Msg,
-    pub transport: dns.Transport,
+    /// How the reply came: "UDP", "TCP", "DOT" or "DOH".
+    pub transport: str,
     pub elapsed_ns: u64,
 }
 
@@ -119,6 +127,18 @@ pub fn apply_flag(mut opts: Opts, tok: str) fails { ParseError } {
         "+noadditional" => opts.show_additional = false
         "+stats" => opts.show_stats = true
         "+nostats" => opts.show_stats = false
+        "+dot" => opts.dot = true
+        "+doh" => opts.doh = true
+        t if t.starts_with("+dot=") => {
+            if t.len() == 5 { fail ParseError.Bad { message: "empty value for +dot=" } }
+            opts.dot = true
+            opts.dot_server_name = t[5..].clone()
+        }
+        t if t.starts_with("+doh=") => {
+            if t.len() == 5 { fail ParseError.Bad { message: "empty value for +doh=" } }
+            opts.doh = true
+            opts.doh_endpoint = t[5..].clone()
+        }
         _ => fail ParseError.Bad { message: "unknown flag: $tok" }
     }
 }
@@ -207,7 +227,9 @@ priv fn validate_expectation(e: Expectation) fails { ParseError } {
         }
         "transport" => {
             let up = std.text.ascii_upper_str(e.value)
-            if up != "UDP" && up != "TCP" { fail ParseError.Bad { message: "transport must be UDP or TCP: ${e.value}" } }
+            if up != "UDP" && up != "TCP" && up != "DOT" && up != "DOH" {
+                fail ParseError.Bad { message: "transport must be UDP, TCP, DOT or DOH: ${e.value}" }
+            }
         }
         _ => fail ParseError.Bad { message: "unknown expectation: ${e.key}" }
     }
@@ -248,13 +270,6 @@ priv fn compare(op: ExpectOp, got: u64, want: u64) -> bool {
         .Eq => got == want,
         .Ge => got >= want,
         .Le => got <= want,
-    }
-}
-
-priv fn transport_text(t: dns.Transport) -> str {
-    match t {
-        .Udp => "UDP",
-        .Tcp => "TCP",
     }
 }
 
@@ -322,7 +337,7 @@ pub fn check_expectation(e: Expectation, r: Reply) -> Result<(), str> {
         }
         "transport" => {
             let want = std.text.ascii_upper_str(e.value)
-            let got = transport_text(r.transport)
+            let got = std.text.ascii_upper_str(r.transport)
             if got == want { .Ok(()) } else { .Err("got $got") }
         }
         "cookie" => {

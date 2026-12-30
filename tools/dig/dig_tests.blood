@@ -14,7 +14,7 @@ priv fn base_reply() -> Reply {
     let m = dns.Msg.query(7,"example.com",dns.A)
     m.flags = m.flags | dns.QR | dns.RA
     m.answer.push(rr_of("example.com. 60 IN A 93.184.216.34"))
-    Reply { msg: m, transport: .Udp, elapsed_ns: 3_000_000 }
+    Reply { msg: m, transport: "UDP", elapsed_ns: 3_000_000 }
 }
 
 test "dig parse_type accepts mnemonics, TYPE<n>, and rejects junk" {
@@ -164,7 +164,7 @@ test "dig matcher transport, EDNS options, elapsed" {
         .Ok(()) => assert false
         .Err(d) => assert d == "got UDP"
     }
-    r.transport = .Tcp
+    r.transport = "TCP"
     assert (check_expectation(exp("transport=tcp"),r)).is_ok()
     assert (check_expectation(exp("elapsed_ms<=3"),r)).is_ok()
     assert (check_expectation(exp("elapsed_ms<=2"),r)).is_err()
@@ -233,4 +233,22 @@ test "dig cookie query round-trips through pack" {
     let back = dns.unpack(packed.view_of()) ?? return assert false
     let c = back.cookie() ?? return assert false
     assert c.len() == 8
+}
+
+test "dig +dot and +doh flags parse with and without values" {
+    let o = parse_cli(["+dot","+doh","example.org"])?
+    assert o.dot && o.doh && o.dot_server_name == "" && o.doh_endpoint == ""
+    let n = parse_cli(["@1.1.1.1","+dot=cloudflare-dns.com","+doh=https://dns.example/dns-query","example.org","A"])?
+    assert n.dot && n.dot_server_name == "cloudflare-dns.com"
+    assert n.doh && n.doh_endpoint == "https://dns.example/dns-query"
+    if n.server is .Some(a) { assert a.port() == 53 } else { assert false }
+    // +dot maps the default port to 853 (RFC 7858), and a bare +dot
+    // uses the server's IP as the SNI name (the certificate must carry
+    // it as a SAN).
+    assert (try parse_cli(["+dot=","x"])).is_err()
+    assert (try parse_cli(["+doh=","x"])).is_err()
+    // transport now takes DOT and DOH.
+    assert (try parse_expectation("transport=DOT")).is_ok()
+    assert (try parse_expectation("transport=DOH")).is_ok()
+    assert (try parse_expectation("transport=SCTP")) is .Err(ParseError.Bad { .. })
 }

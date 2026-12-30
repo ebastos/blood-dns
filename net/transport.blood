@@ -89,3 +89,21 @@ priv fn sys_try(config: Config, transport: Transport, addr: std.sys.SocketAddr, 
     }
     x.message
 }
+
+/// One plain-DNS exchange of `query` with `addr` over `transport`, as
+/// [[exchange_system]] runs one try, its errors mapped to
+/// [[TransportError]] (a Blood extra): for a caller that wants the
+/// reply, its round trip and its transport — `bdig` — without
+/// providing the service. A truncated UDP reply falls back to TCP when
+/// `config.tcp_fallback`, and the returned `Exchange.transport` says
+/// which one answered. `config.servers` is not read here.
+pub fn exchange_plain(config: Config, transport: Transport, addr: std.sys.SocketAddr, query: Msg) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let c = Client { transport, timeout_ms: config.timeout_ms, tcp_fallback: config.tcp_fallback }
+    c.exchange(addr,query) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        Error.Timeout => fail .Timeout
+        Error.Mismatch => fail .Mismatch
+        e => fail .Wire(e)
+    }
+}

@@ -32,7 +32,12 @@ priv fn tp_serve_udp(move fd: std.os.Fd, rcode: u16, count: u64) -> u64
 // Failures fold into 999 so the task joins without one.
 priv fn server_task(started: std.sync.Channel<std.sys.SocketAddr>, rcode: u16, count: u64) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    server_run(started,rcode,count) catch { _ => 999 }
+    server_run(started,rcode,count) catch { e => {
+        // Wake a test waiting for the address, report, and fold.
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        dbg(e)
+        999
+    } }
 }
 
 // The server task's body: bind, report the address, serve.
@@ -139,7 +144,12 @@ test "system transport refuses an encrypted upstream with Unsupported" {
 // Answers two queries.
 priv fn chase_task(started: std.sync.Channel<std.sys.SocketAddr>) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    chase_run(started) catch { _ => 999 }
+    chase_run(started) catch { e => {
+        // Wake a test waiting for the address, report, and fold.
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        dbg(e)
+        999
+    } }
 }
 
 // The chase server task's body: bind, report the address, serve two.

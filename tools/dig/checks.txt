@@ -35,3 +35,11 @@
 
 # Query time stays under a loose bound.
 @1.1.1.1 A example.com elapsed_ms<=1000
+
+# DNS over TLS (RFC 7858) to port 853, verified against the public CA.
+@1.1.1.1 +dot=cloudflare-dns.com A example.com rcode=NOERROR answers>=1 transport=DOT
+@8.8.8.8 +dot=dns.google A example.com rcode=NOERROR answers>=1 transport=DOT
+
+# DNS over HTTPS (RFC 8484): the default endpoint, and one named.
++doh A example.com rcode=NOERROR answers>=1 transport=DOH
++doh=https://dns.google/dns-query A example.com rcode=NOERROR answers>=1 transport=DOH
