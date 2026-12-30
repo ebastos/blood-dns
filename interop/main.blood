@@ -1979,7 +1979,7 @@ priv fn notify() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow, dns.ParseError } {
+pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow, dns.ParseError, tls.Error } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -2005,6 +2005,10 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "clientconfig" { client_config()?; return }
         if mode == "conn" || mode == "client" || mode == "tsig-conn" || mode == "pipeline" {
             provide { std.tasks.PoolTasks } { conn(mode)? }
+            return
+        }
+        if mode == "dot" {
+            provide { tls.Unaudited } { dot_case()? }
             return
         }
         if mode == "set-reply" { set_reply()?; return }
@@ -2043,4 +2047,27 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         }
         print_reply(result)?
     }
+}
+
+// DoT (RFC 7858) cases: "oracle dot <addr> <server-name> <cert.pem>",
+// one query in hex per stdin line, one reply out per line: the reply's
+// hex, or "!<TransportError text>". The certificate file is the trust
+// store (tls.TrustStore.from_pem).
+priv fn dot_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls } fails { std.sys.IoError, Malformed, std.Overflow, dns.Error, tls.Error } {
+    let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
+    let name = std.sys.Env.arg(2) ?? ""
+    let cert = std.sys.Fs.read(std.sys.Env.arg(3) ?? "")?
+    let roots = tls.TrustStore.from_pem(cert.view_of())?
+    let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let q = dns.unpack(std.enc.hex_decode_vec(line)?.view_of())?
+        match (try dns.exchange_dot(addr,name,roots.clone(),q,5000)) {
+            .Ok(m) => out.push_str(std.enc.hex_str(m.pack()?.view_of()))
+            .Err(e) => out.push_str("!${dns.TransportError.to_string(e)}")
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
 }
