@@ -10,7 +10,8 @@ and `make fuzz` and `make bench` are the longer, ungated runs.
 ```sh
 make test       # Blood unit tests, no external DNS service
 make interop    # build the Blood peer, run Go loopback tests
-make check      # both suites, type checking, lint, example build
+make check      # both suites, type checking, lint, example and dig build
+make integration # live resolver checks (tools/dig/checks.txt, network)
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
 make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs

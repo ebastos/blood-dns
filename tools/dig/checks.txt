@@ -1,0 +1,37 @@
+# Live resolver checks for `bdig --check`. Not part of `make check`:
+# they need outbound network. Run with `make integration`.
+
+# Basic lookups answer.
+@1.1.1.1 A example.com          rcode=NOERROR answers>=1 has=A
+@8.8.8.8 A example.com          rcode=NOERROR answers>=1 has=A
+
+# AAAA records.
+@1.1.1.1 AAAA example.com       rcode=NOERROR has=AAAA
+@8.8.8.8 AAAA example.com       rcode=NOERROR has=AAAA
+
+# NXDOMAIN for a reserved .invalid name.
+@1.1.1.1 A nonexistent.invalid  rcode=NXDOMAIN
+@8.8.8.8 A nonexistent.invalid  rcode=NXDOMAIN
+
+# DNSSEC: DO bit echoed, DNSKEY present, OPT present.
+@1.1.1.1 DNSKEY example.com +dnssec rcode=NOERROR has=DNSKEY has_do=1 has=OPT
+@8.8.8.8 DNSKEY example.com +dnssec rcode=NOERROR has=DNSKEY has_do=1 has=OPT
+
+# Recursion desired clear: the reply echoes RD=0 (RA still advertises).
+@1.1.1.1 +norecurse A example.com rd=0
+@8.8.8.8 +norecurse A example.com rd=0
+
+# Forced TCP.
+@1.1.1.1 +tcp A example.com transport=TCP
+@8.8.8.8 +tcp A example.com transport=TCP
+
+# EDNS cookie query: OPT present and answered (a server cookie is optional).
+@1.1.1.1 +cookie A example.com rcode=NOERROR has=OPT
+@8.8.8.8 +cookie A example.com rcode=NOERROR has=OPT
+
+# NSID: both resolvers return an NSID option.
+@1.1.1.1 +nsid A example.com rcode=NOERROR nsid=1
+@8.8.8.8 +nsid A example.com rcode=NOERROR nsid=1
+
+# Query time stays under a loose bound.
+@1.1.1.1 A example.com elapsed_ms<=1000

@@ -1,4 +1,4 @@
-.PHONY: test interop check fuzz property-fuzz bench bench-ecdsa
+.PHONY: test interop check integration fuzz property-fuzz bench bench-ecdsa
 
 test:
 	blood test
@@ -12,6 +12,14 @@ check: test interop
 	blood lint
 	mkdir -p bin
 	blood build lookup.main -o bin/lookup
+	blood build dig.main -o bin/dig
+
+# Live resolver checks against 1.1.1.1 and 8.8.8.8 (tools/dig/checks.txt).
+# Not part of make check: needs outbound network.
+integration:
+	mkdir -p bin
+	blood build dig.main -o bin/dig
+	bin/dig --check tools/dig/checks.txt
 
 # Longer runs of the wire and zone fuzz tests than make check's
 # (DNS_FUZZ_N cases, 300000 by default; DNS_FUZZ_SEED sets the seed).

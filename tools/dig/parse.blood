@@ -1,0 +1,352 @@
+namespace dig
+
+// Argument and check-line parsing, and the expectation matcher. Pure: no
+// sockets, no files, so `dig_tests.blood` can cover it on synthetic
+// messages.
+
+@derive(Eq, Show)
+pub enum ParseError {
+    Bad { message: str },
+}
+
+pub fn ParseError.to_string(e: ParseError) -> str {
+    match e { .Bad { message } => message.clone() }
+}
+
+/// The flags and query of one `bdig` invocation, or of one `--check` line.
+pub struct Opts {
+    pub server: Option<std.sys.SocketAddr> = .None,
+    pub name: str = "",
+    pub qtype: u16 = dns.A,
+    pub tcp: bool = false,
+    pub dnssec: bool = false,
+    pub norecurse: bool = false,
+    pub cd: bool = false,
+    pub cookie: bool = false,
+    pub nsid: bool = false,
+    pub short: bool = false,
+    pub show_question: bool = true,
+    pub show_answer: bool = true,
+    pub show_authority: bool = true,
+    pub show_additional: bool = true,
+    pub show_stats: bool = true,
+    pub timeout_ms: u32 = 3000,
+}
+
+@derive(Copy, Eq)
+pub enum ExpectOp { Eq, Ge, Le }
+
+@derive(Eq)
+pub struct Expectation {
+    pub key: str,
+    pub op: ExpectOp,
+    pub value: str,
+}
+
+pub struct Check {
+    pub opts: Opts,
+    pub expectations: Vec<Expectation>,
+}
+
+/// A reply and how it came, as the matcher sees it.
+pub struct Reply {
+    pub msg: dns.Msg,
+    pub transport: dns.Transport,
+    pub elapsed_ns: u64,
+}
+
+/// `@server` to a socket address: port 53 when none is given. IPv6
+/// literals must be bracketed, as in dig.
+pub fn parse_server(s: str) -> std.sys.SocketAddr fails { ParseError } {
+    let full = if s.starts_with("[") {
+        if s.ends_with("]") { "$s:53" } else { s.clone() }
+    } else if s.contains(":") { s.clone() } else { "$s:53" }
+    std.sys.SocketAddr.parse(full) catch {
+        _ => fail ParseError.Bad { message: "bad server address: $s" }
+    }
+}
+
+/// A type mnemonic (case-insensitive) or `TYPE<n>`.
+pub fn parse_type(s: str) -> Option<u16> {
+    let up = std.text.ascii_upper_str(s)
+    if dns.string_to_type(up) is .Some(t) { return .Some(t) }
+    if up.starts_with("TYPE") {
+        let n = std.num.parse_u64(up[4..up.len()]) ?? return .None
+        if n <= 65535 { return .Some(n.to_u16()) }
+    }
+    .None
+}
+
+priv fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" | "true" => .Some(true)
+        "0" | "false" => .Some(false)
+        _ => .None
+    }
+}
+
+pub fn apply_flag(mut opts: Opts, tok: str) fails { ParseError } {
+    match tok {
+        "+tcp" => opts.tcp = true
+        "+dnssec" => opts.dnssec = true
+        "+norecurse" => opts.norecurse = true
+        "+recurse" => opts.norecurse = false
+        "+cd" => opts.cd = true
+        "+cookie" => opts.cookie = true
+        "+nsid" => opts.nsid = true
+        "+short" => opts.short = true
+        "+all" => {
+            opts.show_question = true
+            opts.show_answer = true
+            opts.show_authority = true
+            opts.show_additional = true
+            opts.show_stats = true
+        }
+        "+noall" => {
+            opts.show_question = false
+            opts.show_answer = false
+            opts.show_authority = false
+            opts.show_additional = false
+            opts.show_stats = false
+        }
+        "+question" => opts.show_question = true
+        "+noquestion" => opts.show_question = false
+        "+answer" => opts.show_answer = true
+        "+noanswer" => opts.show_answer = false
+        "+authority" => opts.show_authority = true
+        "+noauthority" => opts.show_authority = false
+        "+additional" => opts.show_additional = true
+        "+noadditional" => opts.show_additional = false
+        "+stats" => opts.show_stats = true
+        "+nostats" => opts.show_stats = false
+        _ => fail ParseError.Bad { message: "unknown flag: $tok" }
+    }
+}
+
+/// Whitespace-separated fields, runs collapsed.
+pub fn fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = s.trim()
+    let start = 0
+    let inside = false
+    let i = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            if inside { out.push(t[start..i].clone()); inside = false }
+            i += 1
+            continue
+        }
+        if !inside { start = i; inside = true }
+        i += 1
+    }
+    if inside { out.push(t[start..t.len()].clone()) }
+    out
+}
+
+/// `bdig` command line: `[options] [@server] name [type]`.
+pub fn parse_cli(args: [str]) -> Opts fails { ParseError } {
+    let opts = Opts {}
+    let positionals: Vec<str> = []
+    for tok in args {
+        if tok.starts_with("@") {
+            opts.server = .Some(parse_server(tok[1..tok.len()])?)
+        } else if tok.starts_with("+") {
+            apply_flag(mut opts,tok)?
+        } else if tok.starts_with("-") {
+            fail ParseError.Bad { message: "unknown option: $tok" }
+        } else {
+            positionals.push(tok.clone())
+        }
+    }
+    if positionals.is_empty() { fail ParseError.Bad { message: "missing name" } }
+    if positionals.len() > 2 { fail ParseError.Bad { message: "too many arguments" } }
+    opts.name = positionals[0].clone()
+    if positionals.len() == 2 {
+        opts.qtype = parse_type(positionals[1]) ?? fail ParseError.Bad { message: "unknown type: ${positionals[1]}" }
+    }
+    opts
+}
+
+/// Parse one expectation token: `key=value`, `key>=value` or `key<=value`.
+pub fn parse_expectation(tok: str) -> Expectation fails { ParseError } {
+    let (key, op, value) = if tok.contains(">=") {
+        let i = tok.find(">=") ?? return fail ParseError.Bad { message: "bad expectation: $tok" }
+        (tok[0..i].clone(), ExpectOp.Ge, tok[i + 2..tok.len()].clone())
+    } else if tok.contains("<=") {
+        let i = tok.find("<=") ?? return fail ParseError.Bad { message: "bad expectation: $tok" }
+        (tok[0..i].clone(), ExpectOp.Le, tok[i + 2..tok.len()].clone())
+    } else if tok.contains("=") {
+        let i = tok.find("=") ?? return fail ParseError.Bad { message: "bad expectation: $tok" }
+        (tok[0..i].clone(), ExpectOp.Eq, tok[i + 1..tok.len()].clone())
+    } else {
+        fail ParseError.Bad { message: "bad expectation: $tok" }
+    }
+    let e = Expectation { key: key.clone(), op, value: value.clone() }
+    validate_expectation(e)?
+    e
+}
+
+// Reject a bad key or value at parse time so a typo cannot silently pass.
+priv fn validate_expectation(e: Expectation) fails { ParseError } {
+    let bad = ParseError.Bad { message: "bad expectation value: ${e.key}=${e.value}" }
+    match e.key {
+        "rcode" => {
+            if dns.string_to_rcode(std.text.ascii_upper_str(e.value)).is_none() {
+                fail ParseError.Bad { message: "unknown rcode: ${e.value}" }
+            }
+        }
+        "answers" | "authority" | "additional" | "elapsed_ms" => {
+            let _ = std.num.parse_u64(e.value) catch { _ => fail bad }
+        }
+        "has" => {
+            if parse_type(e.value).is_none() { fail ParseError.Bad { message: "unknown type: ${e.value}" } }
+        }
+        "has_do" | "do" | "ad" | "ra" | "aa" | "tc" | "rd" | "cookie" | "nsid" => {
+            if parse_bool(e.value).is_none() { fail bad }
+        }
+        "transport" => {
+            let up = std.text.ascii_upper_str(e.value)
+            if up != "UDP" && up != "TCP" { fail ParseError.Bad { message: "transport must be UDP or TCP: ${e.value}" } }
+        }
+        _ => fail ParseError.Bad { message: "unknown expectation: ${e.key}" }
+    }
+}
+
+/// One `--check` line: `[@server] [flags...] [type] name
+/// [expectations...]`. Blank and `#` comment lines give `.None`.
+pub fn parse_check_line(line: str) -> Option<Check> fails { ParseError } {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let opts = Opts {}
+    let positionals: Vec<str> = []
+    let expectations: Vec<Expectation> = []
+    for tok in fields(t) {
+        if tok.starts_with("@") {
+            opts.server = .Some(parse_server(tok[1..tok.len()])?)
+        } else if tok.starts_with("+") {
+            apply_flag(mut opts,tok)?
+        } else if tok.contains("=") {
+            expectations.push(parse_expectation(tok)?)
+        } else {
+            positionals.push(tok.clone())
+        }
+    }
+    if positionals.is_empty() { fail ParseError.Bad { message: "missing name" } }
+    if positionals.len() > 2 { fail ParseError.Bad { message: "too many arguments" } }
+    if positionals.len() == 2 {
+        opts.qtype = parse_type(positionals[0]) ?? fail ParseError.Bad { message: "unknown type: ${positionals[0]}" }
+        opts.name = positionals[1].clone()
+    } else {
+        opts.name = positionals[0].clone()
+    }
+    .Some(Check { opts, expectations })
+}
+
+priv fn compare(op: ExpectOp, got: u64, want: u64) -> bool {
+    match op {
+        .Eq => got == want,
+        .Ge => got >= want,
+        .Le => got <= want,
+    }
+}
+
+priv fn transport_text(t: dns.Transport) -> str {
+    match t {
+        .Udp => "UDP",
+        .Tcp => "TCP",
+    }
+}
+
+priv fn has_type(msg: dns.Msg, want: u16) -> bool {
+    for rr in msg.answer { if rr.rtype() == want { return true } }
+    for rr in msg.authority { if rr.rtype() == want { return true } }
+    for rr in msg.additional { if rr.rtype() == want { return true } }
+    false
+}
+
+priv fn opt_do(msg: dns.Msg) -> bool {
+    match msg.opt_index() {
+        .Some(i) => (msg.additional[i].ttl & dns.DO) != 0
+        .None => false,
+    }
+}
+
+/// Check one expectation against a reply. `.Err(detail)` says what was
+/// actually seen.
+pub fn check_expectation(e: Expectation, r: Reply) -> Result<(), str> {
+    match e.key {
+        "rcode" => {
+            let want = dns.string_to_rcode(std.text.ascii_upper_str(e.value)) ?? return .Err("unknown rcode ${e.value}")
+            let got = r.msg.rcode()
+            if got == want { return .Ok(()) }
+            .Err("got ${dns.rcode_to_string(got)}")
+        }
+        "answers" => {
+            let want = std.num.parse_u64(e.value) ?? return .Err("bad value ${e.value}")
+            if compare(e.op,r.msg.answer.len(),want) { .Ok(()) } else { .Err("got ${r.msg.answer.len()}") }
+        }
+        "authority" => {
+            let want = std.num.parse_u64(e.value) ?? return .Err("bad value ${e.value}")
+            if compare(e.op,r.msg.authority.len(),want) { .Ok(()) } else { .Err("got ${r.msg.authority.len()}") }
+        }
+        "additional" => {
+            let want = std.num.parse_u64(e.value) ?? return .Err("bad value ${e.value}")
+            if compare(e.op,r.msg.additional.len(),want) { .Ok(()) } else { .Err("got ${r.msg.additional.len()}") }
+        }
+        "elapsed_ms" => {
+            let want = std.num.parse_u64(e.value) ?? return .Err("bad value ${e.value}")
+            let got = r.elapsed_ns / 1000000
+            if compare(e.op,got,want) { .Ok(()) } else { .Err("got ${got}") }
+        }
+        "has" => {
+            let want = parse_type(e.value) ?? return .Err("unknown type ${e.value}")
+            if has_type(r.msg,want) { .Ok(()) } else { .Err("no ${e.value} record") }
+        }
+        "has_do" | "do" => {
+            let want = parse_bool(e.value) ?? return .Err("bad value ${e.value}")
+            let got = opt_do(r.msg)
+            if got == want { .Ok(()) } else { .Err("got $got") }
+        }
+        "ad" | "ra" | "aa" | "tc" | "rd" => {
+            let want = parse_bool(e.value) ?? return .Err("bad value ${e.value}")
+            let bit = match e.key {
+                "ad" => dns.AD
+                "ra" => dns.RA
+                "aa" => dns.AA
+                "tc" => dns.TC
+                _ => dns.RD
+            }
+            let got = (r.msg.flags & bit) != 0
+            if got == want { .Ok(()) } else { .Err("got $got") }
+        }
+        "transport" => {
+            let want = std.text.ascii_upper_str(e.value)
+            let got = transport_text(r.transport)
+            if got == want { .Ok(()) } else { .Err("got $got") }
+        }
+        "cookie" => {
+            let want = parse_bool(e.value) ?? return .Err("bad value ${e.value}")
+            let got = r.msg.cookie().is_some()
+            if got == want { .Ok(()) } else { .Err("got $got") }
+        }
+        "nsid" => {
+            let want = parse_bool(e.value) ?? return .Err("bad value ${e.value}")
+            let got = r.msg.nsid().is_some()
+            if got == want { .Ok(()) } else { .Err("got $got") }
+        }
+        _ => .Err("unknown expectation ${e.key}"),
+    }
+}
+
+/// All failures for one check line, in order.
+pub fn check_reply(c: Check, r: Reply) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in c.expectations {
+        match check_expectation(e,r) {
+            .Ok(()) => ()
+            .Err(detail) => out.push("${e.key}=${e.value} ($detail)"),
+        }
+    }
+    out
+}

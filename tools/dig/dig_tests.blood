@@ -1,0 +1,236 @@
+namespace dig
+
+priv fn rr_of(s: str) -> dns.RR {
+    let r = dns.new_rr(s) ?? return dns.RR { name: ".", data: .Null { data: [] } }
+    let .Some(rr) = r else { return dns.RR { name: ".", data: .Null { data: [] } } }
+    rr
+}
+
+priv fn exp(s: str) -> Expectation {
+    parse_expectation(s) ?? return Expectation { key: "", op: ExpectOp.Eq, value: "" }
+}
+
+priv fn base_reply() -> Reply {
+    let m = dns.Msg.query(7,"example.com",dns.A)
+    m.flags = m.flags | dns.QR | dns.RA
+    m.answer.push(rr_of("example.com. 60 IN A 93.184.216.34"))
+    Reply { msg: m, transport: .Udp, elapsed_ns: 3_000_000 }
+}
+
+test "dig parse_type accepts mnemonics, TYPE<n>, and rejects junk" {
+    assert parse_type("A") == .Some(dns.A)
+    assert parse_type("aaaa") == .Some(dns.AAAA)
+    assert parse_type("TYPE65") == .Some(65)
+    assert parse_type("TYPE70000").is_none()
+    assert parse_type("bogus").is_none()
+}
+
+test "dig parse_server defaults port 53 and requires brackets for IPv6" {
+    let a = parse_server("8.8.8.8") ?? return assert false
+    assert a.text() == "8.8.8.8:53"
+    let b = parse_server("1.1.1.1:5353") ?? return assert false
+    assert b.text() == "1.1.1.1:5353"
+    let c = parse_server("[::1]") ?? return assert false
+    assert c.text() == "[::1]:53"
+    let d = parse_server("[::1]:5353") ?? return assert false
+    assert d.text() == "[::1]:5353"
+    assert (try parse_server("::1")) is .Err(ParseError.Bad { .. })
+    assert (try parse_server("not an address")) is .Err(ParseError.Bad { .. })
+}
+
+test "dig parse_cli takes server, flags, name and type" {
+    let o = parse_cli(["@1.1.1.1","+tcp","+dnssec","+noall","+answer","example.com","AAAA"]) ?? return assert false
+    let .Some(a) = o.server else { return assert false }
+    assert a.text() == "1.1.1.1:53"
+    assert o.qtype == dns.AAAA && o.name == "example.com"
+    assert o.tcp && o.dnssec
+    assert !o.show_question && o.show_answer && !o.show_authority && !o.show_additional && !o.show_stats
+    assert !o.norecurse && !o.cd && !o.cookie && !o.nsid && !o.short
+
+    let d = parse_cli(["example.com"]) ?? return assert false
+    assert d.qtype == dns.A && d.server.is_none() && d.timeout_ms == 3000
+
+    assert (try parse_cli([])) is .Err(ParseError.Bad { .. })
+    assert (try parse_cli(["+bogus","example.com"])) is .Err(ParseError.Bad { .. })
+    assert (try parse_cli(["example.com","BOGUS"])) is .Err(ParseError.Bad { .. })
+    assert (try parse_cli(["a","b","c"])) is .Err(ParseError.Bad { .. })
+    assert (try parse_cli(["-x","example.com"])) is .Err(ParseError.Bad { .. })
+}
+
+test "dig parse_cli toggles flags back off" {
+    let o = parse_cli(["+norecurse","+cd","+cookie","+nsid","+short","+noall","+all","example.com"]) ?? return assert false
+    assert o.norecurse && o.cd && o.cookie && o.nsid && o.short
+    assert o.show_question && o.show_answer && o.show_authority && o.show_additional && o.show_stats
+    let p = parse_cli(["+norecurse","+recurse","example.com"]) ?? return assert false
+    assert !p.norecurse
+}
+
+test "dig parse_expectation handles =, >=, <=" {
+    let a = exp("rcode=NOERROR")
+    assert a.key == "rcode" && a.op == ExpectOp.Eq && a.value == "NOERROR"
+    let b = exp("answers>=1")
+    assert b.key == "answers" && b.op == ExpectOp.Ge && b.value == "1"
+    let c = exp("elapsed_ms<=50")
+    assert c.key == "elapsed_ms" && c.op == ExpectOp.Le && c.value == "50"
+}
+
+test "dig parse_expectation rejects unknown keys and bad values at parse time" {
+    assert (try parse_expectation("bogus=1")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("rcode=NOPE")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("answers=abc")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("has=BOGUS")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("ra=maybe")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("transport=SCTP")) is .Err(ParseError.Bad { .. })
+    assert (try parse_expectation("justakey")) is .Err(ParseError.Bad { .. })
+}
+
+test "dig parse_check_line skips blanks and comments" {
+    assert parse_check_line("")?.is_none()
+    assert parse_check_line("   ")?.is_none()
+    assert parse_check_line("# a comment")?.is_none()
+}
+
+test "dig parse_check_line reads server, flags, type, name, expectations" {
+    let line = "@8.8.8.8 +dnssec +tcp DNSKEY example.com rcode=NOERROR has=DNSKEY has_do=1 answers>=1"
+    let c = parse_check_line(line) ?? return assert false
+    let .Some(c) = c else { return assert false }
+    let .Some(a) = c.opts.server else { return assert false }
+    assert a.text() == "8.8.8.8:53"
+    assert c.opts.dnssec && c.opts.tcp
+    assert c.opts.qtype == dns.DNSKEY && c.opts.name == "example.com"
+    assert c.expectations.len() == 4
+    assert c.expectations[0].key == "rcode" && c.expectations[0].value == "NOERROR"
+    assert c.expectations[2].key == "has_do" && c.expectations[2].value == "1"
+
+    let one = parse_check_line("example.com rcode=NOERROR") ?? return assert false
+    let .Some(one) = one else { return assert false }
+    assert one.opts.qtype == dns.A && one.opts.name == "example.com"
+    assert one.expectations.len() == 1
+
+    assert (try parse_check_line("example.com bogus=1")) is .Err(ParseError.Bad { .. })
+    assert (try parse_check_line("A B C")) is .Err(ParseError.Bad { .. })
+    assert (try parse_check_line("rcode=NOERROR")) is .Err(ParseError.Bad { .. })
+}
+
+test "dig matcher rcode and section counts" {
+    let r = base_reply()
+    assert (check_expectation(exp("rcode=NOERROR"),r)).is_ok()
+    let bad = check_expectation(exp("rcode=NXDOMAIN"),r)
+    match bad {
+        .Ok(()) => assert false
+        .Err(d) => assert d == "got NOERROR"
+    }
+    assert (check_expectation(exp("answers>=1"),r)).is_ok()
+    assert (check_expectation(exp("answers=1"),r)).is_ok()
+    assert (check_expectation(exp("authority=0"),r)).is_ok()
+    let bad2 = check_expectation(exp("answers>=2"),r)
+    match bad2 {
+        .Ok(()) => assert false
+        .Err(d) => assert d == "got 1"
+    }
+}
+
+test "dig matcher has=type scans every section" {
+    let r = base_reply()
+    assert (check_expectation(exp("has=A"),r)).is_ok()
+    assert (check_expectation(exp("has=aaaa"),r)).is_err()
+    let bad = check_expectation(exp("has=AAAA"),r)
+    match bad {
+        .Ok(()) => assert false
+        .Err(d) => assert d == "no AAAA record"
+    }
+    r.msg.authority.push(rr_of("example.com. 60 IN NS ns.example.com."))
+    assert (check_expectation(exp("has=NS"),r)).is_ok()
+}
+
+test "dig matcher flag bits and DNSSEC OK" {
+    let r = base_reply()
+    assert (check_expectation(exp("ra=1"),r)).is_ok()
+    assert (check_expectation(exp("aa=0"),r)).is_ok()
+    assert (check_expectation(exp("tc=0"),r)).is_ok()
+    assert (check_expectation(exp("rd=1"),r)).is_ok()
+    assert (check_expectation(exp("has_do=1"),r)).is_err()
+    r.msg.set_edns(1232,true)
+    assert (check_expectation(exp("has_do=1"),r)).is_ok()
+    assert (check_expectation(exp("has_do=0"),r)).is_err()
+    assert (check_expectation(exp("has=OPT"),r)).is_ok()
+}
+
+test "dig matcher transport, EDNS options, elapsed" {
+    let r = base_reply()
+    assert (check_expectation(exp("transport=UDP"),r)).is_ok()
+    let bad = check_expectation(exp("transport=TCP"),r)
+    match bad {
+        .Ok(()) => assert false
+        .Err(d) => assert d == "got UDP"
+    }
+    r.transport = .Tcp
+    assert (check_expectation(exp("transport=tcp"),r)).is_ok()
+    assert (check_expectation(exp("elapsed_ms<=3"),r)).is_ok()
+    assert (check_expectation(exp("elapsed_ms<=2"),r)).is_err()
+    assert (check_expectation(exp("cookie=1"),r)).is_err()
+    r.msg.set_cookie([1,2,3,4,5,6,7,8])
+    assert (check_expectation(exp("cookie=1"),r)).is_ok()
+    assert (check_expectation(exp("nsid=1"),r)).is_err()
+    r.msg.request_nsid()
+    assert (check_expectation(exp("nsid=1"),r)).is_ok()
+}
+
+test "dig check_reply collects every failure" {
+    let r = base_reply()
+    let c = parse_check_line("example.com rcode=NOERROR has=AAAA aa=1") ?? return assert false
+    let .Some(c) = c else { return assert false }
+    let f = check_reply(c,r)
+    assert f.len() == 2
+    assert f[0] == "has=AAAA (no AAAA record)"
+    assert f[1] == "aa=1 (got false)"
+}
+
+test "dig format_reply +short prints answers only" {
+    let r = base_reply()
+    let opts = parse_cli(["+short","example.com"]) ?? return assert false
+    let srv = parse_server("1.1.1.1") ?? return assert false
+    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    assert s == "example.com.\t60\tIN\tA\t93.184.216.34\n"
+}
+
+test "dig format_reply +noall +answer hides the header and other sections" {
+    let r = base_reply()
+    let opts = parse_cli(["+noall","+answer","example.com"]) ?? return assert false
+    let srv = parse_server("1.1.1.1") ?? return assert false
+    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    assert s == "\n;; ANSWER SECTION:\nexample.com.\t60\tIN\tA\t93.184.216.34\n"
+}
+
+test "dig format_reply default includes header, question, answer and stats" {
+    let r = base_reply()
+    let opts = parse_cli(["example.com"]) ?? return assert false
+    let srv = parse_server("1.1.1.1:53") ?? return assert false
+    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    assert s.contains(";; opcode: QUERY, status: NOERROR, id: 7")
+    assert s.contains(";; QUESTION SECTION:")
+    assert s.contains(";; ANSWER SECTION:")
+    assert s.contains(";; Query time: 3 msec")
+    assert s.contains(";; SERVER: 1.1.1.1:53")
+}
+
+test "dig format_reply with +noadditional keeps question/answer/authority" {
+    let r = base_reply()
+    r.msg.set_edns(1232,false)
+    let opts = parse_cli(["+noadditional","example.com"]) ?? return assert false
+    let srv = parse_server("1.1.1.1") ?? return assert false
+    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    assert s.contains(";; QUESTION SECTION:")
+    assert s.contains(";; ANSWER SECTION:")
+    assert !s.contains("OPT PSEUDOSECTION")
+    assert !s.contains("ADDITIONAL SECTION")
+}
+
+test "dig cookie query round-trips through pack" {
+    let m = dns.Msg.query(1,"example.com",dns.A)
+    m.set_cookie([1,2,3,4,5,6,7,8])
+    let packed = m.pack() ?? return assert false
+    let back = dns.unpack(packed.view_of()) ?? return assert false
+    let c = back.cookie() ?? return assert false
+    assert c.len() == 8
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "dig"
+    entry: "dig.main"
+    caps: [.Net, .Clock, .Random, .Env, .Stdio, .Fs]
+    deps: [Dep { name: "dns", caps: [.Clock, .Net, .Random] }]
+}

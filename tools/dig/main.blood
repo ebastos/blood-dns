@@ -1,0 +1,272 @@
+namespace dig
+
+priv const USAGE: str = "usage: dig [options] [@server] name [type]\n       dig --check <file>\noptions: +tcp +dnssec +norecurse +cd +cookie +nsid +short\n         +all +noall +answer +authority +additional +stats (+no...)\ncheck line: [@server] [flags...] [type] name [key=value ...]\n"
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        }
+        if args[0] == "--check" {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            return run_checks(args[1])?
+        }
+        run_one(args)?
+    }
+}
+
+priv fn resolve_server(opts: Opts) -> std.sys.SocketAddr needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError } {
+    if opts.server is .Some(addr) { return addr }
+    let cfg = dns.client_config_from_file("/etc/resolv.conf")?
+    let addrs = cfg.server_addrs()
+    let .Some(addr) = addrs.get_cloned(0) else {
+        fail ParseError.Bad { message: "no nameserver in /etc/resolv.conf" }
+    }
+    addr
+}
+
+fn build_msg(opts: Opts) -> dns.Msg needs { std.sys.Random } fails { dns.Error } {
+    let m = dns.Msg.query(dns.id()?,opts.name,opts.qtype)
+    if opts.norecurse { m.flags = m.flags & (0xffff ^ dns.RD) }
+    if opts.cd { m.flags = m.flags | dns.CD }
+    if opts.dnssec { m.set_edns(1232,true) }
+    if opts.cookie {
+        let random = std.sys.Random.bytes(8) ?? fail dns.Error.RandomUnavailable
+        m.set_cookie(random)
+    }
+    if opts.nsid { m.request_nsid() }
+    m
+}
+
+priv fn push_stats(mut out: std.bytes.Bytes, elapsed_ns: u64, server: std.sys.SocketAddr) {
+    out.push_str("\n;; Query time: ${elapsed_ns / 1000000} msec\n")
+    out.push_str(";; SERVER: ${server.text()}\n")
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, title: str, rrs: Vec<dns.RR>, skip_opt: bool) {
+    if rrs.is_empty() { return }
+    out.push_str("\n;; $title SECTION:\n")
+    for rr in rrs {
+        if skip_opt && rr.rtype() == dns.OPT { continue }
+        out.push_str(rr.to_string())
+        out.push_byte('\n')
+    }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, m: dns.Msg) {
+    out.push_str(";; opcode: ${dns.opcode_to_string(m.opcode())}, ")
+    out.push_str("status: ${dns.rcode_to_string(m.rcode())}, id: ${m.id}\n")
+    out.push_str(";; flags:")
+    let bits: [(u16, str); 7] = [
+        (dns.QR, " qr"), (dns.AA, " aa"), (dns.TC, " tc"), (dns.RD, " rd"),
+        (dns.RA, " ra"), (dns.AD, " ad"), (dns.CD, " cd"),
+    ]
+    for b in bits { if (m.flags & b.0) != 0 { out.push_str(b.1) } }
+    out.push_str("; QUERY: ${m.question.len()}, ANSWER: ${m.answer.len()}, ")
+    out.push_str("AUTHORITY: ${m.authority.len()}, ADDITIONAL: ${m.additional.len()}\n")
+}
+
+pub fn format_reply(m: dns.Msg, opts: Opts, elapsed_ns: u64, server: std.sys.SocketAddr) -> str {
+    let out = std.bytes.Bytes.new()
+    if opts.short {
+        for rr in m.answer {
+            out.push_str(rr.to_string())
+            out.push_byte('\n')
+        }
+        return out.to_str() ?? ""
+    }
+    let all = opts.show_question && opts.show_answer && opts.show_authority && opts.show_additional
+    if all {
+        out.push_str(m.to_string())
+    } else {
+        if opts.show_question { push_header(mut out,m) }
+        if opts.show_additional {
+            for rr in m.additional {
+                if rr.rtype() == dns.OPT {
+                    out.push_str(rr.to_string())
+                    out.push_byte('\n')
+                    break
+                }
+            }
+        }
+        if opts.show_question && !m.question.is_empty() {
+            out.push_str("\n;; QUESTION SECTION:\n")
+            for q in m.question {
+                out.push_str(q.to_string())
+                out.push_byte('\n')
+            }
+        }
+        if opts.show_answer { push_section(mut out,"ANSWER",m.answer,false) }
+        if opts.show_authority { push_section(mut out,"AUTHORITY",m.authority,false) }
+        if opts.show_additional { push_section(mut out,"ADDITIONAL",m.additional,true) }
+    }
+    if opts.show_stats { push_stats(mut out,elapsed_ns,server) }
+    out.to_str() ?? ""
+}
+
+priv fn error_text(e: dns.Error) -> str {
+    match e {
+        .ShortPacket => "short packet"
+        .InvalidName => "invalid name"
+        .BadPointer => "bad compression pointer"
+        .InvalidRecord => "invalid record"
+        .InvalidMessage => "invalid message"
+        .TooLarge => "message too large"
+        .Timeout => "timeout"
+        .Mismatch => "response mismatch"
+        .Truncated => "truncated message"
+        .InvalidTimeout => "invalid timeout"
+        .RandomUnavailable => "random unavailable"
+    }
+}
+
+priv fn run_one(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    let opts = parse_cli(args) catch {
+        ParseError.Bad { message } => {
+            std.sys.Stdio.eprintln("dig: $message")
+            return 2
+        }
+    }
+    let server = resolve_server(opts) catch {
+        ParseError.Bad { message } => {
+            std.sys.Stdio.eprintln("dig: $message")
+            return 2
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("dig: cannot read /etc/resolv.conf: io $kind")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("dig: cannot parse /etc/resolv.conf")
+            return 1
+        }
+    }
+    let msg = build_msg(opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("dig: ${error_text(e)}")
+            return 1
+        }
+    }
+    let client = dns.Client {
+        transport: if opts.tcp { .Tcp } else { .Udp },
+        timeout_ms: opts.timeout_ms,
+        tcp_fallback: !opts.tcp,
+    }
+    let ex = client.exchange(server,msg) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("dig: network error: io $kind")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("dig: network error: ${error_text(e)}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(format_reply(ex.message,opts,ex.elapsed_ns,server))?
+    0
+}
+
+priv struct Lined {
+    line: u64,
+    check: Check,
+}
+
+priv fn check_label(c: Check, server: std.sys.SocketAddr) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("@${server.text()} ${dns.type_to_string(c.opts.qtype)} ${c.opts.name}")
+    for e in c.expectations {
+        out.push_byte(' ')
+        out.push_str(e.key)
+        match e.op {
+            .Eq => out.push_byte('=')
+            .Ge => out.push_str(">=")
+            .Le => out.push_str("<=")
+        }
+        out.push_str(e.value)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_checks(path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let lines: Vec<Lined> = []
+    let lineno: u64 = 0
+    for line in text.lines() {
+        lineno += 1
+        let parsed = parse_check_line(line) catch {
+            ParseError.Bad { message } => {
+                std.sys.Stdio.eprintln("$path:$lineno: $message")
+                return 2
+            }
+        }
+        if parsed is .Some(c) { lines.push(Lined { line: lineno, check: c }) }
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for item in lines {
+        let c = item.check
+        let server = resolve_server(c.opts) catch {
+            ParseError.Bad { message } => {
+                out.push_str("FAIL line ${item.line}: $message\n")
+                failed += 1
+                continue
+            }
+            std.sys.IoError { kind, .. } => {
+                out.push_str("FAIL line ${item.line}: cannot read /etc/resolv.conf: io $kind\n")
+                failed += 1
+                continue
+            }
+            std.Malformed { .. } => {
+                out.push_str("FAIL line ${item.line}: cannot parse /etc/resolv.conf\n")
+                failed += 1
+                continue
+            }
+        }
+        let msg = build_msg(c.opts) catch {
+            e => {
+                out.push_str("FAIL line ${item.line}: ${error_text(e)}\n")
+                failed += 1
+                continue
+            }
+        }
+        let client = dns.Client {
+            transport: if c.opts.tcp { .Tcp } else { .Udp },
+            timeout_ms: c.opts.timeout_ms,
+            tcp_fallback: !c.opts.tcp,
+        }
+        let ex = client.exchange(server,msg) catch {
+            std.sys.IoError { kind, .. } => {
+                out.push_str("FAIL ${check_label(c,server)} (network error: io $kind)\n")
+                failed += 1
+                continue
+            }
+            e => {
+                out.push_str("FAIL ${check_label(c,server)} (network error: ${error_text(e)})\n")
+                failed += 1
+                continue
+            }
+        }
+        let reply = Reply { msg: ex.message, transport: ex.transport, elapsed_ns: ex.elapsed_ns }
+        let failures = check_reply(c,reply)
+        if failures.is_empty() {
+            out.push_str("ok   ${check_label(c,server)}\n")
+            passed += 1
+        } else {
+            out.push_str("FAIL ${check_label(c,server)} (${std.text.join(failures,"; ")})\n")
+            failed += 1
+        }
+    }
+    out.push_str("\n${lines.len()} checks, $passed passed, $failed failed\n")
+    std.sys.Stdio.write_out(out.to_str() ?? "")?
+    if failed > 0 { 1 } else { 0 }
+}
