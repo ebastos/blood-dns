@@ -1,0 +1,284 @@
+namespace dns
+
+// DNS over TLS 1.3 (RFC 7858) against a real loopback TLS server: a
+// pinned ECDSA P-256 test PKI generated once with openssl (valid
+// 2026-2046) - a CA (DOT_ROOT_PEM) and a leaf signed by it (CN
+// dot.example, SANs dot.example and 127.0.0.1; DOT_CERT_PEM is the
+// leaf-first bundle). Pinned so the test needs nothing outside the tree.
+// The server task is tls.io's sans-I/O server handshake over an
+// accepted socket, driven like the client's.
+
+priv const DOT_CERT_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIBeTCCASCgAwIBAgITHOcGwtWRX1NPB1QImRvp2ajYOjAKBggqhkjOPQQDAjAW
+MRQwEgYDVQQDDAtkb3QgdGVzdCBjYTAeFw0yNjEyMzAyMTUyMTZaFw00NjEyMjUy
+MTUyMTZaMBYxFDASBgNVBAMMC2RvdC5leGFtcGxlMFkwEwYHKoZIzj0CAQYIKoZI
+zj0DAQcDQgAETSq+KmWQFY8hBdqfj0kN2bEpf886itcwDmQPnCSGc30V/nq/ujfn
+wxz15Q2u8Arvi+YPfPVsyTbiz7DkEk8FWqNNMEswHAYDVR0RBBUwE4ILZG90LmV4
+YW1wbGWHBH8AAAEwCQYDVR0TBAIwADALBgNVHQ8EBAMCB4AwEwYDVR0lBAwwCgYI
+KwYBBQUHAwEwCgYIKoZIzj0EAwIDRwAwRAIgdxyvGnhABBDcX+2bMq0m4zcfHoz1
+aG3CqAEtOOBuh1sCIH67e8533JWEVazdji86cBCg4CE37e/4fxTAnJQ4pY/9
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBcTCCARagAwIBAgIUAdMnkNe7Bt2X7dXmEJmFls9D6Y0wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLZG90IHRlc3QgY2EwHhcNMjYxMjMwMjE1MjE2WhcNNDYxMjI1
+MjE1MjE2WjAWMRQwEgYDVQQDDAtkb3QgdGVzdCBjYTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABA9TBbJk/CyENkzXjf2gVYN8r1CxpT1PSzxhBvGluJicYJ8jAb/r
+mBwPyEvzdD48i5L7VHG/GSqOWLH6QlpvqUWjQjBAMB0GA1UdDgQWBBQNQQKES2xA
+zM1qGBisZ/EHVk4U1jAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAK
+BggqhkjOPQQDAgNJADBGAiEAwpbO6O3GwEr63V64f7i0D7fnLqxgMOJxu3R/djAC
+kXoCIQCRdFdXthfM5gw/YHn5YJtQGTpmO72oyK2ApaUQNzNOCQ==
+-----END CERTIFICATE-----
+"""
+
+priv const DOT_ROOT_PEM: str = """
+-----BEGIN CERTIFICATE-----
+MIIBcTCCARagAwIBAgIUAdMnkNe7Bt2X7dXmEJmFls9D6Y0wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLZG90IHRlc3QgY2EwHhcNMjYxMjMwMjE1MjE2WhcNNDYxMjI1
+MjE1MjE2WjAWMRQwEgYDVQQDDAtkb3QgdGVzdCBjYTBZMBMGByqGSM49AgEGCCqG
+SM49AwEHA0IABA9TBbJk/CyENkzXjf2gVYN8r1CxpT1PSzxhBvGluJicYJ8jAb/r
+mBwPyEvzdD48i5L7VHG/GSqOWLH6QlpvqUWjQjBAMB0GA1UdDgQWBBQNQQKES2xA
+zM1qGBisZ/EHVk4U1jAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAK
+BggqhkjOPQQDAgNJADBGAiEAwpbO6O3GwEr63V64f7i0D7fnLqxgMOJxu3R/djAC
+kXoCIQCRdFdXthfM5gw/YHn5YJtQGTpmO72oyK2ApaUQNzNOCQ==
+-----END CERTIFICATE-----
+"""
+
+priv const DOT_KEY_PEM: str = """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgEpI47KJeR5hkQO6o
+bD9PvjrGIULhEjz29jcziK18eJehRANCAARNKr4qZZAVjyEF2p+PSQ3ZsSl/zzqK
+1zAOZA+cJIZzfRX+er+6N+fDHPXlDa7wCu+L5g989WzJNuLPsOQSTwVa
+-----END PRIVATE KEY-----
+"""
+
+// The CA certificate that signed the leaf, as the trust store.
+priv fn dot_roots() -> tls.TrustStore fails { tls.Error } {
+    tls.TrustStore.from_pem(std.bytes.of_str(DOT_ROOT_PEM))?
+}
+
+// One DoT server round: accept `count` connections on `listener`, each
+// one a TLS 1.3 server handshake (ALPN "dot") that answers one framed
+// query with an A record (a CNAME first for www.example.org., as the
+// resolver helpers chase one). Reports its port on `started`.
+priv fn dot_server(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    dot_serve(started,count) catch { _ => {
+        // Wake a waiting test with an unusable address.
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        999
+    } }
+}
+
+priv fn dot_serve(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, Error } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
+    let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) { .Ok(p) => p, .Err(e) => fail e }
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    let served: u64 = 0
+    for _ in 0..count {
+        let conn = std.sys.Net.accept(listener)?
+        std.sys.Net.set_nonblocking(conn,true) catch { e => { std.sys.Net.close_quiet(move conn); fail e } }
+        let answered = dot_answer(server_tls,move conn)?
+        served += answered
+    }
+    served
+}
+
+// One connection: handshake, one framed query in, one framed reply out.
+// Returns 1.
+priv fn dot_answer(server_tls: tls.Server, move conn: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, Error } {
+    let seed = [7u8; 32]
+    let deadline_ns = dot_deadline(10000)
+    let poller = std.sys.Poll.open() catch { _ => { std.sys.Net.close_quiet(move conn); return 0 } }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller,conn.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch { _ => { std.sys.Net.close_quiet(move conn); return 0 } }
+    // server_manual closes the socket if the handshake cannot start.
+    let hs0 = tls.io.Handshake.server_manual(server_tls,move conn,seed) catch { _ => return 0 }
+    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = hs0) {
+        if std.sys.Clock.now() >= deadline_ns { hs.close(); return 0 }
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match step {
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest = if waiting.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                match (try dot_wait(mut poller,waiting.borrow_fd(),interest,deadline_ns)) {
+                    .Ok(_) => continue(waiting)
+                    .Err(_) => { waiting.close(); return 0 }
+                }
+            }
+            .Err(_) => return 0
+        }
+    }
+    // The framed query: the 2-octet length, then the message.
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let want: Option<u64> = .None
+    let query: Option<Msg> = .None
+    let read_stream: tls.io.Stream = loop (cur: tls.io.Stream = stream) {
+        if want.is_none() && plain.len() >= 2 {
+            let hdr: [u8] = plain.view_of()
+            want = .Some(2+((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64())
+        }
+        if want is .Some(total) && plain.len() >= total {
+            let parsed: Result<Msg, Error> = try unpack(plain.view_of()[2..total])
+            match parsed {
+                .Ok(m) => { query = .Some(m); break cur }
+                .Err(_) => { cur.close(); return 0 }
+            }
+        }
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        match flow {
+            .Moved { .. } => continue(next)
+            .Blocked => {
+                match (try dot_wait(mut poller,next.borrow_fd(),std.sys.Interest.of(.Readable),deadline_ns)) {
+                    .Ok(_) => continue(next)
+                    .Err(_) => { next.close(); return 0 }
+                }
+            }
+            .Ended => { next.close(); return 0 }
+            .Failed { .. } => { next.close(); return 0 }
+        }
+    }
+    // The reply: the query echoed, an A record - a CNAME first for
+    // www.example.org.
+    let q: Msg = match query { .Some(q) => q, .None => { read_stream.close(); return 0 } }
+    let r = q.reply(NOERROR)
+    if q.question.len() == 1 {
+        let name = q.question[0].name.clone()
+        if canonical_name(name) == "www.example.org." {
+            r.answer.push(RR { name, ttl: 60, data: .Cname("api.example.org.") })
+            r.answer.push(RR { name: "api.example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        } else {
+            r.answer.push(RR { name, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        }
+    }
+    let body = match (try r.pack()) { .Ok(b) => b, .Err(_) => { read_stream.close(); return 0 } }
+    let frame = std.bytes.Bytes.with_capacity(body.len()+2)
+    frame.push_u16_be(body.len().to_u16())
+    frame.push_bytes(body.view_of())
+    let written: tls.io.Stream = loop (cur: tls.io.Stream = read_stream) {
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.write(frame.view_of())
+        match flow {
+            .Moved { .. } => break next
+            .Blocked => {
+                match (try dot_wait(mut poller,next.borrow_fd(),std.sys.Interest.of(.Writable),deadline_ns)) {
+                    .Ok(_) => continue(next)
+                    .Err(_) => { next.close(); return 0 }
+                }
+            }
+            .Ended => { next.close(); return 0 }
+            .Failed { .. } => { next.close(); return 0 }
+        }
+    }
+    let _ = written.shutdown_write().close()
+    1
+}
+
+test "exchange_dot speaks TLS 1.3 with a real loopback server" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_server(started,1) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = match (try exchange_dot(addr,"dot.example",roots,Msg.query(21,"example.org.",A),5000)) {
+                .Ok(m) => "${rcode_to_string(m.rcode())} ${std.text.join(m.addresses(),",")}"
+                .Err(e) => "err ${TransportError.to_string(e)}"
+            }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "NOERROR 192.0.2.1 1"
+}
+
+test "a wrong server name fails the certificate check" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_server(started,1) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = match (try exchange_dot(addr,"other.example",roots,Msg.query(22,"example.org.",A),5000)) {
+                .Ok(m) => "NOERROR ${m.addresses().len()}"
+                .Err(.Tls { .. }) => "tls"
+                .Err(e) => "err ${TransportError.to_string(e)}"
+            }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "tls 0"
+}
+
+test "a bad server name, a closed port and a silent server fail cleanly" {
+    provide { std.sys.Host, tls.Unaudited } {
+        // The name is checked before anything is dialed.
+        let roots = dot_roots()?
+        let bad: Result<Msg, TransportError> = try exchange_dot(std.sys.SocketAddr.localhost(853),"not a name!",roots,Msg.query(23,"example.org.",A),100)
+        assert bad.err() is .Some(.BadServerName { .. })
+        // A port with no listener: the connection is refused.
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        let port = match (try std.sys.Net.local_port(probe)) {
+            .Ok(p) => p
+            .Err(e) => { std.sys.Net.close_quiet(move probe); fail e }
+        }
+        std.sys.Net.close_quiet(move probe)
+        let roots2 = dot_roots()?
+        let refused: Result<Msg, TransportError> = try exchange_dot(std.sys.SocketAddr.localhost(port),"dot.example",roots2,Msg.query(24,"example.org.",A),1000)
+        assert refused.err() is .Some(.Io { .. })
+        // A listener that never handshakes: the deadline is a timeout.
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let roots3 = dot_roots()?
+        let timed: Result<Msg, TransportError> = try exchange_dot(std.sys.SocketAddr.localhost(std.sys.Net.local_port(silent)?),"dot.example",roots3,Msg.query(25,"example.org.",A),200)
+        let label = match timed.err() { .Some(.Timeout) => "timeout".clone(), .Some(e) => TransportError.to_string(e), .None => "ok".clone() }
+        assert label == "timeout"
+    }
+}
+
+test "DotTransport answers a config's Dot upstreams and refuses others" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let roots2 = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_server(started,2) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let cfg = Config {
+                servers: [.Dot { addr, server_name: "dot.example" }],
+                timeout_ms: 5000,
+            }
+            // One query over the layer; then the resolver helper,
+            // chasing the CNAME the server puts in www's reply.
+            let one: str = provide { DotTransport(cfg,roots) } {
+                match (try QueryTransport.exchange(Msg.query(26,"example.org.",A))) {
+                    .Ok(m) => rcode_to_string(m.rcode())
+                    .Err(e) => "err ${TransportError.to_string(e)}"
+                }
+            }
+            let two: str = provide { DotTransport(cfg,roots2), std.sys.Random.Live } {
+                match (try resolve_with_transport("www.example.org",A,cfg)) {
+                    .Ok(m) => "${m.answer.len()} ${std.text.join(m.addresses(),",")}"
+                    .Err(e) => "err ${TransportError.to_string(e)}"
+                }
+            }
+            result = "$one $two ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "NOERROR 2 192.0.2.1 2"
+}

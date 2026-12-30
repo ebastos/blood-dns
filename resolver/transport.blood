@@ -44,6 +44,10 @@ pub enum TransportError {
     CnameLoop { name: str, hops: u64 },
     /// TXT data that is not valid UTF-8.
     InvalidText { at: u64 },
+    /// The transport protocol itself failed: a stream closed or a frame
+    /// declared no length mid-exchange, an HTTP body that is not a DNS
+    /// message (DoT, DoH).
+    Protocol { detail: str },
     /// The exchange was cut off by a cancelled `std.tasks` scope.
     Canceled,
 }
@@ -215,6 +219,7 @@ pub fn TransportError.to_string(e: TransportError) -> str {
         .Response { name, rcode } => "dns: $name: ${rcode_to_string(rcode)}"
         .CnameLoop { name, hops } => "dns: cname loop at $name after $hops hops"
         .InvalidText { at } => "dns: text is not UTF-8 at $at"
+        .Protocol { detail } => "dns: $detail"
         .Canceled => "operation was canceled"
     }
 }
