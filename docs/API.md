@@ -1906,7 +1906,7 @@ unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
 | `Name`, `Name.String`          | `str`                                 |
 | `Copy(rr)`, `Msg.Copy`,        | `.clone()`                            |
 | `Msg.CopyTo`                   |                                       |
-| `Version`                      | `version` in package.blood ("0.2.0")  |
+| `Version`                      | `version` in package.blood ("0.3.0")  |
 | `Field`, `NumField`            | not applicable: Go reflection over    |
 |                                | record structs; match on `rr.data`    |
 | `Fuzz`, `FuzzNewRR`            | not applicable: go-fuzz entry points; |
