@@ -1,0 +1,363 @@
+namespace dns
+
+// Zone transfers, miekg's xfr.go: the AXFR and IXFR client (`In`), and
+// the `SetAxfr` and `SetIxfr` builders.
+
+/// The most messages a `TransferIn` reads when `max_messages` is 0.
+pub const TRANSFER_MAX_MESSAGES: u64 = 1048576
+
+/// The most answer records a `TransferIn` takes when `max_records` is 0.
+pub const TRANSFER_MAX_RECORDS: u64 = 67108864
+
+/// How long a whole transfer may take when `timeout_ms` is 0: an hour.
+pub const TRANSFER_TIMEOUT_MS: u64 = 3600000
+
+/// The errors of a transfer beyond socket, `Conn`, unpack and TSIG
+/// errors, printed as miekg prints them (`to_string`).
+@derive(Copy, Eq, Show)
+pub enum TransferError {
+    /// miekg's `unsupported question type`: a query whose first question
+    /// is not AXFR or IXFR, or (where miekg panics) one with no question.
+    UnsupportedType,
+    /// Blood extra (miekg panics): an IXFR query whose first authority
+    /// record is not a SOA with RDATA, the serial the client holds.
+    NoIxfrSoa,
+    /// miekg's `bad xfr rcode: %d`: an answer with an rcode other than
+    /// NOERROR (the full 12-bit rcode, OPT's bits included).
+    Rcode { rcode: u16 },
+    /// miekg `ErrSoa` (`no SOA`): an answer that does not start with a
+    /// SOA record. For an IXFR, one with RDATA (miekg panics on an empty
+    /// one).
+    Soa,
+    /// Blood extra: more messages than `max_messages`.
+    TooManyMessages,
+    /// Blood extra: more answer records than `max_records`.
+    TooManyRecords,
+}
+
+pub fn TransferError.to_string(e: TransferError) -> str {
+    match e {
+        .UnsupportedType => "dns: unsupported question type",
+        .NoIxfrSoa => "dns: ixfr query has no SOA in the authority section",
+        .Rcode { rcode } => "dns: bad xfr rcode: $rcode",
+        .Soa => "dns: no SOA",
+        .TooManyMessages => "dns: too many messages in transfer",
+        .TooManyRecords => "dns: too many records in transfer",
+    }
+}
+
+/// Why a transfer ended early: a socket error (`.Io`), a `ConnError`
+/// (`.Timeout` past the read timeout or the transfer's, `.Eof` and
+/// `.UnexpectedEof` if the server closes, `.Id` for another ID), an
+/// unpack failure (`.Dns`), a TSIG failure (`.Tsig`), or a
+/// `TransferError`.
+pub enum TransferFailure {
+    Io(std.sys.IoError),
+    Conn(ConnError),
+    Dns(Error),
+    Tsig(TsigError),
+    Transfer(TransferError),
+}
+
+/// The failure printed as miekg prints its error (a socket error as
+/// `io` and its kind, a `dns.Error` as `unpack` and its kind).
+pub fn TransferFailure.to_string(f: TransferFailure) -> str {
+    match f {
+        .Io(e) => "io ${e.kind}"
+        .Conn(e) => e.to_string()
+        .Dns(e) => "unpack $e"
+        .Tsig(e) => e.to_string()
+        .Transfer(e) => e.to_string()
+    }
+}
+
+/// miekg `Envelope`: the answer records of one message of a transfer,
+/// or, with `error`, why the transfer ended (with the answer of the
+/// message that ended it for `.Conn(.Id)`, `.Rcode` and `.Soa`, as
+/// miekg gives it, and none otherwise).
+pub struct Envelope {
+    pub rr: Vec<RR>,
+    pub error: Option<TransferFailure>,
+}
+
+/// miekg `Transfer`, the client side. A timeout that is 0 is
+/// `DNS_TIMEOUT_MS` (miekg's `dnsTimeout`), as in miekg. Blood extras,
+/// bounds on a transfer from a server that does not stop:
+/// `timeout_ms` for the whole transfer (the query written and every
+/// message read; `TRANSFER_TIMEOUT_MS` if 0), and `max_messages` and
+/// `max_records` (answer records; `TRANSFER_MAX_MESSAGES` and
+/// `TRANSFER_MAX_RECORDS` if 0). miekg's `TsigSecret` and `TsigProvider`
+/// are the `dns.TsigProvider` in scope, as for `Client`.
+@derive(Copy)
+pub struct Transfer {
+    pub dial_timeout_ms: u32 = 0,
+    pub read_timeout_ms: u32 = 0,
+    pub write_timeout_ms: u32 = 0,
+    pub timeout_ms: u64 = 0,
+    pub max_messages: u64 = 0,
+    pub max_records: u64 = 0,
+}
+
+/// An incoming transfer (miekg's `In` and its channel): it owns the
+/// connection. Take the envelopes with `next` until it returns `.None`,
+/// then `close` it (miekg closes the connection when the channel does).
+pub linear struct TransferIn {
+    conn: Conn,
+    stream: TsigStream,
+    // Whether the query was signed (its key pinned).
+    signed: bool,
+    id: u16,
+    ixfr: bool,
+    // The serial of the IXFR query, and the server's (its first SOA).
+    qser: u32,
+    serial: u32,
+    // AXFR: no message read yet. IXFR: no SOA of a difference seen, and
+    // how many times the server's SOA came.
+    first: bool,
+    axfr: bool,
+    n: u64,
+    done: bool,
+    messages: u64,
+    records: u64,
+    read_ms: u64,
+    deadline: u64,
+    max_messages: u64,
+    max_records: u64,
+}
+
+/// miekg `SetAxfr`, minus the random ID: a query for an AXFR of `zone`
+/// in IN (the other fields kept).
+pub fn Msg.set_axfr(mut m: Msg, zone: str) {
+    m.question = [Question { name: zone.clone(), qtype: AXFR, qclass: IN }]
+}
+
+/// miekg `SetIxfr`, minus the random ID: a query for an IXFR of `zone`
+/// in IN from `serial`, whose authority section is the SOA the client
+/// holds (`ns`, `mbox` and `serial`, the other fields 0, TTL 3600, as
+/// miekg's).
+pub fn Msg.set_ixfr(mut m: Msg, zone: str, serial: u32, ns: str, mbox: str) {
+    m.question = [Question { name: zone.clone(), qtype: IXFR, qclass: IN }]
+    let soa = Soa { ns: ns.clone(), mbox: mbox.clone(), serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }
+    m.authority = [RR { name: zone.clone(), class: IN, ttl: 3600, data: .Soa(soa) }]
+}
+
+// The serial of `rr` if it is a SOA with RDATA.
+priv fn soa_serial(rr: RR) -> Option<u32> {
+    match rr.data {
+        .Soa(s) => .Some(s.serial)
+        _ => .None
+    }
+}
+
+// `ms`, or `fallback` if it is 0.
+priv fn or_else(ms: u64, fallback: u64) -> u64 { if ms != 0 { ms } else { fallback } }
+
+// Now + `ms` milliseconds in nanoseconds, saturating (a huge timeout is
+// no deadline rather than a trap).
+priv fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(),std.u64.saturating_mul(ms,1000000))
+}
+
+// The earlier of now + `ms` milliseconds and `limit`.
+priv fn within(ms: u64, limit: u64) -> u64 needs { std.sys.Clock } {
+    let d = after_ms(ms)
+    if d < limit { d } else { limit }
+}
+
+// The query's IXFR serial, after checking its type: (whether IXFR, its
+// serial).
+priv fn transfer_kind(q: Msg) -> (bool, u32) fails { TransferError } {
+    if q.question.len() == 0 { fail TransferError.UnsupportedType }
+    let qtype = q.question[0].qtype
+    if qtype == AXFR { return (false, 0) }
+    if qtype != IXFR { fail TransferError.UnsupportedType }
+    if q.authority.len() == 0 { fail TransferError.NoIxfrSoa }
+    match soa_serial(q.authority[0]) {
+        .Some(s) => (true, s)
+        .None => fail TransferError.NoIxfrSoa
+    }
+}
+
+/// miekg `Transfer.In`: dials `addr` over TCP within the dial timeout,
+/// then `in_conn`. The query's type is checked first, before any dial.
+pub fn Transfer.in_addr(t: Transfer, q: Msg, addr: std.sys.SocketAddr) -> TransferIn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    let _ = transfer_kind(q)?
+    let conn = dial_within(.Tcp,addr,.Some(or_default(t.dial_timeout_ms).to_u64()*1000000))?
+    t.in_conn(conn,q)?
+}
+
+/// miekg `Transfer.In` with its `Conn` set: writes `q` on `conn` (signed
+/// if its last record is TSIG, as `Conn.write_msg` signs it) within the
+/// write timeout, and returns the transfer, whose envelopes `next` reads.
+/// `q` must ask for AXFR or IXFR (`.UnsupportedType`), an IXFR with the
+/// client's SOA first in the authority section (`.NoIxfrSoa`). On
+/// failure `conn` is closed.
+pub fn Transfer.in_conn(t: Transfer, move conn: Conn, q: Msg) -> TransferIn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    let kind: Result<(bool, u32), TransferError> = try { .Ok(transfer_kind(q)?) } catch { e => .Err(e) }
+    let (ixfr, qser) = match kind {
+        .Ok(k) => k
+        .Err(e) => { conn.close_quiet(); fail e }
+    }
+    let deadline = after_ms(or_else(t.timeout_ms,TRANSFER_TIMEOUT_MS))
+    conn.set_write_deadline(.Some(within(or_default(t.write_timeout_ms).to_u64(),deadline)))
+    try { conn.write_msg(q)? } catch { e => { conn.close_quiet(); fail e } }
+    let stream = conn.tsig_stream()
+    let signed = conn.tsig_pin().is_some()
+    TransferIn {
+        conn, stream, signed, id: q.id, ixfr, qser, serial: 0, first: true, axfr: true, n: 0, done: false,
+        messages: 0, records: 0, read_ms: or_default(t.read_timeout_ms).to_u64(), deadline,
+        max_messages: or_else(t.max_messages,TRANSFER_MAX_MESSAGES),
+        max_records: or_else(t.max_records,TRANSFER_MAX_RECORDS),
+    }
+}
+
+// Reads the next message of the stream `s` on `c`, or the failure.
+priv fn xfr_read(mut c: Conn, mut s: TsigStream) -> Result<Msg, TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
+    try {
+        try {
+            try {
+                try {
+                    .Ok(c.read_stream_msg(mut s)?)
+                } catch {
+                    std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+                    e => fail e
+                }
+            } catch {
+                Error.ShortPacket => .Err(.Dns(.ShortPacket))
+                Error.InvalidName => .Err(.Dns(.InvalidName))
+                Error.BadPointer => .Err(.Dns(.BadPointer))
+                Error.InvalidRecord => .Err(.Dns(.InvalidRecord))
+                Error.InvalidMessage => .Err(.Dns(.InvalidMessage))
+                Error.TooLarge => .Err(.Dns(.TooLarge))
+                Error.Timeout => .Err(.Dns(.Timeout))
+                Error.Mismatch => .Err(.Dns(.Mismatch))
+                Error.Truncated => .Err(.Dns(.Truncated))
+                Error.InvalidTimeout => .Err(.Dns(.InvalidTimeout))
+                Error.RandomUnavailable => .Err(.Dns(.RandomUnavailable))
+                e => fail e
+            }
+        } catch {
+            ConnError.ShortRead => .Err(.Conn(.ShortRead))
+            ConnError.MessageTooLarge => .Err(.Conn(.MessageTooLarge))
+            ConnError.Eof => .Err(.Conn(.Eof))
+            ConnError.UnexpectedEof => .Err(.Conn(.UnexpectedEof))
+            ConnError.Timeout => .Err(.Conn(.Timeout))
+            ConnError.Id => .Err(.Conn(.Id))
+            ConnError.UnknownNetwork => .Err(.Conn(.UnknownNetwork))
+            ConnError.NoSuitableAddress => .Err(.Conn(.NoSuitableAddress))
+            ConnError.Canceled => .Err(.Conn(.Canceled))
+            ConnError.Closed => .Err(.Conn(.Closed))
+            ConnError.Busy => .Err(.Conn(.Busy))
+            ConnError.NotTcp => .Err(.Conn(.NotTcp))
+            e => fail e
+        }
+    } catch { e => .Err(.Tsig(e)) }
+}
+
+// The envelope of a failure, with the answer `rr`.
+priv fn ended(move rr: Vec<RR>, move f: TransferFailure) -> Envelope { Envelope { rr, error: .Some(f) } }
+
+/// The next envelope (miekg's channel receive), `.None` once the
+/// transfer has ended. Each message is read within the read timeout and
+/// the transfer's, decoded and verified as `Conn.read_stream_msg` does
+/// (TSIG chained from the query's MAC, timers-only after the first
+/// message, under the query's key and algorithm). As miekg's:
+/// - every message must have the query's ID (`.Conn(.Id)`);
+/// - an AXFR's first message must start with a SOA (`.Soa`); the
+///   transfer ends with a message (after the first if that is the SOA
+///   alone) whose last record is a SOA, which, as in miekg, is not
+///   matched to the opening SOA;
+/// - every message of an IXFR must have rcode NOERROR; the first must
+///   start with the server's SOA, and ends the transfer if its serial is
+///   not above the query's (compared as numbers, as miekg does, not by
+///   RFC 1982 serial arithmetic). The transfer then ends at the second
+///   time the server's SOA comes in an AXFR-form answer (no other SOA
+///   before it), or the third in an incremental one.
+/// Stricter than miekg: every message of an AXFR must have rcode NOERROR
+/// (`.Rcode`; miekg checks the first only, RFC 5936 section 2.2 aborts
+/// on any); after a signed query every message must be signed
+/// (`.Tsig(.NoSig)`; miekg takes unsigned ones unchecked, RFC 8945
+/// section 5.3.1 allows up to 99 between signed ones); and the transfer
+/// ends past `max_messages` or `max_records`. Signed replies to an
+/// unsigned query fail `.Tsig(.Secret)` when the provider has no key
+/// (`.None`), as `Conn.read_msg` does. An envelope
+/// with an error is the last.
+pub fn TransferIn.next(mut x: TransferIn) -> Option<Envelope>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
+    if x.done { return .None }
+    x.done = true
+    if x.messages >= x.max_messages { return .Some(ended([],.Transfer(.TooManyMessages))) }
+    x.conn.set_read_deadline(.Some(within(x.read_ms,x.deadline)))
+    let m = match xfr_read(mut x.conn,mut x.stream) {
+        .Ok(m) => m
+        .Err(f) => return .Some(ended([],f))
+    }
+    x.messages += 1
+    if x.signed && x.stream.unsigned_run() > 0 { return .Some(ended([],.Tsig(.NoSig))) }
+    x.records += m.answer.len()
+    if x.records > x.max_records { return .Some(ended([],.Transfer(.TooManyRecords))) }
+    let rcode = m.rcode()
+    let id = m.id
+    let rr = m.answer
+    if id != x.id { return .Some(ended(rr,.Conn(.Id))) }
+    if x.ixfr { return x.next_ixfr(rr,rcode) }
+    // Every message, where miekg checks the first only (RFC 5936 section
+    // 2.2: a server sends an error rcode to abort the transfer).
+    if rcode != 0 { return .Some(ended(rr,.Transfer(.Rcode { rcode }))) }
+    if x.first {
+        if rr.len() == 0 || rr[0].rtype() != SOA { return .Some(ended(rr,.Transfer(.Soa))) }
+        x.first = false
+        // The SOA alone: more come.
+        if rr.len() == 1 { x.done = false; return .Some(Envelope { rr, error: .None }) }
+    }
+    if rr.len() == 0 || rr[rr.len()-1].rtype() != SOA { x.done = false }
+    .Some(Envelope { rr, error: .None })
+}
+
+// miekg `inIxfr` for one message's answer `rr` and rcode.
+priv fn TransferIn.next_ixfr(mut x: TransferIn, move rr: Vec<RR>, rcode: u16) -> Option<Envelope> {
+    if rcode != 0 { return .Some(ended(rr,.Transfer(.Rcode { rcode }))) }
+    if x.n == 0 {
+        let first: Option<u32> = if rr.len() == 0 || rr[0].rtype() != SOA { .None } else { soa_serial(rr[0]) }
+        match first {
+            .Some(s) => x.serial = s
+            .None => return .Some(ended(rr,.Transfer(.Soa)))
+        }
+        // No changes: the server's serial is not above the client's.
+        if x.qser >= x.serial { return .Some(Envelope { rr, error: .None }) }
+    }
+    for r in rr {
+        if soa_serial(r) is .Some(s) {
+            if s == x.serial {
+                x.n += 1
+                // A full zone, or the server's SOA the third time.
+                if (x.axfr && x.n == 2) || x.n == 3 { return .Some(Envelope { rr, error: .None }) }
+            } else if x.axfr {
+                x.axfr = false
+            }
+        }
+    }
+    x.done = false
+    .Some(Envelope { rr, error: .None })
+}
+
+/// Whether the transfer has ended: `next` returns `.None`.
+pub fn TransferIn.is_done(x: TransferIn) -> bool { x.done }
+
+/// The messages read so far.
+pub fn TransferIn.messages(x: TransferIn) -> u64 { x.messages }
+
+/// Closes the connection (miekg closes it when the transfer ends).
+pub fn TransferIn.close(move x: TransferIn) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let TransferIn { conn, .. } = x
+    conn.close()?
+}
+
+/// `close`, ignoring errors.
+pub fn TransferIn.close_quiet(move x: TransferIn) needs { std.sys.Net, std.sys.Poll } {
+    let TransferIn { conn, .. } = x
+    conn.close_quiet()
+}

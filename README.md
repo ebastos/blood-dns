@@ -719,6 +719,40 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   random sequences of them to random records and messages and
   compares the packs with miekg's byte for byte, those two zones as
   narrow buckets.
+- Zone transfers in (miekg's xfr.go `Transfer.In`): `msg.set_axfr(zone)` and
+  `msg.set_ixfr(zone, serial, ns, mbox)` build the queries (miekg's `SetAxfr`
+  and `SetIxfr` without the random ID; `TestXfrBuilders` compares their packs
+  with miekg's byte for byte). A `dns.Transfer` holds the timeouts;
+  `t.in_addr(q, addr)` dials TCP and `t.in_conn(conn, q)` uses a `Conn`. Both
+  write the query (signed if its last record is TSIG) and return a
+  `TransferIn`; `next()` gives each `Envelope` (records, or the error that
+  ended it) until `.None`, then `close()`. As miekg: every message needs the
+  query's ID, an AXFR ends at a message whose last record is a SOA (after the
+  first if that is the SOA alone; the closing SOA is not matched to the
+  opening one), an IXFR ends when the server's serial is not above the
+  query's (as numbers), at the server's SOA twice in AXFR form, or three
+  times; miekg's error strings (`dns: no SOA`, `dns: id mismatch` and
+  `dns: bad xfr rcode: N`). Each message is verified as a TSIG stream,
+  chained, timers-only after the first; signed replies to an unsigned query
+  fail `dns: no secrets defined` (`.Secret`) under the default provider
+  (`.None`). Stricter than miekg: an error rcode in any AXFR message ends it
+  (RFC 5936 section 2.2), where miekg checks the first only; after a signed
+  query every message must be signed (`dns: no signature found`), where RFC
+  8945 section 5.3.1 allows up to 99 unsigned between signed ones and miekg
+  takes any, so a server that signs only every few messages interoperates
+  with miekg but not with Blood; messages must be under the query's key and
+  algorithm, even if another key is held (`dns: bad key`); a transfer has a
+  time limit (an hour by default, besides the read timeout; a huge one
+  saturates), and limits on messages and records (`max_messages`,
+  `max_records`); a query with no question or an IXFR without its SOA fails,
+  and an IXFR whose first SOA has no RDATA fails `dns: no SOA`, where miekg
+  panics. `TestTransferIn` reads 300 random AXFRs and IXFRs (split, faulted,
+  signed or not) from a miekg server's `Transfer.Out` and frame by frame with
+  miekg's `Transfer.In` and Blood's, those differences as narrow buckets;
+  `TestTransferInEdges` adds fixed cases (MX, SOA and A queries, later AXFR
+  rcodes, exactly `max_records`). `TestTransferInBloodServer` reads signed
+  and unsigned AXFRs of 1 to 40 messages from Blood's server and from miekg's
+  running the same handler, with both clients.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
   defaults are 1232 and false. DO requests records; it does not validate
   DNSSEC. `msg.rcode()` includes the extended RCODE.
@@ -1388,6 +1422,12 @@ PLAN item 8, miekg names and their Blood names, so far:
 | `RRsetUsed`, `RRsetNotUsed`    | `msg.rrset_used`, `rrset_not_used`    |
 | `Insert`, `Remove`             | `msg.insert(rrs)`, `remove(rrs)`      |
 | `RemoveRRset`, `RemoveName`    | `msg.remove_rrset`, `remove_name`     |
+| `SetAxfr`, `SetIxfr`           | `msg.set_axfr`, `set_ixfr` (ID kept)  |
+| `Transfer`                     | `dns.Transfer` (timeouts, bounds)     |
+| `Transfer.In(q, a)`            | `t.in_addr(q, addr)`, `in_conn`       |
+| `Envelope`                     | `dns.Envelope`, from `next()`         |
+| `Envelope.Error`               | `dns.TransferFailure`                 |
+| `ErrSoa`, `errXFR`             | `TransferError.Soa`, `.Rcode`         |
 
 ## Verification
 
@@ -1405,7 +1445,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, transfers, RSA or ECDSA signing,
+resolution, caching, outgoing transfers, RSA or ECDSA signing,
 chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.

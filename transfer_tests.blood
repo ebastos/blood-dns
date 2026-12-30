@@ -1,0 +1,315 @@
+namespace dns
+
+// Transfer.in_conn against a scripted TCP server on the simulated
+// network: after reading the query, the server sends the frames and
+// closes (or, with `hold`, keeps the connection open and silent).
+
+priv fn xt_addr() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(5350) }
+
+// A record from a token: "S<n>" the zone's SOA with serial n, "E" a SOA
+// with no RDATA, "a" an A record.
+priv fn xt_rr(tok: str) -> RR fails { ParseError, std.Malformed } {
+    if tok == "E" { return RR { name: "example.", ttl: 0, data: empty_data(SOA) } }
+    if tok.starts_with("S") { return parsed("example. 300 IN SOA ns.example. admin.example. ${tok[1..tok.len()]} 1 2 3 4")? }
+    parsed("www.example. 300 IN A 192.0.2.1")?
+}
+
+// A reply frame: "<id>/<rcode>:<tokens>", tokens space-separated (see
+// xt_rr); "u" before the id sends it unsigned in a signed transfer, "t"
+// with its MAC tampered.
+priv struct XtFrame { msg: Msg, unsigned: bool, tamper: bool }
+
+priv fn xt_frame(spec: str) -> XtFrame fails { ParseError, std.Malformed, std.Overflow } {
+    let unsigned = spec.starts_with("u")
+    let tamper = spec.starts_with("t")
+    let s = if unsigned || tamper { spec[1..spec.len()].clone() } else { spec.clone() }
+    let head = s.split(":")
+    let ir = head[0].split("/")
+    let m = Msg { id: std.num.parse_u64(ir[0])?.to_u16(), flags: QR | AA }
+    m.set_rcode(std.num.parse_u64(ir[1])?.to_u16())
+    if head.len() > 1 && head[1] != "" { for t in head[1].split(" ") { m.answer.push(xt_rr(t)?) } }
+    XtFrame { msg: m, unsigned, tamper }
+}
+
+// An envelope as text: its records as tokens (SOA as S<serial>, empty
+// as E, others a), then "!" and the error if any.
+priv fn xt_text(e: Envelope) -> str {
+    let toks: Vec<str> = []
+    for r in e.rr {
+        toks.push(match r.data {
+            .Soa(s) => "S${s.serial}"
+            .Empty { .. } => "E"
+            _ => "a"
+        })
+    }
+    let t = std.text.join(toks," ")
+    match e.error {
+        .Some(f) => "$t!${f.to_string()}"
+        .None => t
+    }
+}
+
+// Reads one length-prefixed frame from the server's socket `s`.
+priv fn xt_read_frame(s: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 2 { let _ = std.sys.Net.recv_upto(s,mut b,2-b.len())? }
+    let n = std.bytes.load_u16_be(b.view_of(),0).to_u64()
+    let body = std.bytes.Bytes.new()
+    while body.len() < n { let _ = std.sys.Net.recv_upto(s,mut body,n-body.len())? }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+// The frames sent for `specs`, signed as a stream chained from the
+// query's MAC if the query `qwire` is signed.
+priv fn xt_wires(qwire: [u8], specs: [str]) -> Vec<Vec<u8>> needs { std.sys.Clock, dns.TsigProvider } fails { ParseError, std.Malformed, std.Overflow, TsigError, Error } {
+    let q = unpack(qwire)?
+    let signed = q.tsig()
+    let mac: Vec<u8> = []
+    if signed.is_some() { mac = (tsig_of(tsig_verify_with(qwire,[],false,now_seconds())?) ?? zero_tsig()).mac }
+    let s = TsigStream.new(mac.view_of())
+    let out: Vec<Vec<u8>> = []
+    for spec in specs {
+        let f = xt_frame(spec)?
+        let m = f.msg
+        if signed is .Some(rr) {
+            if !f.unsigned { m.set_tsig(rr.name,(tsig_of(rr) ?? zero_tsig()).algorithm,300,now_seconds()) }
+        }
+        let w = s.sign(m,now_seconds())?
+        if f.tamper { let i = w.len()-10; w[i] = w[i] ^ 1 }
+        out.push(w)
+    }
+    out
+}
+
+// The envelopes of a transfer of `q` under `t` from a server sending
+// `specs` (see xt_frame), "|"-separated, or the failure of in_conn.
+priv fn xt_run(t: Transfer, q: Msg, specs: [str], hold: bool = false) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, ParseError, std.Malformed, std.Overflow, TsigError, Error, TransferError } {
+    let l = std.sys.Net.listen(xt_addr(),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let c = dial(.Tcp,xt_addr())?
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(l)?) } catch { e => .Err(e) }
+    let s = match accepted {
+        .Ok(s) => s
+        .Err(e) => { c.close_quiet(); fail e }
+    }
+    defer std.sys.Net.close_quiet(move s)
+    let x = t.in_conn(c,q) catch {
+        TransferError.UnsupportedType => return TransferError.UnsupportedType.to_string()
+        TransferError.NoIxfrSoa => return TransferError.NoIxfrSoa.to_string()
+        e => fail e
+    }
+    defer x.close_quiet()
+    let qwire = xt_read_frame(s)?
+    for w in xt_wires(qwire.view_of(),specs)? {
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(w.len().to_u16())
+        b.push_bytes(w.view_of())
+        std.sys.Net.send(s,b.view_of())?
+    }
+    if !hold { std.sys.Net.shutdown_write(s) ?? () }
+    let out: Vec<str> = []
+    loop {
+        match x.next() {
+            .Some(e) => out.push(xt_text(e))
+            .None => break
+        }
+    }
+    std.text.join(out,"|")
+}
+
+priv fn xt_axfr() -> Msg {
+    let q = Msg { id: 7 }
+    q.set_axfr("example.")
+    q
+}
+
+priv fn xt_ixfr(serial: u32) -> Msg {
+    let q = Msg { id: 7 }
+    q.set_ixfr("example.",serial,"ns.example.","admin.example.")
+    q
+}
+
+test "set_axfr and set_ixfr build miekg's queries" {
+    let a = xt_axfr()
+    assert a.id == 7 && a.flags == 0 && a.question.len() == 1 && a.question[0].name == "example." && a.question[0].qtype == AXFR && a.question[0].qclass == IN && a.authority.len() == 0
+    let i = xt_ixfr(42)
+    assert i.question[0].qtype == IXFR && i.authority.len() == 1
+    assert i.authority[0].to_string() == "example.\t3600\tIN\tSOA\tns.example. admin.example. 42 0 0 0 0"
+}
+
+test "transfer error strings are miekg's" {
+    assert TransferError.UnsupportedType.to_string() == "dns: unsupported question type"
+    assert TransferError.Rcode { rcode: 9 }.to_string() == "dns: bad xfr rcode: 9"
+    assert TransferError.Soa.to_string() == "dns: no SOA"
+    assert TransferFailure.Conn(.Id).to_string() == "dns: id mismatch"
+    assert TransferFailure.Tsig(.NoSig).to_string() == "dns: no signature found"
+}
+
+test "axfr envelopes end at the last SOA, as miekg's inAxfr" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let t = Transfer {}
+        let v: Vec<str> = [
+            xt_run(t,xt_axfr(),["7/0:S5 a","7/0:a a","7/0:a S5","7/0:a"])?,
+            // The SOA alone first, then the rest.
+            xt_run(t,xt_axfr(),["7/0:S5","7/0:a S5"])?,
+            // One message; the first SOA alone and a SOA next.
+            xt_run(t,xt_axfr(),["7/0:S5 a S5","7/0:a"])?,
+            xt_run(t,xt_axfr(),["7/0:S5","7/0:S5","7/0:a"])?,
+            // An empty SOA counts (miekg's header type).
+            xt_run(t,xt_axfr(),["7/0:E a E"])?,
+            // Failures, with the answer for ID, rcode and SOA.
+            xt_run(t,xt_axfr(),["7/0:a S5"])?,
+            xt_run(t,xt_axfr(),["7/0:"])?,
+            xt_run(t,xt_axfr(),["7/5:S5 a"])?,
+            xt_run(t,xt_axfr(),["7/0:S5 a","8/0:a S5"])?,
+            xt_run(t,xt_axfr(),["8/5:a"])?,
+            // Stricter than miekg (RFC 5936 section 2.2): a later
+            // message's rcode ends it too.
+            xt_run(t,xt_axfr(),["7/0:S5 a","7/2:a S5"])?,
+            xt_run(t,xt_axfr(),["7/0:S5","7/0:a","7/3:"])?,
+            // The server closes early.
+            xt_run(t,xt_axfr(),["7/0:S5 a"])?,
+            // Not AXFR or IXFR.
+            xt_run(t,Msg.query(7,"example.",SOA),[])?,
+            xt_run(t,Msg { id: 7 },[])?,
+        ]
+        v
+    }
+    assert out == [
+        "S5 a|a a|a S5",
+        "S5|a S5",
+        "S5 a S5",
+        "S5|S5",
+        "E a E",
+        "a S5!dns: no SOA",
+        "!dns: no SOA",
+        "S5 a!dns: bad xfr rcode: 5",
+        "S5 a|a S5!dns: id mismatch",
+        "a!dns: id mismatch",
+        "S5 a|a S5!dns: bad xfr rcode: 2",
+        "S5|a|!dns: bad xfr rcode: 3",
+        "S5 a|!EOF",
+        "dns: unsupported question type",
+        "dns: unsupported question type",
+    ]
+}
+
+test "ixfr envelopes follow miekg's inIxfr" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let t = Transfer {}
+        let v: Vec<str> = [
+            // Up to date: the server's serial is not above the client's.
+            xt_run(t,xt_ixfr(10),["7/0:S10","7/0:a"])?,
+            xt_run(t,xt_ixfr(11),["7/0:S10 a"])?,
+            // Not serial arithmetic: 4294967295 is above 1.
+            xt_run(t,xt_ixfr(4294967295),["7/0:S1"])?,
+            // AXFR form: the server's SOA twice, no other SOA.
+            xt_run(t,xt_ixfr(5),["7/0:S10 a","7/0:a","7/0:S10","7/0:a"])?,
+            // Incremental: ends at the third.
+            xt_run(t,xt_ixfr(5),["7/0:S10 S5 a S7","7/0:a S7 a","7/0:S10 a S10","7/0:a"])?,
+            xt_run(t,xt_ixfr(5),["7/0:S10 S5 a S10 a","7/0:S10"])?,
+            // An empty SOA is not counted, nor taken as the first.
+            xt_run(t,xt_ixfr(5),["7/0:S10 E a S10"])?,
+            xt_run(t,xt_ixfr(5),["7/0:E a"])?,
+            xt_run(t,xt_ixfr(5),["7/0:a S10"])?,
+            // Every rcode is checked, and the ID.
+            xt_run(t,xt_ixfr(5),["7/0:S10 S5 a","7/2:a"])?,
+            xt_run(t,xt_ixfr(5),["7/0:S10 S5 a","9/0:a"])?,
+            xt_run(t,xt_ixfr(5),["7/3:S10"])?,
+            // The query needs the client's SOA.
+            xt_run(t,Msg { id: 7, question: [Question { name: "example.", qtype: IXFR }] },[])?,
+        ]
+        v
+    }
+    assert out == [
+        "S10",
+        "S10 a",
+        "S1",
+        "S10 a|a|S10",
+        "S10 S5 a S7|a S7 a|S10 a S10",
+        "S10 S5 a S10 a|S10",
+        "S10 E a S10",
+        "E a!dns: no SOA",
+        "a S10!dns: no SOA",
+        "S10 S5 a|a!dns: bad xfr rcode: 2",
+        "S10 S5 a|a!dns: id mismatch",
+        "S10!dns: bad xfr rcode: 3",
+        "dns: ixfr query has no SOA in the authority section",
+    ]
+}
+
+test "a transfer is bounded in messages, records and time" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let five = ["7/0:S5 a","7/0:a","7/0:a","7/0:a","7/0:a S5"]
+        let v: Vec<str> = [
+            xt_run(Transfer { max_messages: 5 },xt_axfr(),five)?,
+            xt_run(Transfer { max_messages: 4 },xt_axfr(),five)?,
+            xt_run(Transfer { max_records: 7 },xt_axfr(),five)?,
+            xt_run(Transfer { max_records: 6 },xt_axfr(),five)?,
+            // A silent server: the read timeout, then the transfer's.
+            xt_run(Transfer { read_timeout_ms: 50 },xt_axfr(),["7/0:S5 a"],true)?,
+            xt_run(Transfer { read_timeout_ms: 5000, timeout_ms: 70 },xt_axfr(),["7/0:S5 a"],true)?,
+            // A huge transfer timeout saturates: no deadline, no trap.
+            xt_run(Transfer { read_timeout_ms: 50, timeout_ms: std.u64.MAX },xt_axfr(),["7/0:S5 a"],true)?,
+            xt_run(Transfer { timeout_ms: std.u64.MAX },xt_axfr(),five)?,
+        ]
+        v
+    }
+    assert out == [
+        "S5 a|a|a|a|a S5",
+        "S5 a|a|a|a|!dns: too many messages in transfer",
+        "S5 a|a|a|a|a S5",
+        "S5 a|a|a|a|!dns: too many records in transfer",
+        "S5 a|!i/o timeout",
+        "S5 a|!i/o timeout",
+        "S5 a|!i/o timeout",
+        "S5 a|a|a|a|a S5",
+    ]
+}
+
+test "the transfer timeout counts from the query, the read timeout from each read" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let start = std.sys.Clock.now()
+        let a = xt_run(Transfer { read_timeout_ms: 5000, timeout_ms: 70 },xt_axfr(),["7/0:S5 a"],true)?
+        let mid = std.sys.Clock.now()
+        let b = xt_run(Transfer { read_timeout_ms: 40 },xt_axfr(),["7/0:S5 a"],true)?
+        "$a ${(mid-start)/1000000} $b ${(std.sys.Clock.now()-mid)/1000000}"
+    }
+    assert out == "S5 a|!i/o timeout 70 S5 a|!i/o timeout 40"
+}
+
+// A signed AXFR query under key. (hmac-sha256).
+priv fn xt_signed_axfr() -> Msg needs { std.sys.Clock } {
+    let q = xt_axfr()
+    q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    q
+}
+
+test "a signed transfer verifies every message, timers-only after the first" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+        defer key.wipe()
+        provide { dns.TsigProvider.Hmac(key) } {
+            let t = Transfer {}
+            let v: Vec<str> = [
+                xt_run(t,xt_signed_axfr(),["7/0:S5 a","7/0:a","7/0:a S5"])?,
+                // Stricter than miekg: an unsigned message ends it.
+                xt_run(t,xt_signed_axfr(),["7/0:S5 a","u7/0:a","7/0:a S5"])?,
+                xt_run(t,xt_signed_axfr(),["u7/0:S5 a S5"])?,
+                xt_run(t,xt_signed_axfr(),["7/0:S5 a","u7/0:a S5"])?,
+                xt_run(t,xt_signed_axfr(),["7/0:S5 a","t7/0:a","7/0:a S5"])?,
+                // Unsigned query, unsigned answer.
+                xt_run(t,xt_axfr(),["7/0:S5 a S5"])?,
+            ]
+            v
+        }
+    }
+    assert out == [
+        "S5 a|a|a S5",
+        "S5 a|!dns: no signature found",
+        "!dns: no signature found",
+        "S5 a|!dns: no signature found",
+        "S5 a|!dns: bad signature",
+        "S5 a S5",
+    ]
+}

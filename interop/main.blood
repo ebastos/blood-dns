@@ -366,7 +366,8 @@ priv fn set_reply() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error }
 
 // update: stdin is cases of a 2-byte op count and ops, each an op byte,
 // a 2-byte length and a payload: 'm' a message to start from (first),
-// 'z' set_update of the payload as a zone name, else a builder applied
+// 'z' set_update of the payload as a zone name, 'a' set_axfr of it, 'f'
+// set_ixfr of "serial\tns\tmbox\tzone", else a builder applied
 // to the answer records of the payload message (u used, i insert, n
 // name_used, N name_not_used, r rrset_used, R rrset_not_used, x remove,
 // X remove_rrset, Y remove_name). Writes each result's uncompressed
@@ -401,6 +402,14 @@ priv fn update_case(w: [u8], ops: u64) -> str fails { dns.Error } {
         pos += 3+n
         if op == 0x6d { m = dns.unpack(payload)?; continue }
         if op == 0x7a { m.set_update(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
+        if op == 0x61 { m.set_axfr(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
+        if op == 0x66 {
+            let f = std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy().split("\t")
+            if f.len() != 4 { fail .InvalidMessage }
+            let serial = (try std.num.parse_u64(f[0])).ok() ?? return "err serial op $k"
+            m.set_ixfr(f[3],serial.to_u32(),f[1],f[2])
+            continue
+        }
         let rrs = (try dns.unpack(payload)).ok() ?? return "err unpack op $k"
         let rrs = rrs.answer
         if op == 0x75 { m.used(rrs.view_of()) }
@@ -1663,7 +1672,61 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, std.Malformed, std.Overflow } {
+// One transfer per line: the server address, the hex query, the
+// keyring (see add_keys), the read timeout, the transfer's timeout, the
+// most messages and the most records (0: Blood's defaults). Out: the
+// envelopes, "|"-separated, each its records (";"-separated) and, for
+// the last, "!" and the error; or "!" and in_addr's failure.
+priv fn xfr_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow } {
+    if f.len() < 7 { fail std.Malformed { at: 0 } }
+    let addr = std.sys.SocketAddr.parse(f[0])?
+    let query = dns.unpack(std.enc.hex_decode_vec(f[1])?.view_of())?
+    let t = dns.Transfer { read_timeout_ms: num(f[3])?.to_u32(), timeout_ms: num(f[4])?, max_messages: num(f[5])?, max_records: num(f[6])? }
+    let ring = dns.TsigKeyring.new()
+    defer ring.wipe()
+    add_keys(mut ring,f[2])?
+    let out: Vec<str> = []
+    provide { dns.TsigProvider.Keyring(ring) } {
+        let x = t.in_addr(query,addr)?
+        defer x.close_quiet()
+        loop {
+            match x.next() {
+                .Some(e) => {
+                    let rrs: Vec<str> = []
+                    for rr in e.rr { rrs.push(rr.to_string()) }
+                    let text = std.text.join(rrs,";")
+                    out.push(match e.error {
+                        .Some(err) => "$text!${err.to_string()}"
+                        .None => text
+                    })
+                }
+                .None => break
+            }
+        }
+    }
+    std.text.join(out,"|")
+}
+
+priv fn xfr() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.ConnError, dns.Error, dns.TsigError, dns.TransferError } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = try { xfr_case(line.split("\t"))? } catch {
+            std.sys.IoError { kind, .. } => "!io $kind",
+            dns.TransferError.UnsupportedType => "!${dns.TransferError.UnsupportedType.to_string()}",
+            dns.TransferError.NoIxfrSoa => "!${dns.TransferError.NoIxfrSoa.to_string()}",
+            dns.ConnError.Timeout => "!${dns.ConnError.Timeout.to_string()}",
+            dns.ConnError.Eof => "!${dns.ConnError.Eof.to_string()}",
+            dns.TsigError.Secret => "!${dns.TsigError.Secret.to_string()}",
+            e => fail e,
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -1691,6 +1754,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "update" { update()?; return }
+        if mode == "xfr" { xfr()?; return }
         if mode == "mux" { mux()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
