@@ -10,8 +10,10 @@ original.
 - Bind a fresh checkout to the Blood store (once per clone): `blood load .`
 - Fast loop: `blood test` (or `blood test path_tests.blood`)
 - Full gate (what CI runs): `make check` — `blood test`, the Go interop
-  suite, `blood check`, `blood lint`, example build
+  suite, `blood check`, `blood lint`, `lookup` and `dig` builds
 - Interop only: `make interop` (builds the Go oracle, runs `go test` in `interop/`)
+- Live resolver checks (needs network, not in `make check`): `make integration`
+  (`bin/dig --check tools/dig/checks.txt` against 1.1.1.1 and 8.8.8.8)
 - Longer fuzz: `make fuzz` (`DNS_FUZZ_N`, `DNS_FUZZ_SEED`)
 - Benchmarks: `make bench`; `make bench-ecdsa` gates P-256/P-384 verify
   at ≤ 0.90 of miekg's time
@@ -29,6 +31,9 @@ original.
 - `interop/` — Go tests against miekg/dns v1.1.57; `interop/main.blood`
   builds the Go-callable oracle
 - `bench/` — Blood benchmarks; `examples/lookup/` — the `lookup` example CLI
+- `tools/dig/` — `bdig`, a dig-like CLI and `--check` runner for live
+  resolvers (`parse.blood`, `main.blood`, unit tests in `dig_tests.blood`,
+  checks in `checks.txt`)
 - `docs/API.md` — API reference and the miekg/dns API map (enforced by
   `TestApiMap`); `docs/TESTING.md` — suite details; `docs/PLAN.md` —
   design notes and history
@@ -86,6 +91,11 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
 
 - **`make check` is the gate; `blood test` alone is not.** Type checking,
   lint, the Go interop suite and `TestApiMap` run only under `make check`.
+- **`make integration` needs outbound network and is not in `make check`.**
+  Keep its expectations loose (no specific IPs, TTLs or record counts):
+  live resolvers change. `tools/dig/checks.txt` pins only stable behavior;
+  e.g. both 1.1.1.1 and 8.8.8.8 set RA even with RD=0 and do not echo an
+  EDNS cookie for `example.com`, while both answer NSID.
 - **The API map is enforced from two sides.** `TestApiMap` reads the
   `docs/API.md` tables and the `.blood` declarations; renaming an export or
   dropping a table row fails the suite. Change both together.

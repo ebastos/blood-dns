@@ -85,6 +85,18 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
    - Lesson from the P-384 work: once `p384_check` was reachable, P-256 verify went from 25 to 55 µs under `blood bench` (an ordinary `blood build` was unaffected). The compiler builds in shards and inlines only bodies it has copied into the caller's shard; in the large bench shard it stopped copying the helpers of helpers, so each P-256 multiplication made nine calls (four row products, four reduction steps, one final subtraction). Both files now keep each field operation whole in one function written on the `carrying_add`, `borrowing_sub` and `mul_hi` intrinsics, with the multiplication and squaring out of line, so a missing copy costs at most one call for a whole operation. Found by disassembling the bench binary and the shard objects (`nm` shows a forced-inline helper as an undefined symbol); `make bench-ecdsa` catches it.
    - Done: README API map (9d). Twelve tables (message, record, error, zone file, EDNS0, SVCB, DNSSEC, TSIG and SIG(0), client, server, transfer and UPDATE, utility), 255 rows, cover all 1182 exports of miekg v1.1.57 (1180 in `dns`, 2 in `dnsutil`: 127 types, 11 interfaces, 63 functions, 324 methods, 386 fields, 228 constants, 43 variables): 1064 have a Blood name, 98 are not ported, 12 blocked (TLS, X.509) and 8 not applicable, each with its reason. Interop `TestApiMap` (in `make check`) reads miekg with go/ast and the README tables, and fails on an uncovered export, a miekg name that does not exist, a `dns.` name the Blood source does not declare (declarations and enum variants read from the .blood files), a constant whose Blood value differs (miekg's values printed by a generated program; `X*` globs mapped through `dns.P<NAME>` templates, explicit rows by `dns.<SAME>` or in order), a record, EDNS0 option or SVCB key type without its `Data`, `EdnsOption` or `SvcParam` variant, or a not-ported row without a reason. The old tables' unqualified names (`ReadMsg`, `Net`, `Shutdown`, `SetUpdate`...) are now `T.M`, and `MsgInvalidFunc` (not in v1.1.57) is gone.
 
+## Tools
+
+- Done: `tools/dig` (`bdig`), a Blood extra CLI built on the client: a
+  dig-like query tool (`[options] [@server] name [type]`, default type
+  `A`, resolv.conf default server) and a `--check <file>` runner for
+  live-resolver integration checks (1.1.1.1, 8.8.8.8). The parser and
+  expectation matcher are pure and unit-tested in
+  `tools/dig/dig_tests.blood`; `make check` builds `bin/dig` and
+  `make integration` runs `tools/dig/checks.txt` (not in `make check`:
+  needs outbound network). Design and implementation notes:
+  `docs/plans/2026-12-30-dig-tool-design.md`.
+
 ## Risks to check first
 
 - Crypto and TLS support in Blood's stdlib. Items 4 and 5 are done; DoT is blocked on a TLS handshake (Blood 0.0.26).

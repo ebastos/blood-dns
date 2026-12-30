@@ -113,3 +113,22 @@ those churn on live resolvers and would flake.
   `FAIL (network error: ...)` and continues.
 - Hostile replies are handled by the codec (typed `dns.Error`, bounded
   allocation); no extra hardening.
+
+## As built
+
+- `tools/dig/` has `parse.blood` (CLI and check-line parsing, expectation
+  validation and matching — pure, unit-tested in `dig_tests.blood`),
+  `main.blood` (message building, output formatting, the `--check`
+  runner) and `checks.txt` (17 live checks).
+- `has=TYPE` scans answer, authority and additional, so `has=OPT` works
+  for EDNS presence. The header line is printed only with the question
+  section, so `+noall +answer` prints just the answer section, as dig
+  does.
+- `+short` prints answer records only; the default path reuses
+  `Msg.to_string()` and appends a `Query time` / `SERVER` footer.
+- Real-resolver behavior shaped `checks.txt`: 1.1.1.1 and 8.8.8.8 set
+  RA even when RD is clear (the check asserts `rd=0`), neither echoes an
+  EDNS cookie for `example.com` (the check asserts the OPT exchange
+  instead of `cookie=1`), and both return NSID (`nsid=1`).
+- `make check` builds `bin/dig`; `make integration` runs the checks and
+  stays out of `make check` because it needs outbound network.

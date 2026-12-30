@@ -4,7 +4,8 @@ A DNS message library, stub client and server for the
 [Blood](https://github.com/anomalyco/blood) language. The API follows
 [miekg/dns](https://github.com/miekg/dns) v1.1.57 where practical, so it
 is familiar to anyone who has used the de-facto Go DNS library — but it
-is native Blood: only the standard library, no `dig`, no Go, no FFI.
+is native Blood: only the standard library, no external DNS tools, no Go,
+no FFI.
 
 It exists because Blood had no DNS library. Porting miekg/dns gives it
 one with a battle-tested API, and lets every piece be verified against
@@ -37,10 +38,38 @@ The full reference, including every divergence from miekg/dns, is in
 
 ## Try a query
 
-With Blood 0.0.27 and a native Clang toolchain:
+With Blood 0.0.27 and a native Clang toolchain, `bdig` is a small dig-like
+CLI built on the client (the design is in
+[docs/plans/2026-12-30-dig-tool-design.md](docs/plans/2026-12-30-dig-tool-design.md)):
 
 ```sh
 mkdir -p bin
+blood build dig.main -o bin/dig
+bin/dig @1.1.1.1 example.org A
+bin/dig @8.8.8.8 +dnssec +short example.org DNSKEY
+```
+
+`@server` defaults to port 53; with no `@server` the first nameserver in
+`/etc/resolv.conf` is used. Flags: `+tcp`, `+dnssec`, `+norecurse`, `+cd`,
+`+cookie`, `+nsid`, `+short`, and `+all`/`+noall` with `+question`,
+`+answer`, `+authority`, `+additional`, `+stats` (and their `+no...`
+forms). It exits 0 on any reply, 1 on a network error and 2 on usage.
+
+The same binary runs scripted checks against live resolvers:
+
+```sh
+bin/dig --check tools/dig/checks.txt
+```
+
+Each line is `[@server] [flags...] [type] name [expectations...]`, with
+expectations such as `rcode=NOERROR`, `answers>=1`, `has=A`, `has_do=1`,
+`ra=0`, `transport=TCP`, `nsid=1`, `elapsed_ms<=1000`; see
+[docs/TESTING.md](docs/TESTING.md). `make integration` runs the file
+against 1.1.1.1 and 8.8.8.8.
+
+The `lookup` example is a smaller A-only client:
+
+```sh
 blood build lookup.main -o bin/lookup
 bin/lookup 1.1.1.1:53 example.org
 ```
@@ -101,18 +130,21 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 ## Verification
 
 ```sh
-make test       # Blood unit tests, no external DNS service
-make interop    # build the Blood peer, run Go loopback tests
-make check      # both suites, type checking, lint, example build
-make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
-make bench      # Blood benchmarks, then miekg's on the same inputs
+make test        # Blood unit tests, no external DNS service
+make interop     # build the Blood peer, run Go loopback tests
+make check       # both suites, type checking, lint, lookup and dig builds
+make integration # live resolver checks against 1.1.1.1 and 8.8.8.8 (network)
+make fuzz        # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
+make bench       # Blood benchmarks, then miekg's on the same inputs
 ```
 
 `make check` is the gate: Blood unit tests, the Go interop suite against
 miekg/dns v1.1.57 (round-trips, client and server behavior, fuzz-style
 comparisons, and the API map held to the source), type checking, lint and
-the example build. The Go harness needs Go 1.23+. What each suite covers
-is described in [docs/TESTING.md](docs/TESTING.md).
+the example and dig builds. The Go harness needs Go 1.23+. `make
+integration` is not part of `make check` because it needs outbound
+network; what each suite covers is described in
+[docs/TESTING.md](docs/TESTING.md).
 
 ## Benchmarks
 

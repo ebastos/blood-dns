@@ -945,11 +945,17 @@ declare, or a not-ported row without a reason fails the suite. See
   cancelled `std.tasks` scope they fail as std's socket calls do: a
   `std.sys.IoError` of kind `.Other { code: std.os.ECANCELED }`.
 - `tools/dig` is a Blood extra CLI built on the client: a small dig-like
-  query tool (`dig [options] [@server] name [type]`) with a `--check
-  <file>` mode that runs expectation lines against live resolvers. Its
-  parser and matcher are unit-tested in `tools/dig/dig_tests.blood`;
+  query tool (`dig [options] [@server] name [type]`, default type `A`,
+  `@server` defaulting to `/etc/resolv.conf`; flags `+tcp`, `+dnssec`,
+  `+norecurse`, `+cd`, `+cookie`, `+nsid`, `+short` and dig-style
+  section control `+all`/`+noall`/`+answer`/`+authority`/`+additional`/
+  `+stats` and their `+no...` forms) with a `--check <file>` mode that
+  runs expectation lines against live resolvers and exits non-zero on a
+  failure. Its parser and matcher are pure and unit-tested in
+  `tools/dig/dig_tests.blood`; `make check` builds `bin/dig`, and
   `make integration` runs `tools/dig/checks.txt` against 1.1.1.1 and
-  8.8.8.8 (not part of `make check`, which needs no network).
+  8.8.8.8 (not part of `make check`, which needs no network). See
+  `docs/TESTING.md` for the check-line grammar and the expectations.
 - resolv.conf(5) parsing is ported from miekg clientconfig.go.
   `dns.client_config_from_bytes(text)` is miekg `ClientConfigFromReader`
   and `dns.client_config_from_file(path)` is `ClientConfigFromFile`; the

@@ -83,6 +83,47 @@ all 1182 exports of `dns` and `dnsutil` are covered, 1064 with a Blood
 name and 118 not ported, blocked or not applicable, each with a reason
 (see the Message API map for its rules).
 
+## Live resolver checks (`bdig`)
+
+`tools/dig` is a dig-like CLI built on the client, with a `--check` mode
+that turns queries into a repeatable integration suite. `make check`
+builds `bin/dig`; `make integration` runs
+`bin/dig --check tools/dig/checks.txt` against 1.1.1.1 and 8.8.8.8. It
+is not part of `make check` because it needs outbound network.
+
+A check line is `[@server] [flags...] [type] name [expectations...]`,
+with blank lines and `#` comments skipped. Expectations are parsed and
+validated before any network I/O (an unknown key or bad value exits 2),
+then matched against the reply:
+
+| expectation | checks |
+| --- | --- |
+| `rcode=NAME` | `msg.rcode()` against the mnemonic |
+| `answers>=N`, `authority>=N`, `additional>=N` | section lengths |
+| `has=TYPE` | a record of that type in answer, authority or additional |
+| `has_do=0\|1` | the OPT record's DO bit |
+| `ad`, `ra`, `aa`, `tc`, `rd` `=0\|1` | header flag bits |
+| `transport=UDP\|TCP` | how the reply came (after TCP fallback) |
+| `cookie=0\|1`, `nsid=0\|1` | the reply carries that EDNS option |
+| `elapsed_ms<=N` (or `=`, `>=`) | round-trip time from `elapsed_ns` |
+
+Each line prints `ok` or `FAIL` with expected versus actual (for example
+`rcode=NXDOMAIN (got NOERROR)`), network errors fail only their line and
+the run continues, and the summary exits non-zero if any line failed.
+
+The checks deliberately assert only stable behavior: no specific IPs,
+TTLs or exact record counts, which change on live resolvers. Observed
+and pinned in `checks.txt`: both resolvers answer A/AAAA and NXDOMAIN
+for `.invalid`, return DNSKEY with DO echoed for `example.com`, echo
+RD=0 for `+norecurse` (while still setting RA), answer over forced TCP,
+return NSID for `+nsid`, and accept an EDNS cookie query (neither echoes
+a cookie for `example.com`, so the check asserts the OPT exchange, not
+`cookie=1`).
+
+The parser and matcher are pure and unit-tested in
+`tools/dig/dig_tests.blood` on synthetic messages; `checks.txt` is the
+live half. The CLI and check mode are described in `README.md`.
+
 ## Benchmarks
 
 `make bench` runs bench/bench.blood (`blood bench bench`), then miekg

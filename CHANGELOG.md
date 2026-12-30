@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `tools/dig`: `bdig`, a dig-like query CLI built on the client, with a
+  `--check` mode that runs expectation lines against live resolvers.
+  `make check` builds it to `bin/dig`; `make integration` runs
+  `tools/dig/checks.txt` against 1.1.1.1 and 8.8.8.8 (not part of
+  `make check`: needs outbound network).
+
 ## 0.2.0 — 2026-12-30
 
 Repository reorganization, no API changes.
