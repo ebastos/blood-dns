@@ -20,7 +20,7 @@ priv fn sv_cut(w: Vec<u8>, n: u64) -> Vec<u8> {
 
 // The reply screen sends for `wire`, unpacked; fails the test otherwise.
 priv fn sv_reply(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction> = .None) -> (MsgAcceptAction, Msg) fails { Error } {
-    match move screen(wire,accept)? {
+    match move screen(wire,accept) {
         .Reply { action, wire: reply } => (action, unpack(reply.view_of())?)
         _ => fail .InvalidMessage
     }
@@ -45,27 +45,27 @@ test "default_msg_accept follows miekg's limits" {
 
 test "screen ignores what is under 12 octets or the accept function ignores" {
     let short: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-    assert match screen(short.view_of(),.None)? { .Silent => true, _ => false }
+    assert match screen(short.view_of(),.None) { .Silent => true, _ => false }
     let empty: Vec<u8> = []
-    assert match screen(empty.view_of(),.None)? { .Silent => true, _ => false }
+    assert match screen(empty.view_of(),.None) { .Silent => true, _ => false }
     let response = Msg.reply(Msg.query(9,"a.example.",A),NOERROR).pack()?
-    assert match screen(response.view_of(),.None)? { .Silent => true, _ => false }
+    assert match screen(response.view_of(),.None) { .Silent => true, _ => false }
     let query = Msg.query(9,"a.example.",A).pack()?
-    assert match screen(query.view_of(),.Some(sv_ignore))? { .Silent => true, _ => false }
+    assert match screen(query.view_of(),.Some(sv_ignore)) { .Silent => true, _ => false }
 }
 
 test "screen hands an accepted request to the handler" {
     let q = Msg.query(9,"a.example.",A)
     let wire = q.pack()?
-    let got = match move screen(wire.view_of(),.None)? { .Handle { request } => request, _ => fail Error.InvalidMessage }
+    let got = match move screen(wire.view_of(),.None) { .Handle { request } => request, _ => fail Error.InvalidMessage }
     assert got == q
     // A header alone is a request with no sections, as unpack takes it.
     let header = sv_cut(wire,12)
-    let alone = match move screen(header.view_of(),.None)? { .Handle { request } => request, _ => fail Error.InvalidMessage }
+    let alone = match move screen(header.view_of(),.None) { .Handle { request } => request, _ => fail Error.InvalidMessage }
     assert alone.question.len() == 0 && alone.id == 9
     // A custom accept function sees responses too.
     let response = Msg.reply(q,NOERROR).pack()?
-    assert match screen(response.view_of(),.Some(sv_never))? { .Handle { .. } => true, _ => false }
+    assert match screen(response.view_of(),.Some(sv_never)) { .Handle { .. } => true, _ => false }
 }
 
 test "a rejected request gets FORMERR with the header bits miekg keeps" {
@@ -117,7 +117,7 @@ test "the reject reply is packed without compression" {
     q.answer.push(RR { name: "a.example.", ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
     let wire = q.pack(false)?
     let cut = sv_cut(wire,wire.len()-1)
-    let reply = match move screen(cut.view_of(),.Some(sv_never))? { .Reply { wire, .. } => wire, _ => fail Error.InvalidMessage }
+    let reply = match move screen(cut.view_of(),.Some(sv_never)) { .Reply { wire, .. } => wire, _ => fail Error.InvalidMessage }
     let want = Msg { id: 3, flags: QR | FORMERR, question: q.question.clone() }
     assert reply == want.pack(false)?
 }

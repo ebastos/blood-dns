@@ -88,9 +88,12 @@ priv enum Screened {
     Reply { action: MsgAcceptAction, wire: Vec<u8> },
     // Send nothing: under 12 octets, or the accept function said Ignore.
     Silent,
+    // A reject reply that did not pack: sent nothing, as miekg's
+    // serveDNS ignores the WriteMsg error.
+    Unsent { action: MsgAcceptAction },
 }
 
-priv fn screen(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction>) -> Screened fails { Error } {
+priv fn screen(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction>) -> Screened {
     let dh = read_header(wire) ?? return .Silent
     let action = match accept {
         .Some(f) => f(dh)
@@ -111,8 +114,11 @@ priv fn screen(wire: [u8], accept: Option<fn(Header) -> MsgAcceptAction>) -> Scr
     }
     let action: MsgAcceptAction = if not_implemented { .RejectNotImplemented } else { .Reject }
     // miekg's WriteMsg packs it without compression.
-    let reply = reject_reply(dh,move question,not_implemented).pack(false)?
-    .Reply { action, wire: reply }
+    let packed: Option<Vec<u8>> = try reject_reply(dh,move question,not_implemented).pack(false)
+    match move packed {
+        .Some(reply) => .Reply { action, wire: reply }
+        .None => .Unsent { action }
+    }
 }
 
 // One frame of any length, as miekg's readTCP reads it; the client's
@@ -139,8 +145,9 @@ pub fn serve_udp_once(fd: std.os.Fd, handler: Msg -> Msg, accept: Option<fn(Head
     needs { std.sys.Net } fails { std.sys.IoError, Error } {
     let buf = std.bytes.Bytes.new()
     let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
-    match move screen(buf.view_of(),accept)? {
+    match move screen(buf.view_of(),accept) {
         .Silent => .Ignore
+        .Unsent { action } => action
         .Reply { action, wire } => {
             let _ = std.sys.Net.send_to(fd,peer.addr,wire.view_of())?
             action
@@ -164,8 +171,9 @@ pub fn serve_tcp_once(fd: std.os.Fd, timeout_ms: u32, handler: Msg -> Msg, accep
     let w = open_waiter(fd,deadline)?
     defer close_waiter(mut w)
     let input = read_request_frame(fd,mut w)?
-    match move screen(input.view_of(),accept)? {
+    match move screen(input.view_of(),accept) {
         .Silent => .Ignore
+        .Unsent { action } => action
         .Reply { action, wire } => {
             write_frame(fd,mut w,wire.view_of())?
             action

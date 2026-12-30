@@ -1,6 +1,6 @@
 # blood-dns
 
-A native Blood DNS message library and stub client with small server helpers.
+A native Blood DNS message library, stub client and server.
 The API follows [miekg/dns](https://github.com/miekg/dns) where practical.
 The library needs only Blood's standard library. It does not run `dig`, load
 Go code, or use FFI. The interoperability tests use miekg/dns v1.1.57.
@@ -1095,7 +1095,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
       (an optional last argument, `dns.MAX_QUEUED`, 4 MiB, by
       default). A write past it fails `WriterError.QueueFull` and is
       not queued. An answer larger than that, such as a big AXFR, has
-      to be streamed by the server loop (PLAN items 7d and 7e).
+      to be streamed by the worker pool (PLAN item 7e).
     - A send that fails fails the call, where miekg's `Write` returns
       the error (an over-large UDP datagram, say); the writes before it
       went out, and the `Served` is lost.
@@ -1117,6 +1117,58 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     handler failures on miekg's server and on Blood's, over UDP and
     TCP, comparing each step's outcome and error, the flags and the
     replies byte for byte.
+- `dns.Server` is miekg's long-running `Server`, over one UDP socket or
+  one TCP listener (`Server.listen`, then `serve`; `listen_and_serve`
+  does both). It is a single-owner poll loop that runs the handler
+  inline (a worker pool is PLAN item 7e). Fields that are 0 take
+  miekg's defaults: `udp_size` 512, read and write timeouts 2 s, idle
+  timeout 8 s, `max_tcp_queries` 128 (-1 for no limit).
+  - A `dns.ServerControl` is made per `serve` and given to the tasks
+    that may stop it: `wait_started` is miekg's `NotifyStartedFunc`,
+    `shutdown(timeout_ms)` its `Shutdown` and `ShutdownContext`. A
+    second shutdown fails `ServerError.NotStarted` (`dns: server not
+    started`), and connections still open at the deadline fail it
+    `DeadlineExceeded` (`context deadline exceeded`) and are closed.
+  - Over TCP the first query must come within the read timeout and
+    each later one within the idle timeout of the last answer, one at a
+    time; a frame under 12 octets counts as a query, unanswered. A
+    connection closes after `max_tcp_queries`, a `close` or a `hijack`.
+    A slow handler puts off the other connections' deadlines and
+    accepts until it returns, as it runs inline (until 7e).
+  - The handler returns a `Result` (a closure's forwarded `fails` row
+    cannot be caught), so wrap one that fails as
+    `{ w, r => try h(mut w,r) }`, collapsing several error types into
+    one. An `Err` is served past, as miekg survives anything short of a
+    panic: its writes are sent, then the TCP connection is closed or
+    the datagram dropped. `ctl.handler_failures()` counts them and
+    `ctl.last_handler_failure()` shows the last; with
+    `stop_on_handler_failure` set, `serve` instead stops and fails
+    `ServerError.HandlerFailed` (`dns: handler failed`).
+  - Accept and UDP read errors that miekg's `Temporary()` retries
+    (timeouts, interrupts, aborted or reset connections, and Linux's
+    pending network errors such as `EPROTO` and `EHOSTUNREACH`) are
+    served past; out of descriptors, accepting pauses 100 ms.
+  - Differences: a `hijack` closes the connection, as a Blood handler
+    cannot keep the socket once it returns (miekg leaves it to the
+    handler). The write timeout is applied to the answer's frames
+    (miekg declares `WriteTimeout` but never sets it). At most
+    `max_tcp_conns` connections (`dns.MAX_TCP_CONNS`, 512) are open at
+    once, where miekg has no cap: past it the loop stops accepting and
+    the kernel's backlog holds new ones. Memory is then bounded by
+    about `max_tcp_conns` times (`max_queued` + 64 KiB), 2 GiB with
+    the defaults. The read buffer is held while a connection is open;
+    the send buffer is released after an answer over 64 KiB. An answer
+    over `max_queued`, such as a large AXFR, fails `QueueFull`;
+    streaming it waits on the worker pool (7e).
+  - `reuse_port` and `reuse_addr` apply over TCP (neither with both, as
+    in miekg); over UDP std cannot set them, so `listen` with exactly
+    one of them set fails `ServerError.ReuseUnsupported`.
+    `DecorateReader` and `DecorateWriter` are not ported.
+  - `TestServerLoop` runs miekg's client against Blood's server and
+    miekg's: the scripts of `TestRespond` on one long-running server,
+    oversize UDP queries cut to FORMERR, short frames, closes and
+    `MaxTCPQueries` over TCP, the read and idle timeouts (a trickled
+    frame and a partial one included) and shutdown.
 
 ### Client API map
 
@@ -1188,6 +1240,24 @@ PLAN item 7, miekg server names and their Blood names, so far:
 | `LocalAddr`, `RemoteAddr`      | `w.local_addr()`, `w.remote_addr()`   |
 | `Close`, `Hijack`              | `w.close()`, `w.hijack()`, then       |
 |                                | `Served.closed`, `Served.hijacked`    |
+| `Server`                       | `dns.Server`                          |
+| `ListenAndServe`               | `s.listen(addr)` and `serve`, or      |
+|                                | `s.listen_and_serve(addr, ctl, h)`    |
+| `ActivateAndServe`             | `s.serve(fd, ctl, handler)`           |
+| `Shutdown`, `ShutdownContext`  | `ctl.shutdown(timeout_ms)`            |
+| `NotifyStartedFunc`            | `ctl.wait_started()`                  |
+| `Net`, `UDPSize`               | `transport`, `family`, `udp_size`     |
+| `ReadTimeout`, `WriteTimeout`  | `read_timeout_ms`, `write_timeout_ms` |
+| `IdleTimeout`                  | `idle_timeout_ms`                     |
+| `MaxTCPQueries`                | `max_tcp_queries`                     |
+| `ReusePort`, `ReuseAddr`       | `reuse_port`, `reuse_addr` (TCP only) |
+| `Server.MsgAcceptFunc`         | `Server.accept`                       |
+| (none)                         | `max_tcp_conns`, `max_queued`         |
+| (none)                         | `stop_on_handler_failure`,            |
+|                                | `ctl.handler_failures()`,             |
+|                                | `ctl.last_handler_failure()`          |
+| `DecorateReader`, `...Writer`  | not ported                            |
+| `Listener`, `PacketConn`       | the `fd` given to `serve`             |
 | `TsigStatus`, `TsigTimersOnly` | PLAN item 7f (TSIG on the server)     |
 | `ConnectionStater`             | blocked, as `tcp-tls`                 |
 

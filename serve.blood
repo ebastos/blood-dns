@@ -1,0 +1,707 @@
+namespace dns
+
+/// The errors of a `Server` and its `ServerControl`, with miekg's
+/// messages where miekg has them.
+@derive(Copy, Eq, Show)
+pub enum ServerError {
+    /// miekg's `server already started`: a `ServerControl` given to a
+    /// second `serve`. Each `serve` needs a new one.
+    AlreadyStarted,
+    /// miekg's `server not started`: `shutdown` before `serve` started,
+    /// after it ended, or a second time.
+    NotStarted,
+    /// Go's `context.DeadlineExceeded`, which miekg's `ShutdownContext`
+    /// returns: connections were still open at the shutdown deadline.
+    /// `serve` closed them then (miekg leaves them to their handlers).
+    DeadlineExceeded,
+    /// Blood extra: exactly one of `reuse_port` and `reuse_addr` on a
+    /// UDP `listen`, which Blood's std cannot set (`std.sys.bind_udp`
+    /// takes no options); with both set neither applies, as in miekg.
+    ReuseUnsupported,
+    /// Blood extra: a handler failed with `Server.stop_on_handler_failure`
+    /// set; `ServerControl.last_handler_failure` shows the failure.
+    HandlerFailed,
+}
+
+pub fn ServerError.to_string(e: ServerError) -> str {
+    match e {
+        .AlreadyStarted => "dns: server already started",
+        .NotStarted => "dns: server not started",
+        .DeadlineExceeded => "context deadline exceeded",
+        .ReuseUnsupported => "dns: ReusePort and ReuseAddr are not supported over UDP",
+        .HandlerFailed => "dns: handler failed",
+    }
+}
+
+/// miekg's `maxTCPQueries`: the queries one TCP connection may make when
+/// `Server.max_tcp_queries` is 0.
+pub const MAX_TCP_QUERIES: i64 = 128
+
+/// miekg's `tcpIdleTimeout`: the wait for a connection's next query when
+/// `Server.idle_timeout_ms` is 0.
+pub const TCP_IDLE_TIMEOUT_MS: u32 = 8000
+
+/// Blood extra: the TCP connections open at once when
+/// `Server.max_tcp_conns` is 0. miekg has no cap.
+pub const MAX_TCP_CONNS: u64 = 512
+
+/// miekg `Server`: a long-running DNS server over one UDP socket or one
+/// TCP listener, a single-owner poll loop that runs the handler inline
+/// (a worker pool is PLAN item 7e). `transport` and `family` are miekg's
+/// `Net` (see `parse_net`); a field that is 0 takes miekg's default:
+/// `udp_size` `MIN_MSG_SIZE`, `read_timeout_ms` and `write_timeout_ms`
+/// `DNS_TIMEOUT_MS`, `idle_timeout_ms` `TCP_IDLE_TIMEOUT_MS`,
+/// `max_tcp_queries` `MAX_TCP_QUERIES` (-1 is no limit; below -1 no
+/// query is read, as miekg's loop runs none), `max_tcp_conns`
+/// `MAX_TCP_CONNS` and `max_queued` `MAX_QUEUED`. `accept` is miekg's
+/// `MsgAcceptFunc`, `default_msg_accept` if none. Blood extra:
+/// `stop_on_handler_failure` stops `serve` at a handler failure rather
+/// than serving past it (see `serve`).
+///
+/// Over TCP the first query must come within the read timeout of the
+/// accept and each later one within the idle timeout of the last
+/// answer's send, as in miekg; a connection serves queries one at a
+/// time, reading the next only once the answer is sent, and closes after
+/// `max_tcp_queries`, a `close`, a `hijack` (a Blood handler cannot keep
+/// the socket once it returns), a handler failure, a read error or a
+/// deadline. The answer's
+/// frames must be sent within the write timeout of the handler's return:
+/// miekg declares `WriteTimeout` but never sets it, so a client that
+/// reads nothing stalls its handler; here it is closed. Since the
+/// handler runs inline, a slow one also puts off the other connections'
+/// deadlines and accepts until it returns (PLAN item 7e).
+///
+/// Memory is bounded per connection: the frame being read (at most
+/// 65537 octets, its buffer held while the connection is open) and the
+/// answer being sent (at most `max_queued` octets plus a reject reply,
+/// its buffer released after one over 65537 octets). At
+/// `max_tcp_conns` open, `serve` stops accepting (the kernel's backlog
+/// holds new connections) until one closes, so the worst case is about `max_tcp_conns` times
+/// (`max_queued` + 64 KiB), 2 GiB with the defaults; lower `max_queued`
+/// for many clients with large answers. An answer over `max_queued`, a
+/// large AXFR, fails the handler's write `.QueueFull`: streaming it as
+/// it is written waits on the worker pool (PLAN item 7e).
+///
+/// `reuse_port` and `reuse_addr` are miekg's `ReusePort` and `ReuseAddr`
+/// over TCP; with both set neither is applied, as in miekg's
+/// `listenTCP`, though `SO_REUSEADDR` is always on, as Go sets it on
+/// every listener. Over UDP Blood's std cannot set either. miekg's
+/// `DecorateReader`, `DecorateWriter` and `tcp-tls` are not ported, and
+/// `TsigSecret` and `TsigProvider` are PLAN item 7f.
+pub struct Server {
+    pub transport: Transport = .Udp,
+    pub family: Family = .Any,
+    pub udp_size: u16 = 0,
+    pub read_timeout_ms: u32 = 0,
+    pub write_timeout_ms: u32 = 0,
+    pub idle_timeout_ms: u32 = 0,
+    pub max_tcp_queries: i64 = 0,
+    pub max_tcp_conns: u64 = 0,
+    pub max_queued: u64 = 0,
+    pub reuse_port: bool = false,
+    pub reuse_addr: bool = false,
+    pub accept: Option<fn(Header) -> MsgAcceptAction> = .None,
+    pub stop_on_handler_failure: bool = false,
+}
+
+/// How a task stops a `serve` running in another (miekg's `Shutdown`)
+/// and learns that it started (miekg's `NotifyStartedFunc`). Make one
+/// per `serve`, give it to `serve` and to the tasks that may stop it
+/// (a `fork` may capture it), and `close` it once `serve` has returned.
+pub struct ServerControl {
+    // Holds a value once a serve has claimed this control.
+    claim: std.sync.Channel<bool>,
+    // The local address, once serving.
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    // The loop's waker while it serves; shutdown takes it.
+    wakers: std.sync.Channel<std.sys.Waker>,
+    // A shutdown's deadline in Clock nanoseconds, 0 for none.
+    stop: std.sync.Channel<u64>,
+    // Whether the shutdown deadline passed with connections open.
+    done: std.sync.Channel<bool>,
+    // The handler failures served past.
+    failures: std.sync.Shared<std.sync.Atomic<u64>>,
+    // The last of them, shown.
+    last_failure: std.sync.Shared<std.sync.Mutex<str>>,
+    // The TCP loop's poll wakeups, for the tests: at the connection cap
+    // a still-registered listener would spin under level-triggered poll.
+    wakes: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn ServerControl.new() -> ServerControl {
+    ServerControl { claim: std.sync.Channel.new(1), started: std.sync.Channel.new(1), wakers: std.sync.Channel.new(1), stop: std.sync.Channel.new(1), done: std.sync.Channel.new(1), failures: std.sync.Shared.new_atomic(0u64), last_failure: std.sync.Shared.new_mutex(""), wakes: std.sync.Shared.new_atomic(0u64) }
+}
+
+/// Free the control, after `serve` has returned.
+pub fn ServerControl.close(move c: ServerControl) {
+    let ServerControl { claim, started, wakers, stop, done, failures, last_failure, wakes } = move c
+    failures.release_atomic()
+    wakes.release_atomic()
+    last_failure.release_mutex()
+    claim.release()
+    started.release()
+    wakers.close_drain({ move w => w.release() })
+    stop.release()
+    done.release()
+}
+
+/// The requests whose handler failed while `serve` went on: each such
+/// TCP connection was closed and each such datagram's handling ended
+/// there (its writes before the failure sent). The failures themselves
+/// are not kept, since `serve` cannot show a handler's error type.
+pub fn ServerControl.handler_failures(c: ServerControl) -> u64 {
+    c.failures.with({ a => a.load(.SeqCst) })
+}
+
+/// The last failure `handler_failures` counted, as its `Show` prints
+/// it; "" if none.
+pub fn ServerControl.last_handler_failure(c: ServerControl) -> str {
+    c.last_failure.with_mutex({ t => t.clone() })
+}
+
+priv fn note_failure(ctl: ServerControl, text: str) {
+    ctl.last_failure.with_mutex({ t => t = text.clone() })
+    let _ = ctl.failures.with({ a => a.fetch_add(1u64,.SeqCst) })
+}
+
+/// miekg's `NotifyStartedFunc`, as a wait: the address `serve` serves
+/// on, once its socket is in its loop. It fails `.NotStarted` if `serve`
+/// ended first. A client may also connect as soon as `Server.listen`
+/// returns: the socket is bound and listening by then.
+pub fn ServerControl.wait_started(c: ServerControl) -> std.sys.SocketAddr fails { ServerError } {
+    let got: Option<std.sys.SocketAddr> = try c.started.recv()
+    let addr = got ?? fail ServerError.NotStarted
+    // For the next wait.
+    let _ = c.started.try_send(addr)
+    addr
+}
+
+/// miekg `Shutdown` (`timeout_ms` 0) and `ShutdownContext` with a
+/// deadline `timeout_ms` from now: `serve` stops accepting, closes the
+/// listener and the connections waiting for a query, lets the answers
+/// being sent finish, and returns; this returns once it has. Answers
+/// still unsent at the deadline are cut off and this fails
+/// `.DeadlineExceeded`. Before `serve` starts, after it ends, or a
+/// second time it fails `.NotStarted`.
+pub fn ServerControl.shutdown(c: ServerControl, timeout_ms: u32 = 0) needs { std.sys.Clock } fails { ServerError } {
+    let w = match c.wakers.try_recv() {
+        .Ok(w) => w
+        .Err(_) => fail ServerError.NotStarted
+    }
+    let deadline = if timeout_ms == 0 { 0 } else { std.sys.Clock.now()+timeout_ms.to_u64()*1000000 }
+    let sent = c.stop.try_send(deadline).is_ok()
+    if sent { w.wake() }
+    w.release()
+    if !sent { fail ServerError.NotStarted }
+    // Closed without a value if serve failed first; it has stopped.
+    let timed_out: Option<bool> = try c.done.recv()
+    if timed_out ?? false { fail ServerError.DeadlineExceeded }
+}
+
+/// The socket miekg's `ListenAndServe` serves on: a TCP listener or a
+/// bound UDP socket at `addr`, in `family` (`ConnError.NoSuitableAddress`
+/// outside it). Port 0 picks a free port (`std.sys.Net.local_port`). Pass
+/// it to `serve`.
+pub fn Server.listen(s: Server, addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError, ConnError, ServerError } {
+    let a = family_addr(s.family,addr)?
+    match s.transport {
+        .Tcp => {
+            // Go listens dual-stack on an IPv6 address unless tcp6.
+            let v6_only: Option<bool> = if !a.is_v6() { .None } else { .Some(s.family == .Ipv6) }
+            let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: s.reuse_port && !s.reuse_addr, v6_only }
+            std.sys.Net.listen(a,options)?
+        }
+        .Udp => {
+            if s.reuse_port != s.reuse_addr { fail ServerError.ReuseUnsupported }
+            std.sys.bind_udp(a)?
+        }
+    }
+}
+
+/// miekg `ListenAndServe`: `listen` at `addr`, then `serve`.
+pub fn Server.listen_and_serve<F: std.Show>(s: Server, addr: std.sys.SocketAddr, ctl: ServerControl, handler: (mut ResponseWriter, Msg) -> Result<(), F>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, ServerError } {
+    let fd = s.listen(addr)?
+    s.serve(move fd,ctl,{ w, r => handler(mut w,r) },.Some(addr))?
+}
+
+priv const LISTEN_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const WAKE_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// miekg `ActivateAndServe`: serve requests on `fd`, which `serve` owns
+/// and closes, until `ctl.shutdown`, the `std.tasks` scope's
+/// cancellation (which closes everything at once) or a failure. `fd` is a
+/// bound UDP socket or a listening TCP socket, as `transport` says.
+/// `handler` answers each request through a `ResponseWriter`, as on
+/// `respond_udp_once`, and returns a `Result` rather than failing, as a
+/// `fails` row a closure forwards cannot be caught here: pass
+/// `{ w, r => try h(mut w,r) }` for an `h` that fails one error type
+/// (several: collapse them into one first). A handler `Err` is counted
+/// and served past, as miekg survives anything short of a panic: its
+/// writes are sent first, then the TCP connection is closed or the
+/// datagram's handling ends, and `ctl.handler_failures` and
+/// `ctl.last_handler_failure` count and show it. With
+/// `stop_on_handler_failure` it instead stops the server, the writes
+/// sent as well as the socket takes them without waiting, and `serve`
+/// fails `.HandlerFailed`. `local` is what `ResponseWriter.local_addr`
+/// reports, with the socket's port if its port is 0; without it, the
+/// IPv4 wildcard and the socket's port. A `ctl` used before fails
+/// `.AlreadyStarted`.
+///
+/// Over UDP each datagram is cut to `udp_size` octets (and then mostly
+/// gets FORMERR), as miekg reads it, and one under 12 octets is dropped;
+/// a reply the socket cannot take at once is dropped, as UDP may drop
+/// it anyway. Socket errors on a TCP connection close it quietly, as in
+/// miekg. Accept and UDP read errors miekg's `Temporary()` would retry
+/// (a timeout, an interrupt, an aborted or reset connection, and Linux's
+/// pending network errors `EPROTO`, `ENOPROTOOPT`, `EHOSTUNREACH` and
+/// `ENETUNREACH`; std has no `ENETDOWN`, `ENONET`, `EHOSTDOWN` or
+/// `EOPNOTSUPP`) are served past, and running out of descriptors pauses
+/// accepting 100 ms; any other fails `serve`, as miekg's fails on a
+/// permanent one.
+pub fn Server.serve<F: std.Show>(s: Server, move fd: std.os.Fd, ctl: ServerControl, handler: (mut ResponseWriter, Msg) -> Result<(), F>, local: Option<std.sys.SocketAddr> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ServerError } {
+    let listeners: Vec<std.os.Fd> = []
+    listeners.push(move fd)
+    defer drop_listeners(move listeners)
+    if ctl.claim.try_send(true).is_err() { fail ServerError.AlreadyStarted }
+    defer finish_control(ctl)
+    let port = std.sys.Net.local_port(listeners[0])?
+    let addr = match local {
+        .Some(a) => if a.port() == 0 { a.with_port(port) } else { a }
+        .None => std.sys.SocketAddr.unspecified(port)
+    }
+    std.sys.Net.set_nonblocking(listeners[0],true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller,listeners[0].borrow(),LISTEN_TOKEN,std.sys.Interest.of(.Readable))?
+    let waker = poller.waker(WAKE_TOKEN)?
+    defer waker.release()
+    match ctl.wakers.try_send(waker.share()) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => item.release()
+        .Err(.Closed { item }) => item.release()
+    }
+    let _ = ctl.started.try_send(addr)
+    let outcome = match s.transport {
+        .Udp => serve_udp(s,listeners,mut poller,ctl,addr,{ w, r => handler(mut w,r) })?
+        .Tcp => serve_tcp(s,mut listeners,mut poller,ctl,addr,{ w, r => handler(mut w,r) })?
+    }
+    // Everything is closed before the shutdown returns.
+    close_listeners(mut listeners)
+    if outcome is .Some(timed_out) { let _ = ctl.done.try_send(timed_out) }
+}
+
+priv fn drop_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    listeners.drain_with({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn close_listeners(mut listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
+    while listeners.len() > 0 {
+        let got: Option<std.os.Fd> = try listeners.pop()
+        match move got {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => return
+        }
+    }
+}
+
+// Once serve ends: no more shutdowns or started waits.
+priv fn finish_control(ctl: ServerControl) {
+    ctl.stop.close()
+    ctl.done.close()
+    ctl.started.close()
+    let _ = ctl.started.try_recv()
+    loop {
+        match ctl.wakers.try_recv() {
+            .Ok(w) => w.release()
+            .Err(_) => return
+        }
+    }
+}
+
+// The deadline of a shutdown asked for, if any (0 for none).
+priv fn stop_asked(ctl: ServerControl) -> Option<u64> {
+    match ctl.stop.try_recv() {
+        .Ok(d) => .Some(d)
+        .Err(_) => .None
+    }
+}
+
+// The errno of an `Other` socket error, else -1.
+priv fn errno_of(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .Other { code } => code
+        _ => -1
+    }
+}
+
+// Go's `Temporary()`, which miekg's accept and UDP read loops retry
+// on: an interrupt, a reset or aborted connection, a timeout. Also the
+// pending network errors Linux's accept(2) reports for the connection
+// taken, which its man page says to treat as EAGAIN (EPROTO,
+// ENOPROTOOPT, EHOSTUNREACH, ENETUNREACH; std has no ENETDOWN, ENONET,
+// EHOSTDOWN or EOPNOTSUPP to test for).
+priv fn temporary(e: std.sys.IoError) -> bool {
+    if e.kind is .TimedOut { return true }
+    let code = errno_of(e)
+    code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.ECONNRESET || code == std.os.ETIMEDOUT
+        || code == std.os.EPROTO || code == std.os.ENOPROTOOPT || code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH
+}
+
+// Datagrams read per wake before polling again.
+priv const UDP_BATCH: u64 = 64
+
+// The UDP loop: Some(false) once shut down, None when cancelled.
+priv fn serve_udp<F: std.Show>(s: Server, listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> Option<bool>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ServerError } {
+    let size = if s.udp_size == 0 { MIN_MSG_SIZE.to_u64() } else { s.udp_size.to_u64() }
+    let max_queued = if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued }
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(65535)
+    loop {
+        if std.tasks.scope_cancelled() { return .None }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller,mut events,.None)?
+        for ev in events {
+            if ev.token.raw == WAKE_TOKEN.raw {
+                if stop_asked(ctl).is_some() { return .Some(false) }
+                continue
+            }
+            for _ in 0..UDP_BATCH {
+                buf.clear()
+                let got = try std.sys.Net.recv_from(listeners[0],mut buf,65535)
+                let peer = match got {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        if e.kind is .WouldBlock { break }
+                        if temporary(e) { continue }
+                        fail e
+                    }
+                }
+                // Go reads into a buffer of `size`; a longer datagram is cut.
+                let n = std.num.min(peer.len,size)
+                // A fast path: respond_screen drops these too.
+                if n < 12 { continue }
+                serve_datagram(listeners[0],buf.view_range(0,n),peer.addr,local,s.accept,max_queued,ctl,s.stop_on_handler_failure,{ w, r => handler(mut w,r) })?
+            }
+        }
+    }
+}
+
+// Answer one datagram. A failed handler's writes still go out; the
+// failure is noted, and with `stop` fails `.HandlerFailed`.
+priv fn serve_datagram<F: std.Show>(fd: std.os.Fd, wire: [u8], to: std.sys.SocketAddr, local: std.sys.SocketAddr, accept: Option<fn(Header) -> MsgAcceptAction>, max_queued: u64, ctl: ServerControl, stop: bool, handler: (mut ResponseWriter, Msg) -> Result<(), F>)
+    needs { std.sys.Net } fails { ServerError } {
+    let w = new_writer(.Udp,local,.Some(to),max_queued)
+    let (_, request) = respond_screen(wire,mut w,accept)
+    let failed = match move request {
+        .Some(r) => handler_failed(ctl,handler(mut w,r))
+        .None => false
+    }
+    send_datagrams_quiet(fd,to,w.out)
+    if failed && stop { fail ServerError.HandlerFailed }
+}
+
+// Note a handler's failure, if it failed.
+priv fn handler_failed<F: std.Show>(ctl: ServerControl, ran: Result<(), F>) -> bool {
+    match ran {
+        .Ok(_) => false
+        .Err(e) => { note_failure(ctl,"$e"); true }
+    }
+}
+
+// Each datagram as the socket takes it, without waiting: from one it
+// refuses on, the answer is dropped.
+priv fn send_datagrams_quiet(fd: std.os.Fd, to: std.sys.SocketAddr, out: Vec<Vec<u8>>) needs { std.sys.Net } {
+    for packet in out {
+        let sent = try std.sys.Net.send_to(fd,to,packet.view_of())
+        if sent is .Err(_) { return }
+    }
+}
+
+// A TCP connection of the loop.
+priv struct TcpConn {
+    fd: std.os.Fd,
+    token: u64,
+    // The frame read so far, its prefix included, and the octets of it
+    // wanted: 2, then 2 and the prefix's length.
+    input: std.bytes.Bytes,
+    need: u64,
+    // The answer's frames, and the octets of them sent.
+    out: std.bytes.Bytes,
+    sent: u64,
+    // Of the read, or of the answer's send while `writing`.
+    deadline: u64,
+    queries: i64,
+    writing: bool,
+    // Close once the answer is sent.
+    close_after: bool,
+}
+
+// The TCP settings, defaults applied, in nanoseconds.
+priv struct TcpLimits {
+    read_ns: u64,
+    write_ns: u64,
+    idle_ns: u64,
+    limit: i64,
+    max_conns: u64,
+    max_queued: u64,
+    accept: Option<fn(Header) -> MsgAcceptAction>,
+    local: std.sys.SocketAddr,
+    stop_on_failure: bool,
+}
+
+priv fn tcp_limits(s: Server, local: std.sys.SocketAddr) -> TcpLimits {
+    let idle = if s.idle_timeout_ms == 0 { TCP_IDLE_TIMEOUT_MS } else { s.idle_timeout_ms }
+    TcpLimits {
+        read_ns: or_default(s.read_timeout_ms).to_u64()*1000000,
+        write_ns: or_default(s.write_timeout_ms).to_u64()*1000000,
+        idle_ns: idle.to_u64()*1000000,
+        limit: if s.max_tcp_queries == 0 { MAX_TCP_QUERIES } else { s.max_tcp_queries },
+        max_conns: if s.max_tcp_conns == 0 { MAX_TCP_CONNS } else { s.max_tcp_conns },
+        max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued },
+        accept: s.accept,
+        local,
+        stop_on_failure: s.stop_on_handler_failure,
+    }
+}
+
+// How long accepting pauses when out of descriptors.
+priv const ACCEPT_PAUSE_NS: u64 = 100000000
+
+// The TCP loop: Some(timed_out) once shut down, None when cancelled.
+priv fn serve_tcp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, ctl: ServerControl, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> Option<bool>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ServerError } {
+    let lim = tcp_limits(s,local)
+    let conns: Vec<TcpConn> = []
+    defer drop_conns(move conns)
+    let accepting = true
+    let paused_until: u64 = 0
+    let stopping = false
+    let stop_deadline: u64 = 0
+    let next: u64 = 3
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.tasks.scope_cancelled() { return .None }
+        let now = std.sys.Clock.now()
+        if stopping {
+            if conns.is_empty() { return .Some(false) }
+            if stop_deadline != 0 && now >= stop_deadline { return .Some(true) }
+        } else if !accepting && conns.len() < lim.max_conns && now >= paused_until && listeners.len() > 0 {
+            std.sys.Poll.register_fd(mut poller,listeners[0].borrow(),LISTEN_TOKEN,std.sys.Interest.of(.Readable))?
+            accepting = true
+        }
+        let wake_at = next_deadline(conns,if stopping { stop_deadline } else { 0 },if !stopping && !accepting { paused_until } else { 0 })
+        let timeout: Option<u64> = if wake_at == 0 { .None } else if wake_at <= now { .Some(0) } else { .Some(wake_at-now) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller,mut events,timeout)?
+        let _ = ctl.wakes.with({ a => a.fetch_add(1u64,.SeqCst) })
+        for ev in events {
+            if ev.token.raw == WAKE_TOKEN.raw {
+                if stopping { continue }
+                match stop_asked(ctl) {
+                    .Some(d) => {
+                        stopping = true
+                        stop_deadline = d
+                        begin_stop(mut listeners,mut poller,mut conns,accepting)
+                        accepting = false
+                    }
+                    .None => ()
+                }
+            } else if ev.token.raw == LISTEN_TOKEN.raw {
+                if !accepting || stopping || listeners.len() == 0 { continue }
+                let out_of_fds = accept_ready(listeners[0],mut poller,mut conns,mut next,lim)?
+                if out_of_fds || conns.len() >= lim.max_conns {
+                    std.sys.Poll.deregister_fd(mut poller,listeners[0].borrow()) ?? ()
+                    accepting = false
+                    paused_until = if out_of_fds { std.sys.Clock.now()+ACCEPT_PAUSE_NS } else { 0 }
+                }
+            } else {
+                conn_ready(mut conns,mut poller,ev.token.raw,lim,ctl,stopping,{ w, r => handler(mut w,r) })?
+            }
+        }
+        expire_conns(mut conns,mut poller,std.sys.Clock.now())
+    }
+}
+
+// The earliest of the connections' deadlines and the others given, 0
+// for none.
+priv fn next_deadline(conns: Vec<TcpConn>, a: u64, b: u64) -> u64 {
+    let best: u64 = 0
+    for c in conns {
+        if best == 0 || c.deadline < best { best = c.deadline }
+    }
+    if a != 0 && (best == 0 || a < best) { best = a }
+    if b != 0 && (best == 0 || b < best) { best = b }
+    best
+}
+
+// miekg's shutdown: the listener is closed, the connections waiting for
+// a query closed (their reads unblocked), the answers being sent kept.
+priv fn begin_stop(mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, mut conns: Vec<TcpConn>, accepting: bool) needs { std.sys.Net, std.sys.Poll } {
+    if accepting && listeners.len() > 0 { std.sys.Poll.deregister_fd(mut poller,listeners[0].borrow()) ?? () }
+    close_listeners(mut listeners)
+    let i = conns.len()
+    while i > 0 {
+        i -= 1
+        if conns[i].writing { conns[i].close_after = true } else { close_conn(mut conns,mut poller,i) }
+    }
+}
+
+// Accept what is waiting, up to the cap: true if out of descriptors.
+priv fn accept_ready(l: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<TcpConn>, mut next: u64, lim: TcpLimits) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while conns.len() < lim.max_conns {
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let peer = match move got {
+            .Ok(p) => p
+            .Err(e) => {
+                if e.kind is .WouldBlock { return false }
+                let code = errno_of(e)
+                if code == std.os.EMFILE || code == std.os.ENFILE { return true }
+                if temporary(e) { continue }
+                fail e
+            }
+        }
+        // miekg's loop reads no query with a limit below -1.
+        if lim.limit < -1 { std.sys.Net.close_quiet(move peer); continue }
+        let nb = try std.sys.Net.set_nonblocking(peer,true)
+        if nb is .Err(_) { std.sys.Net.close_quiet(move peer); continue }
+        let token = next
+        next += 1
+        let reg = try std.sys.Poll.register_fd(mut poller,peer.borrow(),std.sys.Token { raw: token },std.sys.Interest.of(.Readable))
+        if reg is .Err(_) { std.sys.Net.close_quiet(move peer); continue }
+        conns.push(TcpConn { fd: peer, token, input: std.bytes.Bytes.with_capacity(2), need: 2, out: std.bytes.Bytes.new(), sent: 0, deadline: std.sys.Clock.now()+lim.read_ns, queries: 0, writing: false, close_after: false })
+    }
+    false
+}
+
+priv fn close_conn(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let got: Option<TcpConn> = try conns.swap_remove(i)
+    match move got {
+        .Some(c) => {
+            let TcpConn { fd, .. } = move c
+            std.sys.Poll.deregister_fd(mut poller,fd.borrow()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => ()
+    }
+}
+
+// The poller forgets a descriptor once it is closed.
+priv fn drop_conns(move conns: Vec<TcpConn>) needs { std.sys.Net } {
+    conns.drain_with({ move c => drop_conn(move c) })
+}
+
+priv fn drop_conn(move c: TcpConn) needs { std.sys.Net } {
+    let TcpConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn expire_conns(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = conns.len()
+    while i > 0 {
+        i -= 1
+        if conns[i].deadline <= now { close_conn(mut conns,mut poller,i) }
+    }
+}
+
+priv fn find_conn(conns: Vec<TcpConn>, token: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+// An event on the connection with `token`, if still open.
+priv fn conn_ready<F: std.Show>(mut conns: Vec<TcpConn>, mut poller: std.sys.Poller, token: u64, lim: TcpLimits, ctl: ServerControl, stopping: bool, handler: (mut ResponseWriter, Msg) -> Result<(), F>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServerError } {
+    let i = find_conn(conns,token) ?? return
+    let keep = if conns[i].writing { flush_conn(mut conns[i],mut poller,lim) } else { read_conn(mut conns[i],mut poller,lim,ctl,stopping,{ w, r => handler(mut w,r) })? }
+    if !keep { close_conn(mut conns,mut poller,i) }
+}
+
+// Read what is there of the frame; once whole, answer it. False to
+// close: the stream ended, failed, or the answer was the last.
+priv fn read_conn<F: std.Show>(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits, ctl: ServerControl, stopping: bool, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ServerError } {
+    loop {
+        let got = try std.sys.Net.recv_upto(c.fd,mut c.input,c.need-c.input.len())
+        let n = match got {
+            .Ok(n) => n
+            .Err(e) => {
+                if e.kind is .WouldBlock { return true }
+                if errno_of(e) == std.os.EINTR { continue }
+                // As miekg's loop, any read error ends the connection.
+                return false
+            }
+        }
+        if n == 0 { return false }
+        if c.input.len() < c.need { continue }
+        if c.need == 2 {
+            c.need = 2+std.bytes.load_u16_be(c.input.view_of(),0).to_u64()
+            if c.need > 2 { continue }
+        }
+        break
+    }
+    // A whole frame, of any length, as miekg's readTCP reads it.
+    c.queries += 1
+    let w = new_writer(.Tcp,lim.local,.None,lim.max_queued)
+    let (_, request) = respond_screen(c.input.view_range(2,c.input.len()),mut w,lim.accept)
+    c.input.clear()
+    c.need = 2
+    let failed = match move request {
+        .Some(r) => handler_failed(ctl,handler(mut w,r))
+        .None => false
+    }
+    queue_frames(mut c,w.out)
+    if failed && lim.stop_on_failure {
+        // Its frames go out as far as the socket takes them at once.
+        let _ = flush_conn(mut c,mut poller,lim)
+        fail ServerError.HandlerFailed
+    }
+    // A failed handler's frames are sent, then the connection closed.
+    if failed || w.closed || w.hijacked || stopping || (lim.limit != -1 && c.queries >= lim.limit) { c.close_after = true }
+    c.deadline = std.sys.Clock.now()+lim.write_ns
+    flush_conn(mut c,mut poller,lim)
+}
+
+priv fn queue_frames(mut c: TcpConn, out: Vec<Vec<u8>>) {
+    for packet in out {
+        c.out.push_u16_be(packet.len().to_u16())
+        c.out.push_bytes(packet.view_of())
+    }
+}
+
+// Send what the socket takes of the answer: false to close (a failed
+// send, or sent with `close_after`). Once sent, wait for the next query
+// within the idle timeout.
+priv fn flush_conn(mut c: TcpConn, mut poller: std.sys.Poller, lim: TcpLimits) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while c.sent < c.out.len() {
+        let got = try std.sys.Net.send_from(c.fd,c.out,c.sent)
+        match got {
+            .Ok(n) => c.sent += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                if !c.writing {
+                    c.writing = true
+                    std.sys.Poll.modify_fd(mut poller,c.fd.borrow(),std.sys.Token { raw: c.token },std.sys.Interest.of(.Writable)) ?? ()
+                }
+                return true
+            }
+        }
+    }
+    // A large answer's buffer is let go, not held while the connection
+    // idles.
+    // Memory only (no test sees it): a large answer's buffer is not kept.
+    if c.out.len() > 65537 { c.out = std.bytes.Bytes.new() } else { c.out.clear() }
+    c.sent = 0
+    if c.close_after { return false }
+    if c.writing {
+        c.writing = false
+        std.sys.Poll.modify_fd(mut poller,c.fd.borrow(),std.sys.Token { raw: c.token },std.sys.Interest.of(.Readable)) ?? ()
+    }
+    c.deadline = std.sys.Clock.now()+lim.idle_ns
+    true
+}

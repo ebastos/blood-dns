@@ -148,7 +148,7 @@ pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut 
     let buf = std.bytes.Bytes.new()
     let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
     let w = new_writer(.Udp,local,.Some(peer.addr),max_queued)
-    let (action, request) = respond_screen(buf.view_of(),mut w,accept)?
+    let (action, request) = respond_screen(buf.view_of(),mut w,accept)
     // A failed handler's writes are sent before its failure is raised,
     // as well as they go: the handler's failure is the one raised.
     let sent = false
@@ -178,7 +178,7 @@ pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAdd
     defer close_waiter(mut wt)
     let input = read_request_frame(fd,mut wt)?
     let w = new_writer(.Tcp,local,remote,max_queued)
-    let (action, request) = respond_screen(input.view_of(),mut w,accept)?
+    let (action, request) = respond_screen(input.view_of(),mut w,accept)
     // As in respond_udp_once.
     let sent = false
     defer if !sent { send_frames(fd,mut wt,timeout,w.out) ?? () }
@@ -193,9 +193,10 @@ pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAdd
 
 // Screen `wire`: the action taken, and the request if the handler is
 // to run; a reject reply is queued.
-priv fn respond_screen(wire: [u8], mut w: ResponseWriter, accept: Option<fn(Header) -> MsgAcceptAction>) -> (MsgAcceptAction, Option<Msg>) fails { Error } {
-    match move screen(wire,accept)? {
+priv fn respond_screen(wire: [u8], mut w: ResponseWriter, accept: Option<fn(Header) -> MsgAcceptAction>) -> (MsgAcceptAction, Option<Msg>) {
+    match move screen(wire,accept) {
         .Silent => (.Ignore, .None)
+        .Unsent { action } => (action, .None)
         .Reply { action, wire: reply } => {
             // Sent as miekg's WriteMsg sends it, outside the cap.
             w.out.push(reply)

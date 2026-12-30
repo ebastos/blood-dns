@@ -1,0 +1,691 @@
+namespace dns
+
+// The tests' handler: a NOERROR reply, then by name: `fail` fails the
+// handler after its reply, `big` writes 100 frames of 65535 octets
+// instead, `close` closes and `hijack` hijacks after the reply.
+priv fn sv_handle(mut w: ResponseWriter, r: Msg) fails { Error } {
+    sv_answer(mut w,r) catch {
+        Error.InvalidMessage => fail Error.InvalidMessage
+        // Not expected: a write the tests do not make.
+        _ => fail Error.TooLarge
+    }
+}
+
+priv fn sv_answer(mut w: ResponseWriter, r: Msg) fails { Error, WriterError, ConnError } {
+    if r.question.len() != 1 { return }
+    let name = r.question[0].name
+    if name == "big.example." {
+        let frame: Vec<u8> = Vec.filled(65535,0u8)
+        for _ in 0..100 { let _ = w.write(frame.view_of())? }
+        return
+    }
+    w.write_msg(Msg.reply(r,NOERROR))?
+    if name == "fail.example." { fail Error.InvalidMessage }
+    if name == "close.example." { w.close()? }
+    if name == "hijack.example." { w.hijack() }
+}
+
+// What serve returned, as text.
+priv fn sv_serve(s: Server, move fd: std.os.Fd, ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.serve(move fd,ctl,{ w, r => try sv_handle(mut w,r) },.Some(std.sys.SocketAddr.localhost(0))) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        ServerError.HandlerFailed => return ServerError.HandlerFailed.to_string()
+        ServerError.AlreadyStarted => return ServerError.AlreadyStarted.to_string()
+        ServerError.NotStarted => return ServerError.NotStarted.to_string()
+        ServerError.DeadlineExceeded => return ServerError.DeadlineExceeded.to_string()
+        ServerError.ReuseUnsupported => return ServerError.ReuseUnsupported.to_string()
+    }
+    "served"
+}
+
+priv fn sv_stop(ctl: ServerControl, timeout_ms: u32) -> str needs { std.sys.Clock } {
+    ctl.shutdown(timeout_ms) catch { e => return e.to_string() }
+    "stopped"
+}
+
+// The next reply's ID, or the read's error.
+priv fn sv_read(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let p = c.read_packet() catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        e => return e.to_string()
+    }
+    let m = unpack(p.view_of()) catch { e => return "$e" }
+    "id=${m.id}/${m.rcode()}"
+}
+
+priv fn sv_send(mut c: Conn, m: Msg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    // The tests' messages pack; an empty frame would show if not.
+    let p: Vec<u8> = m.pack() ?? []
+    let _ = c.write(p.view_of())?
+}
+
+// The address served on; a port no server is on if serve ended first.
+priv fn sv_addr(ctl: ServerControl) -> std.sys.SocketAddr { ctl.wait_started() ?? std.sys.SocketAddr.localhost(1) }
+
+priv fn sv_ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now()-start)/1000000 }
+
+// Run `s` on a loopback socket, with `client` in a fork given its
+// control; "<client> | <serve>".
+priv fn sv_text(client: str, served: str) -> str { "$client | $served" }
+
+priv fn sv_udp_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let c = dial(.Udp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    sv_send(mut c,Msg.query(1,"a.example.",A))?
+    let a = sv_read(mut c)
+    sv_send(mut c,Msg.query(2,"b.example.",A))?
+    let b = sv_read(mut c)
+    // Cut to 512 octets, so the TXT record is cut: FORMERR.
+    let q = Msg.query(3,"c.example.",A)
+    let chunk: Vec<u8> = Vec.filled(250,0x61u8)
+    q.additional.push(RR { name: "c.example.", ttl: 0, data: .Txt([chunk.clone(), chunk.clone(), chunk]) })
+    sv_send(mut c,q)?
+    let cut = sv_read(mut c)
+    "$a $b $cut"
+}
+
+priv fn sv_udp_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_udp_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    // A second wait sees the address too.
+    let again = addr_text(ctl)
+    let first = sv_stop(ctl,0)
+    "$out $again $first ${sv_stop(ctl,0)}"
+}
+
+priv fn addr_text(ctl: ServerControl) -> str {
+    let a = ctl.wait_started() catch { e => return e.to_string() }
+    "port ${a.port() != 0}"
+}
+
+test "a UDP server answers, cuts at udp_size and shuts down once" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Udp }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_udp_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        // A control serves once.
+        let again = s.listen(std.sys.SocketAddr.localhost(0))?
+        "$text | ${sv_serve(s,move again,ctl)} | ${addr_text(ctl)}"
+    }
+    assert out == "id=1/0 id=2/0 id=3/1 port true stopped dns: server not started | served | dns: server already started | dns: server not started"
+}
+
+priv fn sv_tcp_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    // A frame under 12 octets counts as a query, unanswered.
+    let short: Vec<u8> = [1u8, 2, 3]
+    let _ = c.write(short.view_of())?
+    // Pipelined: both are read, one at a time.
+    sv_send(mut c,Msg.query(1,"a.example.",A))?
+    sv_send(mut c,Msg.query(2,"b.example.",A))?
+    let a = sv_read(mut c)
+    let b = sv_read(mut c)
+    // max_tcp_queries is 3: closed after the third.
+    let end = sv_read(mut c)
+    let d = dial(.Tcp,addr)?
+    defer d.close_quiet()
+    d.set_deadline(ctx_deadline(2000))
+    sv_send(mut d,Msg.query(3,"close.example.",A))?
+    let closed = sv_read(mut d)
+    let closed_end = sv_read(mut d)
+    let e = dial(.Tcp,addr)?
+    defer e.close_quiet()
+    e.set_deadline(ctx_deadline(2000))
+    sv_send(mut e,Msg.query(4,"hijack.example.",A))?
+    let hijacked = sv_read(mut e)
+    let hijacked_end = sv_read(mut e)
+    "$a $b $end $closed $closed_end $hijacked $hijacked_end"
+}
+
+priv fn sv_tcp_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_tcp_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "a TCP connection serves queries in turn up to max_tcp_queries" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, max_tcp_queries: 3 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_tcp_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "id=1/0 id=2/0 EOF id=3/0 EOF id=4/0 EOF stopped | served"
+}
+
+priv fn sv_timeout_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    // No query: closed at the read timeout.
+    let start = std.sys.Clock.now()
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(3000))
+    let silent = sv_read(mut c)
+    let silent_ms = sv_ms_since(start)
+    // Half a frame: the same.
+    let start2 = std.sys.Clock.now()
+    let d = dial(.Tcp,addr)?
+    defer d.close_quiet()
+    d.set_deadline(ctx_deadline(3000))
+    let half: Vec<u8> = [0u8, 20, 1, 2]
+    let _ = std.sys.Net.send(d.fd,half.view_of())?
+    let partial = sv_read(mut d)
+    let partial_ms = sv_ms_since(start2)
+    // After an answer: closed at the idle timeout.
+    let e = dial(.Tcp,addr)?
+    defer e.close_quiet()
+    e.set_deadline(ctx_deadline(3000))
+    sv_send(mut e,Msg.query(5,"a.example.",A))?
+    let answered = sv_read(mut e)
+    let start3 = std.sys.Clock.now()
+    let idle = sv_read(mut e)
+    let idle_ms = sv_ms_since(start3)
+    // A slowloris: a byte every read_timeout/3 does not put the
+    // deadline off, so the close still comes at the read timeout.
+    let start4 = std.sys.Clock.now()
+    let f = dial(.Tcp,addr)?
+    defer f.close_quiet()
+    let trickle = "open"
+    let trickle_ms: u64 = 0
+    let frame: Vec<u8> = [0u8, 40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    for i in 0..20 {
+        std.sys.Net.send(f.fd,frame[i..i+1]) ?? ()
+        f.set_deadline(ctx_deadline(50))
+        let got = sv_read(mut f)
+        if got != "i/o timeout" {
+            // A byte sent just after the close draws a reset instead.
+            trickle = if got == "io Connection reset by peer" { "EOF" } else { got }
+            trickle_ms = sv_ms_since(start4)
+            break
+        }
+    }
+    "$silent ${silent_ms >= 150 && silent_ms < 1000} $partial ${partial_ms >= 150 && partial_ms < 1000} $answered $idle ${idle_ms >= 400 && idle_ms < 1300} $trickle ${trickle_ms >= 110 && trickle_ms < 260}"
+}
+
+priv fn sv_timeout_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_timeout_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "TCP reads end at the read timeout, trickled or not, then the idle timeout" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, read_timeout_ms: 150, idle_timeout_ms: 400 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_timeout_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "EOF true EOF true id=5/0 EOF true EOF true stopped | served"
+}
+
+priv fn sv_cap_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let a = dial(.Tcp,addr)?
+    defer a.close_quiet()
+    let b = dial(.Tcp,addr)?
+    defer b.close_quiet()
+    std.sys.Clock.sleep(std.time.millis(100))
+    // Over the cap of 2: in the backlog until one closes.
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    sv_send(mut c,Msg.query(6,"a.example.",A))?
+    c.set_deadline(ctx_deadline(300))
+    let waiting = sv_read(mut c)
+    // A slot frees once the server closes a.
+    a.set_deadline(ctx_deadline(2000))
+    sv_send(mut a,Msg.query(9,"close.example.",A))?
+    let freed = sv_read(mut a)
+    c.set_deadline(ctx_deadline(2000))
+    let answered = sv_read(mut c)
+    // b, open, is closed by the shutdown.
+    let stop = sv_stop(ctl,0)
+    b.set_deadline(ctx_deadline(2000))
+    "$waiting $freed $answered $stop ${sv_read(mut b)}"
+}
+
+priv fn sv_cap_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_cap_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "past max_tcp_conns a connection waits, and shutdown closes idle ones" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, max_tcp_conns: 2, read_timeout_ms: 5000 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_cap_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "i/o timeout id=9/0 id=6/0 stopped EOF dns: server not started | served"
+}
+
+// Three connections made before serve starts, so one accept sees all
+// three pending: with max_tcp_conns 2 the third waits.
+priv fn sv_backlog_steps(ctl: ServerControl, pending: std.sync.Channel<std.os.Fd>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, std.sync.ChannelClosed } {
+    let _ = sv_addr(ctl)
+    // All three kept open, so no slot frees.
+    let a = Conn.new(pending.recv()?,.Tcp)?
+    defer a.close_quiet()
+    let b = Conn.new(pending.recv()?,.Tcp)?
+    defer b.close_quiet()
+    let c = Conn.new(pending.recv()?,.Tcp)?
+    defer c.close_quiet()
+    a.set_deadline(ctx_deadline(2000))
+    b.set_deadline(ctx_deadline(2000))
+    c.set_deadline(ctx_deadline(300))
+    sv_send(mut c,Msg.query(3,"a.example.",A))?
+    sv_send(mut b,Msg.query(2,"a.example.",A))?
+    sv_send(mut a,Msg.query(1,"a.example.",A))?
+    let ra = sv_read(mut a)
+    let rb = sv_read(mut b)
+    // While c waits at the cap the loop sleeps: a listener left
+    // registered would wake it over and over (level-triggered poll).
+    let before = ctl.wakes.with({ w => w.load(.SeqCst) })
+    let rc = sv_read(mut c)
+    let woke = ctl.wakes.with({ w => w.load(.SeqCst) })-before
+    "$ra $rb $rc ${if woke < 20 { "asleep" } else { "woke $woke" }}"
+}
+
+priv fn sv_backlog_client(ctl: ServerControl, pending: std.sync.Channel<std.os.Fd>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_backlog_steps(ctl,pending) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        std.sync.ChannelClosed => "closed"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+// Connect three times, before anything accepts; "" or the failure.
+priv fn sv_pend(pending: std.sync.Channel<std.os.Fd>, addr: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    for _ in 0..3 {
+        let fd = std.sys.Net.connect(addr,.None) catch { std.sys.IoError { kind, .. } => return "connect $kind " }
+        match pending.try_send(move fd) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+        }
+    }
+    ""
+}
+
+test "connections pending past max_tcp_conns are left in the backlog" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, max_tcp_conns: 2, read_timeout_ms: 5000 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd) ?? 1)
+        let pending: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(3)
+        defer pending.close_drain({ move f => std.sys.Net.close_quiet(move f) })
+        let text = sv_pend(pending,addr)
+        scope {
+            let t = fork { sv_backlog_client(ctl,pending) }
+            let served = sv_serve(s,move fd,ctl)
+            text = "${text}${sv_text(t.join_ok(),served)}"
+        }
+        text
+    }
+    // The first two are answered, in turn; the third times out waiting.
+    assert out == "id=1/0 id=2/0 i/o timeout asleep stopped | served"
+}
+
+// A client that never reads a 6.5 MB answer, then a shutdown with
+// `timeout_ms`: how it ended and whether it took under `limit_ms`.
+priv fn sv_stall_steps(ctl: ServerControl, wait_ms: i64, timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    sv_send(mut c,Msg.query(7,"big.example.",A))?
+    std.sys.Clock.sleep(std.time.millis(wait_ms))
+    let start = std.sys.Clock.now()
+    let stop = sv_stop(ctl,timeout_ms)
+    "$stop ${sv_ms_since(start) < 1000}"
+}
+
+priv fn sv_stall_client(ctl: ServerControl, wait_ms: i64, timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_stall_steps(ctl,wait_ms,timeout_ms) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "a shutdown deadline cuts off an answer being sent" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, write_timeout_ms: 20000, max_queued: 8000000 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_stall_client(ctl,200,200) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "context deadline exceeded true dns: server not started | served"
+}
+
+test "the write timeout closes a connection that does not read" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, write_timeout_ms: 200, max_queued: 8000000 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            // Past the write timeout nothing is left to wait for.
+            let t = fork { sv_stall_client(ctl,600,10000) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "stopped true dns: server not started | served"
+}
+
+priv fn sv_fail_steps(ctl: ServerControl, then: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let c = dial(.Udp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    sv_send(mut c,Msg.query(8,"fail.example.",A))?
+    let failed = sv_read(mut c)
+    if !then { return failed }
+    // The server goes on.
+    sv_send(mut c,Msg.query(9,"a.example.",A))?
+    "$failed ${sv_read(mut c)} ${ctl.handler_failures()} ${ctl.last_handler_failure()}"
+}
+
+priv fn sv_fail_client(ctl: ServerControl, then: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_fail_steps(ctl,then) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    // Wait for serve to end, else a shutdown may still find it.
+    let ended = then || ctl.started.is_closed()
+    let tries: u64 = 0
+    while !ended && tries < 200 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        ended = ctl.started.is_closed()
+        tries += 1
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+priv fn sv_fail_run(s: Server, then: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ConnError, ServerError } {
+    let ctl = ServerControl.new()
+    defer ctl.close()
+    let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+    let text = ""
+    scope {
+        let t = fork { sv_fail_client(ctl,then) }
+        let served = sv_serve(s,move fd,ctl)
+        text = sv_text(t.join_ok(),served)
+    }
+    "$text ${ctl.handler_failures()}"
+}
+
+test "a failing handler's datagram is dropped after its writes, and serve goes on" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        sv_fail_run(Server { transport: .Udp },true)?
+    }
+    assert out == "id=8/0 id=9/0 1 Error.InvalidMessage stopped | served 1"
+}
+
+test "with stop_on_handler_failure a failing handler stops a UDP server after its writes" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        sv_fail_run(Server { transport: .Udp, stop_on_handler_failure: true },false)?
+    }
+    assert out == "id=8/0 dns: server not started | dns: handler failed 1"
+}
+
+// With stop_on_handler_failure over TCP: a query answered, then one
+// whose handler fails, answered before serve stops and closes it.
+priv fn sv_tcp_stop_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let a = dial(.Tcp,addr)?
+    defer a.close_quiet()
+    a.set_deadline(ctx_deadline(2000))
+    sv_send(mut a,Msg.query(1,"a.example.",A))?
+    let ok = sv_read(mut a)
+    sv_send(mut a,Msg.query(2,"fail.example.",A))?
+    let failed = sv_read(mut a)
+    "$ok $failed ${sv_read(mut a)}"
+}
+
+priv fn sv_tcp_stop_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_tcp_stop_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "with stop_on_handler_failure a failing handler stops a TCP server after its writes" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, stop_on_handler_failure: true }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_tcp_stop_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        "$text ${ctl.handler_failures()}"
+    }
+    assert out == "id=1/0 id=2/0 EOF dns: server not started | dns: handler failed 1"
+}
+
+// A failing handler's connection gets its writes and is closed; another
+// is served, and so is one over the queue cap (`big`: QueueFull).
+priv fn sv_tcp_fail_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let a = dial(.Tcp,addr)?
+    defer a.close_quiet()
+    a.set_deadline(ctx_deadline(2000))
+    sv_send(mut a,Msg.query(1,"fail.example.",A))?
+    let failed = sv_read(mut a)
+    let after = sv_read(mut a)
+    let b = dial(.Tcp,addr)?
+    defer b.close_quiet()
+    b.set_deadline(ctx_deadline(5000))
+    sv_send(mut b,Msg.query(2,"big.example.",A))?
+    // The 63 frames (65537 octets each, prefixes counted) under the 4 MiB
+    // cap, then the close.
+    let frames: u64 = 0
+    loop {
+        let p = b.read_packet() catch {
+            std.sys.IoError { kind, .. } => { if kind is .TimedOut { frames += 1000 }; break }
+            e => { if !(e is ConnError.Eof) { frames += 1000 }; break }
+        }
+        if p.len() == 65535 { frames += 1 }
+    }
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(2000))
+    sv_send(mut c,Msg.query(3,"a.example.",A))?
+    "$failed $after $frames ${sv_read(mut c)} ${ctl.handler_failures()} ${ctl.last_handler_failure()}"
+}
+
+priv fn sv_tcp_fail_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_tcp_fail_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "a failing handler's TCP connection is closed after its writes, and serve goes on" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_tcp_fail_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "id=1/0 EOF 63 id=3/0 2 Error.TooLarge stopped | served"
+}
+
+priv fn sv_cancel_client(ctl: ServerControl, tok: std.tasks.CancelToken) -> str needs { std.tasks.Tasks } {
+    let started = addr_text(ctl)
+    tok.cancel()
+    started
+}
+
+test "cancelling the scope stops serve" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let tok = std.tasks.scope_token()
+            let t = fork { sv_cancel_client(ctl,tok) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        "$text ${sv_stop(ctl,0)}"
+    }
+    assert out == "port true | served dns: server not started"
+}
+
+priv fn sv_listen_text(s: Server, addr: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    let fd = s.listen(addr) catch {
+        std.sys.IoError { kind, .. } => return "io $kind"
+        ServerError.AlreadyStarted => return ServerError.AlreadyStarted.to_string()
+        ServerError.NotStarted => return ServerError.NotStarted.to_string()
+        ServerError.DeadlineExceeded => return ServerError.DeadlineExceeded.to_string()
+        ServerError.ReuseUnsupported => return ServerError.ReuseUnsupported.to_string()
+        ServerError.HandlerFailed => return ServerError.HandlerFailed.to_string()
+        e => return e.to_string()
+    }
+    std.sys.Net.close_quiet(move fd)
+    "ok"
+}
+
+test "listen applies reuse_port over TCP as miekg does, and refuses it over UDP" {
+    let out = provide { std.sys.Host } {
+        let udp = Server { transport: .Udp, reuse_port: true }
+        let udp_both = Server { transport: .Udp, reuse_port: true, reuse_addr: true }
+        let first = Server { transport: .Tcp, reuse_port: true }
+        let fd = first.listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        let at = std.sys.SocketAddr.localhost(port)
+        let shared = sv_listen_text(first,at)
+        // Both set apply neither, as in miekg's listenTCP.
+        let both = sv_listen_text(Server { transport: .Tcp, reuse_port: true, reuse_addr: true },at)
+        let plain = sv_listen_text(Server { transport: .Tcp },at)
+        let v6 = sv_listen_text(Server { transport: .Tcp, family: .Ipv6 },at)
+        "${sv_listen_text(udp,std.sys.SocketAddr.localhost(0))} ${sv_listen_text(udp_both,std.sys.SocketAddr.localhost(0))} $shared ${both != "ok"} ${plain != "ok"} $v6"
+    }
+    assert out == "dns: ReusePort and ReuseAddr are not supported over UDP ok ok true true no suitable address found"
+}
+
+priv fn sv_none_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
+    let addr = sv_addr(ctl)
+    let start = std.sys.Clock.now()
+    let c = dial(.Tcp,addr)?
+    defer c.close_quiet()
+    c.set_deadline(ctx_deadline(3000))
+    "${sv_read(mut c)} ${sv_ms_since(start) < 1000}"
+}
+
+priv fn sv_none_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = sv_none_steps(ctl) catch {
+        std.sys.IoError { kind, .. } => "io $kind"
+        e => e.to_string()
+    }
+    "$out ${sv_stop(ctl,0)}"
+}
+
+test "max_tcp_queries below -1 reads no query, as miekg's loop" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.None } {
+        let s = Server { transport: .Tcp, max_tcp_queries: -2 }
+        let ctl = ServerControl.new()
+        defer ctl.close()
+        let fd = s.listen(std.sys.SocketAddr.localhost(0))?
+        let text = ""
+        scope {
+            let t = fork { sv_none_client(ctl) }
+            let served = sv_serve(s,move fd,ctl)
+            text = sv_text(t.join_ok(),served)
+        }
+        text
+    }
+    assert out == "EOF true stopped | served"
+}
+
+test "server errors print miekg's messages" {
+    assert ServerError.AlreadyStarted.to_string() == "dns: server already started"
+    assert ServerError.NotStarted.to_string() == "dns: server not started"
+    assert ServerError.DeadlineExceeded.to_string() == "context deadline exceeded"
+    assert ServerError.HandlerFailed.to_string() == "dns: handler failed"
+    // Accept and read errors served past, like miekg's Temporary().
+    for code in [std.os.EINTR,std.os.ECONNABORTED,std.os.ECONNRESET,std.os.ETIMEDOUT,std.os.EPROTO,std.os.ENOPROTOOPT,std.os.EHOSTUNREACH,std.os.ENETUNREACH] {
+        assert temporary(std.sys.io_of(code,""))
+    }
+    for code in [std.os.EBADF,std.os.EINVAL,std.os.EMFILE,std.os.ENOTSOCK] {
+        assert !temporary(std.sys.io_of(code,""))
+    }
+    let s = Server {}
+    assert s.transport == .Udp && s.udp_size == 0 && s.max_tcp_queries == 0
+    assert MAX_TCP_QUERIES == 128 && TCP_IDLE_TIMEOUT_MS == 8000 && MAX_TCP_CONNS == 512
+    let lim = tcp_limits(s,std.sys.SocketAddr.localhost(53))
+    assert lim.read_ns == 2000000000 && lim.write_ns == 2000000000 && lim.idle_ns == 8000000000
+    assert lim.limit == 128 && lim.max_conns == 512 && lim.max_queued == MAX_QUEUED
+    let unlimited = tcp_limits(Server { max_tcp_queries: -1, idle_timeout_ms: 5 },std.sys.SocketAddr.localhost(53))
+    assert unlimited.limit == -1 && unlimited.idle_ns == 5000000
+}

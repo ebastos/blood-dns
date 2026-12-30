@@ -105,17 +105,30 @@ test "writes after hijack are queued, and hijack does not close" {
     assert w.out.len() == 2 && w.hijacked && !w.closed
 }
 
-// The replies waiting on `client`, a bound UDP socket.
-priv fn wr_drain(client: std.os.Fd) -> Vec<Msg> needs { std.sys.Net } fails { std.sys.IoError, Error } {
+// The replies sent to `client`, a bound UDP socket: read until `want`
+// have come (or 2 s pass), then for a 50 ms quiet spell, so a late or
+// extra datagram is still counted (loopback delivery is not instant).
+priv fn wr_drain(client: std.os.Fd, want: u64) -> Vec<Msg> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Error } {
     std.sys.Net.set_nonblocking(client,true)?
     let got: Vec<Msg> = []
+    let start = std.sys.Clock.now()
+    let quiet_since = start
     loop {
         let b = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_from(client,mut b,65535) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => break
-            e => fail e
+        let r = try std.sys.Net.recv_from(client,mut b,65535)
+        match r {
+            .Ok(_) => {
+                got.push(unpack(b.view_of())?)
+                quiet_since = std.sys.Clock.now()
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                let now = std.sys.Clock.now()
+                if got.len() >= want && now-quiet_since >= 50000000 { break }
+                if now-start >= 2000000000 { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
         }
-        got.push(unpack(b.view_of())?)
     }
     got
 }
@@ -138,7 +151,7 @@ test "respond_udp_once sends every write in order and reports close and hijack" 
             rw.hijack()
         })?
         assert s == Served { action: .Accept, closed: true, hijacked: true }
-        let got = wr_drain(client)?
+        let got = wr_drain(client,2)?
         assert got.len() == 2 && got[0] == wr_answer(q) && got[1].answer[0].ttl == 9
     }
 }
@@ -162,7 +175,7 @@ test "respond_udp_once sends a failed handler's writes, then fails" {
             "ok"
         } catch { WriterError.AlreadyClosed => "closed", e => fail e }
         assert r == "closed"
-        assert wr_drain(client)?.len() == 2
+        assert wr_drain(client,2)?.len() == 2
     }
 }
 
@@ -181,7 +194,7 @@ test "respond_udp_once caps the queue at max_queued" {
             rw.write_msg(wr_answer(m))?
             outcome = try { rw.write_msg(wr_answer(m))?; "ok" } catch { WriterError.QueueFull => "full", e => fail e }
         },.None,2*one-1)?
-        assert outcome == "full" && wr_drain(client)?.len() == 1
+        assert outcome == "full" && wr_drain(client,1)?.len() == 1
     }
 }
 
@@ -197,11 +210,11 @@ test "respond_udp_once sends the reject reply without running the handler" {
         let _ = std.sys.Net.send_to(client,at,q.pack()?.view_of())?
         let s = respond_udp_once(server,at,{ rw, _ => rw.hijack() })?
         assert s == Served { action: .RejectNotImplemented, closed: false, hijacked: false }
-        let got = wr_drain(client)?
+        let got = wr_drain(client,1)?
         assert got.len() == 1 && got[0].rcode() == NOTIMP
         let _ = std.sys.Net.send_to(client,at,Msg.reply(q,NOERROR).pack()?.view_of())?
         let s2 = respond_udp_once(server,at,{ rw, _ => rw.hijack() })?
-        assert s2.action == .Ignore && !s2.hijacked && wr_drain(client)?.len() == 0
+        assert s2.action == .Ignore && !s2.hijacked && wr_drain(client,0)?.len() == 0
     }
 }
 
