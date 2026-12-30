@@ -13,6 +13,7 @@ priv fn wr_answer(m: Msg) -> Msg {
 
 test "writes after close fail with miekg's messages" {
     let w = wr_new(.Udp)
+    defer drop_writer(move w)
     let q = Msg.query(5,"a.example.",A)
     w.write_msg(wr_answer(q))?
     w.close()?
@@ -33,8 +34,10 @@ test "writes after close fail with miekg's messages" {
 test "write counts the TCP prefix and caps a frame at 65535 octets" {
     let big: Vec<u8> = Vec.filled(65536,0u8)
     let u = wr_new(.Udp)
+    defer drop_writer(move u)
     assert u.write(big.view_of())? == 65536
     let t = wr_new(.Tcp)
+    defer drop_writer(move t)
     let r = try { let _ = t.write(big.view_of())?; "ok" } catch { ConnError.MessageTooLarge => ConnError.MessageTooLarge.to_string(), e => fail e }
     assert r == "dns: message too large"
     assert t.out.len() == 0
@@ -49,6 +52,7 @@ test "write counts the TCP prefix and caps a frame at 65535 octets" {
 test "write_msg packs without compression unless asked" {
     let q = Msg.query(5,"a.example.",A)
     let w = wr_new(.Udp)
+    defer drop_writer(move w)
     w.write_msg(wr_answer(q))?
     w.write_msg(wr_answer(q),true)?
     assert w.out[0] == wr_answer(q).pack(false)?
@@ -59,13 +63,17 @@ test "write_msg packs without compression unless asked" {
 test "the writer reports the addresses it was given" {
     let peer = std.sys.SocketAddr.localhost(4053)
     let w = new_writer(.Udp,std.sys.SocketAddr.unspecified(53),.Some(peer))
+    defer drop_writer(move w)
     assert match w.local_addr() { .V4 { ip, port } => ip == std.sys.Ipv4Addr.UNSPECIFIED && port == 53, _ => false }
     assert match w.remote_addr() { .Some(.V4 { port, .. }) => port == 4053, _ => false }
-    assert wr_new(.Tcp).remote_addr().is_none()
+    let t = wr_new(.Tcp)
+    defer drop_writer(move t)
+    assert t.remote_addr().is_none()
 }
 
 test "the queue is capped at max_queued, TCP prefixes counted" {
     let t = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None,100)
+    defer drop_writer(move t)
     let fifty: Vec<u8> = Vec.filled(50,1u8)
     let rest: Vec<u8> = Vec.filled(46,2u8)
     assert t.write(fifty.view_of())? == 52
@@ -76,16 +84,20 @@ test "the queue is capped at max_queued, TCP prefixes counted" {
     assert full == "dns: response writes over the queue limit"
     assert t.out.len() == 2 && t.queued == 100
     let u = new_writer(.Udp,std.sys.SocketAddr.localhost(53),.None,10)
+    defer drop_writer(move u)
     let ten: Vec<u8> = Vec.filled(10,3u8)
     assert u.write(ten.view_of())? == 10
     let q = Msg.query(5,"a.example.",A)
     let over = try { u.write_msg(wr_answer(q))?; "ok" } catch { WriterError.QueueFull => "full", e => fail e }
     assert over == "full" && u.out.len() == 1 && u.queued == 10
-    assert MAX_QUEUED == 4194304 && wr_new(.Udp).max_queued == MAX_QUEUED
+    let d = wr_new(.Udp)
+    defer drop_writer(move d)
+    assert MAX_QUEUED == 4194304 && d.max_queued == MAX_QUEUED
 }
 
 test "a write_msg that fails to pack queues nothing and leaves the writer open" {
     let w = wr_new(.Tcp)
+    defer drop_writer(move w)
     let bad = Msg.query(5,"a.example.",A)
     bad.answer.push(RR { name: "${std.text.repeat("a",64)}.example.", ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
     bad.flags = bad.flags | QR
@@ -97,6 +109,7 @@ test "a write_msg that fails to pack queues nothing and leaves the writer open" 
 
 test "writes after hijack are queued, and hijack does not close" {
     let w = wr_new(.Tcp)
+    defer drop_writer(move w)
     let q = Msg.query(5,"a.example.",A)
     w.hijack()
     w.write_msg(wr_answer(q))?

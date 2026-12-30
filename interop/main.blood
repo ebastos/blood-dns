@@ -57,9 +57,9 @@ priv fn respond_reply(request: dns.Msg, i: u64, two: bool) -> dns.Msg {
 // Run the script in the first label of the question name, after its
 // first letter, recording each op's outcome: `m` writes a reply, `z`
 // two answers compressed, `w` the reply's octets with `write`, `b`
-// 70000 octets, `B` 65535, `c` closes, `h` hijacks and `x` fails the
-// handler (InvalidMessage).
-priv fn respond_script(mut w: dns.ResponseWriter, request: dns.Msg, mut log: Vec<str>) fails { dns.Error, dns.ConnError } {
+// 70000 octets, `B` 65535, `c` closes, `h` hijacks, `s` sleeps 200 ms
+// and `x` fails the handler (InvalidMessage).
+priv fn respond_script(mut w: dns.ResponseWriter, request: dns.Msg, mut log: Vec<str>) needs { std.sys.Clock } fails { dns.Error, dns.ConnError } {
     if request.question.len() != 1 { return }
     let name = request.question[0].name
     let label = name.split(".")[0]
@@ -73,6 +73,7 @@ priv fn respond_script(mut w: dns.ResponseWriter, request: dns.Msg, mut log: Vec
             else if op == "B" { let big: Vec<u8> = Vec.filled(65535,0u8); "n=${w.write(big.view_of())?}" }
             else if op == "c" { w.close()?; "ok" }
             else if op == "h" { w.hijack(); "ok" }
+            else if op == "s" { std.sys.Clock.sleep(std.time.millis(200)); "ok" }
             else if op == "x" { fail dns.Error.InvalidMessage }
             else { "?" }
         } catch {
@@ -149,7 +150,7 @@ priv fn responder(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std
 // A served line for the server loop: the ops respond_script ran, or
 // "fail" and them where it failed the handler, which is caught here so
 // the loop goes on as miekg's does.
-priv fn loop_handle(mut w: dns.ResponseWriter, q: dns.Msg) needs { std.sys.Stdio } fails { dns.Error, dns.ConnError, std.sys.IoError } {
+priv fn loop_handle(mut w: dns.ResponseWriter, q: dns.Msg) needs { std.sys.Stdio, std.sys.Clock } fails { dns.Error, dns.ConnError, std.sys.IoError } {
     let log: Vec<str> = []
     let failed = try { respond_script(mut w,q,mut log)?; false } catch {
         dns.Error.InvalidMessage => true
@@ -195,7 +196,7 @@ priv fn loop_stop(ctl: dns.ServerControl, ms: u32) -> str needs { std.sys.Clock 
 // loop_handle for serve: an Err (which serve counts, closing a TCP
 // connection) only if it fails other than by `x`, which miekg's handler
 // cannot.
-priv fn loop_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> needs { std.sys.Stdio } {
+priv fn loop_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock } {
     let ran: Option<()> = try loop_handle(mut w,q)
     if ran.is_none() { return .Err("loop_handle failed") }
     .Ok(())
@@ -203,13 +204,13 @@ priv fn loop_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> ne
 
 priv fn loop_arg(i: u64) -> u64 needs { std.sys.Env } { (try std.num.parse_u64(std.sys.Env.arg(i) ?? "0")).ok() ?? 0 }
 
-priv fn loop_serve(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.ServerError } {
+priv fn loop_serve(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dns.ServerError } {
     s.serve(move fd,ctl,{ w, q => loop_result(mut w,q) },.Some(std.sys.SocketAddr.localhost(0)))?
     "ok"
 }
 
-// serve-loop <udp|tcp> <max_tcp_queries> <read_ms> <idle_ms> <udp_size>:
-// a dns.Server on loopback running loop_handle, printing the port, a
+// serve-loop <udp|tcp> <max_tcp_queries> <read_ms> <idle_ms> <udp_size>
+// [max_queued] [workers]: a dns.Server on loopback running loop_handle, printing the port, a
 // line per request, the shutdown lines and "served <result>".
 priv fn server_loop() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dns.ConnError, dns.ServerError } {
     let s = dns.Server {
@@ -219,6 +220,8 @@ priv fn server_loop() needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.P
         read_timeout_ms: std.num.min(loop_arg(3),60000).to_u32(),
         idle_timeout_ms: std.num.min(loop_arg(4),60000).to_u32(),
         udp_size: std.num.min(loop_arg(5),65535).to_u16(),
+        max_queued: loop_arg(6),
+        workers: std.num.min(loop_arg(7),64),
     }
     let ctl = dns.ServerControl.new()
     defer ctl.close()

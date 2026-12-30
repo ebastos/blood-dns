@@ -30,17 +30,25 @@ pub fn WriterError.to_string(e: WriterError) -> str {
 /// write a datagram to the requester over UDP or a length-prefixed
 /// frame over TCP.
 ///
-/// The writes are sent in order once the handler returns, not as it
-/// makes them: Blood cannot hand a socket the server owns to a closure,
-/// and a UDP socket has one owner. So `write` reports what it would
-/// send, and a send that fails fails the `respond_` call, and its
-/// `Served` is lost, though the writes before it went out. The octets
-/// queued are capped at the call's `max_queued` (4 MiB by default),
-/// past which a write fails `.QueueFull`; an answer larger than that,
-/// such as a large AXFR, has to be streamed by the server loop instead
-/// (PLAN items 7d and 7e). `close` and `hijack` set flags the `Served`
-/// result reports; the caller owns the socket throughout.
-pub struct ResponseWriter {
+/// From the `respond_` calls and over UDP from `Server.serve`, the
+/// writes are sent in order once the handler returns, not as it makes
+/// them: Blood cannot hand a socket the server owns to a closure, and a
+/// UDP socket has one owner. So `write` reports what it would send, and
+/// a send that fails fails the `respond_` call, and its `Served` is
+/// lost, though the writes before it went out. The octets queued are
+/// capped at `max_queued` (4 MiB by default), past which a write fails
+/// `.QueueFull`. Over TCP from `Server.serve` each write is instead
+/// streamed to the server loop as it is made, as miekg sends it, so an
+/// answer of any size (a large AXFR) goes out, `max_queued` not applying
+/// (it caps the queue, and there is none): a write waits while the
+/// loop holds `STREAM_DEPTH` frames the client has not taken yet, and
+/// fails `ConnError.Closed` once the connection is gone (a deadline, a
+/// shutdown). `close` and `hijack` set flags the `Served` result
+/// reports; the caller owns the socket throughout.
+///
+/// A handler only borrows its writer (it is linear: it may hold the
+/// stream to the loop), so it cannot keep it past its return.
+pub linear struct ResponseWriter {
     /// `.Udp` or `.Tcp`, as the request came.
     pub transport: Transport,
     local: std.sys.SocketAddr,
@@ -52,13 +60,74 @@ pub struct ResponseWriter {
     max_queued: u64,
     closed: bool,
     hijacked: bool,
+    // Over TCP from Server.serve: the frames go to the loop as written.
+    stream: Option<Stream>,
 }
 
 /// The default `max_queued` of the `respond_` calls: 4 MiB.
 pub const MAX_QUEUED: u64 = 4194304
 
+/// The frames a streamed TCP answer may have waiting for the server
+/// loop, besides the two at most it is sending and the one a write
+/// hands over: up to about 64 KiB each, so a connection holds at most
+/// about 448 KiB of it.
+pub const STREAM_DEPTH: u64 = 4
+
+// What a worker streams to the server loop for one TCP request.
+priv enum StreamItem {
+    // A frame's payload, unprefixed.
+    Frame { data: Vec<u8> },
+    // The handler returned.
+    End { failed: bool, closed: bool, hijacked: bool },
+}
+
+// The worker's end of a streamed answer: the frames' channel, and the
+// loop's waker to tell it of each.
+priv linear struct Stream {
+    sink: std.sync.Sink<StreamItem>,
+    waker: std.sys.Waker,
+}
+
 priv fn new_writer(transport: Transport, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, max_queued: u64 = MAX_QUEUED) -> ResponseWriter {
-    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false }
+    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .None }
+}
+
+priv fn stream_writer(local: std.sys.SocketAddr, max_queued: u64, move stream: Stream) -> ResponseWriter {
+    ResponseWriter { transport: .Tcp, local, remote: .None, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .Some(stream) }
+}
+
+// Free a writer, its writes left unsent.
+priv fn drop_writer(move w: ResponseWriter) {
+    let ResponseWriter { stream, .. } = move w
+    match move stream {
+        .Some(st) => drop_stream(move st)
+        .None => ()
+    }
+}
+
+priv fn drop_stream(move st: Stream) {
+    let Stream { sink, waker } = move st
+    sink.release()
+    waker.release()
+}
+
+// The end of a streamed answer: what was queued (a reject reply), then
+// the handler's outcome, and the stream let go. False if the loop has
+// let the connection go.
+priv fn end_stream(move w: ResponseWriter, failed: bool) -> bool {
+    let ResponseWriter { out, closed, hijacked, stream, .. } = move w
+    let st = match move stream {
+        .Some(st) => st
+        .None => return false
+    }
+    let open = true
+    for packet in out {
+        if open { open = st.sink.send(.Frame { data: packet.clone() }).is_ok() }
+    }
+    if open { open = st.sink.send(.End { failed, closed, hijacked }).is_ok() }
+    st.waker.wake()
+    drop_stream(move st)
+    open
 }
 
 /// miekg `LocalAddr`: the address the caller gave the `respond_` call.
@@ -89,7 +158,10 @@ pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = 
 /// (over TCP, the 2-octet prefix too, as Go's `Write` counts them). Over
 /// TCP more than 65535 octets fails `ConnError.MessageTooLarge`; it
 /// fails `.WriteAfterClose` after `close`, and `.QueueFull` if it would
-/// take the octets queued past `max_queued`.
+/// take the octets queued past `max_queued`. On a TCP `Server.serve` it
+/// is not queued but streamed to the server loop, so `max_queued` does
+/// not apply, waiting while `STREAM_DEPTH` frames wait for the client,
+/// and fails `ConnError.Closed` once the loop has let the connection go.
 pub fn ResponseWriter.write(mut w: ResponseWriter, data: [u8]) -> u64 fails { WriterError, ConnError } {
     if w.closed { fail WriterError.WriteAfterClose }
     let n = match w.transport {
@@ -98,6 +170,17 @@ pub fn ResponseWriter.write(mut w: ResponseWriter, data: [u8]) -> u64 fails { Wr
             if data.len() > 65535 { fail ConnError.MessageTooLarge }
             data.len()+2
         }
+    }
+    match w.stream {
+        .Some(st) => {
+            // Not queued, so not capped: waits while the loop holds
+            // STREAM_DEPTH frames unsent.
+            let sent = st.sink.send(.Frame { data: data.to_vec() }).is_ok()
+            st.waker.wake()
+            if !sent { fail ConnError.Closed }
+            return n
+        }
+        .None => ()
     }
     if n > w.max_queued-w.queued { fail WriterError.QueueFull }
     w.out.push(data.to_vec())
@@ -148,6 +231,7 @@ pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut 
     let buf = std.bytes.Bytes.new()
     let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
     let w = new_writer(.Udp,local,.Some(peer.addr),max_queued)
+    defer drop_writer(move w)
     let (action, request) = respond_screen(buf.view_of(),mut w,accept)
     // A failed handler's writes are sent before its failure is raised,
     // as well as they go: the handler's failure is the one raised.
@@ -178,6 +262,7 @@ pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAdd
     defer close_waiter(mut wt)
     let input = read_request_frame(fd,mut wt)?
     let w = new_writer(.Tcp,local,remote,max_queued)
+    defer drop_writer(move w)
     let (action, request) = respond_screen(input.view_of(),mut w,accept)
     // As in respond_udp_once.
     let sent = false

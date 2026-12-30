@@ -73,6 +73,8 @@ func respondScript(w dns.ResponseWriter, r *dns.Msg) string {
 		case 'h':
 			w.Hijack()
 			hijacked = true
+		case 's':
+			time.Sleep(200 * time.Millisecond)
 		}
 		if err != nil {
 			out = err.Error()
@@ -337,4 +339,3 @@ func testRespond(t *testing.T, seed int64) {
 }
 
 func TestRespond(t *testing.T) { testRespond(t, 1) }
-

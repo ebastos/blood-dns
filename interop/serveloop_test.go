@@ -24,6 +24,8 @@ import (
 type loopConfig struct {
 	network                         string
 	maxQueries, readMs, idleMs, udp int
+	// Blood's max_queued and workers (miekg has neither).
+	maxQueued, workers int
 }
 
 // A long-running server under test.
@@ -147,7 +149,7 @@ func miekgLoop(t *testing.T, cfg loopConfig) *loopSide {
 
 // The Blood oracle's serve-loop: a dns.Server with the config.
 func bloodLoop(t *testing.T, cfg loopConfig) *loopSide {
-	cmd := oracleWithin(t, time.Minute, "serve-loop", cfg.network, strconv.Itoa(cfg.maxQueries), strconv.Itoa(cfg.readMs), strconv.Itoa(cfg.idleMs), strconv.Itoa(cfg.udp))
+	cmd := oracleWithin(t, time.Minute, "serve-loop", cfg.network, strconv.Itoa(cfg.maxQueries), strconv.Itoa(cfg.readMs), strconv.Itoa(cfg.idleMs), strconv.Itoa(cfg.udp), strconv.Itoa(cfg.maxQueued), strconv.Itoa(cfg.workers))
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -257,6 +259,17 @@ func loopOversize(id uint16) []byte {
 	return wire
 }
 
+// An UPDATE, answered NOTIMP by the accept check.
+func loopProbe() []byte {
+	q := new(dns.Msg).SetQuestion("probe.respond.example.", dns.TypeA)
+	q.Opcode = dns.OpcodeUpdate
+	wire, err := q.Pack()
+	if err != nil {
+		panic(err)
+	}
+	return wire
+}
+
 // One run's transcript: an event per line.
 type loopRun struct {
 	events []string
@@ -296,6 +309,8 @@ func loopCorpus(t *testing.T, s *loopSide, cfg loopConfig, r *rand.Rand, cases [
 	c.dial()
 	defer func() { c.co.Close() }()
 	queries := 0
+	// Whether the last query sent draws nothing (a response, ignored).
+	unanswered := false
 	for i, k := range cases {
 		if cfg.network == "udp" && r.Intn(10) == 0 {
 			c.send(loopOversize(uint16(i)))
@@ -314,6 +329,7 @@ func loopCorpus(t *testing.T, s *loopSide, cfg loopConfig, r *rand.Rand, cases [
 		}
 		c.send(k.wire)
 		queries++
+		unanswered = k.kind == "ignore"
 		writes := 0
 		line := ""
 		switch k.kind {
@@ -358,11 +374,21 @@ func loopCorpus(t *testing.T, s *loopSide, cfg loopConfig, r *rand.Rand, cases [
 	if cfg.network == "tcp" && queries == 0 {
 		c.send(cases[0].wire)
 		queries++
+		unanswered = cases[0].kind == "ignore"
 		if cases[0].kind == "accept" {
 			_, _ = s.line()
 		}
 		for k := respondWrites(cases[0].script, "accept 0 0 -"); k > 0; k-- {
 			_, _ = c.recv()
+		}
+	}
+	if cfg.network == "tcp" && unanswered {
+		// The ignored query may still be unread at the shutdown's close
+		// (in miekg too), which then sends a reset, not a FIN: an
+		// answered probe makes sure it was read.
+		c.send(loopProbe())
+		if _, err := c.recv(); err != nil {
+			t.Fatalf("probe: %v", err)
 		}
 	}
 	run.add("%s", s.shutdown(2000))

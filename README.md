@@ -1094,8 +1094,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     - The queue is capped at `max_queued` octets, TCP prefixes counted
       (an optional last argument, `dns.MAX_QUEUED`, 4 MiB, by
       default). A write past it fails `WriterError.QueueFull` and is
-      not queued. An answer larger than that, such as a big AXFR, has
-      to be streamed by the worker pool (PLAN item 7e).
+      not queued. An answer larger than that, such as a big AXFR,
+      streams on a TCP `dns.Server` (below).
     - A send that fails fails the call, where miekg's `Write` returns
       the error (an over-large UDP datagram, say); the writes before it
       went out, and the `Served` is lost.
@@ -1119,22 +1119,35 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     replies byte for byte.
 - `dns.Server` is miekg's long-running `Server`, over one UDP socket or
   one TCP listener (`Server.listen`, then `serve`; `listen_and_serve`
-  does both). It is a single-owner poll loop that runs the handler
-  inline (a worker pool is PLAN item 7e). Fields that are 0 take
+  does both). A poll loop owns every socket and `workers` tasks
+  (`dns.WORKERS`, 8, if 0; at most `dns.MAX_WORKERS`, 64) run the
+  handler, so `serve` needs `std.tasks.Tasks`. Fields that are 0 take
   miekg's defaults: `udp_size` 512, read and write timeouts 2 s, idle
   timeout 8 s, `max_tcp_queries` 128 (-1 for no limit).
   - A `dns.ServerControl` is made per `serve` and given to the tasks
     that may stop it: `wait_started` is miekg's `NotifyStartedFunc`,
     `shutdown(timeout_ms)` its `Shutdown` and `ShutdownContext`. A
     second shutdown fails `ServerError.NotStarted` (`dns: server not
-    started`), and connections still open at the deadline fail it
-    `DeadlineExceeded` (`context deadline exceeded`) and are closed.
+    started`). A shutdown waits for the answers being made or sent;
+    over UDP it stops reading and keeps the socket open for the
+    requests already read, as miekg. At the deadline the answers left
+    are cut off, and it fails `DeadlineExceeded` (`context deadline
+    exceeded`) then, while `serve` returns once the handlers do.
   - Over TCP the first query must come within the read timeout and
     each later one within the idle timeout of the last answer, one at a
     time; a frame under 12 octets counts as a query, unanswered. A
     connection closes after `max_tcp_queries`, a `close` or a `hijack`.
-    A slow handler puts off the other connections' deadlines and
-    accepts until it returns, as it runs inline (until 7e).
+    A slow handler holds up only its own request while a worker is
+    free; `workers` slow handlers, or slow readers of long answers,
+    hold them all. The `accept` check and its reject replies run in
+    the loop.
+  - Over TCP the writes stream to the loop as they are made, so a large
+    AXFR goes past `max_queued` (not applied): a write waits while
+    `dns.STREAM_DEPTH` (4) frames wait for a slow client, and fails
+    `ConnError.Closed` once the connection is gone. Over UDP the answer
+    is queued, and a datagram that comes while `dns.UDP_BACKLOG` (256)
+    wait for a worker is dropped. Up to 2 answers per worker are held,
+    so about 2 × `workers` × `max_queued` (64 MiB by default).
   - The handler returns a `Result` (a closure's forwarded `fails` row
     cannot be caught), so wrap one that fails as
     `{ w, r => try h(mut w,r) }`, collapsing several error types into
@@ -1142,24 +1155,29 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     panic: its writes are sent, then the TCP connection is closed or
     the datagram dropped. `ctl.handler_failures()` counts them and
     `ctl.last_handler_failure()` shows the last; with
-    `stop_on_handler_failure` set, `serve` instead stops and fails
-    `ServerError.HandlerFailed` (`dns: handler failed`).
+    `stop_on_handler_failure` set, `serve` instead stops once the
+    failed answer is sent (or cut off by a timeout) and fails
+    `ServerError.HandlerFailed` (`dns: handler failed`). The count
+    includes handlers that fail because a deadline or a shutdown cut
+    their connection; such a failure does not stop the server.
   - Accept and UDP read errors that miekg's `Temporary()` retries
     (timeouts, interrupts, aborted or reset connections, and Linux's
     pending network errors such as `EPROTO` and `EHOSTUNREACH`) are
     served past; out of descriptors, accepting pauses 100 ms.
   - Differences: a `hijack` closes the connection, as a Blood handler
     cannot keep the socket once it returns (miekg leaves it to the
-    handler). The write timeout is applied to the answer's frames
-    (miekg declares `WriteTimeout` but never sets it). At most
+    handler). Each frame must be sent within the write timeout of the
+    loop taking it from the handler, and the whole answer within
+    `answer_timeout_ms` (`dns.ANSWER_TIMEOUT_MS`, 60 s) of its first
+    frame; miekg declares `WriteTimeout` but never sets it, and has no
+    total bound. No other deadline runs while the handler does. At most
     `max_tcp_conns` connections (`dns.MAX_TCP_CONNS`, 512) are open at
     once, where miekg has no cap: past it the loop stops accepting and
     the kernel's backlog holds new ones. Memory is then bounded by
-    about `max_tcp_conns` times (`max_queued` + 64 KiB), 2 GiB with
-    the defaults. The read buffer is held while a connection is open;
-    the send buffer is released after an answer over 64 KiB. An answer
-    over `max_queued`, such as a large AXFR, fails `QueueFull`;
-    streaming it waits on the worker pool (7e).
+    about `max_tcp_conns` times 512 KiB (the frame read and
+    `STREAM_DEPTH` + 3 answer frames), 256 MiB with the defaults. The
+    read buffer is held while a connection is open; the send buffer is
+    released after an answer over 64 KiB.
   - `reuse_port` and `reuse_addr` apply over TCP (neither with both, as
     in miekg); over UDP std cannot set them, so `listen` with exactly
     one of them set fails `ServerError.ReuseUnsupported`.
@@ -1169,6 +1187,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     oversize UDP queries cut to FORMERR, short frames, closes and
     `MaxTCPQueries` over TCP, the read and idle timeouts (a trickled
     frame and a partial one included) and shutdown.
+    `TestServerLoopConcurrent` runs 8 clients at once, a slow handler
+    beside quick ones and a 4 MB streamed answer on both servers.
 
 ### Client API map
 
@@ -1252,7 +1272,10 @@ PLAN item 7, miekg server names and their Blood names, so far:
 | `MaxTCPQueries`                | `max_tcp_queries`                     |
 | `ReusePort`, `ReuseAddr`       | `reuse_port`, `reuse_addr` (TCP only) |
 | `Server.MsgAcceptFunc`         | `Server.accept`                       |
-| (none)                         | `max_tcp_conns`, `max_queued`         |
+| (none)                         | `max_tcp_conns`, `max_queued`,        |
+|                                | `answer_timeout_ms`                   |
+| a goroutine per request        | `workers` tasks (`dns.WORKERS`)       |
+| AXFR written with `Write`      | `w.write` streams over TCP serve      |
 | (none)                         | `stop_on_handler_failure`,            |
 |                                | `ctl.handler_failures()`,             |
 |                                | `ctl.last_handler_failure()`          |
