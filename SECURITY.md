@@ -12,6 +12,7 @@ reporting:
 
 <https://github.com/ebastos/blood-dns/security/advisories/new>
 
+If that page is unavailable to you, email <eb@fluxmail.xyz> instead.
 Do not open a public issue for a suspected vulnerability.
 
 Please include the affected version, a minimal input or reproducer (wire
