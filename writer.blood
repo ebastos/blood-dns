@@ -1,0 +1,218 @@
+namespace dns
+
+/// The errors of a `ResponseWriter` used after `close`, with miekg's
+/// messages.
+@derive(Copy, Eq, Show)
+pub enum WriterError {
+    /// miekg's `WriteMsg called after Close`.
+    WriteMsgAfterClose,
+    /// miekg's `Write called after Close`.
+    WriteAfterClose,
+    /// miekg's `connection already closed`: a second `close`.
+    AlreadyClosed,
+    /// Blood extra: a write that would take the octets queued past the
+    /// `respond_` call's `max_queued`. Nothing of it is queued.
+    QueueFull,
+}
+
+pub fn WriterError.to_string(e: WriterError) -> str {
+    match e {
+        .WriteMsgAfterClose => "dns: WriteMsg called after Close",
+        .WriteAfterClose => "dns: Write called after Close",
+        .AlreadyClosed => "dns: connection already closed",
+        .QueueFull => "dns: response writes over the queue limit",
+    }
+}
+
+/// miekg `ResponseWriter`: what a handler run by `respond_udp_once` or
+/// `respond_tcp_once` answers through. `write_msg` and `write` may be
+/// called any number of times (an AXFR answer is many messages), each
+/// write a datagram to the requester over UDP or a length-prefixed
+/// frame over TCP.
+///
+/// The writes are sent in order once the handler returns, not as it
+/// makes them: Blood cannot hand a socket the server owns to a closure,
+/// and a UDP socket has one owner. So `write` reports what it would
+/// send, and a send that fails fails the `respond_` call, and its
+/// `Served` is lost, though the writes before it went out. The octets
+/// queued are capped at the call's `max_queued` (4 MiB by default),
+/// past which a write fails `.QueueFull`; an answer larger than that,
+/// such as a large AXFR, has to be streamed by the server loop instead
+/// (PLAN items 7d and 7e). `close` and `hijack` set flags the `Served`
+/// result reports; the caller owns the socket throughout.
+pub struct ResponseWriter {
+    /// `.Udp` or `.Tcp`, as the request came.
+    pub transport: Transport,
+    local: std.sys.SocketAddr,
+    remote: Option<std.sys.SocketAddr>,
+    // The datagrams or frame payloads to send, in order.
+    out: Vec<Vec<u8>>,
+    // The octets `out` will send (TCP prefixes included), and the cap.
+    queued: u64,
+    max_queued: u64,
+    closed: bool,
+    hijacked: bool,
+}
+
+/// The default `max_queued` of the `respond_` calls: 4 MiB.
+pub const MAX_QUEUED: u64 = 4194304
+
+priv fn new_writer(transport: Transport, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, max_queued: u64 = MAX_QUEUED) -> ResponseWriter {
+    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false }
+}
+
+/// miekg `LocalAddr`: the address the caller gave the `respond_` call.
+/// Blood's std has no `getsockname`, so for a socket bound to a wildcard
+/// address (`0.0.0.0`, `::`) it is whatever the caller passes, typically
+/// the wildcard, not the address the request arrived at, which miekg
+/// reports for TCP and for UDP with its session control messages.
+pub fn ResponseWriter.local_addr(w: ResponseWriter) -> std.sys.SocketAddr { w.local }
+
+/// miekg `RemoteAddr`: the sender of a UDP request, or the address the
+/// caller gave `respond_tcp_once`, if any (Blood's std has no
+/// `getpeername`, and `accept` drops the peer). UDP replies go to the
+/// sender with a plain `send_to`, so on a multihomed host with a
+/// wildcard socket their source is the kernel's choice, where miekg
+/// replies from the address the request was sent to.
+pub fn ResponseWriter.remote_addr(w: ResponseWriter) -> Option<std.sys.SocketAddr> { w.remote }
+
+/// miekg `WriteMsg`: pack `m` and `write` it, with compression only if
+/// asked (miekg packs with `m.Compress`, false unless set). It fails
+/// `.WriteMsgAfterClose` after `close`.
+pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = false) fails { Error, WriterError, ConnError } {
+    if w.closed { fail WriterError.WriteMsgAfterClose }
+    let packet = m.pack(compress)?
+    let _ = w.write(packet.view_of())?
+}
+
+/// miekg `Write`: send `data` as it is, returning the octets it sends
+/// (over TCP, the 2-octet prefix too, as Go's `Write` counts them). Over
+/// TCP more than 65535 octets fails `ConnError.MessageTooLarge`; it
+/// fails `.WriteAfterClose` after `close`, and `.QueueFull` if it would
+/// take the octets queued past `max_queued`.
+pub fn ResponseWriter.write(mut w: ResponseWriter, data: [u8]) -> u64 fails { WriterError, ConnError } {
+    if w.closed { fail WriterError.WriteAfterClose }
+    let n = match w.transport {
+        .Udp => data.len()
+        .Tcp => {
+            if data.len() > 65535 { fail ConnError.MessageTooLarge }
+            data.len()+2
+        }
+    }
+    if n > w.max_queued-w.queued { fail WriterError.QueueFull }
+    w.out.push(data.to_vec())
+    w.queued += n
+    n
+}
+
+/// miekg `Close`: no more writes. Over UDP it leaves the socket alone,
+/// as miekg's does (it is the listener); over TCP `Served.closed` tells
+/// the caller to close the connection once the writes are sent. A second
+/// `close` fails `.AlreadyClosed`.
+pub fn ResponseWriter.close(mut w: ResponseWriter) fails { WriterError } {
+    if w.closed { fail WriterError.AlreadyClosed }
+    w.closed = true
+}
+
+/// miekg `Hijack`: the server is to do nothing more with the connection
+/// (`Served.hijacked`). The caller owns the socket in any case; after a
+/// hijack it is the caller's to keep, read or close, not a server loop's
+/// to read on. The writes queued, before or after the hijack, are sent
+/// first, and a `close` with it is reported too (`Served.closed`).
+pub fn ResponseWriter.hijack(mut w: ResponseWriter) { w.hijacked = true }
+
+/// What a `respond_` call did: the `accept` action taken, and whether
+/// the handler closed or hijacked the writer (false unless it ran).
+@derive(Copy, Eq, Show)
+pub struct Served {
+    pub action: MsgAcceptAction,
+    pub closed: bool,
+    pub hijacked: bool,
+}
+
+/// Handle one datagram on a caller-owned bound UDP socket, as miekg's
+/// server does with a `Handler`: `accept` as in `serve_udp_once`, then
+/// `handler` answers through a `ResponseWriter` (none, one or many
+/// datagrams). Unlike `serve_udp_once` nothing is checked or truncated:
+/// a reply over the requester's size is the handler's to `truncate`, as
+/// in miekg. `local` is what `ResponseWriter.local_addr` reports, and
+/// `max_queued` caps the octets the handler may queue.
+///
+/// If the handler fails, what it queued is sent before the failure is
+/// raised, as miekg's writes are on the wire by then; a send failing
+/// then stops the sends, and the handler's failure is the one raised. A send that fails
+/// fails the call, after the writes before it went out, and the
+/// `Served` is lost.
+pub fn respond_udp_once(fd: std.os.Fd, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> () fails E, accept: Option<fn(Header) -> MsgAcceptAction> = .None, max_queued: u64 = MAX_QUEUED) -> Served
+    needs { std.sys.Net } fails { std.sys.IoError, Error, E } {
+    let buf = std.bytes.Bytes.new()
+    let peer = std.sys.Net.recv_from(fd,mut buf,65535)?
+    let w = new_writer(.Udp,local,.Some(peer.addr),max_queued)
+    let (action, request) = respond_screen(buf.view_of(),mut w,accept)?
+    // A failed handler's writes are sent before its failure is raised,
+    // as well as they go: the handler's failure is the one raised.
+    let sent = false
+    defer if !sent { send_datagrams(fd,peer.addr,w.out) ?? () }
+    match move request {
+        .Some(r) => handler(mut w,r)?
+        .None => ()
+    }
+    sent = true
+    send_datagrams(fd,peer.addr,w.out)?
+    Served { action, closed: w.closed, hijacked: w.hijacked }
+}
+
+/// Handle one frame on a caller-owned connected TCP socket, left
+/// nonblocking, as `respond_udp_once` does; `remote` is what
+/// `ResponseWriter.remote_addr` reports. `timeout_ms` bounds the read
+/// of the request, and then again, from when the handler returns, the
+/// writes. The frames are sent before it returns, a failed handler's
+/// too; on `Served.closed` or `.hijacked` the caller is to read no more
+/// requests from the connection.
+pub fn respond_tcp_once(fd: std.os.Fd, timeout_ms: u32, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, handler: (mut ResponseWriter, Msg) -> () fails E, accept: Option<fn(Header) -> MsgAcceptAction> = .None, max_queued: u64 = MAX_QUEUED) -> Served
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error, E } {
+    if timeout_ms == 0 { fail .InvalidTimeout }
+    let timeout = timeout_ms.to_u64()*1000000
+    std.sys.Net.set_nonblocking(fd,true)?
+    let wt = open_waiter(fd,std.sys.Clock.now()+timeout)?
+    defer close_waiter(mut wt)
+    let input = read_request_frame(fd,mut wt)?
+    let w = new_writer(.Tcp,local,remote,max_queued)
+    let (action, request) = respond_screen(input.view_of(),mut w,accept)?
+    // As in respond_udp_once.
+    let sent = false
+    defer if !sent { send_frames(fd,mut wt,timeout,w.out) ?? () }
+    match move request {
+        .Some(r) => handler(mut w,r)?
+        .None => ()
+    }
+    sent = true
+    send_frames(fd,mut wt,timeout,w.out)?
+    Served { action, closed: w.closed, hijacked: w.hijacked }
+}
+
+// Screen `wire`: the action taken, and the request if the handler is
+// to run; a reject reply is queued.
+priv fn respond_screen(wire: [u8], mut w: ResponseWriter, accept: Option<fn(Header) -> MsgAcceptAction>) -> (MsgAcceptAction, Option<Msg>) fails { Error } {
+    match move screen(wire,accept)? {
+        .Silent => (.Ignore, .None)
+        .Reply { action, wire: reply } => {
+            // Sent as miekg's WriteMsg sends it, outside the cap.
+            w.out.push(reply)
+            (action, .None)
+        }
+        .Handle { request } => (.Accept, .Some(request))
+    }
+}
+
+priv fn send_datagrams(fd: std.os.Fd, to: std.sys.SocketAddr, out: Vec<Vec<u8>>) needs { std.sys.Net } fails { std.sys.IoError } {
+    for packet in out { let _ = std.sys.Net.send_to(fd,to,packet.view_of())? }
+}
+
+// Write the frames, within `timeout` from now: the handler's time is not
+// the writes'.
+priv fn send_frames(fd: std.os.Fd, mut wt: Waiter, timeout: u64, out: Vec<Vec<u8>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    wt.deadline = std.sys.Clock.now()+timeout
+    for packet in out { write_frame(fd,mut wt,packet.view_of())? }
+}

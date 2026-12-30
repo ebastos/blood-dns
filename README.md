@@ -1069,6 +1069,54 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     serve helper as `{ q => mux.serve_func(q) }`.
   - `TestServeMux` runs random handle, remove and serve scripts against
     miekg's `ServeMux`, comparing the handler matched and the reply.
+- `dns.respond_udp_once(fd, local, handler)` and
+  `dns.respond_tcp_once(fd, ms, local, remote, handler)` run a miekg
+  `Handler`: `handler(mut w, request)` answers through a
+  `dns.ResponseWriter`, miekg's, with `write_msg(m)` (uncompressed
+  unless `write_msg(m, true)`, as miekg packs with `m.Compress`),
+  `write(octets)`, `close()`, `hijack()`, `local_addr()` and
+  `remote_addr()`. They screen the request as the serve helpers do,
+  with the same `accept`, and return `dns.Served`: the action, and
+  whether the handler closed or hijacked the writer (both, if both).
+  - A handler may write none, one or many messages; nothing is checked
+    or truncated (`Msg.truncate` is the handler's, as in miekg). The
+    handler's failures, with any type, are the call's, raised once
+    what it queued is sent (miekg's writes are on the wire by then;
+    if a send fails then, the handler's failure is still the one).
+  - Writes after `close` fail `dns.WriterError` (`WriteMsg called
+    after Close`, `Write called after Close`), and so does a second
+    `close` (`connection already closed`). Over TCP `write` counts the
+    2-octet prefix, as Go's does, and over 65535 octets fails
+    `ConnError.MessageTooLarge`. A `write_msg` that fails to pack
+    queues nothing.
+  - Differences: the writes are queued and sent when the handler
+    returns, in order, since a closure cannot hold the socket.
+    - The queue is capped at `max_queued` octets, TCP prefixes counted
+      (an optional last argument, `dns.MAX_QUEUED`, 4 MiB, by
+      default). A write past it fails `WriterError.QueueFull` and is
+      not queued. An answer larger than that, such as a big AXFR, has
+      to be streamed by the server loop (PLAN items 7d and 7e).
+    - A send that fails fails the call, where miekg's `Write` returns
+      the error (an over-large UDP datagram, say); the writes before it
+      went out, and the `Served` is lost.
+    - Over TCP the request read and then the writes each get the
+      timeout, the writes from when the handler returns.
+    - The caller owns the socket. `close` over TCP sets
+      `Served.closed` for it to close the connection; over UDP it
+      leaves the socket alone, as miekg's does. After `hijack` the
+      connection is the caller's to keep using, not a loop's to read
+      on; the writes queued, before or after the hijack, go out first.
+    - Blood's std has no `getsockname` or `getpeername`: `local_addr`
+      is the `local` given, so a wildcard (`0.0.0.0`) for a wildcard
+      socket, not the address the request came to; `remote_addr` is
+      the UDP sender or the TCP `remote` given (an `Option`, as
+      `accept` drops the peer). UDP replies use a plain `send_to`, so
+      on a multihomed host their source is the kernel's choice, where
+      miekg replies from the address the request was sent to.
+  - `TestRespond` runs random scripts of writes, closes, hijacks and
+    handler failures on miekg's server and on Blood's, over UDP and
+    TCP, comparing each step's outcome and error, the flags and the
+    replies byte for byte.
 
 ### Client API map
 
@@ -1133,6 +1181,15 @@ PLAN item 7, miekg server names and their Blood names, so far:
 |                                | `dns.HandlerFunc { f }`               |
 | `DefaultServeMux`, `Handle`,   | not ported: no package-level mutable  |
 | `HandleFunc`, `HandleRemove`   | state; make a `ServeMux` and pass it  |
+| `Handler.ServeDNS(w, r)`       | `handler(mut w, request)` on          |
+|                                | `respond_udp_once`, `respond_tcp_once`|
+| `ResponseWriter`               | `dns.ResponseWriter`                  |
+| `WriteMsg`, `Write`            | `w.write_msg(m)`, `w.write(octets)`   |
+| `LocalAddr`, `RemoteAddr`      | `w.local_addr()`, `w.remote_addr()`   |
+| `Close`, `Hijack`              | `w.close()`, `w.hijack()`, then       |
+|                                | `Served.closed`, `Served.hijacked`    |
+| `TsigStatus`, `TsigTimersOnly` | PLAN item 7f (TSIG on the server)     |
+| `ConnectionStater`             | blocked, as `tcp-tls`                 |
 
 ## Verification
 

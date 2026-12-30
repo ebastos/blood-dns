@@ -1,0 +1,258 @@
+namespace dns
+
+priv fn wr_new(transport: Transport) -> ResponseWriter {
+    new_writer(transport,std.sys.SocketAddr.localhost(53),.None)
+}
+
+priv fn wr_answer(m: Msg) -> Msg {
+    let r = Msg.reply(m,NOERROR)
+    r.answer.push(RR { name: m.question[0].name.clone(), ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    r.answer.push(RR { name: m.question[0].name.clone(), ttl: 2, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    r
+}
+
+test "writes after close fail with miekg's messages" {
+    let w = wr_new(.Udp)
+    let q = Msg.query(5,"a.example.",A)
+    w.write_msg(wr_answer(q))?
+    w.close()?
+    let wm = try { w.write_msg(wr_answer(q))?; "ok" } catch { WriterError.WriteMsgAfterClose => WriterError.WriteMsgAfterClose.to_string(), e => fail e }
+    assert wm == "dns: WriteMsg called after Close"
+    let raw: Vec<u8> = [1, 2, 3]
+    let wr = try { let _ = w.write(raw.view_of())?; "ok" } catch { WriterError.WriteAfterClose => WriterError.WriteAfterClose.to_string(), e => fail e }
+    assert wr == "dns: Write called after Close"
+    let again = try { w.close()?; "ok" } catch { e => e.to_string() }
+    assert again == "dns: connection already closed"
+    assert WriterError.WriteMsgAfterClose.to_string() == "dns: WriteMsg called after Close"
+    assert WriterError.WriteAfterClose.to_string() == "dns: Write called after Close"
+    assert WriterError.AlreadyClosed.to_string() == "dns: connection already closed"
+    // The write before close stays queued.
+    assert w.out.len() == 1
+}
+
+test "write counts the TCP prefix and caps a frame at 65535 octets" {
+    let big: Vec<u8> = Vec.filled(65536,0u8)
+    let u = wr_new(.Udp)
+    assert u.write(big.view_of())? == 65536
+    let t = wr_new(.Tcp)
+    let r = try { let _ = t.write(big.view_of())?; "ok" } catch { ConnError.MessageTooLarge => ConnError.MessageTooLarge.to_string(), e => fail e }
+    assert r == "dns: message too large"
+    assert t.out.len() == 0
+    big.truncate(65535)
+    assert t.write(big.view_of())? == 65537
+    let small: Vec<u8> = [9, 8]
+    assert t.write(small.view_of())? == 4
+    // Queued unframed; respond_tcp_once frames them.
+    assert t.out.len() == 2 && t.out[1] == small
+}
+
+test "write_msg packs without compression unless asked" {
+    let q = Msg.query(5,"a.example.",A)
+    let w = wr_new(.Udp)
+    w.write_msg(wr_answer(q))?
+    w.write_msg(wr_answer(q),true)?
+    assert w.out[0] == wr_answer(q).pack(false)?
+    assert w.out[1] == wr_answer(q).pack(true)?
+    assert w.out[1].len() < w.out[0].len()
+}
+
+test "the writer reports the addresses it was given" {
+    let peer = std.sys.SocketAddr.localhost(4053)
+    let w = new_writer(.Udp,std.sys.SocketAddr.unspecified(53),.Some(peer))
+    assert match w.local_addr() { .V4 { ip, port } => ip == std.sys.Ipv4Addr.UNSPECIFIED && port == 53, _ => false }
+    assert match w.remote_addr() { .Some(.V4 { port, .. }) => port == 4053, _ => false }
+    assert wr_new(.Tcp).remote_addr().is_none()
+}
+
+test "the queue is capped at max_queued, TCP prefixes counted" {
+    let t = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None,100)
+    let fifty: Vec<u8> = Vec.filled(50,1u8)
+    let rest: Vec<u8> = Vec.filled(46,2u8)
+    assert t.write(fifty.view_of())? == 52
+    // Exactly at the cap is fine.
+    assert t.write(rest.view_of())? == 48
+    let empty: Vec<u8> = []
+    let full = try { let _ = t.write(empty.view_of())?; "ok" } catch { WriterError.QueueFull => WriterError.QueueFull.to_string(), e => fail e }
+    assert full == "dns: response writes over the queue limit"
+    assert t.out.len() == 2 && t.queued == 100
+    let u = new_writer(.Udp,std.sys.SocketAddr.localhost(53),.None,10)
+    let ten: Vec<u8> = Vec.filled(10,3u8)
+    assert u.write(ten.view_of())? == 10
+    let q = Msg.query(5,"a.example.",A)
+    let over = try { u.write_msg(wr_answer(q))?; "ok" } catch { WriterError.QueueFull => "full", e => fail e }
+    assert over == "full" && u.out.len() == 1 && u.queued == 10
+    assert MAX_QUEUED == 4194304 && wr_new(.Udp).max_queued == MAX_QUEUED
+}
+
+test "a write_msg that fails to pack queues nothing and leaves the writer open" {
+    let w = wr_new(.Tcp)
+    let bad = Msg.query(5,"a.example.",A)
+    bad.answer.push(RR { name: "${std.text.repeat("a",64)}.example.", ttl: 1, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    bad.flags = bad.flags | QR
+    let r = try { w.write_msg(bad)?; "ok" } catch { Error.InvalidName => "name", e => fail e }
+    assert r == "name" && w.out.len() == 0 && w.queued == 0
+    w.write_msg(wr_answer(Msg.query(5,"a.example.",A)))?
+    assert w.out.len() == 1
+}
+
+test "writes after hijack are queued, and hijack does not close" {
+    let w = wr_new(.Tcp)
+    let q = Msg.query(5,"a.example.",A)
+    w.hijack()
+    w.write_msg(wr_answer(q))?
+    let raw: Vec<u8> = [1, 2]
+    assert w.write(raw.view_of())? == 4
+    assert w.out.len() == 2 && w.hijacked && !w.closed
+}
+
+// The replies waiting on `client`, a bound UDP socket.
+priv fn wr_drain(client: std.os.Fd) -> Vec<Msg> needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    std.sys.Net.set_nonblocking(client,true)?
+    let got: Vec<Msg> = []
+    loop {
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(client,mut b,65535) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            e => fail e
+        }
+        got.push(unpack(b.view_of())?)
+    }
+    got
+}
+
+test "respond_udp_once sends every write in order and reports close and hijack" {
+    let q = Msg.query(5,"a.example.",A)
+    provide { std.sys.Host } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let _ = std.sys.Net.send_to(client,at,q.pack()?.view_of())?
+        let s = respond_udp_once(server,at,{ rw, m =>
+            rw.write_msg(wr_answer(m))?
+            let second = wr_answer(m)
+            second.answer[0].ttl = 9
+            rw.write_msg(second,true)?
+            rw.close()?
+            rw.hijack()
+        })?
+        assert s == Served { action: .Accept, closed: true, hijacked: true }
+        let got = wr_drain(client)?
+        assert got.len() == 2 && got[0] == wr_answer(q) && got[1].answer[0].ttl == 9
+    }
+}
+
+test "respond_udp_once sends a failed handler's writes, then fails" {
+    let q = Msg.query(5,"a.example.",A)
+    provide { std.sys.Host } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let _ = std.sys.Net.send_to(client,at,q.pack()?.view_of())?
+        let r = try {
+            let _ = respond_udp_once(server,at,{ rw, m =>
+                rw.write_msg(wr_answer(m))?
+                rw.write_msg(wr_answer(m))?
+                rw.close()?
+                rw.close()?
+            })?
+            "ok"
+        } catch { WriterError.AlreadyClosed => "closed", e => fail e }
+        assert r == "closed"
+        assert wr_drain(client)?.len() == 2
+    }
+}
+
+test "respond_udp_once caps the queue at max_queued" {
+    let q = Msg.query(5,"a.example.",A)
+    let one = wr_answer(q).pack(false)?.len()
+    provide { std.sys.Host } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let _ = std.sys.Net.send_to(client,at,q.pack()?.view_of())?
+        let outcome = ""
+        let _ = respond_udp_once(server,at,{ rw, m =>
+            rw.write_msg(wr_answer(m))?
+            outcome = try { rw.write_msg(wr_answer(m))?; "ok" } catch { WriterError.QueueFull => "full", e => fail e }
+        },.None,2*one-1)?
+        assert outcome == "full" && wr_drain(client)?.len() == 1
+    }
+}
+
+test "respond_udp_once sends the reject reply without running the handler" {
+    let q = Msg.query(5,"a.example.",A)
+    q.flags = q.flags | (UPDATE << 11)
+    provide { std.sys.Host } {
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        let _ = std.sys.Net.send_to(client,at,q.pack()?.view_of())?
+        let s = respond_udp_once(server,at,{ rw, _ => rw.hijack() })?
+        assert s == Served { action: .RejectNotImplemented, closed: false, hijacked: false }
+        let got = wr_drain(client)?
+        assert got.len() == 1 && got[0].rcode() == NOTIMP
+        let _ = std.sys.Net.send_to(client,at,Msg.reply(q,NOERROR).pack()?.view_of())?
+        let s2 = respond_udp_once(server,at,{ rw, _ => rw.hijack() })?
+        assert s2.action == .Ignore && !s2.hijacked && wr_drain(client)?.len() == 0
+    }
+}
+
+test "respond_tcp_once sends a failed handler's frames, then fails" {
+    let q = Msg.query(5,"a.example.",A)
+    provide { std.sys.Host, dns.TsigProvider.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let conn = dial(.Tcp,at)?
+        defer conn.close_quiet()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        conn.write_msg(q) catch { e => fail Error.InvalidMessage }
+        let r = try {
+            let _ = respond_tcp_once(peer,2000,at,.None,{ rw, m =>
+                rw.write_msg(wr_answer(m))?
+                rw.write_msg(wr_answer(m))?
+                rw.close()?
+                rw.close()?
+            })?
+            "ok"
+        } catch { WriterError.AlreadyClosed => "closed", e => fail e }
+        assert r == "closed"
+        conn.set_read_deadline(.Some(std.sys.Clock.now()+2000000000))
+        let a = conn.read_msg() catch { e => fail Error.InvalidMessage }
+        let b = conn.read_msg() catch { e => fail Error.InvalidMessage }
+        assert a == wr_answer(q) && b == wr_answer(q)
+    }
+}
+
+test "respond_tcp_once gives the writes their own timeout after a slow handler" {
+    let q = Msg.query(5,"a.example.",A)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, dns.TsigProvider.None } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let conn = dial(.Tcp,at)?
+        defer conn.close_quiet()
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        conn.write_msg(q) catch { e => fail Error.InvalidMessage }
+        // The handler outlasts the 100 ms the request had (on the test
+        // clock, which the waits read).
+        let s = respond_tcp_once(peer,100,at,.None,{ rw, m =>
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            rw.write_msg(wr_answer(m))?
+        })?
+        assert s.action == .Accept
+        conn.set_read_deadline(.None)
+        let a = conn.read_msg() catch { e => fail Error.InvalidMessage }
+        assert a == wr_answer(q)
+    }
+}

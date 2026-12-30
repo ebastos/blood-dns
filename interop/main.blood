@@ -42,6 +42,110 @@ priv fn server(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std.sy
     }
 }
 
+// The reply op `i` of a `respond` script writes: an authoritative reply
+// with an A record of TTL 100+i, or two for `two`.
+priv fn respond_reply(request: dns.Msg, i: u64, two: bool) -> dns.Msg {
+    let m = dns.Msg.reply(request,dns.NOERROR)
+    m.flags = m.flags | dns.AA
+    let n: u64 = if two { 2 } else { 1 }
+    for k in 0..n {
+        m.answer.push(dns.RR { name: request.question[0].name.clone(), ttl: (100+i+k).to_u32(), data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    }
+    m
+}
+
+// Run the script in the first label of the question name, after its
+// first letter, recording each op's outcome: `m` writes a reply, `z`
+// two answers compressed, `w` the reply's octets with `write`, `b`
+// 70000 octets, `B` 65535, `c` closes, `h` hijacks and `x` fails the
+// handler (InvalidMessage).
+priv fn respond_script(mut w: dns.ResponseWriter, request: dns.Msg, mut log: Vec<str>) fails { dns.Error, dns.ConnError } {
+    if request.question.len() != 1 { return }
+    let name = request.question[0].name
+    let label = name.split(".")[0]
+    for i in 1..label.len() {
+        let op = label[i..i+1]
+        let outcome = try {
+            if op == "m" { w.write_msg(respond_reply(request,i,false))?; "ok" }
+            else if op == "z" { w.write_msg(respond_reply(request,i,true),true)?; "ok" }
+            else if op == "w" { "n=${w.write(respond_reply(request,i,false).pack(false)?.view_of())?}" }
+            else if op == "b" { let big: Vec<u8> = Vec.filled(70000,0u8); "n=${w.write(big.view_of())?}" }
+            else if op == "B" { let big: Vec<u8> = Vec.filled(65535,0u8); "n=${w.write(big.view_of())?}" }
+            else if op == "c" { w.close()?; "ok" }
+            else if op == "h" { w.hijack(); "ok" }
+            else if op == "x" { fail dns.Error.InvalidMessage }
+            else { "?" }
+        } catch {
+            dns.WriterError.WriteMsgAfterClose => dns.WriterError.WriteMsgAfterClose.to_string()
+            dns.WriterError.WriteAfterClose => dns.WriterError.WriteAfterClose.to_string()
+            dns.WriterError.AlreadyClosed => dns.WriterError.AlreadyClosed.to_string()
+            dns.WriterError.QueueFull => dns.WriterError.QueueFull.to_string()
+            dns.ConnError.MessageTooLarge => dns.ConnError.MessageTooLarge.to_string()
+            e => fail e
+        }
+        log.push(outcome)
+    }
+}
+
+priv fn served_line(s: dns.Served, log: Vec<str>) -> str {
+    let c = if s.closed { "1" } else { "0" }
+    let h = if s.hijacked { "1" } else { "0" }
+    let ops = if log.is_empty() { "-" } else { std.text.join(log,",") }
+    "${action_name(s.action)} $c $h $ops\n"
+}
+
+// The line for a handler failed by `x`: the Served is lost.
+priv fn failed_line(log: Vec<str>) -> str {
+    let ops = if log.is_empty() { "-" } else { std.text.join(log,",") }
+    "fail - - $ops\n"
+}
+
+// Serve `count` requests with respond_udp_once or respond_tcp_once and
+// respond_script, printing the port and then a served_line for each.
+// Over TCP a closed or hijacked connection is closed and the next
+// accepted.
+priv fn responder(tcp: bool, count: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, dns.Error, dns.ConnError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let fd = if tcp { std.sys.Net.listen(addr,std.sys.ListenOptions {})? } else { std.sys.Net.socket(.V4,.Datagram)? }
+    defer std.sys.Net.close_quiet(move fd)
+    if !tcp { std.sys.Net.bind(fd,addr)? }
+    let local = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+    std.sys.Stdio.write_out("${std.sys.Net.local_port(fd)?}\n")?
+    if !tcp {
+        for _ in 0..count {
+            let log: Vec<str> = []
+            let line = try { served_line(dns.respond_udp_once(fd,local,{ w, q => respond_script(mut w,q,mut log)? })?,log) } catch {
+                dns.Error.InvalidMessage => failed_line(log)
+                e => fail e
+            }
+            std.sys.Stdio.write_out(line)?
+        }
+        return
+    }
+    let done: u64 = 0
+    while done < count {
+        let peer = std.sys.Net.accept(fd)?
+        defer std.sys.Net.close_quiet(move peer)
+        while done < count {
+            let log: Vec<str> = []
+            let got: Option<dns.Served> = try {
+                .Some(dns.respond_tcp_once(peer,5000,local,.None,{ w, q => respond_script(mut w,q,mut log)? })?)
+            } catch {
+                dns.Error.InvalidMessage => .None
+                e => fail e
+            }
+            done += 1
+            match got {
+                .Some(s) => {
+                    std.sys.Stdio.write_out(served_line(s,log))?
+                    if s.closed || s.hijacked { break }
+                }
+                .None => std.sys.Stdio.write_out(failed_line(log))?
+            }
+        }
+    }
+}
+
 priv fn round_trip() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
     let raw = std.sys.Stdio.read_all_bytes(65535)?
     let msg = dns.unpack(raw.view_of())?
@@ -1317,7 +1421,7 @@ priv fn conn(mode: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sy
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } {
+pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, std.Malformed, std.Overflow } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -1348,6 +1452,11 @@ pub fn main() fails { std.sys.IoError, dns.Error, std.Malformed, std.Overflow } 
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
             reply(std.num.min(code,0xfff).to_u16())?
+            return
+        }
+        if mode == "respond-udp" || mode == "respond-tcp" {
+            let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
+            responder(mode == "respond-tcp",count)?
             return
         }
         if mode == "serve-udp" || mode == "serve-tcp" {
