@@ -38,8 +38,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           git archive --format=tar.gz --prefix=dns/ \
             -o "dns-$version.tar.gz" HEAD \
-            package.blood workspace.blood ':(glob)*.blood' \
-            wire zone rr dnssec crypto resolver net dot doh \
+            workspace.blood package.lock pkg \
             LICENSE NOTICE docs README.md
           sha256sum "dns-$version.tar.gz" > "dns-$version.tar.gz.sha256"
 

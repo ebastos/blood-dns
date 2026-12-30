@@ -1,1 +1,3 @@
-Workspace { members: [".", "net", "dot", "doh", "interop", "examples/lookup", "bench", "tools/dig"] }
+Workspace {
+    members: ["pkg/dns", "pkg/net", "pkg/dot", "pkg/doh", "interop", "examples/lookup", "bench", "tools/dig"]
+}
