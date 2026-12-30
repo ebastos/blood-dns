@@ -1384,7 +1384,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 		} else if blood != err.Error() {
 			if bMsg, bTok, bLine, bCol, ok := splitError(blood); ok && bMsg == "$INCLUDE directive not allowed" {
 				// new_rr refuses $INCLUDE where miekg's NewRR opens the
-				// file (a README divergence): at the same file token.
+				// file (an API.md divergence): at the same file token.
 				if _, gTok, gLine, gCol, ok := splitError(err.Error()); ok && strings.HasPrefix(err.Error(), "dns: failed to open `") && gTok == bTok && gLine == bLine && gCol == bCol {
 					counts["include refused"]++
 					return
@@ -1413,13 +1413,13 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 				// at the same token.
 				counts["unpack message"]++
 			case bMsg == "bad L32 Locator" && isIPv6(bTok) && (gLine > bLine || gLine == bLine && gCol >= bCol):
-				// Blood refuses an IPv6 locator (a README divergence)
+				// Blood refuses an IPv6 locator (an API.md divergence)
 				// before miekg's later error.
 				counts["L32 IPv6"]++
 			case blood == aplFamilyASCII(err.Error()):
 				// Go quotes a non-ASCII family with strconv.Quote, which
 				// keeps printable Unicode; Blood escapes all non-ASCII (a
-				// README divergence).
+				// API.md divergence).
 				counts["APL family not ASCII"]++
 			case bMsg == "bad origin name" && (badNameEscape(bTok) || strings.HasSuffix(bTok, "\\")) && strings.HasPrefix(err.Error(), "dns: failed to open `") && gLine == bLine && gCol < bCol:
 				// An $INCLUDE origin with a name escape Blood refuses:
@@ -1440,7 +1440,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 		}
 	case rr == nil:
 		if bMsg, bTok, _, _, ok := splitError(blood); f[0] == "err" && ok && bMsg == "bad origin name" && badNameEscape(bTok) {
-			// Blood refuses an $ORIGIN with a name escape (a README
+			// Blood refuses an $ORIGIN with a name escape (an API.md
 			// divergence); miekg takes it, and no record uses it.
 			counts["name escape"]++
 			return
@@ -1454,14 +1454,14 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 			// miekg packs a hash length of 20 whatever the hash
 			// decodes to, and a salt length from the salt text's
 			// length as a uint8; Blood packs the lengths decoded (a
-			// README divergence). The rest is judged on the record
+			// API.md divergence). The rest is judged on the record
 			// with those lengths.
 			counts["NSEC3 lengths"]++
 			rr = fixed
 		}
 		if fixed := tkeyLengths(rr); fixed != nil {
 			// miekg packs TKEY's key and other-data lengths as
-			// written; Blood packs the decoded ones (a README
+			// written; Blood packs the decoded ones (an API.md
 			// divergence).
 			counts["TKEY lengths"]++
 			rr = fixed
@@ -1478,7 +1478,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 				counts["name escape"]++
 			case bMsg == "bad RFC3597 Rdata for "+dns.TypeToString[rr.Header().Rrtype] && zeroFilled(c, rr):
 				// RDATA ending between fields: Blood's unpack refuses it,
-				// miekg's zeroes the rest (a README divergence).
+				// miekg's zeroes the rest (an API.md divergence).
 				counts["short RDATA"]++
 			case perr != nil && decodeError(bMsg) && strings.HasSuffix(perr.Error(), bMsg):
 				// miekg keeps hex and base64 as text and fails to pack
@@ -1492,7 +1492,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 				counts["CAA tag not UTF-8"]++
 			case bMsg == "bad L32 Locator" && l32IPv6(rr):
 				// An IPv6 locator, which miekg packs as 0.0.0.0 (a
-				// README divergence).
+				// API.md divergence).
 				counts["L32 IPv6"]++
 			default:
 				errs = append(errs, fmt.Sprintf("%q: miekg parses %q, Blood refuses: %s", c, rr.String(), blood))
@@ -1513,7 +1513,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 			// A salt or next hashed owner over 255 octets, which
 			// miekg packs with its length wrapped, or an AMTRELAY
 			// gateway with the D bit, which miekg leaves out: Blood
-			// refuses to pack either (README divergences). With no
+			// refuses to pack either (API.md divergences). With no
 			// wire to agree on, only the text is judged.
 			if oversized(rr) {
 				counts["over 255 octets"]++
@@ -1531,7 +1531,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 			return
 		case platform:
 			// miekg's LOC altitude depends on the platform's float
-			// arithmetic; Blood matches amd64 (a README divergence).
+			// arithmetic; Blood matches amd64 (an API.md divergence).
 			counts["platform float"]++
 			counts["parsed"]++
 			return
@@ -1553,7 +1553,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 			errs = append(errs, fmt.Sprintf("%q wire\n want %s\n  got %s", c, want, f[1]))
 		}
 		// NULL data that is not UTF-8 is a known text divergence (see the
-		// README): Blood prints it in RFC 3597 form, miekg as raw bytes.
+		// API.md): Blood prints it in RFC 3597 form, miekg as raw bytes.
 		// The round trip is judged on the unpacked record, Blood's model.
 		u := unpacked(rr)
 		model := rr
@@ -1614,7 +1614,7 @@ func judgeNewRR(c, row string, counts map[string]int) (errs []string) {
 			counts["mandatory reserved key"]++
 		} else if zeroRdata(rr) && f[3] == "differs" && goRoundTrip(model) {
 			// No RDATA is the RFC 2136 empty value, whose text is not
-			// that value but the zero fields' (a README divergence):
+			// that value but the zero fields' (an API.md divergence):
 			// CERT prints "0 0 0 ", HINFO "" "", and so on.
 			counts["empty RDATA reparse"]++
 		} else if u == nil && f[1] == "packerr" && f[3] == "same" && rawNameOctet(rr) && !goRoundTrip(model) {

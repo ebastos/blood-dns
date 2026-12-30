@@ -139,7 +139,7 @@ func wirePrefix(b []byte, recs []wireRec, k int) []byte {
 }
 
 // cutOffTypes are the types whose RDATA Blood refuses when it ends
-// between two fields, where miekg zeroes the rest (a README divergence).
+// between two fields, where miekg zeroes the rest (an API.md divergence).
 var cutOffTypes = map[uint16]bool{}
 
 func init() {
@@ -235,7 +235,7 @@ func cutOffRdata(b []byte, rec wireRec, rr dns.RR) bool {
 
 // pointerBreak reports whether the name at off breaks Blood's pointer
 // rule, which miekg does not have: a pointer must lead strictly back and
-// the name it reaches must end before it (a README divergence).
+// the name it reaches must end before it (an API.md divergence).
 func pointerBreak(msg []byte, off int) bool {
 	at, ceiling, hops := off, len(msg), 0
 	for at < len(msg) && hops <= 126 {
@@ -635,7 +635,7 @@ func TestWireFuzz(t *testing.T) {
 	// compare is why Blood's row for a message both accept differs from
 	// miekg's m, or "".
 	compare := func(f []byte, m *dns.Msg, row string) string {
-		// Every option repacks as received (README).
+		// Every option repacks as received (API.md).
 		want, _, perr := expectRepack(m, rawOptions(f))
 		fields := strings.Split(row, "\t")
 		if perr != nil && strings.HasPrefix(fields[0], "packerr ") {
@@ -700,7 +700,7 @@ func TestWireFuzz(t *testing.T) {
 			rec := recs[k]
 			if rec.rtype == dns.TypeOPT {
 				// An option miekg's option unpack refuses prints as
-				// LOCAL OPT (a README divergence).
+				// LOCAL OPT (an API.md divergence).
 				if why := optLocal(f, rec, rows[i], compare); why != "" {
 					report(i, why)
 				} else {
@@ -710,7 +710,7 @@ func TestWireFuzz(t *testing.T) {
 			}
 			report(i, fmt.Sprintf("miekg refuses record %d %s rdata %x: %v", k, dns.TypeToString[rec.rtype], f[rec.rdata:rec.end], gerr))
 		case i < n0 && bloodStricter(f) && (rows[i] == "err BadPointer" || rows[i] == "err ShortPacket"):
-			// The question-name pointer rule (a README divergence).
+			// The question-name pointer rule (an API.md divergence).
 			counts["question pointer"]++
 		case i < n0 && optMisplaced(m):
 			// Once the misplaced OPTs are of an unknown type, the
@@ -765,10 +765,10 @@ func TestWireFuzz(t *testing.T) {
 			// octets that look like a pointer may be other fields.
 			counts["record pointer"]++
 		case kind == "InvalidRecord" && amtrelayDiscovery(rr):
-			// D with a gateway type: miekg reads no gateway (README).
+			// D with a gateway type: miekg reads no gateway (API.md).
 			counts["AMTRELAY D gateway"]++
 		case kind == "InvalidRecord" && isCAA(rr) && !utf8.ValidString(string(unescapeString(rr.(*dns.CAA).Tag))):
-			// A Blood str must be UTF-8 (a README divergence).
+			// A Blood str must be UTF-8 (an API.md divergence).
 			counts["CAA tag not UTF-8"]++
 		default:
 			report(l.i, fmt.Sprintf("Blood refuses (%s) record %d %s rdata %x: %s", kind, k, dns.TypeToString[rr.Header().Rrtype], frames[l.i][l.recs[k].rdata:l.recs[k].end], rr))
@@ -1020,7 +1020,7 @@ func zoneError(text string) (msg, tok string, line, col int, ok bool) {
 }
 
 // zoneNameEscape reports Blood refusing a name with an escape its packer
-// refuses (`\1x`, `\256`, a final lone `\`), a README divergence, where
+// refuses (`\1x`, `\256`, a final lone `\`), an API.md divergence, where
 // miekg takes the name and reads on: to a record made from the name, the
 // end after a $ORIGIN, or an error at or after Blood's.
 func zoneNameEscape(blood, text string, gold zoneRow) bool {
@@ -1109,7 +1109,7 @@ func below(name, origin string) string {
 var generateOrigin = regexp.MustCompile(`^\$GENERATE[ \t]+(\d+)-(\d+)(?:/(\d+))?[ \t]+\\\$ORIGIN[ \t]+([^ \t;()"{}\\]+)[ \t]*(?:;.*)?$`)
 
 // zoneLongName reports Blood refusing a relative name that the origin
-// in play makes longer than 255 octets, which miekg takes (a README
+// in play makes longer than 255 octets, which miekg takes (an API.md
 // divergence). The origin in play is simulated line by line: the
 // initial one, then each plain $ORIGIN line's, then each step of a
 // $GENERATE of $ORIGINs, which chains them; the refused token must be
@@ -1378,7 +1378,7 @@ func TestZoneFuzz(t *testing.T) {
 					counts["empty owner"]++
 				case zeroRdata(rrs[j]) && emptyRdataWire(g.wire, b.wire):
 					// No RDATA: miekg packs the zero fields, Blood the
-					// RFC 2136 empty value (README).
+					// RFC 2136 empty value (API.md).
 					counts["empty RDATA"]++
 				default:
 					report(i, "wire", fmt.Sprintf("row %d wire\n want %s\n  got %s", j, g.wire, b.wire))

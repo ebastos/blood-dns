@@ -656,7 +656,7 @@ func TestVerify(t *testing.T) {
 			counts["pack"]++
 		case want == "ok" && got == dns.ErrSig.Error() && isWeakKey(k):
 			// std's Ed25519 rejects small-order and non-canonical keys,
-			// which Go's accepts (a README divergence).
+			// which Go's accepts (an API.md divergence).
 			counts["small-order key"]++
 		case got != want:
 			t.Errorf("%s: %v\n%v\n%v\n want %s\n  got %s", c.tamper, m.Answer, sig, k, want, got)

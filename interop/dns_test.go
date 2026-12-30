@@ -613,7 +613,7 @@ func truncCorpus(r *rand.Rand) []*dns.Msg {
 			return &dns.SMIMEA{Hdr: hdr(dns.TypeSMIMEA), Usage: 3, Selector: 0, MatchingType: 1, Certificate: hex.EncodeToString([]byte(text(r.Intn(600))))}
 		case 20:
 			// miekg's Len counts base64 DecodedLen, exact only for multiples
-			// of 3 octets (see README); Blood's len is always exact.
+			// of 3 octets (see API.md); Blood's len is always exact.
 			return &dns.OPENPGPKEY{Hdr: hdr(dns.TypeOPENPGPKEY), PublicKey: base64.StdEncoding.EncodeToString([]byte(text(3 * r.Intn(27))))}
 		case 21:
 			return &dns.NAPTR{Hdr: hdr(dns.TypeNAPTR), Order: 100, Preference: 10, Flags: text(r.Intn(4)), Service: text(r.Intn(30)),
@@ -1427,7 +1427,7 @@ func svcbParams(r *rand.Rand, v6 func() net.IP, randBytes func(int, string) []by
 // reject exactly the frames miekg's Unpack rejects, and print and repack
 // the rest as miekg does. The RDATA is priority 1 or 0, target "." and
 // these pairs, mostly the cases in wire_tests.blood. RDATA cut off before the
-// pairs is left out: miekg accepts it, Blood does not (see README).
+// pairs is left out: miekg accepts it, Blood does not (see API.md).
 func TestSVCBRejectionParity(t *testing.T) {
 	pairs := []string{
 		// Rejected by miekg.
@@ -1698,7 +1698,7 @@ func typeBitmap(r *rand.Rand) []uint16 {
 // dns.RFC3597) to both sides: Blood must reject what miekg's Unpack
 // rejects, and print and repack the rest as miekg does, except for RDATA
 // cut off between fields, which miekg accepts and Blood rejects (see
-// README). The cases follow wire_tests.blood.
+// API.md). The cases follow wire_tests.blood.
 func TestDNSSECRejectionParity(t *testing.T) {
 	type rcase struct {
 		rt     uint16

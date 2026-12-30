@@ -39,7 +39,7 @@ pub fn hash_name(name: str, hash: u8, iterations: u16, salt: [u8]) -> Option<str
 
 // The octets miekg's `PackDomainName` gives `s` in HashName: none for the
 // empty name, `.None` for a name that is not absolute or does not pack
-// (Blood's packer, which refuses `\1x` and `\256`; see README), and for a
+// (Blood's packer, which refuses `\1x` and `\256`; see API.md), and for a
 // name of exactly 256 octets, where miekg panics.
 priv fn nsec3_name_wire(s: str) -> Option<std.bytes.Bytes> {
     if s.is_empty() { return .Some(std.bytes.Bytes.new()) }

@@ -265,7 +265,7 @@ func badSecret(secret string) bool {
 	return err != nil
 }
 
-// emptyKeyText is Blood's refusal of an empty secret (README), which
+// emptyKeyText is Blood's refusal of an empty secret (API.md), which
 // miekg accepts and signs with.
 const emptyKeyText = "dns: empty TSIG secret"
 
@@ -282,13 +282,13 @@ func tsigSignBucket(c tsigSignCase, got string) string {
 		return "empty secret"
 	}
 	if badSecret(c.secret) && strings.HasPrefix(got, "illegal base64") && !strings.HasPrefix(c.want, "illegal base64") {
-		// Blood decodes the key up front (README); miekg only when it
+		// Blood decodes the key up front (API.md); miekg only when it
 		// computes a MAC, which BADKEY/BADSIG, a bad algorithm or an
 		// earlier error skips.
 		return "key decoded up front"
 	}
 	if c.stub.timeSigned >= 1<<48 && got == "unpack InvalidRecord" {
-		// Blood's pack refuses a TSIG time past 48 bits (README);
+		// Blood's pack refuses a TSIG time past 48 bits (API.md);
 		// miekg drops the high bits.
 		return "time past 48 bits"
 	}
@@ -610,7 +610,7 @@ func mustNotLast(c tsigVerifyCase) bool {
 func tsigVerifyBucket(c tsigVerifyCase, signed []byte, got string) string {
 	if got == notLastText && tsigNotLast(c.msg) {
 		// Blood refuses a TSIG with a record or octets after it
-		// (README). miekg verifies the first TSIG: octets after it
+		// (API.md). miekg verifies the first TSIG: octets after it
 		// are ignored (ok), records after it fail on ARCOUNT less one.
 		return "TSIG not last, miekg " + c.want
 	}
@@ -623,7 +623,7 @@ func tsigVerifyBucket(c tsigVerifyCase, signed []byte, got string) string {
 	if c.tamper == "tsig bit" {
 		if start, _, _, _, ok := tsigLayout(signed); ok && start <= len(c.msg) && partialRecord(c.msg, start) {
 			// A TSIG (or, its type flipped, another record) that
-			// ends between fields is an error in Blood (README);
+			// ends between fields is an error in Blood (API.md);
 			// miekg keeps the fields read and zeroes the rest.
 			return "rdata ends between fields"
 		}

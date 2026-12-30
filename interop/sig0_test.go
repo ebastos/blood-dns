@@ -343,7 +343,7 @@ func sig0VerifyBucket(c sig0VerifyCase, got string) string {
 		// miekg hashes by the SIG's algorithm and verifies by the
 		// KEY's, its verifier giving ok, a failed check, or bad key
 		// algorithm for a public key that does not decode for it;
-		// Blood refuses keys of another algorithm first (README).
+		// Blood refuses keys of another algorithm first (API.md).
 		return "key algorithm not the SIG's, miekg " + strings.SplitN(c.want, "\t", 2)[0]
 	case shortRdlength(c) && strings.HasPrefix(got, "ok\t") && strings.HasPrefix(c.want, "ok\t") && withoutSignature(got) == withoutSignature(c.want) && strings.HasPrefix(got, c.want):
 		// A shorter RDLENGTH: the signature is read to the end of the
@@ -352,7 +352,7 @@ func sig0VerifyBucket(c sig0VerifyCase, got string) string {
 		return "short RDLENGTH"
 	case strings.HasPrefix(got, "unpack ") && c.want != "unpack" && (endsEarly(c.msg) || anyPartial(c.msg)):
 		// Blood's decoder fails where miekg's stops early or keeps a
-		// partial record (README).
+		// partial record (API.md).
 		return "decoder, miekg " + c.want
 	}
 	return ""
@@ -380,7 +380,7 @@ func testSig0Verify(t *testing.T, seed int64) {
 			continue
 		}
 		if c.tamper == "big" && int(c.msg[10])<<8|int(c.msg[11]) >= 257 && !isInfinityKey(&c.goKey.DNSKEY) && (c.want == dns.ErrSig.Error() || c.want == "crypto/rsa: verification error") {
-			// miekg hashes ARCOUNT-1 with its high octet 0 (README);
+			// miekg hashes ARCOUNT-1 with its high octet 0 (API.md);
 			// Blood verifies.
 			if !strings.HasPrefix(got, "ok\t") {
 				t.Errorf("ARCOUNT over 256: got %.120s", got)
@@ -536,7 +536,7 @@ func testSig0Sign(t *testing.T, seed int64) {
 			want, wantFields = asIs, asIsFields
 		} else if c.extra && asIs != want {
 			// miekg signs a template's signature in and appends the
-			// new one; Blood drops it first (README).
+			// new one; Blood drops it first (API.md).
 			counts["template signature, miekg "+strings.SplitN(asIs, "\t", 2)[0]]++
 		}
 		switch {
@@ -579,7 +579,7 @@ func testSig0Sign(t *testing.T, seed int64) {
 				}
 				counts["ok, out of time"]++
 			case adc >= 257:
-				// miekg drops ARCOUNT-1's high octet (README).
+				// miekg drops ARCOUNT-1's high octet (API.md).
 				if err != dns.ErrSig {
 					t.Errorf("%v: ARCOUNT %d, miekg %v", sig, adc, err)
 				}

@@ -2,7 +2,7 @@ namespace dns
 
 // The keyring, its provider and the pin, then TSIG on Conn and Client:
 // expected values follow miekg v1.1.57 (tsig.go, client.go, xfr.go) but
-// for the stricter checks the README lists; the interop suite checks
+// for the stricter checks docs/API.md lists; the interop suite checks
 // them against a miekg server with TsigSecret.
 
 priv const RING_OTHER_SECRET: str = "pRZgBrBvI4NAHZYhxmhs/Q=="

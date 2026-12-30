@@ -263,7 +263,7 @@ func testSign(t *testing.T, seed int64) {
 		switch {
 		case panicked:
 			// miekg indexes the empty RRset; Blood fails before
-			// touching the RRSIG (a README divergence).
+			// touching the RRSIG (an API.md divergence).
 			if got != dns.ErrRRset.Error() || gotFields != rrsigFields(tmpl) || len(m.Answer) != 0 {
 				t.Errorf("%v: miekg panics, Blood %s %s", m, got, gotFields)
 			}
@@ -595,12 +595,12 @@ func testPrivateKey(t *testing.T, seed int64) {
 		switch {
 		case want == "" && got == dns.ErrPrivKey.Error():
 			// miekg returns no key and no error for a file without
-			// PrivateKey; Blood fails (a README divergence).
+			// PrivateKey; Blood fails (an API.md divergence).
 			counts["no PrivateKey"]++
 		case got == unsupportedSigning && fileIsRSAOrECDSA(c.file) && (want == "RSA or ECDSA key" || want == dns.ErrKey.Error() || errors.As(err, &b64)):
 			// An RSA or ECDSA file: miekg reads it (its RSA keys want
 			// the DNSKEY's public key, which these have not: ErrKey)
-			// unless a field is not base64; Blood refuses it (README
+			// unless a field is not base64; Blood refuses it (API.md
 			// scope).
 			counts["unsupported"]++
 		case got != want && got == lossyToken(want):

@@ -50,7 +50,7 @@ test "default_msg_accept screens a NOTIFY as miekg's" {
     assert default_msg_accept(sv_header(QR | n,1,0,0,0)) == .Ignore
 }
 
-// The README's NOTIFY handler: `from` and `status` are the writer's
+// The docs/API.md NOTIFY handler: `from` and `status` are the writer's
 // remote_addr and tsig_status.
 priv fn nt_answer(mux: ServeMux<u8>, r: Msg, from: Option<std.sys.SocketAddr>, status: Option<TsigError>, primaries: [std.sys.IpAddr]) -> Msg {
     if r.opcode() != NOTIFY { return Msg.reply(r,NOTIMP) }
@@ -65,7 +65,7 @@ priv fn nt_answer(mux: ServeMux<u8>, r: Msg, from: Option<std.sys.SocketAddr>, s
     mux.serve(r,{ _, q => notify_reply(q) })
 }
 
-test "the README handler trusts a NOTIFY from a primary or under a key" {
+test "the docs/API.md handler trusts a NOTIFY from a primary or under a key" {
     let mux: ServeMux<u8> = ServeMux.new()
     mux.handle("example.",0)
     let primaries: Vec<std.sys.IpAddr> = [std.sys.SocketAddr.localhost(0).ip()]
@@ -95,7 +95,7 @@ test "the README handler trusts a NOTIFY from a primary or under a key" {
     assert out == ["1:0:true","1:5:false","1:5:false","2:0:true","2:9:false","3:5:false","4:4:false"]
 }
 
-// The secondary: respond_udp_once on `server`, answering as the README
+// The secondary: respond_udp_once on `server`, answering as docs/API.md
 // handler with the loopback a primary (signed if the NOTIFY verified and
 // `sign`); the NOTIFY's ID, SOA serial and whether it verified, as the
 // handler saw them.

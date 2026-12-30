@@ -383,7 +383,7 @@ test "the TSIG variables limit is miekg's 4096 octets" {
     }
 }
 
-test "the TSIG divergences from miekg the README lists" {
+test "the TSIG divergences from miekg that docs/API.md lists" {
     let w = tsig_wire(TSIG_TEST_TIME)?
     // The key is decoded up front, even for a BADKEY record miekg leaves
     // unsigned without decoding it.
@@ -417,7 +417,7 @@ test "tsig records counted past the end of the message as miekg" {
     q[11] = 1
     assert tsig_outcome(q.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: bad key algorithm"
     // A record counted after a TSIG that is the last octets is still
-    // `.NotLast` (README), where miekg fails the MAC on the count.
+    // `.NotLast` (API.md), where miekg fails the MAC on the count.
     let extra = w.clone()
     extra[11] += 1
     assert tsig_outcome(extra.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "dns: TSIG not last RR in additional"

@@ -238,7 +238,7 @@ func testClientConfig(t *testing.T, seed int64) {
 		got := rows[i]
 		if c.bad != "" {
 			// A str is UTF-8: Blood fails at the first server or search
-			// name that is not (README).
+			// name that is not (API.md).
 			at, err := strconv.Atoi(strings.TrimPrefix(got, "malformed "))
 			if !strings.HasPrefix(got, "malformed ") || err != nil || !ccFieldAt(c.text, at, c.bad) {
 				t.Errorf("%q: want malformed at %q, got %.200s", c.text, c.bad, got)

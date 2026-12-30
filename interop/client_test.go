@@ -480,11 +480,11 @@ func testClient(t *testing.T, seed int64) {
 		case c.kind == "ctx canceled" && !(c.via == "once" && c.cancel == 0) && (c.cancel == 0 || len(c.replies) == 0 || c.delay > 0):
 			// miekg's ExchangeWithConnContext and its reads take only a
 			// context's deadline; Blood's fail on its scope's cancellation
-			// (README).
+			// (API.md).
 			ok = got == "operation was canceled"
 			want = "bucket " + want
 		case want == "unpack":
-			// Unpack errors differ in kind and text (README).
+			// Unpack errors differ in kind and text (API.md).
 			ok = strings.HasPrefix(got, "unpack ")
 		case want == "refused":
 			// std's text for ECONNREFUSED.

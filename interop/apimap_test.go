@@ -1,6 +1,6 @@
 package interop
 
-// TestApiMap checks the README's API map against miekg v1.1.57 and
+// TestApiMap checks the docs/API.md API map against miekg v1.1.57 and
 // against the Blood source. Every exported identifier of packages dns
 // and dnsutil (top-level names, methods, interface methods and struct
 // fields) must be covered by a row of a table under an "API map"
@@ -376,14 +376,14 @@ func miekgConsts(t *testing.T, api miekgAPI) map[string]string {
 	return values
 }
 
-// apiRow is a row of the README's API map.
+// apiRow is a row of the docs/API.md API map.
 type apiRow struct {
 	miekg, blood string
 	line         int
 }
 
 func readAPIMap(t *testing.T) []apiRow {
-	src, err := os.ReadFile("../README.md")
+	src, err := os.ReadFile("../docs/API.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,31 +533,31 @@ func TestApiMap(t *testing.T) {
 	for i, r := range rows {
 		c := covers[i]
 		for _, u := range c.unknown {
-			t.Errorf("README line %d: `%s` names nothing exported by miekg v1.1.57", r.line, u)
+			t.Errorf("API.md line %d: `%s` names nothing exported by miekg v1.1.57", r.line, u)
 		}
 		if r.blood == "" {
-			t.Errorf("README line %d: no Blood name", r.line)
+			t.Errorf("API.md line %d: no Blood name", r.line)
 		}
 		na := naMarker.FindString(r.blood)
 		if na != "" && len(strings.Trim(r.blood[len(na):], " .,;:")) == 0 {
-			t.Errorf("README line %d: %q gives no reason", r.line, r.blood)
+			t.Errorf("API.md line %d: %q gives no reason", r.line, r.blood)
 		}
 		for _, n := range bloodSpans(r.blood) {
 			if !blood.declared(n) {
-				t.Errorf("README line %d: `dns.%s` is not declared in the Blood package", r.line, n)
+				t.Errorf("API.md line %d: `dns.%s` is not declared in the Blood package", r.line, n)
 			}
 		}
 		check := func(miekg, bl string) {
 			want, ok := values[miekg]
 			if !ok {
-				t.Errorf("README line %d: %s is not a miekg constant", r.line, miekg)
+				t.Errorf("API.md line %d: %s is not a miekg constant", r.line, miekg)
 				return
 			}
 			got, ok := blood.consts[bl]
 			if !ok {
-				t.Errorf("README line %d: %s maps to dns.%s, which Blood does not declare", r.line, miekg, bl)
+				t.Errorf("API.md line %d: %s maps to dns.%s, which Blood does not declare", r.line, miekg, bl)
 			} else if got != want {
-				t.Errorf("README line %d: %s is %s in miekg, dns.%s is %s", r.line, miekg, want, bl, got)
+				t.Errorf("API.md line %d: %s is %s in miekg, dns.%s is %s", r.line, miekg, want, bl, got)
 			}
 		}
 		if tm := template.FindStringSubmatch(r.blood); tm != nil {
@@ -588,7 +588,7 @@ func TestApiMap(t *testing.T) {
 					check(n, bc[j])
 				}
 			} else if allConst && len(bc) > 0 {
-				t.Errorf("README line %d: %d miekg constants, %d Blood ones", r.line, len(c.named), len(bc))
+				t.Errorf("API.md line %d: %d miekg constants, %d Blood ones", r.line, len(c.named), len(bc))
 			}
 		}
 		for _, n := range c.all {
@@ -623,7 +623,7 @@ func TestApiMap(t *testing.T) {
 	}
 	sort.Strings(missing)
 	if len(missing) > 0 {
-		t.Errorf("%d of %d miekg exports are not in the README API map:\n%s", len(missing), len(api.kinds), strings.Join(missing, "\n"))
+		t.Errorf("%d of %d miekg exports are not in the docs/API.md API map:\n%s", len(missing), len(api.kinds), strings.Join(missing, "\n"))
 	}
 	kinds := map[string]int{}
 	for _, k := range api.kinds {

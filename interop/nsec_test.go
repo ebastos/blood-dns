@@ -227,7 +227,7 @@ func testNSEC3(t *testing.T, seed int64) {
 		bucket := ""
 		if panicked || (h != "" && badNameEscape(strings.ToLower(c.name))) {
 			// A name of 256 octets panics in miekg, and Blood refuses
-			// it; a name with an escape Blood's packer refuses (README)
+			// it; a name with an escape Blood's packer refuses (API.md)
 			// hashes in miekg only. Blood has no hash, and compares
 			// as miekg does for a name without one.
 			cover, match = emptyHashCover(c.rr, c.name)
@@ -632,7 +632,7 @@ func testNSEC(t *testing.T, seed int64) {
 			continue
 		}
 		if badNameEscape(c.name) || badNameEscape(c.other) {
-			// An escape Blood's packer refuses (README): the name does
+			// An escape Blood's packer refuses (API.md): the name does
 			// not pack in Blood, where it does in miekg.
 			counts["refused escape"]++
 		}

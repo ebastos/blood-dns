@@ -42,7 +42,7 @@ func TestUpdateBuilders(t *testing.T) {
 		// Only records whose miekg pack unpacks and packs again the
 		// same: it parses some it will not pack (SVCB with repeated
 		// keys) and packs some malformed (an NSEC3 hash length of 20
-		// whatever the hash), as the README lists.
+		// whatever the hash), as docs/API.md lists.
 		if rr, err := dns.NewRR(s); err == nil && rr != nil {
 			b, err := (&dns.Msg{Answer: []dns.RR{rr}}).Pack()
 			var u dns.Msg

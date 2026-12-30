@@ -174,7 +174,7 @@ test "sig0_verify_at refuses keys miekg does not verify with" {
         assert sig0_sign_outcome(sig,sig0_query()) == sign_want
     }
     // A KEY whose algorithm is not the SIG's is refused; miekg would
-    // verify by the KEY's algorithm (README).
+    // verify by the KEY's algorithm (API.md).
     let w = std.enc.hex_decode_vec(SIG0_WIRE)?
     assert sig0_outcome(w.view_of(),rr_of(SIG0_KEY.replace(" 3 15 "," 3 13 "))?,SIG0_NOW) == "dns: bad key"
 }

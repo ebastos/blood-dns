@@ -219,7 +219,7 @@ func zoneErrorBucket(blood string, gold zoneRow) string {
 	msg, _, _, _, ok := splitError("dns: " + rest)
 	if ok && strings.HasPrefix(msg, "failed to open `") && strings.HasSuffix(msg, ": is a directory") && gold.kind == "err" {
 		// miekg opens a directory and fails reading it, with Go's bare
-		// read error; Blood fails to open it (a README divergence).
+		// read error; Blood fails to open it (an API.md divergence).
 		if path := msg[strings.LastIndex(msg, "open ")+len("open ") : len(msg)-len(": is a directory")]; gold.text == "read "+path+": is a directory" {
 			return "include directory"
 		}

@@ -317,7 +317,7 @@ priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool needs { std
     if name.starts_with("xo") { xo_serve(mut w,r,name)?; return true }
     if r.opcode() == dns.NOTIFY {
         // A secondary of example. (and below) through a ServeMux, as
-        // the README shows: AA acknowledgment, signed if it verified;
+        // docs/API.md shows: AA acknowledgment, signed if it verified;
         // another zone refused (unsigned, as miekg's mux refuses it).
         let mux: dns.ServeMux<u8> = dns.ServeMux.new()
         mux.handle("example.",0)

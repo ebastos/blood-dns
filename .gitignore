@@ -1,3 +1,4 @@
 /interop/oracle
 /interop/package.lock
 /bin/
+.DS_Store

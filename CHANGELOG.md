@@ -1,0 +1,25 @@
+# Changelog
+
+## 0.1.0 — 2026-12-30
+
+First public release. A DNS library, stub client and server for the Blood
+language, following [miekg/dns](https://github.com/miekg/dns) v1.1.57
+where practical, with no dependencies beyond Blood's standard library.
+
+- Wire format: `Msg` pack/unpack with compression, all common RR types,
+  EDNS0 options, SVCB/HTTPS parameters, TSIG, SIG(0) and DNSKEY/RRSIG/NSEC/NSEC3.
+- Zone files: `ZoneParser` (`$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`),
+  `new_rr`, canonical text and RFC 3597 generic records.
+- Client: UDP and TCP `Conn`/`Client`, deadlines and cancellation, TCP
+  pipelining, TSIG and SIG(0), `resolv.conf` stub resolver (`ClientConfig`),
+  `lookup` and `lookup_host`.
+- Server: long-running poll-loop `Server`, `ServeMux`, `ResponseWriter`
+  handlers, worker pool, TCP answer streaming, TSIG, NOTIFY.
+- Transfers and updates: AXFR/IXFR client and server, dynamic UPDATE
+  builders.
+- DNSSEC: RRSIG verification for Ed25519, ECDSA P-256/P-384 and RSA;
+  Ed25519 signing and key generation; NSEC/NSEC3 hashing and matching;
+  fixed-width P-256 and P-384 verifiers.
+- Verification: Blood unit tests, a Go interop suite against miekg/dns
+  v1.1.57 (round-trips, fuzz-style comparisons, API-map enforcement),
+  benchmarks, and the `lookup` example.

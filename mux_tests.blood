@@ -104,7 +104,7 @@ test "serve matches on the first question only" {
     assert mux.serve(swapped,{ _, m => Msg.reply(m,NOERROR) }).rcode() == REFUSED
 }
 
-// The README's example: an enum of zones, with a dispatch that captures.
+// The docs/API.md example: an enum of zones, with a dispatch that captures.
 @derive(Copy, Eq)
 priv enum MxZone { Org, Net }
 

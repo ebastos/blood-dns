@@ -423,7 +423,7 @@ func tsigReplies(got string, qs ...*dns.Msg) bool {
 	return true
 }
 
-// tsigBucket is the Blood outcome where it differs from miekg's (README):
+// tsigBucket is the Blood outcome where it differs from miekg's (API.md):
 // the reply must be signed with the request's key name and algorithm,
 // and signed; over UDP, a reply that fails is dropped; the keyring holds
 // each key for one algorithm and finds it by canonical name; and each

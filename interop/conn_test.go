@@ -451,7 +451,7 @@ func testConn(t *testing.T, seed int64) {
 		ok := got == want
 		switch {
 		case want == "unpack":
-			// Unpack errors differ in kind and text (README).
+			// Unpack errors differ in kind and text (API.md).
 			ok = strings.HasPrefix(got, "unpack ")
 		case want == "refused" || want == "dial refused":
 			// std's text for ECONNREFUSED.

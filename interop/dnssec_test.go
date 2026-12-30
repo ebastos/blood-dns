@@ -494,7 +494,7 @@ func TestDNSSECHashing(t *testing.T) {
 			if want[6] != "nil" && f[6] == "nil" {
 				// Digest type 5 is GOST R 34.11-2012 (RFC 9558); miekg's
 				// ToDS digests it with SHA-512 and Blood gives no DS (a
-				// README divergence).
+				// API.md divergence).
 				counts["digest type 5"]++
 				want[6] = "nil"
 			}
@@ -519,7 +519,7 @@ func TestDNSSECHashing(t *testing.T) {
 			// A record without RDATA (an RFC 2136 form) of a type whose
 			// RDATA name miekg lower-cases: CanonicalName makes miekg's
 			// empty name the root, one octet; Blood keeps no RDATA (a
-			// README divergence).
+			// API.md divergence).
 			counts["empty RDATA name"]++
 			empty, err := emptyRdataSignatureData(m.Answer, &dns.RRSIG{OrigTtl: c.origTTL, Labels: c.labels})
 			if err != nil {

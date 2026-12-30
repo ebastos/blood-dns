@@ -526,7 +526,7 @@ func testTsigStreamBlood(t *testing.T, seed int64, n int) {
 }
 
 // notLastBucket is whether got is Blood refusing the tampered message of
-// an "append forged" or "trailing bytes" stream with .NotLast (README),
+// an "append forged" or "trailing bytes" stream with .NotLast (API.md),
 // the outcomes before it the same: miekg's chaining fails it with a bad
 // signature (ARCOUNT is under the MAC), or takes trailing octets.
 func notLastBucket(c streamCase, got []string) bool {

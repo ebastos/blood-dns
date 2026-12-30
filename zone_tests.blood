@@ -272,7 +272,7 @@ test "new_rr gives the first $$GENERATE record" {
 }
 
 test "a relative name the origin makes over 255 octets is refused" {
-    // miekg's toAbsoluteName does not check the length (README).
+    // miekg's toAbsoluteName does not check the length (API.md).
     let rel = "${"y".repeat(63)}.${"y".repeat(63)}.${"y".repeat(63)}.${"y".repeat(60)}"
     assert zone_of("$rel 60 A 192.0.2.1\n","a.") == ["z.zone: dns: bad owner name: \"$rel\" at line: 1:253"]
     assert zone_of("$rel 60 A 192.0.2.1\n",".") == ["$rel.\t60\tIN\tA\t192.0.2.1", "end"]
