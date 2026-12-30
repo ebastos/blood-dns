@@ -1,3 +1,138 @@
-/// DNS over HTTPS (RFC 8484): the `DohTransport` layer and DoH URL helpers.
-/// Implemented in 0.4.0; see docs/plans/2026-12-30-capability-tiers-and-transports.md.
 namespace dns
+
+// DNS over HTTPS (RFC 8484) over Blood's `http` package (pre-alpha,
+// unaudited - see SECURITY.md): POST with an application/dns-message
+// body or GET with the wire message in a ?dns= base64url parameter,
+// the ID zeroed for HTTP cache friendliness and restored on the reply
+// (RFC 8484 section 4.1), the media type and status checked, and the
+// reply checked to answer the query.
+
+/// The RFC 8484 media type of a DNS message over HTTP.
+pub const DOH_MEDIA_TYPE: str = "application/dns-message"
+
+/// The maximum DNS message over DoH: the 16-bit wire limit.
+pub const DOH_MAX_RESPONSE_BYTES: u64 = 65535
+
+/// The RFC 8484 section 4.1 GET URL of `wire` at `endpoint`:
+/// `?dns=<base64url without padding>` (or `&dns=` when `endpoint`
+/// already carries a query). A Blood extra, public for DoH servers too.
+pub fn doh_get_url(endpoint: str, wire: [u8]) -> str {
+    let encoded = std.enc.base64_str(wire,.UrlNoPad)
+    let sep = if endpoint.contains("?") { "&" } else { "?" }
+    "${endpoint}${sep}dns=${encoded}"
+}
+
+/// The wire message of an RFC 8484 `dns` query parameter, base64url
+/// without padding (a Blood extra, public for DoH servers too). Fails
+/// `TransportError.Protocol` on a parameter that is not base64url.
+pub fn doh_decode_dns_param(param: str) -> Vec<u8> fails { TransportError } {
+    let bs: [u8] = param
+    std.enc.base64_decode_vec(bs,.UrlNoPad) catch {
+        std.Malformed { .. } => fail .Protocol { detail: "invalid base64url dns parameter" }
+    }
+}
+
+// Whether a Content-Type header value names the DNS media type: the
+// type before any ';' parameters, trimmed, ASCII case-insensitively.
+priv fn is_dns_media_type(ct: str) -> bool {
+    let semi = ct.find(";") ?? ct.len()
+    let media: view str = ct[0..semi]
+    std.text.eq_ignore_ascii_case(media.trim(),DOH_MEDIA_TYPE)
+}
+
+/// One DNS over HTTPS (RFC 8484) exchange (a Blood extra) through the
+/// active `http.Client`: `query` to `endpoint` by `method`, within
+/// `timeout_ms` (0 is 5 s). The outgoing message's ID is zeroed for
+/// HTTP caches (RFC 8484 section 4.1) and restored on the reply; the
+/// reply's status must be 2xx, its Content-Type (when present) must be
+/// application/dns-message, its body must unpack and must answer the
+/// (zero-ID) query — `Http { status, detail }` for the HTTP failures,
+/// `Wire`, `Mismatch`, `Timeout` for the rest.
+pub fn exchange_doh(endpoint: str, method: DohMethod, query: Msg, timeout_ms: u32) -> Msg
+    needs { http.Client } fails { TransportError } {
+    let orig_id = query.id
+    let wire_query = query.clone()
+    wire_query.id = 0
+    let wire = wire_query.pack() catch { e => fail .Wire(e) }
+    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let req = match method {
+        .Post => {
+            let body: Vec<u8> = wire.clone()
+            let r0 = http.ClientRequest.post(endpoint).with_bytes_body(move body).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
+            let r1 = r0.with_header("Content-Type",DOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "cannot set the DoH Content-Type header" } }
+            r1.with_header("Accept",DOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "cannot set the DoH Accept header" } }
+        }
+        .Get => {
+            let url = doh_get_url(endpoint,wire.view_of())
+            let r0 = http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
+            r0.with_header("Accept",DOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "cannot set the DoH Accept header" } }
+        }
+    }
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .Timeout
+        e => fail .Http { status: 0, detail: http.ClientError.describe(e) }
+    }
+    if !resp.is_ok() {
+        fail .Http { status: resp.status, detail: "DoH server returned an error status" }
+    }
+    if resp.header("content-type") is .Some(ct) {
+        if !is_dns_media_type(ct) {
+            fail .Http { status: resp.status, detail: "unexpected DoH Content-Type: $ct" }
+        }
+    }
+    let reply = unpack(resp.bytes()) catch { e => fail .Wire(e) }
+    if !response_matches(wire_query,reply) { fail .Mismatch }
+    if orig_id != 0 { reply.id = orig_id }
+    reply
+}
+
+/// The [[QueryTransport]] service over a `Config`'s `.Doh` upstreams (a
+/// Blood extra): the same res_send loop [[exchange_system]] runs, per
+/// query, over DNS over HTTPS — the endpoints in order, `attempts`
+/// rounds, the next endpoint on SERVFAIL, REFUSED or NOTIMP or a
+/// failure, the first other reply the result, and the last reply out
+/// of rounds. Every exchange is one `exchange_doh` with
+/// `Config.timeout_ms`; a `.Udp`, `.Tcp` or `.Dot` upstream fails
+/// `TransportError.Unsupported`. Needs only `http.Client`, so tests
+/// run it over `http.Client.Stub`.
+pub layer DohTransport(config: Config): QueryTransport needs { http.Client } fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        exchange_doh_upstreams(config,query)?
+    }
+}
+
+/// The loop [[DohTransport]] runs, as a function (a Blood extra): see
+/// the layer.
+pub fn exchange_doh_upstreams(config: Config, query: Msg) -> Msg
+    needs { http.Client } fails { TransportError } {
+    if config.servers.is_empty() { fail .NoServers }
+    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
+    let last_reply: Option<Msg> = .None
+    let last_error: Option<TransportError> = .None
+    for _ in 0..rounds {
+        for i in 0..config.servers.len() {
+            match config.servers[i] {
+                .Doh { endpoint, method } => {
+                    match (try exchange_doh(endpoint.clone(),method,query,config.timeout_ms)) {
+                        .Ok(m) => {
+                            let rcode = m.rcode()
+                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
+                                last_reply = .Some(m)
+                                continue
+                            }
+                            return m
+                        }
+                        .Err(e) => { last_error = .Some(e) }
+                    }
+                }
+                .Udp { .. } => fail .Unsupported { protocol: "udp" }
+                .Tcp { .. } => fail .Unsupported { protocol: "tcp" }
+                .Dot { .. } => fail .Unsupported { protocol: "dot" }
+            }
+        }
+    }
+    if last_reply is .Some(m) { return m }
+    if last_error is .Some(e) { fail e }
+    fail .Timeout
+}

@@ -1,0 +1,130 @@
+namespace dns
+
+// DNS over HTTPS (RFC 8484) over http.Client.Stub: the POST and GET
+// exchanges, the zeroed ID restored on the reply (RFC 8484 section
+// 4.1), the HTTP status and media type checks, the timeout mapping,
+// and the DohTransport failover across endpoints. The stub records
+// what went out, so the wire form is checked, not just the reply.
+
+// The packed DoH answer for `name`/`qtype`: the ID 0 a DoH reply
+// carries (matching the zeroed query), `rcode`, the answers.
+priv fn doh_body(name: str, qtype: u16, rcode: u16, answers: [RR]) -> Vec<u8> fails { Error } {
+    let q = Msg.query(0,name,qtype)
+    let r = Msg.reply(q,rcode)
+    for rr in answers { r.answer.push(rr.clone()) }
+    r.pack()?
+}
+
+// A Content-Type header value for a route.
+priv fn doh_headers(ct: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type",ct)?
+    h
+}
+
+// A stub route answering POSTs to `path` with `status`, media type
+// `ct` and `body`.
+priv fn doh_route(path: str, status: u16, ct: str, move body: Vec<u8>) -> http.StubRoute fails { http.InvalidHeader } {
+    let h = doh_headers(ct)?
+    http.StubRoute.ok(http.Method.Post,http.StubMatch.Exact { path: path.clone() },status,move h,move body)
+}
+
+priv fn a_rr(name: str, ip: u32, ttl: u32 = 60) -> RR {
+    RR { name: name.clone(), ttl, data: .A(std.sys.Ipv4Addr.from_bits(ip)) }
+}
+
+test "DoH POST sends application/dns-message with a zero ID, and restores it" {
+    let body = doh_body("example.org.",A,NOERROR,[a_rr("example.org.",0xc0000201)])?
+    let cfg = http.ClientStubConfig.empty().with_route(doh_route("/dns-query",200,DOH_MEDIA_TYPE,body)?)
+    provide { http.Client.Stub(cfg) } {
+        let out = exchange_doh("https://dns.example/dns-query",.Post,Msg.query(0x1234,"example.org.",A),1000)?
+        assert out.id == 0x1234 && out.rcode() == NOERROR
+        assert out.addresses() == ["192.0.2.1"]
+        // One POST, the DNS media type both ways, and a zero ID on the
+        // wire (RFC 8484 section 4.1), whatever ID the query carried.
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == http.Method.Post
+        assert sent[0].headers.get("Content-Type") == .Some("application/dns-message")
+        if sent[0].body is .Bytes { data } {
+            let on_wire = unpack(data.view_of())?
+            assert on_wire.id == 0
+        } else { assert false }
+    }
+}
+
+test "DoH GET carries the wire message in a dns= base64url parameter" {
+    let body = doh_body("example.org.",A,NOERROR,[a_rr("example.org.",0xc0000201)])?
+    let h = doh_headers(DOH_MEDIA_TYPE)?
+    let route = http.StubRoute.ok(http.Method.Get,http.StubMatch.Exact { path: "/dns-query" },200,move h,move body)
+    let cfg = http.ClientStubConfig.empty().with_route(move route)
+    provide { http.Client.Stub(cfg) } {
+        let out = exchange_doh("https://dns.example/dns-query",.Get,Msg.query(0x4321,"example.org.",A),1000)?
+        assert out.id == 0x4321 && out.addresses() == ["192.0.2.1"]
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == http.Method.Get
+        // The parameter decodes back to the zero-ID query, and the
+        // pure helpers round-trip any wire form.
+        let url = sent[0].url.clone()
+        let param = url.split("dns=")[1].clone()
+        let decoded = doh_decode_dns_param(param)?
+        let on_wire = unpack(decoded.view_of())?
+        assert on_wire.id == 0 && on_wire.question[0].name == "example.org."
+        assert doh_get_url("https://x.example/dns-query",decoded.view_of()).contains("dns=")
+        assert doh_get_url("https://x.example/a?b=c",decoded.view_of()).contains("&dns=")
+        // A parameter that is not base64url fails Protocol.
+        assert (try doh_decode_dns_param("this is not base64url!")).err() is .Some(.Protocol { .. })
+    }
+}
+
+test "DoH checks the HTTP status and the media type" {
+    let plain = doh_body("example.org.",A,NOERROR,[a_rr("example.org.",0xc0000201)])?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(doh_route("/server-error",500,DOH_MEDIA_TYPE,plain.clone())?)
+        .with_route(doh_route("/wrong-type",200,"text/plain",plain)?)
+    provide { http.Client.Stub(cfg) } {
+        if (try exchange_doh("https://dns.example/server-error",.Post,Msg.query(1,"example.org.",A),1000)).err() is .Some(e) {
+            if e is .Http { status, .. } { assert status == 500 } else { assert false }
+        } else { assert false }
+        if (try exchange_doh("https://dns.example/wrong-type",.Post,Msg.query(2,"example.org.",A),1000)).err() is .Some(e) {
+            if e is .Http { status, .. } { assert status == 200 } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "a DoH transport timeout maps to TransportError.Timeout" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(cfg) } {
+        http.ClientStubCtrl.on_error(http.Method.Post,http.StubMatch.Any,http.RequestError.Timeout { phase: .Total })
+        assert (try exchange_doh("https://dns.example/dns-query",.Post,Msg.query(3,"example.org.",A),1000)).err() is .Some(.Timeout)
+    }
+}
+
+test "DohTransport fails over across endpoints and drives resolve" {
+    let fail = doh_body("example.org.",A,SERVFAIL,[])?
+    let ok = doh_body("example.org.",A,NOERROR,[a_rr("example.org.",0xc0000202)])?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(doh_route("/first",200,DOH_MEDIA_TYPE,fail)?)
+        .with_route(doh_route("/second",200,DOH_MEDIA_TYPE,ok)?)
+    let doh_cfg = Config {
+        servers: [
+            .Doh { endpoint: "https://a.example/first", method: .Post },
+            .Doh { endpoint: "https://b.example/second", method: .Post },
+        ],
+        timeout_ms: 1000,
+    }
+    provide { http.Client.Stub(cfg), DohTransport(doh_cfg), std.sys.Random.Live } {
+        // The SERVFAIL of the first endpoint sends the exchange to the
+        // second; the resolver helper sees the answer, with its
+        // random ID restored.
+        let r = resolve_with_transport("example.org",A,doh_cfg)?
+        assert r.rcode() == NOERROR && r.addresses() == ["192.0.2.2"]
+        assert http.ClientStubCtrl.request_count() == 2
+        // A plain-DNS upstream is another package's transport.
+        let mixed = Config { servers: [.Udp { addr: std.sys.SocketAddr.localhost(53) }] }
+        let e = provide { DohTransport(mixed) } { (try resolve_with_transport("example.org",A,mixed)).err() }
+        if e is .Some(err) {
+            if err is .Unsupported { protocol } { assert protocol == "udp" } else { assert false }
+        } else { assert false }
+    }
+}
