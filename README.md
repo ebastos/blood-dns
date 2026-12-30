@@ -114,21 +114,22 @@ is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## Benchmarks
 
-One run on an Apple M4 (macOS, arm64), blood 0.0.27 (`-O3`) and Go
-1.26.1. Blood's column is the median, miekg's `ns/op`; runs vary by 10 to
-50 percent, and compressed pack by more.
+Medians of three interleaved runs on an Apple M4 (macOS, arm64), blood 0.0.27
+(`-O3`, `--warmup-ms 1500`) and Go 1.26.1. Blood's column is the median,
+miekg's `ns/op`; individual runs can still vary if macOS schedules a short run
+onto an efficiency core.
 
-| Operation             | Blood (ns) | miekg (ns), same machine |
-| --------------------- | ---------: | -----------------------: |
-| pack, compressed      | 1900-2900  |                      920 |
-| pack, uncompressed    |        780 |                      740 |
-| unpack                |        890 |                     1550 |
-| zone parse, 86 RRs    |      60000 |                    42000 |
-| sign, Ed25519         |       9700 |                    14600 |
-| verify, Ed25519       |      18000 |                    30000 |
-| verify, ECDSA P-256   |      26000 |                    37500 |
-| verify, ECDSA P-384   |      90000 |                   333000 |
-| verify, RSA 2048      |      34000 |                    23300 |
+| Operation             | Blood (ns) | miekg (ns), same machine | vs miekg    |
+| --------------------- | ---------: | -----------------------: | ----------: |
+| pack, compressed      |        468 |                      920 | 49% faster  |
+| pack, uncompressed    |        380 |                      745 | 49% faster  |
+| unpack                |        842 |                     1585 | 47% faster  |
+| zone parse, 86 RRs    |      19300 |                    42700 | 55% faster  |
+| sign, Ed25519         |       9350 |                    15000 | 38% faster  |
+| verify, Ed25519       |      18100 |                    31200 | 42% faster  |
+| verify, ECDSA P-256   |      26000 |                    38600 | 33% faster  |
+| verify, ECDSA P-384   |      91400 |                   341600 | 73% faster  |
+| verify, RSA 2048      |      15000 |                    24400 | 39% faster  |
 
 ## Scope
 

@@ -75,17 +75,17 @@ priv fn ending_to_txt_slice(mut c: Lexer, message: str) -> Vec<Vec<u8>> fails { 
         match l.value {
             .String => {
                 empty = false
-                let b = std.bytes.of_str(l.token)
+                let b: [u8] = l.token
                 // As miekg cuts it: a string of a multiple of 255 octets
                 // over 255 ends with an empty piece.
                 let at: u64 = 0
                 if b.len() > 255 {
                     while at+255 <= b.len() {
-                        out.push(b.view_of()[at..at+255].to_vec())
+                        out.push(b[at..at+255].to_vec())
                         at += 255
                     }
                 }
-                out.push(b.view_of()[at..b.len()].to_vec())
+                out.push(b[at..b.len()].to_vec())
             }
             .Blank => if quote { fail bad(message,l) }
             .Quote => {
@@ -105,7 +105,9 @@ priv fn ending_to_txt_slice(mut c: Lexer, message: str) -> Vec<Vec<u8>> fails { 
 // miekg packTxtString and packOctetString: `\DDD` is one octet (modulo 256,
 // as miekg computes it), `\X` is X, and a final lone backslash is dropped.
 priv fn unescape(s: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
+    let has_esc = for c in s { if c == '\\' { break true } } else { false }
+    if !has_esc { return s.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
         if s[i] == '\\' {
@@ -136,16 +138,18 @@ priv fn hex_value(c: u8) -> Option<u8> {
 // Go's hex.DecodeString, failing with its message for the first invalid
 // octet ("encoding/hex: invalid byte: U+0067 'g'"), then for an odd length.
 priv fn hex_octets(s: str) -> Vec<u8> fails { ParseError } {
-    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n / 2)
     let i: u64 = 0
-    while i+1 < s.len() {
-        let hi = hex_value(s.byte(i)) ?? fail bad_here(invalid_hex(s.byte(i)))
-        let lo = hex_value(s.byte(i+1)) ?? fail bad_here(invalid_hex(s.byte(i+1)))
+    while i+1 < n {
+        let hi = hex_value(b[i]) ?? fail bad_here(invalid_hex(b[i]))
+        let lo = hex_value(b[i+1]) ?? fail bad_here(invalid_hex(b[i+1]))
         out.push_byte(hi*16 + lo)
         i += 2
     }
-    if i < s.len() {
-        if hex_value(s.byte(i)) is .None { fail bad_here(invalid_hex(s.byte(i))) }
+    if i < n {
+        if hex_value(b[i]) is .None { fail bad_here(invalid_hex(b[i])) }
         fail bad_here("encoding/hex: odd length hex string")
     }
     std.bytes.Bytes.into_vec(move out)

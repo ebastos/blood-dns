@@ -1,9 +1,21 @@
 namespace dns
 
+// Open-addressed suffix trie table for DNS name compression. Each non-zero
+// slot packs `(offset: u16) | (parent: u16 << 16) | (hash32: u32 << 32)`,
+// where `offset` is the wire offset of the label in `buf` (>= 12, so never 0)
+// and `parent` is the canonical offset of the following suffix (0 for root).
+// Small messages stay in the 64-slot inline array with zero heap allocations;
+// large messages spill to `spill`.
 priv struct Encoder {
     buf: std.bytes.Bytes,
     compress: bool,
-    suffixes: Map<str,u16>,
+    table: [u64; 64] = [0u64; 64],
+    spill: Vec<u64> = [],
+    count: u64 = 0,
+}
+
+priv fn encoder_new(cap: u64, compress: bool) -> Encoder {
+    Encoder { buf: std.bytes.Bytes.with_capacity(cap), compress }
 }
 
 /// RFC 3597 forbids compressing names inside RDATA of types defined later
@@ -11,31 +23,262 @@ priv struct Encoder {
 @derive(Copy, Eq)
 priv enum Compression { Allowed, Forbidden }
 
+@inline(always) @overflow(wrap)
+priv fn hash_label_parts(len: u8, bytes: [u8], parent: u16) -> u32 {
+    let h: u64 = ((0x9e3779b97f4a7c15u64 ^ parent.to_u64()) ^ len.to_u64()) * 0x100000001b3u64
+    for c in bytes {
+        h = (h ^ c.to_u64()) * 0x100000001b3u64
+    }
+    h = h ^ (h >> 32)
+    h.to_u32()
+}
+
+@inline(always)
+priv fn label_eq_parts(buf: [u8], off: u64, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if off + 1 + n > buf.len() || buf[off] != n.to_u8() { return false }
+    for j in 0..n {
+        if buf[off + 1 + j] != bytes[j] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn suffix_lookup_parts(e: Encoder, bytes: [u8], parent: u16, hash: u32) -> u16 {
+    let key_hi = parent.to_u64() | (hash.to_u64() << 16)
+    let buf = e.buf.view_of()
+    if e.spill.is_empty() {
+        let idx = (hash & 63).to_u64()
+        loop {
+            let slot = e.table[idx]
+            if slot == 0 { return 0 }
+            if (slot >> 16) == key_hi {
+                let off = slot & 0xffff
+                if label_eq_parts(buf,off,bytes) { return off.to_u16() }
+            }
+            idx = (idx + 1) & 63
+        }
+    } else {
+        let mask = e.spill.len() - 1
+        let idx = hash.to_u64() & mask
+        loop {
+            let slot = e.spill[idx]
+            if slot == 0 { return 0 }
+            if (slot >> 16) == key_hi {
+                let off = slot & 0xffff
+                if label_eq_parts(buf,off,bytes) { return off.to_u16() }
+            }
+            idx = (idx + 1) & mask
+        }
+    }
+}
+
+priv fn suffix_grow(mut e: Encoder) {
+    let new_cap = if e.spill.is_empty() { 256u64 } else { e.spill.len() * 2 }
+    let mask = new_cap - 1
+    let next = Vec.filled(new_cap,0u64)
+    if e.spill.is_empty() {
+        for slot in e.table {
+            if slot == 0 { continue }
+            let idx = (slot >> 32) & mask
+            while next[idx] != 0 { idx = (idx + 1) & mask }
+            next[idx] = slot
+        }
+    } else {
+        for slot in e.spill {
+            if slot == 0 { continue }
+            let idx = (slot >> 32) & mask
+            while next[idx] != 0 { idx = (idx + 1) & mask }
+            next[idx] = slot
+        }
+    }
+    e.spill = next
+}
+
+@inline(always)
+priv fn suffix_insert(mut e: Encoder, off: u16, parent: u16, hash: u32) {
+    let entry = off.to_u64() | (parent.to_u64() << 16) | (hash.to_u64() << 32)
+    if e.spill.is_empty() {
+        if e.count >= 44 {
+            suffix_grow(mut e)
+        } else {
+            let idx = (hash & 63).to_u64()
+            while e.table[idx] != 0 { idx = (idx + 1) & 63 }
+            e.table[idx] = entry
+            e.count += 1
+            return
+        }
+    } else if e.count * 10 >= e.spill.len() * 7 {
+        suffix_grow(mut e)
+    }
+    let mask = e.spill.len() - 1
+    let idx = hash.to_u64() & mask
+    while e.spill[idx] != 0 { idx = (idx + 1) & mask }
+    e.spill[idx] = entry
+    e.count += 1
+}
+
+// Slow path for escaped names or names with more than 16 labels.
+@cold
+priv fn write_name_compressed_slow(mut e: Encoder, name: str, mode: Compression, base: u64) fails { Error } {
+    let wire: [u8; 256] = [0u8; 256]
+    let starts: [u8; 128] = [0u8; 128]
+    let (wire_len, nlabels) = parse_wire_name(name,mut wire,mut starts)?
+    if nlabels == 0 {
+        e.buf.push_byte(0)
+        return
+    }
+    let parent: u16 = 0
+    let matched_from = nlabels
+    let ptr_from = nlabels
+    let ptr_off: u16 = 0
+    let miss_hash: u32 = 0
+    let k = nlabels
+    while k > 0 {
+        k -= 1
+        let s = starts[k].to_u64()
+        let llen = wire[s].to_u64()
+        let bytes = wire[s+1..s+1+llen]
+        let h = hash_label_parts(llen.to_u8(),bytes,parent)
+        let found = suffix_lookup_parts(e,bytes,parent,h)
+        if found == 0 {
+            miss_hash = h
+            break
+        }
+        parent = found
+        matched_from = k
+        if found < 16384 {
+            ptr_from = k
+            ptr_off = found
+        }
+    }
+    if mode == .Allowed && ptr_off != 0 {
+        let prefix_len = starts[ptr_from].to_u64()
+        if prefix_len > 0 { e.buf.push_bytes(wire[0..prefix_len]) }
+        e.buf.push_u16_be(0xc000 | ptr_off)
+    } else {
+        e.buf.push_bytes(wire[0..wire_len])
+    }
+    if base < 16384 && matched_from > 0 {
+        let cur_parent = parent
+        let j = matched_from
+        while j > 0 {
+            j -= 1
+            let s = starts[j].to_u64()
+            let off = (base + s).to_u16()
+            let llen = wire[s].to_u64()
+            let h = if j + 1 == matched_from { miss_hash } else { hash_label_parts(llen.to_u8(),wire[s+1..s+1+llen],cur_parent) }
+            suffix_insert(mut e,off,cur_parent,h)
+            cur_parent = off
+        }
+    }
+}
+
 // Like miekg packDomainName: every suffix is looked up, and a suffix not yet
 // seen is recorded for later pointers even when this name may not be
 // compressed itself (RFC 3597 RDATA), so later names can point into it.
 priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error } {
-    let raw = name_bytes(name)?
-    let w = raw.view_of()
-    let i: u64 = 0
-    while w[i] != 0 {
-        if e.compress {
-            let cursor = i
-            let key = read_name(w,mut cursor)?
-            match e.suffixes.lookup(key) {
-                .Some(offset) => if mode == .Allowed {
-                    e.buf.push_u16_be(0xc000 | offset)
-                    return
-                }
-                // Pointers carry 14 bits of offset.
-                .None => if e.buf.len() < 16384 { e.suffixes.insert(key,e.buf.len().to_u16()) }
-            }
-        }
-        let end = i+1+w[i].to_u64()
-        e.buf.push_bytes(w[i..end])
-        i = end
+    if !e.compress {
+        write_name_plain(mut e.buf,name)?
+        return
     }
-    e.buf.push_byte(0)
+    let base = e.buf.len()
+    if base >= 16384 && mode == .Forbidden {
+        write_name_plain(mut e.buf,name)?
+        return
+    }
+    let s: [u8] = name
+    let n = s.len()
+    if n == 0 { fail .InvalidName }
+    if n == 1 && s[0] == '.' {
+        e.buf.push_byte(0)
+        return
+    }
+    if n > 255 {
+        write_name_compressed_slow(mut e,name,mode,base)?
+        return
+    }
+    // Fast path: unescaped name with at most 16 labels, directly over `s`.
+    let lstarts: [u8; 16] = [0u8; 16]
+    let llens: [u8; 16] = [0u8; 16]
+    let woffs: [u8; 16] = [0u8; 16]
+    let nlabels: u64 = 0
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < n {
+        if nlabels >= 16 {
+            write_name_compressed_slow(mut e,name,mode,base)?
+            return
+        }
+        let lstart = pos
+        while pos < n && s[pos] != '.' && s[pos] != '\\' { pos += 1 }
+        if pos < n && s[pos] == '\\' {
+            write_name_compressed_slow(mut e,name,mode,base)?
+            return
+        }
+        let llen = pos - lstart
+        if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
+        lstarts[nlabels] = lstart.to_u8()
+        llens[nlabels] = llen.to_u8()
+        woffs[nlabels] = total.to_u8()
+        total += 1 + llen
+        nlabels += 1
+        if pos < n { pos += 1 }
+    }
+    let parent: u16 = 0
+    let matched_from = nlabels
+    let ptr_from = nlabels
+    let ptr_off: u16 = 0
+    let miss_hash: u32 = 0
+    let k = nlabels
+    while k > 0 {
+        k -= 1
+        let ls = lstarts[k].to_u64()
+        let ll = llens[k].to_u64()
+        let bytes = s[ls..ls+ll]
+        let h = hash_label_parts(llens[k],bytes,parent)
+        let found = suffix_lookup_parts(e,bytes,parent,h)
+        if found == 0 {
+            miss_hash = h
+            break
+        }
+        parent = found
+        matched_from = k
+        if found < 16384 {
+            ptr_from = k
+            ptr_off = found
+        }
+    }
+    if mode == .Allowed && ptr_off != 0 {
+        for j in 0..ptr_from {
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            e.buf.push_byte(llens[j])
+            e.buf.push_bytes(s[ls..ls+ll])
+        }
+        e.buf.push_u16_be(0xc000 | ptr_off)
+    } else {
+        for j in 0..nlabels {
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            e.buf.push_byte(llens[j])
+            e.buf.push_bytes(s[ls..ls+ll])
+        }
+        e.buf.push_byte(0)
+    }
+    if base < 16384 && matched_from > 0 {
+        let cur_parent = parent
+        let j = matched_from
+        while j > 0 {
+            j -= 1
+            let off = (base + woffs[j].to_u64()).to_u16()
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            let h = if j + 1 == matched_from { miss_hash } else { hash_label_parts(llens[j],s[ls..ls+ll],cur_parent) }
+            suffix_insert(mut e,off,cur_parent,h)
+            cur_parent = off
+        }
+    }
 }
 
 priv fn checked16(n: u64) -> u16 fails { Error } {
@@ -44,11 +287,11 @@ priv fn checked16(n: u64) -> u16 fails { Error } {
 }
 
 priv fn validate_edns(m: Msg) fails { Error } {
-    for rr in m.answer { if rr.rtype() == OPT { fail .InvalidRecord } }
-    for rr in m.authority { if rr.rtype() == OPT { fail .InvalidRecord } }
+    for rr in m.answer { if rr.data is .Opt { fail .InvalidRecord } }
+    for rr in m.authority { if rr.data is .Opt { fail .InvalidRecord } }
     let found = false
     for rr in m.additional {
-        if rr.rtype() != OPT { continue }
+        if !(rr.data is .Opt) { continue }
         if found || rr.name != "." { fail .InvalidRecord }
         found = true
     }
@@ -194,21 +437,81 @@ priv fn put_unknown(mut b: std.bytes.Bytes, code: u16, bytes: Vec<u8>) fails { E
 
 priv fn put_record(mut e: Encoder, rr: RR) fails { Error } {
     write_name(mut e,rr.name,.Allowed)?
-    e.buf.push_u16_be(rr.rtype())
-    e.buf.push_u16_be(rr.class)
-    e.buf.push_u32_be(rr.ttl)
-    let start = e.buf.len()
-    e.buf.push_u16_be(0)
-    put_data(mut e,rr.data)?
-    let size = checked16(e.buf.len()-start-2)?
-    e.buf.set(start,(size >> 8).to_u8())
-    e.buf.set(start+1,(size & 255).to_u8())
+    match rr.data {
+        .A(ip) => {
+            e.buf.push_u16_be(A)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            e.buf.push_u16_be(4)
+            e.buf.push_u32_be(ip.bits())
+        }
+        .Aaaa(ip) => {
+            e.buf.push_u16_be(AAAA)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            e.buf.push_u16_be(16)
+            e.buf.push_bytes(ip.octets())
+        }
+        .Ns(name) => {
+            e.buf.push_u16_be(NS)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
+            write_name(mut e,name,.Allowed)?
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
+        }
+        .Cname(name) => {
+            e.buf.push_u16_be(CNAME)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
+            write_name(mut e,name,.Allowed)?
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
+        }
+        .Ptr(name) => {
+            e.buf.push_u16_be(PTR)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
+            write_name(mut e,name,.Allowed)?
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
+        }
+        .Opt(opts) => {
+            e.buf.push_u16_be(OPT)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            if opts.is_empty() {
+                e.buf.push_u16_be(0)
+            } else {
+                let start = e.buf.len()
+                e.buf.push_u16_be(0)
+                put_options(mut e.buf,opts)?
+                let size = checked16(e.buf.len()-start-2)?
+                e.buf.put_u16_be(start,size)
+            }
+        }
+        _ => {
+            e.buf.push_u16_be(rr.rtype())
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
+            put_data(mut e,rr.data)?
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
+        }
+    }
 }
 
 // Header and question section; record counts come from `m`.
-priv fn encode_head(m: Msg, compress: bool) -> Encoder fails { Error } {
+priv fn encode_head_into(mut e: Encoder, m: Msg) fails { Error } {
     validate_edns(m)?
-    let e = Encoder { buf: std.bytes.Bytes.new(), compress, suffixes: Map.new() }
     e.buf.push_u16_be(m.id)
     e.buf.push_u16_be(m.flags)
     e.buf.push_u16_be(checked16(m.question.len())?)
@@ -220,21 +523,22 @@ priv fn encode_head(m: Msg, compress: bool) -> Encoder fails { Error } {
         e.buf.push_u16_be(q.qtype)
         e.buf.push_u16_be(q.qclass)
     }
-    e
 }
 
-priv fn encode(m: Msg, compress: bool) -> Encoder fails { Error } {
-    let e = encode_head(m,compress)?
+priv fn encode_into(mut e: Encoder, m: Msg) fails { Error } {
+    encode_head_into(mut e,m)?
     for rr in m.answer { put_record(mut e,rr)? }
     for rr in m.authority { put_record(mut e,rr)? }
     for rr in m.additional { put_record(mut e,rr)? }
-    e
 }
 
 /// Size is checked once at the end: a message over 64 KiB also implies an
 /// oversized RDATA, so per-field checks would only fail earlier.
 pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
-    let e = encode(m,compress)?
+    let est = 12 + (m.question.len() + m.answer.len() + m.authority.len() + m.additional.len()) * 32
+    let cap = std.num.clamp(est,512,4096)
+    let e = encoder_new(cap,compress)
+    encode_into(mut e,m)?
     if e.buf.len() > 65535 { fail .TooLarge }
     std.bytes.Bytes.into_vec(move e.buf)
 }
@@ -243,7 +547,11 @@ pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
 /// packing fails on the contents, including a single RDATA over 65535
 /// octets; only the total message size is not capped at 64 KiB.
 pub fn Msg.len(m: Msg, compress: bool = true) -> u64 fails { Error } {
-    encode(m,compress)?.buf.len()
+    let est = 12 + (m.question.len() + m.answer.len() + m.authority.len() + m.additional.len()) * 32
+    let cap = std.num.clamp(est,512,4096)
+    let e = encoder_new(cap,compress)
+    encode_into(mut e,m)?
+    e.buf.len()
 }
 
 // miekg truncateLoop: add records while they fit. The buffer then ends at or
@@ -274,12 +582,13 @@ pub fn Msg.truncate(mut m: Msg, size: u64) -> bool fails { Error } {
     let opt: Option<RR> = .None
     if m.opt_index() is .Some(i) {
         let rr = m.additional.remove(i) ?? fail .InvalidRecord
-        let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+        let e = encoder_new(64,false)
         put_record(mut e,rr)?
         budget = if e.buf.len() > budget { 0 } else { budget-e.buf.len() }
         opt = .Some(rr)
     }
-    let e = encode_head(m,true)?
+    let e = encoder_new(std.num.clamp(budget,512,4096),true)
+    encode_head_into(mut e,m)?
     let answers = fit(mut e,m.answer,budget)?
     let authority = fit(mut e,m.authority,budget)?
     let additional = fit(mut e,m.additional,budget)?

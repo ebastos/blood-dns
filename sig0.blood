@@ -42,7 +42,7 @@ pub fn RR.sig0_sign(mut sig: RR, key: PrivateKey, m: Msg) -> Vec<u8> fails { Dns
     s.signature = []
     sig.data = .Sig(s.clone())
     let wire = m.pack(false)?
-    let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+    let e = encoder_new(128,false)
     put_record(mut e,sig)?
     let rr = e.buf.view_of()
     // The RDATA follows the owner `.` and type, class, TTL and RDLENGTH.

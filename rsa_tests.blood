@@ -147,15 +147,115 @@ test "RSA keys Go's crypto/rsa refuses fail with its errors" {
     assert rsa_outcome(RSASHA256,key_of_parts([1u8,1],even.view_of()),S256)? == "crypto/rsa: public modulus is even"
 }
 
-test "the RSA helpers round-trip big-endian bytes" {
+// Reference std.bigint helpers to cross-check the fixed-limb Montgomery RSA math.
+priv fn bigint_of(b: [u8]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    let i = 0u64
+    let head = b.len() % 8
+    let w = 0u64
+    while i < head {
+        w = (w << 8) | b[i].to_u64()
+        i = i + 1
+    }
+    x = std.bigint.BigInt.from_u64(w)
+    while i < b.len() {
+        w = 0
+        for j in 0..8 { w = (w << 8) | b[i + j].to_u64() }
+        x = x.shl(64).bit_or(std.bigint.BigInt.from_u64(w))
+        i = i + 8
+    }
+    x
+}
+
+priv fn bytes_of(x: std.bigint.BigInt, size: u64) -> Vec<u8> {
+    let out = Vec.filled(size,0u8)
+    let words = (size + 7) / 8
+    for j in 0..words {
+        let w = x.shr(64 * j).to_u64_wrapping()
+        for b in 0..8 {
+            let at = 8 * j + b
+            if at < size { out[size - 1 - at] = ((w >> (8 * b)) & 255).to_u8() }
+        }
+    }
+    out
+}
+
+priv fn modpow_ref(base: std.bigint.BigInt, e: u64, n: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let r = std.bigint.BigInt.one()
+    let bits = 64u64
+    while bits > 0 && (e >> (bits - 1)) & 1 == 0 { bits = bits - 1 }
+    let i = bits
+    while i > 0 {
+        i = i - 1
+        r = r.mul(r).rem(n)?
+        if (e >> i) & 1 == 1 { r = r.mul(base).rem(n)? }
+    }
+    r
+}
+
+test "the RSA helpers round-trip big-endian bytes and match bigint modpow" {
     let m = mod256()?
-    assert bytes_of(bigint_of(m.view_of()),64) == m
-    assert bytes_of(bigint_of([1u8,2,3]),5) == [0u8,0,1,2,3]
-    assert bigint_of([]).is_zero()
-    assert bigint_of([0u8,0,0,0,0,0,0,0,0,7]) == std.bigint.BigInt.from_u64(7)
-    let n = std.bigint.BigInt.from_u64(1000000007)
-    assert modpow(std.bigint.BigInt.from_u64(2),65537,n)? == std.bigint.BigInt.from_u64(2).pow(65537).rem(n)?
-    assert modpow(std.bigint.BigInt.from_u64(5),1,n)? == std.bigint.BigInt.from_u64(5)
+    let limbs: [u64; 64] = [0u64; 64]
+    let k = rsa_load_be(m.view_of(),mut limbs)
+    let back: [u8; 512] = [0u8; 512]
+    rsa_store_be(limbs,m.len(),mut back)
+    assert back[0..m.len()].to_vec() == m
+    // Non-multiple-of-8 length (67 bytes -> 9 limbs) and 512 bytes (64 limbs).
+    let odd_mod: Vec<u8> = [0x01u8,0x23,0x45]
+    for b in m { odd_mod.push(b) }
+    odd_mod[odd_mod.len() - 1] = odd_mod[odd_mod.len() - 1] | 1
+    let odd_base = Vec.filled(odd_mod.len(),0x12u8)
+    odd_base[0] = 0x00
+    let n_odd: [u64; 64] = [0u64; 64]
+    let s_odd: [u64; 64] = [0u64; 64]
+    let p_odd: [u64; 64] = [0u64; 64]
+    let k_odd = rsa_load_be(odd_mod.view_of(),mut n_odd)
+    let _ = rsa_load_be(odd_base.view_of(),mut s_odd)
+    for e in [3u64, 17u64, 65537u64, 0x7fffffffu64] {
+        rsa_modpow_limbs(s_odd,e,n_odd,k_odd,mut p_odd)
+        let got: [u8; 512] = [0u8; 512]
+        rsa_store_be(p_odd,odd_mod.len(),mut got)
+        let want = bytes_of(modpow_ref(bigint_of(odd_base.view_of()),e,bigint_of(odd_mod.view_of()))?,odd_mod.len())
+        assert got[0..odd_mod.len()].to_vec() == want
+    }
+    // 4096-bit (64 limbs, k > 32 branch of rsa_compute_rr).
+    let big_mod = Vec.filled(512,0xabu8)
+    big_mod[0] = 0x81
+    big_mod[511] = 0xcd
+    let big_base = Vec.filled(512,0x37u8)
+    let n_big: [u64; 64] = [0u64; 64]
+    let s_big: [u64; 64] = [0u64; 64]
+    let p_big: [u64; 64] = [0u64; 64]
+    let k_big = rsa_load_be(big_mod.view_of(),mut n_big)
+    let _ = rsa_load_be(big_base.view_of(),mut s_big)
+    rsa_modpow_limbs(s_big,65537,n_big,k_big,mut p_big)
+    let got_big: [u8; 512] = [0u8; 512]
+    rsa_store_be(p_big,512,mut got_big)
+    let want_big = bytes_of(modpow_ref(bigint_of(big_base.view_of()),65537,bigint_of(big_mod.view_of()))?,512)
+    assert got_big[0..512].to_vec() == want_big
+    // 2048-bit (32 limbs): MSB=1 (Granlund-Moller rsa2048_to_mont), MSB=0x8000..0000,
+    // MSB=0xffff..ffff, and MSB<2^63 fallback.
+    for top_byte in [0x80u8, 0xffu8, 0xc3u8, 0x01u8] {
+        let m2048 = Vec.filled(256,0x5au8)
+        m2048[0] = top_byte
+        if top_byte == 0x80 { for i in 1..8 { m2048[i] = 0 } }
+        if top_byte == 0xff { for i in 1..8 { m2048[i] = 0xff } }
+        m2048[255] = 0x5b
+        let b2048 = Vec.filled(256,0x33u8)
+        b2048[0] = if top_byte > 0x01 { top_byte - 1 } else { 0x00 }
+        let n2: [u64; 64] = [0u64; 64]
+        let s2: [u64; 64] = [0u64; 64]
+        let p2: [u64; 64] = [0u64; 64]
+        let k2 = rsa_load_be(m2048.view_of(),mut n2)
+        let _ = rsa_load_be(b2048.view_of(),mut s2)
+        assert k2 == 32
+        rsa_modpow_limbs(s2,65537,n2,k2,mut p2)
+        let got2: [u8; 512] = [0u8; 512]
+        rsa_store_be(p2,256,mut got2)
+        let want2 = bytes_of(modpow_ref(bigint_of(b2048.view_of()),65537,bigint_of(m2048.view_of()))?,256)
+        assert got2[0..256].to_vec() == want2
+    }
+    assert k == 8
 }
 
 priv fn bits_of(algorithm: u8, key: str) -> Option<u64> fails { ParseError, std.Malformed } {

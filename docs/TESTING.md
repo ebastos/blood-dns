@@ -12,6 +12,7 @@ make test       # Blood unit tests, no external DNS service
 make interop    # build the Blood peer, run Go loopback tests
 make check      # both suites, type checking, lint, example build
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
+make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs
 ```
 
@@ -65,6 +66,16 @@ agrees with miekg on what it accepts:
 - fuzz_tests.blood runs the same kinds of input through `unpack` (what
   packs must unpack to the same message and text), `ZoneParser` and
   `new_rr` in Blood alone.
+- property_tests.blood holds the Tape property tests catalogued in
+  `agony/property-catalog.md`: pack/unpack round-trip and exact `len`
+  (including messages past the 16 KiB compression-pointer limit),
+  truncation bounds and double-truncate monotonicity, rcode round-trip,
+  name/label laws, `is_duplicate`/`dedup` laws, RR text round-trip, EDNS
+  option helper idempotence, Ed25519 sign/verify with tamper rejection,
+  resolv.conf bounds and `reverse_addr`. `make check` runs seeds 0-7 for
+  each; `make property-fuzz` runs `PROP_FUZZ_N` candidates per property
+  (100 by default), or run one with
+  `blood test property_tests.blood -k '<name>' --fuzz <n>`.
 
 `TestApiMap` holds the API map to miekg v1.1.57 and the Blood source:
 all 1182 exports of `dns` and `dnsutil` are covered, 1064 with a Blood
@@ -85,21 +96,20 @@ time, on the medians of three runs of each in turn. The inputs: a
 OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
 Ed25519 only, and verifies Ed25519, ECDSA and RSA.
 
-One run on an Apple M4 (macOS, arm64), blood 0.0.26 (`-O3`) and Go
-1.26.1. Blood's column is the median, miekg's `ns/op`; runs vary by
-10 to 50 percent, and compressed pack by more (the ECDSA rows are from
-blood 0.0.27, after p256.blood and p384.blood; they were 530000 and
-1215000):
+Medians of three interleaved runs on an Apple M4 (macOS, arm64), blood 0.0.27
+(`-O3`, `--warmup-ms 1500`) and Go 1.26.1. Blood's column is the median,
+miekg's `ns/op`; individual runs can still vary if macOS schedules a short run
+onto an efficiency core:
 
-| Operation             | Blood (ns) | miekg (ns), same machine |
-| --------------------- | ---------: | -----------------------: |
-| pack, compressed      | 1900-2900  |                      920 |
-| pack, uncompressed    |        780 |                      740 |
-| unpack                |        890 |                     1550 |
-| zone parse, 86 RRs    |      60000 |                    42000 |
-| sign, Ed25519         |       9700 |                    14600 |
-| verify, Ed25519       |      18000 |                    30000 |
-| verify, ECDSA P-256   |      26000 |                    37500 |
-| verify, ECDSA P-384   |      90000 |                   333000 |
-| verify, RSA 2048      |      34000 |                    23300 |
+| Operation             | Blood (ns) | miekg (ns), same machine | vs miekg    |
+| --------------------- | ---------: | -----------------------: | ----------: |
+| pack, compressed      |        468 |                      920 | 49% faster  |
+| pack, uncompressed    |        380 |                      745 | 49% faster  |
+| unpack                |        842 |                     1585 | 47% faster  |
+| zone parse, 86 RRs    |      19300 |                    42700 | 55% faster  |
+| sign, Ed25519         |       9350 |                    15000 | 38% faster  |
+| verify, Ed25519       |      18100 |                    31200 | 42% faster  |
+| verify, ECDSA P-256   |      26000 |                    38600 | 33% faster  |
+| verify, ECDSA P-384   |      91400 |                   341600 | 73% faster  |
+| verify, RSA 2048      |      15000 |                    24400 | 39% faster  |
 

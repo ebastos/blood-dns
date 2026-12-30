@@ -452,7 +452,7 @@ priv fn tsig_sign_body(move body: Vec<u8>, rr: RR, request_mac: [u8], timers_onl
         }
     }
     let mac = t.mac.clone()
-    let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+    let e = encoder_new(128,false)
     put_record(mut e,RR { name: rr.name.clone(), class: rr.class, ttl: rr.ttl, data: .Tsig(t) })?
     for b in e.buf.view_of() { wire.push(b) }
     if count == 0xffff { fail Error.TooLarge }

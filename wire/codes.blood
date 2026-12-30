@@ -189,7 +189,97 @@ priv fn code_of(table: [(u16, str)], name: str) -> Option<u16> {
 pub fn type_to_string(code: u16) -> str { name_of(TYPE_NAMES,code) ?? "TYPE$code" }
 
 /// miekg `StringToType`.
-pub fn string_to_type(name: str) -> Option<u16> { code_of(TYPE_NAMES,name) }
+pub fn string_to_type(name: str) -> Option<u16> {
+    match name {
+        "A" => .Some(A)
+        "AAAA" => .Some(AAAA)
+        "NS" => .Some(NS)
+        "CNAME" => .Some(CNAME)
+        "TXT" => .Some(TXT)
+        "MX" => .Some(MX)
+        "SOA" => .Some(SOA)
+        "PTR" => .Some(PTR)
+        "SRV" => .Some(SRV)
+        "DS" => .Some(DS)
+        "RRSIG" => .Some(RRSIG)
+        "DNSKEY" => .Some(DNSKEY)
+        "NSEC" => .Some(NSEC)
+        "NSEC3" => .Some(NSEC3)
+        "NSEC3PARAM" => .Some(NSEC3PARAM)
+        "CAA" => .Some(CAA)
+        "HTTPS" => .Some(HTTPS)
+        "SVCB" => .Some(SVCB)
+        "TLSA" => .Some(TLSA)
+        "SSHFP" => .Some(SSHFP)
+        "NAPTR" => .Some(NAPTR)
+        "SPF" => .Some(SPF)
+        "DNAME" => .Some(DNAME)
+        "OPT" => .Some(OPT)
+        "ANY" => .Some(ANY)
+        "None" => .Some(0)
+        "MD" => .Some(MD)
+        "MF" => .Some(MF)
+        "MB" => .Some(MB)
+        "MG" => .Some(MG)
+        "MR" => .Some(MR)
+        "NULL" => .Some(NULL)
+        "HINFO" => .Some(HINFO)
+        "MINFO" => .Some(MINFO)
+        "RP" => .Some(RP)
+        "AFSDB" => .Some(AFSDB)
+        "X25" => .Some(X25)
+        "ISDN" => .Some(ISDN)
+        "RT" => .Some(RT)
+        "NSAP-PTR" => .Some(NSAPPTR)
+        "SIG" => .Some(SIG)
+        "KEY" => .Some(KEY)
+        "PX" => .Some(PX)
+        "GPOS" => .Some(GPOS)
+        "LOC" => .Some(LOC)
+        "NXT" => .Some(NXT)
+        "EID" => .Some(EID)
+        "NIMLOC" => .Some(NIMLOC)
+        "ATMA" => .Some(ATMA)
+        "KX" => .Some(KX)
+        "CERT" => .Some(CERT)
+        "APL" => .Some(APL)
+        "IPSECKEY" => .Some(IPSECKEY)
+        "DHCID" => .Some(DHCID)
+        "SMIMEA" => .Some(SMIMEA)
+        "HIP" => .Some(HIP)
+        "NINFO" => .Some(NINFO)
+        "RKEY" => .Some(RKEY)
+        "TALINK" => .Some(TALINK)
+        "CDS" => .Some(CDS)
+        "CDNSKEY" => .Some(CDNSKEY)
+        "OPENPGPKEY" => .Some(OPENPGPKEY)
+        "CSYNC" => .Some(CSYNC)
+        "ZONEMD" => .Some(ZONEMD)
+        "UINFO" => .Some(UINFO)
+        "UID" => .Some(UID)
+        "GID" => .Some(GID)
+        "UNSPEC" => .Some(UNSPEC)
+        "NID" => .Some(NID)
+        "L32" => .Some(L32)
+        "L64" => .Some(L64)
+        "LP" => .Some(LP)
+        "EUI48" => .Some(EUI48)
+        "EUI64" => .Some(EUI64)
+        "TKEY" => .Some(TKEY)
+        "TSIG" => .Some(TSIG)
+        "IXFR" => .Some(IXFR)
+        "AXFR" => .Some(AXFR)
+        "MAILB" => .Some(MAILB)
+        "MAILA" => .Some(MAILA)
+        "URI" => .Some(URI)
+        "AVC" => .Some(AVC)
+        "AMTRELAY" => .Some(AMTRELAY)
+        "TA" => .Some(TA)
+        "DLV" => .Some(DLV)
+        "Reserved" => .Some(65535)
+        _ => .None
+    }
+}
 
 /// miekg `Class.String`: `CLASS<n>` when unnamed, and also for a mnemonic
 /// that is a type name too, so class 255 prints as `CLASS255`, not `ANY`.
@@ -201,7 +291,17 @@ pub fn class_to_string(code: u16) -> str {
 }
 
 /// miekg `StringToClass`; "ANY" gives 255.
-pub fn string_to_class(name: str) -> Option<u16> { code_of(CLASS_NAMES,name) }
+pub fn string_to_class(name: str) -> Option<u16> {
+    match name {
+        "IN" => .Some(IN)
+        "CS" => .Some(CS)
+        "CH" => .Some(CH)
+        "HS" => .Some(HS)
+        "NONE" => .Some(NONE)
+        "ANY" => .Some(ANY)
+        _ => .None
+    }
+}
 
 /// miekg `OpcodeToString`. Unnamed codes give `OPCODE<n>`: a deliberate
 /// Blood choice, since miekg's map lookup yields "" for them.

@@ -139,16 +139,20 @@ priv fn Lexer.read_byte(mut z: Lexer) -> Option<u8> {
 // Go strings.ToUpper, as far as type and class names can tell: ASCII, and
 // the two non-ASCII letters whose capitals are ASCII (dotless i and long s).
 priv fn upper(s: str) -> str {
-    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let n = b.len()
+    let needs = for c in b { if (c >= 'a' && c <= 'z') || c == 0xc4 || c == 0xc5 { break true } } else { false }
+    if !needs { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
+    while i < n {
+        let c = b[i]
         if c >= 'a' && c <= 'z' {
             out.push_byte(c-32)
-        } else if c == 0xc4 && i+1 < s.len() && s.byte(i+1) == 0xb1 {
+        } else if c == 0xc4 && i+1 < n && b[i+1] == 0xb1 {
             out.push_byte('I')
             i += 1
-        } else if c == 0xc5 && i+1 < s.len() && s.byte(i+1) == 0xbf {
+        } else if c == 0xc5 && i+1 < n && b[i+1] == 0xbf {
             out.push_byte('S')
             i += 1
         } else {
@@ -166,11 +170,12 @@ priv fn parse_uint(s: str, max: u64) -> Option<u64> {
 }
 
 priv fn parse_uint_from(s: str, from: u64, max: u64) -> Option<u64> {
-    if from >= s.len() { return .None }
+    let b: [u8] = s
+    if from >= b.len() { return .None }
     let v: u64 = 0
-    for i in from..s.len() {
-        let c = s.byte(i)
-        if !digit(c) { return .None }
+    for i in from..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
         let d = (c-'0').to_u64()
         // v*10 + d > max, without overflowing when max is near 2^64.
         if d > max || v > (max - d) / 10 { return .None }
@@ -187,18 +192,16 @@ priv fn class_to_int(token: str) -> Option<u16> { .Some(parse_uint_from(token,5,
 /// `d` and `w` units in either case, as in `1h30m`. Like miekg, the sum
 /// wraps at 2^32 and the empty string is 0.
 pub fn string_to_ttl(token: str) -> Option<u32> {
+    let b: [u8] = token
     let mask: u64 = 0xffffffff
     let (s, i): (u64, u64) = (0, 0)
-    for k in 0..token.len() {
-        let c = token.byte(k)
-        let unit: u64 = if c == 's' || c == 'S' { 1 } else if c == 'm' || c == 'M' { 60 } else if c == 'h' || c == 'H' { 3600 } else if c == 'd' || c == 'D' { 86400 } else if c == 'w' || c == 'W' { 604800 } else { 0 }
-        if unit != 0 {
-            s = (s + i*unit) & mask
-            i = 0
-        } else if digit(c) {
+    for c in b {
+        if c >= '0' && c <= '9' {
             i = (i*10 + (c-'0').to_u64()) & mask
         } else {
-            return .None
+            let unit: u64 = if c == 's' || c == 'S' { 1 } else if c == 'm' || c == 'M' { 60 } else if c == 'h' || c == 'H' { 3600 } else if c == 'd' || c == 'D' { 86400 } else if c == 'w' || c == 'W' { 604800 } else { return .None }
+            s = (s + i*unit) & mask
+            i = 0
         }
     }
     .Some(((s + i) & mask).to_u32())
@@ -213,6 +216,11 @@ priv fn text_of(b: std.bytes.Bytes) -> str { b.to_str() ?? "" }
 // CLASSnnn a class. Returns false after flagging a bad TYPE or CLASS.
 priv fn Lexer.classify(mut z: Lexer) -> bool {
     if z.rrtype { return true }
+    let b: [u8] = z.l.token
+    if b.is_empty() { return true }
+    let c0 = b[0]
+    // No RR type or class mnemonic starts with an ASCII digit.
+    if c0 >= '0' && c0 <= '9' { return true }
     let up = upper(z.l.token)
     if string_to_type(up) is .Some(t) {
         z.l.value = .Rrtype
@@ -279,6 +287,208 @@ priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
         return (z.l.clone(), true)
     }
     if z.l.err { return (Lex {}, false) }
+    if !z.comment.is_empty() { z.comment.clear() }
+    // Fast path: direct slice scan over `z.src` with zero Bytes allocations
+    // for ordinary unescaped, comment-free zone tokens and quoted strings.
+    if !z.generated && !z.commt && z.com_buf.is_empty() && z.brace == 0 {
+        let src: [u8] = z.src
+        let n = src.len()
+        if z.at >= n {
+            if z.brace != 0 { return z.fault("unbalanced brace") }
+            return (Lex {}, false)
+        }
+        if z.quote {
+            let at = z.at
+            while at < n {
+                let c = src[at]
+                if c == '"' {
+                    if z.eol {
+                        z.line += 1
+                        z.column = 0
+                        z.eol = false
+                    }
+                    z.column += at - z.at + 1
+                    z.l.line = z.line
+                    z.l.column = z.column
+                    z.space = false
+                    let start = z.at
+                    z.at = at + 1
+                    if at > start {
+                        z.l.value = .String
+                        z.l.token = z.src[start..at].clone()
+                        let ret = z.l.clone()
+                        z.l.value = .Quote
+                        z.l.token = "\""
+                        z.quote = false
+                        z.next_l = true
+                        return (ret, true)
+                    }
+                    z.l.value = .Quote
+                    z.l.token = "\""
+                    z.quote = false
+                    return (z.l.clone(), true)
+                }
+                if c == '\\' || c == '\n' { break }
+                at += 1
+            }
+        } else {
+            let at = z.at
+            // Skip repeated blanks when `z.space` is already set.
+            if z.space {
+                while at < n && (src[at] == ' ' || src[at] == '\t') {
+                    if z.eol {
+                        z.line += 1
+                        z.column = 0
+                        z.eol = false
+                    }
+                    z.column += 1
+                    z.l.line = z.line
+                    z.l.column = z.column
+                    z.owner = false
+                    at += 1
+                }
+                z.at = at
+                if at >= n {
+                    if z.brace != 0 { return z.fault("unbalanced brace") }
+                    return (Lex {}, false)
+                }
+            }
+            let x = src[at]
+            if x == ' ' || x == '\t' {
+                if z.eol {
+                    z.line += 1
+                    z.column = 0
+                    z.eol = false
+                }
+                z.column += 1
+                z.l.line = z.line
+                z.l.column = z.column
+                z.at = at + 1
+                z.owner = false
+                z.space = true
+                z.l.value = .Blank
+                z.l.token = " "
+                return (z.l.clone(), true)
+            }
+            if x == '\n' && z.brace == 0 {
+                if z.eol {
+                    z.line += 1
+                    z.column = 0
+                }
+                z.eol = true
+                z.l.line = z.line
+                z.l.column = z.column
+                z.at = at + 1
+                z.l.value = .Newline
+                z.l.token = "\n"
+                z.rrtype = false
+                z.owner = true
+                return (z.l.clone(), true)
+            }
+            if x == '"' {
+                if z.eol {
+                    z.line += 1
+                    z.column = 0
+                    z.eol = false
+                }
+                z.column += 1
+                z.l.line = z.line
+                z.l.column = z.column
+                z.at = at + 1
+                z.space = false
+                z.l.value = .Quote
+                z.l.token = "\""
+                z.quote = true
+                return (z.l.clone(), true)
+            }
+            if x != '\r' && x != ';' && x != '(' && x != ')' && x != '\\' {
+                let tok_start = at
+                at += 1
+                while at < n {
+                    let c = src[at]
+                    if c == ' ' || c == '\t' {
+                        if z.eol {
+                            z.line += 1
+                            z.column = 0
+                            z.eol = false
+                        }
+                        z.column += at - tok_start + 1
+                        z.l.line = z.line
+                        z.l.column = z.column
+                        z.at = at + 1
+                        let tok = z.src[tok_start..at].clone()
+                        if z.owner {
+                            z.l.value = .Owner
+                            z.l.token = tok
+                            if x == '$' {
+                                let up = upper(z.l.token)
+                                if up == "$$TTL" {
+                                    z.l.value = .DirTtl
+                                } else if up == "$$ORIGIN" {
+                                    z.l.value = .DirOrigin
+                                } else if up == "$$INCLUDE" {
+                                    z.l.value = .DirInclude
+                                } else if up == "$$GENERATE" {
+                                    z.l.value = .DirGenerate
+                                }
+                            }
+                            z.owner = false
+                        } else {
+                            z.l.value = .String
+                            z.l.token = tok
+                            if !z.classify() { return (z.l.clone(), true) }
+                        }
+                        let ret = z.l.clone()
+                        z.space = true
+                        z.l.value = .Blank
+                        z.l.token = " "
+                        z.next_l = true
+                        return (ret, true)
+                    }
+                    if c == '\n' {
+                        if z.brace == 0 {
+                            if z.eol {
+                                z.line += 1
+                                z.column = 0
+                            }
+                            z.column += at - tok_start
+                            z.eol = true
+                            z.l.line = z.line
+                            z.l.column = z.column
+                            z.at = at + 1
+                            z.space = false
+                            z.l.value = .String
+                            z.l.token = z.src[tok_start..at].clone()
+                            if !z.rrtype {
+                                if !(x >= '0' && x <= '9') {
+                                    if string_to_type(upper(z.l.token)) is .Some(t) {
+                                        z.rrtype = true
+                                        z.l.value = .Rrtype
+                                        z.l.torc = t
+                                    }
+                                }
+                            }
+                            let ret = z.l.clone()
+                            z.l.value = .Newline
+                            z.l.token = "\n"
+                            z.rrtype = false
+                            z.owner = true
+                            z.next_l = true
+                            return (ret, true)
+                        }
+                        break
+                    }
+                    if c == '\r' || c == ';' || c == '"' || c == '(' || c == ')' || c == '\\' { break }
+                    at += 1
+                }
+            }
+        }
+    }
+    z.lex_slow()
+}
+
+@cold
+priv fn Lexer.lex_slow(mut z: Lexer) -> (Lex, bool) {
     let text = std.bytes.Bytes.new()
     let com = std.bytes.Bytes.new()
     let com_cap = MAX_TOK
@@ -761,13 +971,14 @@ priv fn Scanner.generate(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
 priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
     let code = p.h.rrtype
     let typed = has_typed_variant(code) || code == ANY
-    let generic = typed && p.c.peek().token == "\\#"
-    let data: Data = if p.c.peek().token == "" {
+    let peeked = p.c.peek()
+    let data: Data = if peeked.token.is_empty() {
         // No RDATA at all: an RFC 2136 update record.
         slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
         empty_data(code)
     } else {
         if l.value == .Newline { fail p.error("unexpected newline",l) }
+        let generic = typed && peeked.token == "\\#"
         let parsed = try {
             if generic || !typed { generic_rdata(mut p.c,code,typed)? } else { parse_rdata(mut p.c,p.origin,code)? }
         }
@@ -805,6 +1016,30 @@ pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
     rr
 }
 
+priv fn is_plain_label_char(c: u8) -> bool {
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    c == '-' || c == '_' || c == '*' || c == '/' || c == ':'
+}
+
+priv fn has_backslash(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c == '\\' { return true } }
+    false
+}
+
+@cold
+priv fn to_absolute_name_slow(name: str, origin: str) -> Option<str> {
+    if is_domain_name(name).is_none() { return .None }
+    let full = if is_fqdn(name) { name.clone() } else if origin.is_empty() { return .None } else if origin == "." { "$name." } else { "$name.$origin" }
+    if !is_fqdn(full) { return .None }
+    match try normalize_name(full) {
+        .Ok(n) => .Some(n)
+        .Err(_) => .None
+    }
+}
+
 // miekg toAbsoluteName: `@` is the origin, an absolute name stays as it
 // is, and a relative one gets the origin appended. Both need a valid name.
 // The result has canonical escapes (normalize_name), so a parsed record is
@@ -816,11 +1051,33 @@ priv fn to_absolute_name(name: str, origin: str) -> Option<str> {
         if origin.is_empty() { return .None }
         return .Some(origin.clone())
     }
-    if is_domain_name(name).is_none() { return .None }
-    let full = if is_fqdn(name) { name.clone() } else if origin.is_empty() { return .None } else if origin == "." { "$name." } else { "$name.$origin" }
-    if !is_fqdn(full) { return .None }
-    match try normalize_name(full) {
-        .Ok(n) => .Some(n)
-        .Err(_) => .None
+    let b: [u8] = name
+    let n = b.len()
+    if n == 0 { return .None }
+    if n == 1 && b[0] == '.' { return .Some(".") }
+    let label_len: u64 = 0
+    for i in 0..n {
+        let c = b[i]
+        if c == '.' {
+            if label_len == 0 || label_len > 63 { return .None }
+            label_len = 0
+        } else if is_plain_label_char(c) {
+            label_len += 1
+            if label_len > 63 { return .None }
+        } else {
+            return to_absolute_name_slow(name,origin)
+        }
     }
+    if b[n - 1] == '.' {
+        if n > 254 { return .None }
+        return .Some(name.clone())
+    }
+    if origin.is_empty() { return .None }
+    if origin == "." {
+        if n > 253 { return .None }
+        return .Some("$name.")
+    }
+    if has_backslash(origin) { return to_absolute_name_slow(name,origin) }
+    if n + origin.len() > 253 { return .None }
+    .Some("$name.$origin")
 }

@@ -257,7 +257,7 @@ pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = 
     let packed = body.pack(compress)?
     // The record less its MAC, encoded here so its errors are the
     // handler's too.
-    let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
+    let e = encoder_new(128,false)
     put_record(mut e,rr)?
     let len = packed.len()+e.buf.len()
     if w.transport is .Tcp && len+TSIG_MAC_ROOM > 65535 { fail ConnError.MessageTooLarge }

@@ -1,0 +1,543 @@
+namespace dns
+
+// Property-based tests for the catalog in agony/property-catalog.md.
+// The generators use Blood's Tape (`blood test --fuzz N` explores more
+// seeds and shrinks a failing draw). These complement the miekg
+// differential fuzzers in fuzz_tests.blood and interop/.
+
+priv fn prop_lines() -> Vec<str> {
+    [
+        "a.example. 60 IN A 192.0.2.1",
+        "a.example. 60 IN AAAA 2001:db8::1",
+        "a.example. 60 IN NS ns.example.",
+        "a.example. 60 IN CNAME target.example.",
+        "a.example. 60 IN DNAME d.example.",
+        "a.example. 60 IN PTR p.example.",
+        "a.example. 60 IN MX 10 mail.example.",
+        "a.example. 60 IN SOA ns.example. mbox.example. 1 2 3 4 5",
+        "a.example. 60 IN TXT \"a\" \"b c\"",
+        "a.example. 60 IN SRV 1 2 3 target.example.",
+        "a.example. 60 IN CAA 0 issue \"ca.example\"",
+        "a.example. 60 IN HINFO \"CPU\" \"OS\"",
+        "a.example. 60 IN RP mbox.example. txt.example.",
+        "a.example. 60 IN AFSDB 1 host.example.",
+        "a.example. 60 IN SSHFP 1 1 AABBCCDD",
+        "a.example. 60 IN TLSA 3 1 1 AABBCCDD",
+        "a.example. 60 IN SMIMEA 3 1 1 AABBCCDD",
+        "a.example. 60 IN OPENPGPKEY AQID",
+        "a.example. 60 IN URI 10 1 \"https://example.com/\"",
+        "a.example. 60 IN NAPTR 100 10 \"S\" \"SIP+D2U\" \"!^.*$!sip:x@example.!\" _sip._udp.example.",
+        "a.example. 60 IN CERT 1 2 3 AQID",
+        "a.example. 60 IN LOC 52 22 23.000 N 4 53 32.000 E -2.00m 0.00m 10000m 10m",
+        "a.example. 60 IN SVCB 1 svc.example. alpn=h2,h3 port=8443 ipv4hint=192.0.2.1",
+        "a.example. 60 IN HTTPS 1 svc.example. alpn=h2 port=443",
+        "a.example. 60 IN DS 3613 15 2 3AA5AB37EFCE57F737FC1627013FEE07BDF241BD10F3B1964AB55C78E79A304B",
+        "a.example. 60 IN DNSKEY 257 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4=",
+        "a.example. 60 IN RRSIG A 15 2 300 20250101000000 20240101000000 3613 example. oL9krJun7xfBOIWcGHi7mag5/hdZrKWw15jPGrHpjQeRAvTdszaPD+QLs3fx8A4M3e23mRZ9VrbpMngwcrqNAg==",
+        "a.example. 60 IN NSEC next.example. A RRSIG NSEC",
+        "a.example. 60 IN NSEC3 1 1 10 AABB 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A RRSIG",
+        "a.example. 60 IN NSEC3PARAM 1 0 10 AABB",
+        "a.example. 60 IN HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAQ== rvs.example.",
+        "a.example. 60 IN IPSECKEY 10 2 2 2001:db8::1 AQNRU3mG7TVTO2BkR47usntb102uFJtugbo6BSGvgqt4AQ==",
+        "a.example. 60 IN AMTRELAY 10 0 3 relay.example.",
+        "a.example. 60 IN APL 1:192.0.2.0/24 !2:2001:db8::/32",
+        "a.example. 60 IN CSYNC 1 2 A NS",
+        "a.example. 60 IN ZONEMD 1 1 1 AABB",
+        "a.example. 60 IN SPF \"v=spf1\"",
+        "a.example. 60 IN L32 1 192.0.2.1",
+        "a.example. 60 IN NID 1 0014:4fff:ff00:0000",
+        "a.example. 60 IN EUI48 00-00-5e-00-53-2a",
+        "a.example. 60 IN TYPE65400 \\# 4 c0000201",
+    ]
+}
+
+priv fn prop_opt() -> RR {
+    RR { name: ".", class: 1232, ttl: 0, data: .Opt([.Cookie([1,2,3,4,5,6,7,8])]) }
+}
+
+test "property: pack/unpack round-trip and len matches" (seed: u64, mut t: std.Tape) {
+    let lines = prop_lines()
+    let checked: u64 = 0
+    for _ in 0..12 {
+        let m = Msg { id: t.uint_span(0,65535).to_u16(), flags: t.uint_span(0,65535).to_u16() }
+        let names: Vec<str> = ["a.example.", "x\\.y.example.", "\\000\\255.example.", "WWW.Example.ORG."]
+        m.question.push(Question { name: names[t.pick(4)].clone(), qtype: A, qclass: IN })
+        let n = 1 + t.pick(8)
+        for _ in 0..n {
+            let rr = rr_of(lines[t.pick(lines.len())])?
+            match t.pick(3) {
+                0 => m.answer.push(rr)
+                1 => m.authority.push(rr)
+                _ => m.additional.push(rr)
+            }
+        }
+        if t.pick(2) == 0 { m.additional.push(prop_opt()) }
+        let c = m.pack(true)?
+        let u = m.pack(false)?
+        assert unpack(c.view_of())? == m
+        assert unpack(u.view_of())? == m
+        assert m.len(true)? == c.len()
+        assert m.len(false)? == u.len()
+        assert unpack(c.view_of())?.pack(true)? == c
+        assert unpack(u.view_of())?.pack(false)? == u
+        checked += 1
+    }
+    assert checked == 12
+}
+
+test "property: truncate is bounded and preserves sections" (seed: u64, mut t: std.Tape) {
+    let dropped_cases: u64 = 0
+    let kept_cases: u64 = 0
+    for _ in 0..16 {
+        let m = Msg.query(1,"a.example.",A)
+        let n = 5 + t.pick(40)
+        for _ in 0..n {
+            if t.pick(8) == 0 {
+                m.answer.push(RR { name: "a.example.", ttl: 60, data: .Txt([Vec.filled(80 + t.pick(120),120u8)]) })
+            } else {
+                m.answer.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+            }
+        }
+        for _ in 0..t.pick(4) {
+            m.authority.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) })
+        }
+        for _ in 0..t.pick(4) {
+            m.additional.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000203)) })
+        }
+        if t.pick(2) == 0 { m.additional.push(prop_opt()) }
+        let size = 512 + t.pick(600)
+        let before = m.clone()
+        let compress = m.truncate(size)?
+        assert m.answer.len() <= before.answer.len()
+        assert m.authority.len() <= before.authority.len()
+        assert m.additional.len() <= before.additional.len()
+        let dropped = m.answer.len() < before.answer.len() || m.authority.len() < before.authority.len() || m.additional.len() < before.additional.len()
+        if dropped {
+            dropped_cases += 1
+            assert m.truncated()
+        } else {
+            kept_cases += 1
+            assert m.truncated() == before.truncated()
+        }
+        if before.opt_index().is_some() {
+            assert m.opt_index().is_some()
+            assert m.additional[m.additional.len()-1].rtype() == OPT
+        }
+        let packed = m.pack(compress)?
+        assert packed.len() <= std.num.max(size,512)
+    }
+    assert dropped_cases > 0 && kept_cases > 0
+}
+
+test "property: truncate does not add records when called twice" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let m = Msg.query(1,"a.example.",A)
+        // A kept prefix of small answers followed by an oversized answer,
+        // and small authority/additional records that did not fit before.
+        for _ in 0..15 + t.pick(20) {
+            m.answer.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        }
+        m.answer.push(RR { name: "a.example.", ttl: 60, data: .Txt([Vec.filled(100 + t.pick(150),121u8)]) })
+        for _ in 0..1 + t.pick(3) {
+            m.authority.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) })
+        }
+        for _ in 0..1 + t.pick(3) {
+            m.additional.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000203)) })
+        }
+        let size = 512 + t.pick(200)
+        let _ = m.truncate(size)?
+        let once = m.clone()
+        let _ = m.truncate(size)?
+        assert m == once
+    }
+}
+
+test "property: name normalization and label helpers agree" (seed: u64, mut t: std.Tape) {
+    let labels: Vec<str> = ["a", "B", "www", "x\\.y", "a\\\\b", "\\000\\255", "-x", "0"]
+    let checked: u64 = 0
+    for _ in 0..20 {
+        let s = ""
+        let n = 1 + t.pick(4)
+        for k in 0..n {
+            if k > 0 { s = "$s." }
+            s = "$s${labels[t.pick(labels.len())]}"
+        }
+        if t.pick(3) > 0 { s = "$s." }
+        match try normalize_name(s) {
+            .Ok(norm) => {
+                assert normalize_name(norm)? == norm
+                assert fqdn(fqdn(norm)) == fqdn(norm)
+                if norm != "." {
+                    let starts = split(norm)
+                    assert starts.len() == count_label(norm)
+                    let off: u64 = 0
+                    let idx: u64 = 0
+                    let ended = false
+                    while !ended {
+                        assert starts[idx] == off
+                        let (nx, e) = next_label(norm,off)
+                        ended = e
+                        if !ended {
+                            off = nx
+                            idx += 1
+                        }
+                    }
+                    assert idx + 1 == starts.len()
+                    for k in 0..starts.len() {
+                        let (p, over) = prev_label(norm,k+1)
+                        assert p == starts[starts.len()-1-k]
+                        assert !over
+                    }
+                    assert is_sub_domain(norm,norm)
+                }
+                checked += 1
+            }
+            .Err(_) => {}
+        }
+    }
+    assert checked > 10
+}
+
+priv fn prop_fold_owner(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+// dedup_key reference: owner case-folded, TTL field removed.
+priv fn prop_dedup_key(rr: RR) -> str {
+    let t = rr.to_string()
+    let parts = t.split("\t")
+    if parts.len() < 3 { return t.clone() }
+    let rest: Vec<str> = []
+    for i in 2..parts.len() { rest.push(parts[i].clone()) }
+    "${prop_fold_owner(parts[0])}\t${std.text.join(rest,"\t")}"
+}
+
+test "property: is_duplicate is symmetric and reflexive, dedup is idempotent" (seed: u64, mut t: std.Tape) {
+    let lines = prop_lines()
+    let collapsed: u64 = 0
+    for _ in 0..12 {
+        let owners: Vec<str> = ["a.example.", "A.Example.", "b.example.", "B.EXAMPLE."]
+        let rrs: Vec<RR> = []
+        let n = 2 + t.pick(12)
+        for _ in 0..n {
+            let base = rr_of(lines[t.pick(lines.len())])?
+            base.name = owners[t.pick(owners.len())].clone()
+            base.ttl = t.uint_span(0,1000).to_u32()
+            rrs.push(base)
+        }
+        // Duplicate a few with different case and TTL.
+        for _ in 0..t.pick(5) {
+            let src = rrs[t.pick(rrs.len())]
+            let dup = src.clone()
+            dup.name = owners[t.pick(owners.len())].clone()
+            dup.ttl = t.uint_span(0,1000).to_u32()
+            rrs.push(dup)
+        }
+        // Symmetry and reflexivity.
+        for i in 0..rrs.len() {
+            let a = rrs[i]
+            assert is_duplicate(a,a) == (a.rtype() != OPT)
+            for j in 0..rrs.len() {
+                let b = rrs[j]
+                assert is_duplicate(a,b) == is_duplicate(b,a)
+            }
+        }
+        // Reference grouping: first-occurrence order and min TTL.
+        let keys: Vec<str> = []
+        let min_ttls: Vec<u32> = []
+        for rr in rrs {
+            let k = prop_dedup_key(rr)
+            let at: Option<u64> = .None
+            for i in 0..keys.len() { if keys[i] == k { at = .Some(i) } }
+            match at {
+                .Some(i) => if rr.ttl < min_ttls[i] { min_ttls[i] = rr.ttl }
+                .None => {
+                    keys.push(k)
+                    min_ttls.push(rr.ttl)
+                }
+            }
+        }
+        let d = dedup(rrs.view_of())
+        assert d.len() == keys.len()
+        for i in 0..d.len() {
+            assert prop_dedup_key(d[i]) == keys[i]
+            assert d[i].ttl == min_ttls[i]
+        }
+        if d.len() < rrs.len() { collapsed += 1 }
+        assert dedup(d.view_of()) == d
+        // A permutation keeps the same kept groups and min TTLs.
+        let shuf = rrs.clone()
+        for i in 0..shuf.len() {
+            let j = t.pick(shuf.len())
+            let tmp = shuf[i].clone()
+            shuf[i] = shuf[j].clone()
+            shuf[j] = tmp
+        }
+        let d2 = dedup(shuf.view_of())
+        assert d2.len() == keys.len()
+        for i in 0..keys.len() {
+            let at: Option<u64> = .None
+            for j in 0..d2.len() { if prop_dedup_key(d2[j]) == keys[i] { at = .Some(j) } }
+            match at {
+                .Some(j) => assert d2[j].ttl == min_ttls[i]
+                .None => assert false
+            }
+        }
+    }
+    assert collapsed > 0
+}
+
+test "property: EDNS option helpers are idempotent and round-trip" (seed: u64, mut t: std.Tape) {
+    let opts: Vec<EdnsOption> = [
+        .Nsid([1,2,3]),
+        .Cookie([1,2,3,4,5,6,7,8]),
+        .Local { code: 65001, data: [9,8,7] },
+        .Ede { info_code: 15, extra_text: "blocked" },
+        .Ul { lease: 300, key_lease: 0 },
+        .TcpKeepalive { timeout: 100 },
+        .Padding([0,0,0,0]),
+    ]
+    for _ in 0..20 {
+        let m = Msg.query(1,"a.example.",A)
+        if t.pick(2) == 0 { m.set_edns() }
+        let opt = opts[t.pick(opts.len())]
+        let code = opt.code()
+        m.set_edns_option(opt.clone())
+        let once = m.clone()
+        m.set_edns_option(opt.clone())
+        assert m == once
+        assert m.edns_option(code) is .Some(o) && o == opt
+        let count = m.edns_options().filter { x => x.code() == code }.len()
+        assert count == 1
+        // Removing clears every option of that code.
+        let r = m.clone()
+        r.remove_edns_option(code)
+        assert r.edns_option(code).is_none()
+        // A trailing Padding stays last when a non-padding option is set.
+        let p = Msg.query(1,"a.example.",A)
+        p.set_edns_option(.Padding([0,0]))
+        p.set_edns_option(.Nsid([5]))
+        let all = p.edns_options()
+        assert all.len() >= 2 && all[all.len()-1] is .Padding(_)
+        // Subnet and cookie round-trips.
+        let v4 = std.sys.Ipv4Addr.from_bits(t.uint_span(0,4294967295).to_u32())
+        let mask = t.uint_span(0,32).to_u8()
+        let addr: std.sys.IpAddr = .V4(v4)
+        let s = Msg.query(1,"a.example.",A)
+        s.set_client_subnet(addr,mask)
+        assert s.client_subnet() is .Some(sub) && sub == Subnet.new(addr,mask)
+        let cookie: Vec<u8> = []
+        for _ in 0..1 + t.pick(16) { cookie.push(t.uint_span(0,255).to_u8()) }
+        let c = Msg.query(1,"a.example.",A)
+        c.set_cookie(cookie)
+        assert c.cookie() is .Some(got) && got == cookie
+        let ns = Msg.query(1,"a.example.",A)
+        ns.request_nsid()
+        assert ns.nsid() is .Some(n) && n.is_empty()
+    }
+}
+
+test "property: RR presentation text round-trips through new_rr" (seed: u64, mut t: std.Tape) {
+    let lines = prop_lines()
+    let checked: u64 = 0
+    // Unknown RFC 3597 text must round-trip too.
+    let unknown_rr = rr_of("a.example. 60 IN TYPE65400 \\# 4 c0000201")?
+    let unknown_text = unknown_rr.to_string()
+    assert rr_of(unknown_text)?.to_string() == unknown_text
+    for _ in 0..30 {
+        let rr = rr_of(lines[t.pick(lines.len())])?
+        let text = rr.to_string()
+        let rr2 = rr_of(text)?
+        let m1 = Msg { id: 1 }
+        m1.answer.push(rr.clone())
+        let m2 = Msg { id: 1 }
+        m2.answer.push(rr2.clone())
+        assert m1.pack(false)? == m2.pack(false)?
+        assert rr2.to_string() == text
+        checked += 1
+    }
+    assert checked == 30
+}
+
+test "property: Ed25519 signatures verify and tampering fails" (seed: u64, mut t: std.Tape) {
+    let verified: u64 = 0
+    let rejected: u64 = 0
+    for _ in 0..6 {
+        let mut_seed: [u8; 32] = t.draw<[u8; 32]>()
+        let key = PrivateKey.from_seed(mut mut_seed)
+        defer key.wipe()
+        let dk = Dnskey { flags: 257, protocol: 3, algorithm: ED25519, public_key: key.public_key() }
+        let tag = dk.key_tag()
+        let key_rr = RR { name: "example.com.", ttl: 3600, data: .Dnskey(dk) }
+        let owner = "example.com."
+        let rrset: Vec<RR> = []
+        let n = 1 + t.pick(4)
+        for i in 0..n {
+            rrset.push(RR { name: owner.clone(), ttl: 60 + i.to_u32(), data: .A(std.sys.Ipv4Addr.from_bits(0xc0000200 + i.to_u32())) })
+        }
+        let template = Rrsig { type_covered: 0, algorithm: ED25519, labels: 0, orig_ttl: 0,
+            expiration: 1440021600, inception: 1438207200, key_tag: tag, signer_name: owner.clone(), signature: Vec.new() }
+        let sig = RR { name: owner.clone(), ttl: 3600, data: .Rrsig(template) }
+        sig.sign(key,rrset)?
+        assert outcome(sig,key_rr,rrset) == "ok"
+        verified += 1
+        // Reordering, case and duplicate variation still verify.
+        let canon: Vec<RR> = []
+        for i in 0..rrset.len() {
+            let rr = rrset[rrset.len()-1-i].clone()
+            rr.name = "EXAMPLE.COM."
+            rr.ttl = rr.ttl + 7
+            canon.push(rr)
+        }
+        if canon.len() > 0 { canon.push(canon[0].clone()) }
+        assert outcome(sig,key_rr,canon) == "ok"
+        // Tamper a covered record.
+        let bad_rr = rrset.clone()
+        bad_rr[0].data = .A(std.sys.Ipv4Addr.from_bits(0xcb007102))
+        assert outcome(sig,key_rr,bad_rr) == "dns: bad signature"
+        rejected += 1
+        // Tamper the signature.
+        let s = match sig.data { .Rrsig(x) => x.clone(), _ => fail std.Malformed { at: 0 } }
+        s.signature[0] = s.signature[0] ^ 1
+        let bad_sig = RR { name: sig.name.clone(), class: sig.class, ttl: sig.ttl, data: .Rrsig(s) }
+        assert outcome(bad_sig,key_rr,rrset) == "dns: bad signature"
+        rejected += 1
+    }
+    assert verified == 6 && rejected == 12
+}
+
+test "property: resolv.conf parser stays bounded and name_list orders names" (seed: u64, mut t: std.Tape) {
+    let kws: Vec<str> = ["nameserver", "domain", "search", "options", "sortlist", "#"]
+    let vals: Vec<str> = ["192.0.2.1", "2001:db8::1", "example.com", "example.com.", "a\\.b", "#x", "ü.example", "local"]
+    let opts: Vec<str> = ["ndots:0", "ndots:15", "ndots:99", "timeout:0", "timeout:7", "attempts:0", "attempts:3", "attempts:99999999999999999999", "rotate", "ndots:x"]
+    let parsed: u64 = 0
+    let raw_ok: u64 = 0
+    for _ in 0..20 {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..t.pick(8) {
+            let kw = kws[t.pick(kws.len())]
+            b.push_str(kw)
+            b.push_byte(' ')
+            if kw == "options" {
+                b.push_str(opts[t.pick(opts.len())])
+            } else {
+                b.push_str(vals[t.pick(vals.len())])
+            }
+            b.push_byte('\n')
+        }
+        match try client_config_from_bytes(b.view_of()) {
+            .Ok(c) => {
+                parsed += 1
+                assert c.ndots <= 15
+                assert c.timeout >= 1
+                assert c.attempts >= 1
+                let names: Vec<str> = ["www", "www.", "a.b.c.d", "a\\.b"]
+                let name = names[t.pick(names.len())]
+                let list = c.name_list(name)
+                if is_fqdn(name) {
+                    assert list.len() == 1 && list[0] == name
+                } else {
+                    assert list.len() == c.search.len() + 1
+                    if count_label(name) > c.ndots {
+                        assert list[0] == fqdn(name)
+                    } else {
+                        assert list[list.len()-1] == fqdn(name)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    // Arbitrary bytes either parse within bounds or fail Malformed.
+    for _ in 0..20 {
+        let raw = t.bytes(120)
+        match try client_config_from_bytes(raw.view_of()) {
+            .Ok(c) => {
+                raw_ok += 1
+                assert c.ndots <= 15 && c.timeout >= 1 && c.attempts >= 1
+            }
+            .Err(_) => {}
+        }
+    }
+    assert parsed > 0 && raw_ok > 0
+    // A server name that is not UTF-8 is the one error path.
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("nameserver ")
+    bad.push_byte(255)
+    bad.push_byte('\n')
+    assert (try client_config_from_bytes(bad.view_of())).is_err()
+}
+
+test "property: large messages cross the 16 KiB compression limit" (seed: u64, mut t: std.Tape) {
+    let crossed: u64 = 0
+    for _ in 0..4 {
+        let m = Msg.query(1,"example.",A)
+        let n = 800 + t.pick(300)
+        for i in 0..n {
+            let label = if i % 3 == 0 { "a" } else if i % 3 == 1 { "bb" } else { "ccc" }
+            m.answer.push(RR { name: "$label.example.", ttl: 60, data: .Txt([Vec.filled(10 + (i % 10),65u8)]) })
+        }
+        let c = m.pack(true)?
+        let u = m.pack(false)?
+        if c.len() > 16384 { crossed += 1 }
+        assert c.len() <= u.len()
+        assert m.len(true)? == c.len()
+        assert m.len(false)? == u.len()
+        assert unpack(c.view_of())? == m
+        assert unpack(u.view_of())? == m
+        assert unpack(c.view_of())?.pack(true)? == c
+        // Truncating a large message keeps the bound and round-trips.
+        let r = m.clone()
+        let compress = r.truncate(4096)?
+        let w = r.pack(compress)?
+        assert w.len() <= 4096
+        assert unpack(w.view_of())? == r
+    }
+    assert crossed > 0
+}
+
+test "property: rcodes round-trip through header and OPT" (seed: u64, mut t: std.Tape) {
+    for _ in 0..30 {
+        let m = Msg { id: t.uint_span(0,65535).to_u16(), flags: t.uint_span(0,65535).to_u16() }
+        if t.pick(2) == 0 { m.set_edns(1232 + t.pick(500).to_u16(),t.bool()) }
+        let rcode = t.uint_span(0,4095).to_u16()
+        m.set_rcode(rcode)
+        assert m.rcode() == rcode
+        // Other flag bits are untouched.
+        // set_edns preserves the extended rcode and only toggles DO.
+        m.set_edns(1232,t.bool())
+        assert m.rcode() == rcode
+        // Packing and unpacking preserves the full rcode.
+        let w = m.pack(true)?
+        assert unpack(w.view_of())?.rcode() == rcode
+    }
+}
+
+test "property: reverse_addr reverses IPv4 octets and IPv6 nibbles" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let bits = t.uint_span(0,4294967295).to_u32()
+        let v4 = std.sys.Ipv4Addr.from_bits(bits)
+        let oct = v4.octets()
+        let addr4: std.sys.IpAddr = .V4(v4)
+        assert reverse_addr(addr4) == "${oct[3]}.${oct[2]}.${oct[1]}.${oct[0]}.in-addr.arpa."
+        let o: [u8; 16] = t.draw<[u8; 16]>()
+        let v6 = std.sys.Ipv6Addr.from_octets(o)
+        let addr6: std.sys.IpAddr = .V6(v6)
+        let rev = reverse_addr(addr6)
+        assert rev.ends_with(".ip6.arpa.")
+        // 32 nibble labels, least significant nibble first.
+        let labels = rev.split(".")
+        assert labels.len() == 35 && labels[32] == "ip6" && labels[33] == "arpa" && labels[34] == ""
+        for i in 0..32 {
+            let byte = o[15 - i/2]
+            let nib = if i % 2 == 0 { byte & 15 } else { byte >> 4 }
+            let c = if nib < 10 { '0' + nib } else { 'a' + nib - 10 }
+            assert labels[i].len() == 1 && labels[i].byte(0) == c
+        }
+    }
+}

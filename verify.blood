@@ -110,10 +110,12 @@ pub fn is_rrset(rrset: [RR]) -> bool {
 // names; ASCII only, where EqualFold also folds Unicode, which only
 // differs for a name holding raw non-ASCII text (wire names escape it).
 priv fn ascii_eq_fold(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        let x = a.byte(i)
-        let y = b.byte(i)
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        let x = ab[i]
+        let y = bb[i]
         let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
         let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
         if lx != ly { return false }
@@ -125,7 +127,7 @@ priv fn ascii_eq_fold(a: str, b: str) -> bool {
 // without the signature, with the signer name lower-cased (miekg
 // `packSigWire`).
 priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(128)
     b.push_u16_be(s.type_covered)
     b.push_byte(s.algorithm)
     b.push_byte(s.labels)
@@ -133,7 +135,7 @@ priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
     b.push_u32_be(s.expiration)
     b.push_u32_be(s.inception)
     b.push_u16_be(s.key_tag)
-    b.push_bytes(name_bytes(canonical_name(s.signer_name))?.view_of())
+    write_name_plain(mut b,canonical_name(s.signer_name))?
     b
 }
 
@@ -195,23 +197,31 @@ priv fn signature_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -
 /// expanded from the wildcard, which only proves a wildcard-synthesized
 /// answer: the caller must also check the NSEC or NSEC3 denial of a closer
 /// match (RFC 4035 section 5.3.4).
-pub fn RR.verify(sig: RR, key: RR, rrset: Vec<RR>) fails { DnssecError, Error } {
-    let s = match sig.data { .Rrsig(s) => s.clone(), _ => fail DnssecError.NoSig }
-    let k = ds_key(key) ?? fail DnssecError.Key
+priv fn verify_rrsig_key(sig_class: u16, s: Rrsig, key_name: str, key_class: u16, k: Dnskey, rrset: Vec<RR>) fails { DnssecError, Error } {
     if !is_rrset(rrset.view_of()) { fail DnssecError.Rrset }
     if s.key_tag != k.key_tag() { fail DnssecError.Key }
-    if sig.class != key.class { fail DnssecError.Key }
+    if sig_class != key_class { fail DnssecError.Key }
     if s.algorithm != k.algorithm { fail DnssecError.Key }
-    if !ascii_eq_fold(s.signer_name,key.name) { fail DnssecError.Key }
+    if !ascii_eq_fold(s.signer_name,key_name) { fail DnssecError.Key }
     if k.protocol != 3 { fail DnssecError.Key }
     if k.flags & ZONE == 0 { fail DnssecError.Key }
-    if rrset[0].class != sig.class || rrset[0].rtype() != s.type_covered { fail DnssecError.Rrset }
+    if rrset[0].class != sig_class || rrset[0].rtype() != s.type_covered { fail DnssecError.Rrset }
     let data = sig_wire(s)?
     data.push_bytes(canonical_rrset(rrset,s.orig_ttl,s.labels)?.view_of())
     let check = signature_check(s.algorithm,k.public_key.view_of(),data.view_of(),s.signature.view_of()) ?? fail DnssecError.Alg
     match check {
         .Ok(_) => {}
         .Err(e) => fail e
+    }
+}
+
+pub fn RR.verify(sig: RR, key: RR, rrset: Vec<RR>) fails { DnssecError, Error } {
+    match sig.data {
+        .Rrsig(s) => match key.data {
+            .Dnskey(k) | .Cdnskey(k) | .Key(k) => verify_rrsig_key(sig.class,s,key.name,key.class,k,rrset)?
+            _ => fail DnssecError.Key
+        }
+        _ => fail DnssecError.NoSig
     }
 }
 

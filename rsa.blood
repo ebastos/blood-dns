@@ -3,63 +3,14 @@ namespace dns
 // RSA/SHA-1 and RSA/SHA-2 RRSIG verification (RFC 3110, RFC 5702): the
 // DNSKEY public key as miekg `publicKeyRSA` decodes it, then RSASSA-PKCS1-v1_5
 // verification (RFC 8017 section 8.2.2) as Go `crypto/rsa.VerifyPKCS1v15`
-// does it, on `std.bigint`. Verification only: the inputs are public, so
-// the variable-time arithmetic leaks nothing secret. Signing needs
+// does it, on fixed-width 64-bit Montgomery arithmetic (up to 4096 bits,
+// 64 limbs, zero heap allocations). Verification only: the inputs are
+// public, so variable-time arithmetic leaks nothing secret. Signing needs
 // constant-time arithmetic and is not offered.
 
-// An RSA public key: modulus, exponent and the modulus size in bytes.
-priv struct RsaKey { n: std.bigint.BigInt, e: u64, size: u64 }
-
-// The big-endian unsigned integer of `b`.
-priv fn bigint_of(b: [u8]) -> std.bigint.BigInt {
-    let x = std.bigint.BigInt.zero()
-    let i = 0u64
-    // Leading bytes so that the rest is whole 8-byte words.
-    let head = b.len() % 8
-    let w = 0u64
-    while i < head {
-        w = (w << 8) | b[i].to_u64()
-        i = i + 1
-    }
-    x = std.bigint.BigInt.from_u64(w)
-    while i < b.len() {
-        w = 0
-        for j in 0..8 { w = (w << 8) | b[i + j].to_u64() }
-        x = x.shl(64).bit_or(std.bigint.BigInt.from_u64(w))
-        i = i + 8
-    }
-    x
-}
-
-// `x` as `size` big-endian bytes; `x` is under 2^(8*size).
-priv fn bytes_of(x: std.bigint.BigInt, size: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new()
-    for _ in 0..size { out.push(0) }
-    let words = (size + 7) / 8
-    for j in 0..words {
-        let w = x.shr(64 * j).to_u64_wrapping()
-        for b in 0..8 {
-            let at = 8 * j + b
-            if at < size { out[size - 1 - at] = ((w >> (8 * b)) & 255).to_u8() }
-        }
-    }
-    out
-}
-
-// `base`^`e` mod `n`, left-to-right square and multiply; `base` < `n`.
-// Fails only for `n` = 0.
-priv fn modpow(base: std.bigint.BigInt, e: u64, n: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
-    let r = std.bigint.BigInt.one()
-    let bits = 64u64
-    while bits > 0 && (e >> (bits - 1)) & 1 == 0 { bits = bits - 1 }
-    let i = bits
-    while i > 0 {
-        i = i - 1
-        r = r.mul(r).rem(n)?
-        if (e >> i) & 1 == 1 { r = r.mul(base).rem(n)? }
-    }
-    r
-}
+// Parsed RFC 3110 RSA public key header: exponent, modulus offset and byte length.
+@derive(Copy)
+priv struct RsaKeyMeta { e: u64, modoff: u64, size: u64 }
 
 // miekg `publicKeyRSA` (RFC 3110 section 2): an exponent length byte, or a
 // zero byte and a 16-bit length, then the exponent and the modulus, both
@@ -67,7 +18,7 @@ priv fn modpow(base: std.bigint.BigInt, e: u64, n: std.bigint.BigInt) -> std.big
 // an exponent length of 0 or over 4, an exponent or modulus with a leading
 // zero byte, a modulus under 64 or over 512 bytes, or an exponent over
 // 2^31-1.
-priv fn rsa_public_key(key: [u8]) -> Option<RsaKey> {
+priv fn rsa_key_meta(key: [u8]) -> Option<RsaKeyMeta> {
     if key.len() < 1 + 1 + 64 { return .None }
     let explen = key[0].to_u64()
     let keyoff = 1u64
@@ -82,39 +33,821 @@ priv fn rsa_public_key(key: [u8]) -> Option<RsaKey> {
     let e = 0u64
     for i in 0..explen { e = (e << 8) | key[keyoff + i].to_u64() }
     if e > (1 << 31) - 1 { return .None }
-    let rest: Vec<u8> = Vec.new()
-    for i in modoff..key.len() { rest.push(key[i]) }
-    .Some(RsaKey { n: bigint_of(rest.view_of()), e: e, size: modlen })
+    .Some(RsaKeyMeta { e, modoff, size: modlen })
 }
 
-// The DER DigestInfo prefix of the algorithm's hash (RFC 8017 section 9.2
-// note 1) and the hash of `data`, for the four RSA algorithms (miekg
-// `AlgorithmToHash`: SHA-1 for `RSASHA1` and `RSASHA1NSEC3SHA1`); `.None`
-// for any other algorithm.
-priv fn rsa_digest(algorithm: u8, data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let prefix: Vec<u8> = Vec.new()
-    let hash: Vec<u8> = Vec.new()
+// Load big-endian unsigned bytes (length 1..=512) into little-endian 64-bit
+// limbs `out[0..k]` and return `k = (b.len() + 7) / 8`.
+@overflow(wrap)
+priv fn rsa_load_be(b: [u8], mut out: [u64; 64]) -> u64 {
+    let n = b.len()
+    let k = (n + 7) / 8
+    let full = n / 8
+    for i in 0..full {
+        let off = n - 8 * (i + 1)
+        out[i] = std.bytes.load_u64_be(b,off)
+    }
+    let rem = n - 8 * full
+    if rem > 0 {
+        let w = 0u64
+        for j in 0..rem { w = (w << 8) | b[j].to_u64() }
+        out[full] = w
+    }
+    k
+}
+
+// Store little-endian 64-bit limbs `x` as `size` big-endian bytes into `out[0..size]`.
+@overflow(wrap)
+priv fn rsa_store_be(x: [u64; 64], size: u64, mut out: [u8; 512]) {
+    let full = size / 8
+    for i in 0..full {
+        let w = x[i]
+        let off = size - 8 * (i + 1)
+        out[off] = ((w >> 56) & 255).to_u8()
+        out[off + 1] = ((w >> 48) & 255).to_u8()
+        out[off + 2] = ((w >> 40) & 255).to_u8()
+        out[off + 3] = ((w >> 32) & 255).to_u8()
+        out[off + 4] = ((w >> 24) & 255).to_u8()
+        out[off + 5] = ((w >> 16) & 255).to_u8()
+        out[off + 6] = ((w >> 8) & 255).to_u8()
+        out[off + 7] = (w & 255).to_u8()
+    }
+    let rem = size - 8 * full
+    if rem > 0 {
+        let w = x[full]
+        for j in 0..rem { out[rem - 1 - j] = ((w >> (8 * j)) & 255).to_u8() }
+    }
+}
+
+priv fn rsa_ge(a: [u64; 64], b: [u64; 64], k: u64) -> bool {
+    let i = k
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    true
+}
+
+// -n0^{-1} mod 2^64 for odd n0, via five Newton-Raphson steps.
+@inline(always) @overflow(wrap)
+priv fn rsa_mont_n0(n0: u64) -> u64 {
+    let inv = n0
+    inv = inv * (2u64 - n0 * inv)
+    inv = inv * (2u64 - n0 * inv)
+    inv = inv * (2u64 - n0 * inv)
+    inv = inv * (2u64 - n0 * inv)
+    inv = inv * (2u64 - n0 * inv)
+    0u64 - inv
+}
+
+// Double `x` (< `n`) modulo `n` in place.
+@inline(always) @overflow(wrap)
+priv fn rsa_double_mod(mut x: [u64; 64], n: [u64; 64], k: u64) {
+    let c: u64 = 0
+    for i in 0..k {
+        let next = x[i] >> 63
+        x[i] = (x[i] << 1) | c
+        c = next
+    }
+    let bw = false
+    let sub: [u64; 64] = [0u64; 64]
+    for i in 0..k {
+        let (d, b) = std.u64.borrowing_sub(x[i],n[i],bw)
+        sub[i] = d
+        bw = b
+    }
+    if c != 0 || !bw {
+        for i in 0..k { x[i] = sub[i] }
+    }
+}
+
+// CIOS Montgomery multiplication: out = a * b * R^{-1} mod n, R = 2^(64*k).
+// Whole in one function so shard compilation never drops inner helpers.
+@overflow(wrap)
+priv fn rsa_mont_mul(a: [u64; 64], b: [u64; 64], n: [u64; 64], n0: u64, k: u64, mut out: [u64; 64]) {
+    let t: [u64; 65] = [0u64; 65]
+    for i in 0..k {
+        let ai = a[i]
+        let c1: u64 = 0
+        for j in 0..k {
+            let lo = ai * b[j]
+            let hi = ai.mul_hi(b[j])
+            let (s1, k1) = std.u64.carrying_add(lo,t[j],false)
+            let (s2, k2) = std.u64.carrying_add(s1,c1,false)
+            t[j] = s2
+            c1 = hi + (if k1 { 1u64 } else { 0u64 }) + (if k2 { 1u64 } else { 0u64 })
+        }
+        let (s_top, k_top) = std.u64.carrying_add(t[k],c1,false)
+        t[k] = s_top
+        let t_hi: u64 = if k_top { 1u64 } else { 0u64 }
+        let m = t[0] * n0
+        let lo0 = m * n[0]
+        let hi0 = m.mul_hi(n[0])
+        let (_, k0) = std.u64.carrying_add(lo0,t[0],false)
+        let c2: u64 = hi0 + (if k0 { 1u64 } else { 0u64 })
+        for j in 1..k {
+            let lo = m * n[j]
+            let hi = m.mul_hi(n[j])
+            let (s1, k1) = std.u64.carrying_add(lo,t[j],false)
+            let (s2, k2) = std.u64.carrying_add(s1,c2,false)
+            t[j - 1] = s2
+            c2 = hi + (if k1 { 1u64 } else { 0u64 }) + (if k2 { 1u64 } else { 0u64 })
+        }
+        let (s_last, k_last) = std.u64.carrying_add(t[k],c2,false)
+        t[k - 1] = s_last
+        t[k] = t_hi + (if k_last { 1u64 } else { 0u64 })
+    }
+    let sub: [u64; 64] = [0u64; 64]
+    let bw = false
+    for j in 0..k {
+        let (d, br) = std.u64.borrowing_sub(t[j],n[j],bw)
+        sub[j] = d
+        bw = br
+    }
+    if t[k] != 0 || !bw {
+        for j in 0..k { out[j] = sub[j] }
+    } else {
+        for j in 0..k { out[j] = t[j] }
+    }
+}
+
+// SOS Montgomery squaring: out = a^2 * R^{-1} mod n, R = 2^(64*k).
+// Exploits symmetry of cross terms (~24% fewer multiplies than CIOS mul).
+@overflow(wrap)
+priv fn rsa_mont_sqr(a: [u64; 64], n: [u64; 64], n0: u64, k: u64, mut out: [u64; 64]) {
+    let w: [u64; 128] = [0u64; 128]
+    for i in 0..k {
+        let ai = a[i]
+        let c: u64 = 0
+        for j in i + 1..k {
+            let lo = ai * a[j]
+            let hi = ai.mul_hi(a[j])
+            let (s1, k1) = std.u64.carrying_add(lo,w[i + j],false)
+            let (s2, k2) = std.u64.carrying_add(s1,c,false)
+            w[i + j] = s2
+            c = hi + (if k1 { 1u64 } else { 0u64 }) + (if k2 { 1u64 } else { 0u64 })
+        }
+        w[i + k] = c
+    }
+    let carry_bit: u64 = 0
+    for i in 1..2 * k {
+        let next_bit = w[i] >> 63
+        w[i] = (w[i] << 1) | carry_bit
+        carry_bit = next_bit
+    }
+    let dc = false
+    for i in 0..k {
+        let ai = a[i]
+        let lo = ai * ai
+        let hi = ai.mul_hi(ai)
+        let (s0, c0) = std.u64.carrying_add(w[2 * i],lo,dc)
+        w[2 * i] = s0
+        let (s1, c1) = std.u64.carrying_add(w[2 * i + 1],hi,c0)
+        w[2 * i + 1] = s1
+        dc = c1
+    }
+    let top: u64 = 0
+    for i in 0..k {
+        let m = w[i] * n0
+        let lo0 = m * n[0]
+        let hi0 = m.mul_hi(n[0])
+        let (_, k0) = std.u64.carrying_add(lo0,w[i],false)
+        let c: u64 = hi0 + (if k0 { 1u64 } else { 0u64 })
+        for j in 1..k {
+            let lo = m * n[j]
+            let hi = m.mul_hi(n[j])
+            let (s1, k1) = std.u64.carrying_add(lo,w[i + j],false)
+            let (s2, k2) = std.u64.carrying_add(s1,c,false)
+            w[i + j] = s2
+            c = hi + (if k1 { 1u64 } else { 0u64 }) + (if k2 { 1u64 } else { 0u64 })
+        }
+        let idx = i + k
+        let (s_top, k_top) = std.u64.carrying_add(w[idx],c,false)
+        w[idx] = s_top
+        let prop = k_top
+        idx += 1
+        while prop && idx < 2 * k {
+            let (s, kc) = std.u64.carrying_add(w[idx],0u64,true)
+            w[idx] = s
+            prop = kc
+            idx += 1
+        }
+        if prop { top += 1 }
+    }
+    let sub: [u64; 64] = [0u64; 64]
+    let bw = false
+    for j in 0..k {
+        let (d, br) = std.u64.borrowing_sub(w[k + j],n[j],bw)
+        sub[j] = d
+        bw = br
+    }
+    if top != 0 || !bw {
+        for j in 0..k { out[j] = sub[j] }
+    } else {
+        for j in 0..k { out[j] = w[k + j] }
+    }
+}
+
+// Convert out of Montgomery form: out = a * R^{-1} mod n.
+@overflow(wrap)
+priv fn rsa_mont_from(a: [u64; 64], n: [u64; 64], n0: u64, k: u64, mut out: [u64; 64]) {
+    let t: [u64; 65] = [0u64; 65]
+    for i in 0..k { t[i] = a[i] }
+    for _ in 0..k {
+        let m = t[0] * n0
+        let lo0 = m * n[0]
+        let hi0 = m.mul_hi(n[0])
+        let (_, k0) = std.u64.carrying_add(lo0,t[0],false)
+        let c: u64 = hi0 + (if k0 { 1u64 } else { 0u64 })
+        for j in 1..k {
+            let lo = m * n[j]
+            let hi = m.mul_hi(n[j])
+            let (s1, k1) = std.u64.carrying_add(lo,t[j],false)
+            let (s2, k2) = std.u64.carrying_add(s1,c,false)
+            t[j - 1] = s2
+            c = hi + (if k1 { 1u64 } else { 0u64 }) + (if k2 { 1u64 } else { 0u64 })
+        }
+        let (s_last, k_last) = std.u64.carrying_add(t[k],c,false)
+        t[k - 1] = s_last
+        t[k] = if k_last { 1u64 } else { 0u64 }
+    }
+    let sub: [u64; 64] = [0u64; 64]
+    let bw = false
+    for j in 0..k {
+        let (d, br) = std.u64.borrowing_sub(t[j],n[j],bw)
+        sub[j] = d
+        bw = br
+    }
+    if t[k] != 0 || !bw {
+        for j in 0..k { out[j] = sub[j] }
+    } else {
+        for j in 0..k { out[j] = t[j] }
+    }
+}
+
+// Compute R^2 mod n (R = 2^(64*k)) for odd `n` with `n[k-1] != 0`.
+@overflow(wrap)
+priv fn rsa_compute_rr(n: [u64; 64], n0: u64, k: u64, mut rr: [u64; 64]) {
+    let top_lz = n[k - 1].leading_zeros()
+    for i in 0..k { rr[i] = 0 }
+    rr[k - 1] = 1u64 << (63 - top_lz)
+    for _ in 0..top_lz + 1 { rsa_double_mod(mut rr,n,k) }
+    let tmp: [u64; 64] = [0u64; 64]
+    if k <= 32 {
+        for _ in 0..2 * k { rsa_double_mod(mut rr,n,k) }
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        rsa_mont_sqr(tmp,n,n0,k,mut rr)
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        rsa_mont_sqr(tmp,n,n0,k,mut rr)
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        for i in 0..k { rr[i] = tmp[i] }
+    } else {
+        for _ in 0..k { rsa_double_mod(mut rr,n,k) }
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        rsa_mont_sqr(tmp,n,n0,k,mut rr)
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        rsa_mont_sqr(tmp,n,n0,k,mut rr)
+        rsa_mont_sqr(rr,n,n0,k,mut tmp)
+        rsa_mont_sqr(tmp,n,n0,k,mut rr)
+    }
+}
+
+// ---- Specialized 2048-bit (32-limb) Montgomery arithmetic.
+// Straight-line 32-limb carrying_add / borrowing_sub chains keep the ARM64
+// hardware carry flag live across all 32 limbs (no per-limb cset/cmp stalls
+// and zero bounds checks), matching `p256.blood` and `p384.blood`.
+
+@inline(always) @overflow(wrap)
+priv fn rsa2048_mul_wide(a: [u64; 32], b: [u64; 32]) -> [u64; 64] {
+    let t: [u64; 64] = [0u64; 64]
+    let w: [u64; 32] = [0u64; 32]
+    for i in 0..32 {
+        let ai = a[i]
+        let (r0, c) = std.u64.carrying_add(w[0],ai * b[0],false); t[i] = r0
+        let (r, c) = std.u64.carrying_add(w[1],ai * b[1],c); w[0] = r
+        let (r, c) = std.u64.carrying_add(w[2],ai * b[2],c); w[1] = r
+        let (r, c) = std.u64.carrying_add(w[3],ai * b[3],c); w[2] = r
+        let (r, c) = std.u64.carrying_add(w[4],ai * b[4],c); w[3] = r
+        let (r, c) = std.u64.carrying_add(w[5],ai * b[5],c); w[4] = r
+        let (r, c) = std.u64.carrying_add(w[6],ai * b[6],c); w[5] = r
+        let (r, c) = std.u64.carrying_add(w[7],ai * b[7],c); w[6] = r
+        let (r, c) = std.u64.carrying_add(w[8],ai * b[8],c); w[7] = r
+        let (r, c) = std.u64.carrying_add(w[9],ai * b[9],c); w[8] = r
+        let (r, c) = std.u64.carrying_add(w[10],ai * b[10],c); w[9] = r
+        let (r, c) = std.u64.carrying_add(w[11],ai * b[11],c); w[10] = r
+        let (r, c) = std.u64.carrying_add(w[12],ai * b[12],c); w[11] = r
+        let (r, c) = std.u64.carrying_add(w[13],ai * b[13],c); w[12] = r
+        let (r, c) = std.u64.carrying_add(w[14],ai * b[14],c); w[13] = r
+        let (r, c) = std.u64.carrying_add(w[15],ai * b[15],c); w[14] = r
+        let (r, c) = std.u64.carrying_add(w[16],ai * b[16],c); w[15] = r
+        let (r, c) = std.u64.carrying_add(w[17],ai * b[17],c); w[16] = r
+        let (r, c) = std.u64.carrying_add(w[18],ai * b[18],c); w[17] = r
+        let (r, c) = std.u64.carrying_add(w[19],ai * b[19],c); w[18] = r
+        let (r, c) = std.u64.carrying_add(w[20],ai * b[20],c); w[19] = r
+        let (r, c) = std.u64.carrying_add(w[21],ai * b[21],c); w[20] = r
+        let (r, c) = std.u64.carrying_add(w[22],ai * b[22],c); w[21] = r
+        let (r, c) = std.u64.carrying_add(w[23],ai * b[23],c); w[22] = r
+        let (r, c) = std.u64.carrying_add(w[24],ai * b[24],c); w[23] = r
+        let (r, c) = std.u64.carrying_add(w[25],ai * b[25],c); w[24] = r
+        let (r, c) = std.u64.carrying_add(w[26],ai * b[26],c); w[25] = r
+        let (r, c) = std.u64.carrying_add(w[27],ai * b[27],c); w[26] = r
+        let (r, c) = std.u64.carrying_add(w[28],ai * b[28],c); w[27] = r
+        let (r, c) = std.u64.carrying_add(w[29],ai * b[29],c); w[28] = r
+        let (r, c) = std.u64.carrying_add(w[30],ai * b[30],c); w[29] = r
+        let (r, c) = std.u64.carrying_add(w[31],ai * b[31],c); w[30] = r
+        let (w31, _) = std.u64.carrying_add(ai.mul_hi(b[31]),0u64,c); w[31] = w31
+        let (s, c) = std.u64.carrying_add(w[0],ai.mul_hi(b[0]),false); w[0] = s
+        let (s, c) = std.u64.carrying_add(w[1],ai.mul_hi(b[1]),c); w[1] = s
+        let (s, c) = std.u64.carrying_add(w[2],ai.mul_hi(b[2]),c); w[2] = s
+        let (s, c) = std.u64.carrying_add(w[3],ai.mul_hi(b[3]),c); w[3] = s
+        let (s, c) = std.u64.carrying_add(w[4],ai.mul_hi(b[4]),c); w[4] = s
+        let (s, c) = std.u64.carrying_add(w[5],ai.mul_hi(b[5]),c); w[5] = s
+        let (s, c) = std.u64.carrying_add(w[6],ai.mul_hi(b[6]),c); w[6] = s
+        let (s, c) = std.u64.carrying_add(w[7],ai.mul_hi(b[7]),c); w[7] = s
+        let (s, c) = std.u64.carrying_add(w[8],ai.mul_hi(b[8]),c); w[8] = s
+        let (s, c) = std.u64.carrying_add(w[9],ai.mul_hi(b[9]),c); w[9] = s
+        let (s, c) = std.u64.carrying_add(w[10],ai.mul_hi(b[10]),c); w[10] = s
+        let (s, c) = std.u64.carrying_add(w[11],ai.mul_hi(b[11]),c); w[11] = s
+        let (s, c) = std.u64.carrying_add(w[12],ai.mul_hi(b[12]),c); w[12] = s
+        let (s, c) = std.u64.carrying_add(w[13],ai.mul_hi(b[13]),c); w[13] = s
+        let (s, c) = std.u64.carrying_add(w[14],ai.mul_hi(b[14]),c); w[14] = s
+        let (s, c) = std.u64.carrying_add(w[15],ai.mul_hi(b[15]),c); w[15] = s
+        let (s, c) = std.u64.carrying_add(w[16],ai.mul_hi(b[16]),c); w[16] = s
+        let (s, c) = std.u64.carrying_add(w[17],ai.mul_hi(b[17]),c); w[17] = s
+        let (s, c) = std.u64.carrying_add(w[18],ai.mul_hi(b[18]),c); w[18] = s
+        let (s, c) = std.u64.carrying_add(w[19],ai.mul_hi(b[19]),c); w[19] = s
+        let (s, c) = std.u64.carrying_add(w[20],ai.mul_hi(b[20]),c); w[20] = s
+        let (s, c) = std.u64.carrying_add(w[21],ai.mul_hi(b[21]),c); w[21] = s
+        let (s, c) = std.u64.carrying_add(w[22],ai.mul_hi(b[22]),c); w[22] = s
+        let (s, c) = std.u64.carrying_add(w[23],ai.mul_hi(b[23]),c); w[23] = s
+        let (s, c) = std.u64.carrying_add(w[24],ai.mul_hi(b[24]),c); w[24] = s
+        let (s, c) = std.u64.carrying_add(w[25],ai.mul_hi(b[25]),c); w[25] = s
+        let (s, c) = std.u64.carrying_add(w[26],ai.mul_hi(b[26]),c); w[26] = s
+        let (s, c) = std.u64.carrying_add(w[27],ai.mul_hi(b[27]),c); w[27] = s
+        let (s, c) = std.u64.carrying_add(w[28],ai.mul_hi(b[28]),c); w[28] = s
+        let (s, c) = std.u64.carrying_add(w[29],ai.mul_hi(b[29]),c); w[29] = s
+        let (s, c) = std.u64.carrying_add(w[30],ai.mul_hi(b[30]),c); w[30] = s
+        let (s, _) = std.u64.carrying_add(w[31],0u64,c); w[31] = s
+    }
+    for j in 0..32 { t[32 + j] = w[j] }
+    t
+}
+
+@inline(always) @overflow(wrap)
+priv fn rsa2048_sqr_wide(a: [u64; 32]) -> [u64; 64] {
+    let t: [u64; 64] = [0u64; 64]
+    for i in 0..31 {
+        let ai = a[i]
+        let c = false
+        let j = i + 1
+        while j + 4 <= 32 {
+            let (r0, c0) = std.u64.carrying_add(t[i + j],ai * a[j],c)
+            let (r1, c1) = std.u64.carrying_add(t[i + j + 1],ai * a[j + 1],c0)
+            let (r2, c2) = std.u64.carrying_add(t[i + j + 2],ai * a[j + 2],c1)
+            let (r3, c3) = std.u64.carrying_add(t[i + j + 3],ai * a[j + 3],c2)
+            t[i + j] = r0; t[i + j + 1] = r1; t[i + j + 2] = r2; t[i + j + 3] = r3
+            c = c3
+            j += 4
+        }
+        while j < 32 {
+            let (r, nc) = std.u64.carrying_add(t[i + j],ai * a[j],c)
+            t[i + j] = r
+            c = nc
+            j += 1
+        }
+        let (top1, _) = std.u64.carrying_add(t[i + 32],0u64,c)
+        t[i + 32] = top1
+        let ch = false
+        let k = i + 1
+        while k + 4 <= 32 {
+            let (r0, c0) = std.u64.carrying_add(t[i + k + 1],ai.mul_hi(a[k]),ch)
+            let (r1, c1) = std.u64.carrying_add(t[i + k + 2],ai.mul_hi(a[k + 1]),c0)
+            let (r2, c2) = std.u64.carrying_add(t[i + k + 3],ai.mul_hi(a[k + 2]),c1)
+            let (r3, c3) = std.u64.carrying_add(t[i + k + 4],ai.mul_hi(a[k + 3]),c2)
+            t[i + k + 1] = r0; t[i + k + 2] = r1; t[i + k + 3] = r2; t[i + k + 4] = r3
+            ch = c3
+            k += 4
+        }
+        while k < 32 {
+            let (r, nc) = std.u64.carrying_add(t[i + k + 1],ai.mul_hi(a[k]),ch)
+            t[i + k + 1] = r
+            ch = nc
+            k += 1
+        }
+        if ch { t[i + 33] = 1u64 }
+    }
+    let carry_bit: u64 = 0
+    for i in 1..64 {
+        let next_bit = t[i] >> 63
+        t[i] = (t[i] << 1) | carry_bit
+        carry_bit = next_bit
+    }
+    let dc = false
+    for b in 0..8 {
+        let i = b * 4
+        let a0 = a[i]; let a1 = a[i + 1]; let a2 = a[i + 2]; let a3 = a[i + 3]
+        let (s0, c0) = std.u64.carrying_add(t[2 * i],a0 * a0,dc)
+        let (s1, c1) = std.u64.carrying_add(t[2 * i + 1],a0.mul_hi(a0),c0)
+        let (s2, c2) = std.u64.carrying_add(t[2 * i + 2],a1 * a1,c1)
+        let (s3, c3) = std.u64.carrying_add(t[2 * i + 3],a1.mul_hi(a1),c2)
+        let (s4, c4) = std.u64.carrying_add(t[2 * i + 4],a2 * a2,c3)
+        let (s5, c5) = std.u64.carrying_add(t[2 * i + 5],a2.mul_hi(a2),c4)
+        let (s6, c6) = std.u64.carrying_add(t[2 * i + 6],a3 * a3,c5)
+        let (s7, c7) = std.u64.carrying_add(t[2 * i + 7],a3.mul_hi(a3),c6)
+        t[2 * i] = s0; t[2 * i + 1] = s1; t[2 * i + 2] = s2; t[2 * i + 3] = s3
+        t[2 * i + 4] = s4; t[2 * i + 5] = s5; t[2 * i + 6] = s6; t[2 * i + 7] = s7
+        dc = c7
+    }
+    t
+}
+
+// t / R mod n for 64-limb t < n * R, R = 2^2048, n0 = -n[0]^{-1} mod 2^64.
+// Whole in one function (no nested helpers) and stores w[j] immediately per
+// limb so LLVM keeps register pressure minimal with zero stack spills.
+@inline(always) @overflow(wrap)
+priv fn rsa2048_reduce(t: [u64; 64], n: [u64; 32], n0: u64) -> [u64; 32] {
+    let w: [u64; 32] = [0u64; 32]
+    for i in 0..32 { w[i] = t[i] }
+    for _ in 0..32 {
+        let f = w[0] * n0
+        let (_, c) = std.u64.carrying_add(w[0],f * n[0],false)
+        let (r, c) = std.u64.carrying_add(w[1],f * n[1],c); w[0] = r
+        let (r, c) = std.u64.carrying_add(w[2],f * n[2],c); w[1] = r
+        let (r, c) = std.u64.carrying_add(w[3],f * n[3],c); w[2] = r
+        let (r, c) = std.u64.carrying_add(w[4],f * n[4],c); w[3] = r
+        let (r, c) = std.u64.carrying_add(w[5],f * n[5],c); w[4] = r
+        let (r, c) = std.u64.carrying_add(w[6],f * n[6],c); w[5] = r
+        let (r, c) = std.u64.carrying_add(w[7],f * n[7],c); w[6] = r
+        let (r, c) = std.u64.carrying_add(w[8],f * n[8],c); w[7] = r
+        let (r, c) = std.u64.carrying_add(w[9],f * n[9],c); w[8] = r
+        let (r, c) = std.u64.carrying_add(w[10],f * n[10],c); w[9] = r
+        let (r, c) = std.u64.carrying_add(w[11],f * n[11],c); w[10] = r
+        let (r, c) = std.u64.carrying_add(w[12],f * n[12],c); w[11] = r
+        let (r, c) = std.u64.carrying_add(w[13],f * n[13],c); w[12] = r
+        let (r, c) = std.u64.carrying_add(w[14],f * n[14],c); w[13] = r
+        let (r, c) = std.u64.carrying_add(w[15],f * n[15],c); w[14] = r
+        let (r, c) = std.u64.carrying_add(w[16],f * n[16],c); w[15] = r
+        let (r, c) = std.u64.carrying_add(w[17],f * n[17],c); w[16] = r
+        let (r, c) = std.u64.carrying_add(w[18],f * n[18],c); w[17] = r
+        let (r, c) = std.u64.carrying_add(w[19],f * n[19],c); w[18] = r
+        let (r, c) = std.u64.carrying_add(w[20],f * n[20],c); w[19] = r
+        let (r, c) = std.u64.carrying_add(w[21],f * n[21],c); w[20] = r
+        let (r, c) = std.u64.carrying_add(w[22],f * n[22],c); w[21] = r
+        let (r, c) = std.u64.carrying_add(w[23],f * n[23],c); w[22] = r
+        let (r, c) = std.u64.carrying_add(w[24],f * n[24],c); w[23] = r
+        let (r, c) = std.u64.carrying_add(w[25],f * n[25],c); w[24] = r
+        let (r, c) = std.u64.carrying_add(w[26],f * n[26],c); w[25] = r
+        let (r, c) = std.u64.carrying_add(w[27],f * n[27],c); w[26] = r
+        let (r, c) = std.u64.carrying_add(w[28],f * n[28],c); w[27] = r
+        let (r, c) = std.u64.carrying_add(w[29],f * n[29],c); w[28] = r
+        let (r, c) = std.u64.carrying_add(w[30],f * n[30],c); w[29] = r
+        let (r, c) = std.u64.carrying_add(w[31],f * n[31],c); w[30] = r
+        let (r31, _) = std.u64.carrying_add(f.mul_hi(n[31]),0u64,c); w[31] = r31
+        let (s, c) = std.u64.carrying_add(w[0],f.mul_hi(n[0]),false); w[0] = s
+        let (s, c) = std.u64.carrying_add(w[1],f.mul_hi(n[1]),c); w[1] = s
+        let (s, c) = std.u64.carrying_add(w[2],f.mul_hi(n[2]),c); w[2] = s
+        let (s, c) = std.u64.carrying_add(w[3],f.mul_hi(n[3]),c); w[3] = s
+        let (s, c) = std.u64.carrying_add(w[4],f.mul_hi(n[4]),c); w[4] = s
+        let (s, c) = std.u64.carrying_add(w[5],f.mul_hi(n[5]),c); w[5] = s
+        let (s, c) = std.u64.carrying_add(w[6],f.mul_hi(n[6]),c); w[6] = s
+        let (s, c) = std.u64.carrying_add(w[7],f.mul_hi(n[7]),c); w[7] = s
+        let (s, c) = std.u64.carrying_add(w[8],f.mul_hi(n[8]),c); w[8] = s
+        let (s, c) = std.u64.carrying_add(w[9],f.mul_hi(n[9]),c); w[9] = s
+        let (s, c) = std.u64.carrying_add(w[10],f.mul_hi(n[10]),c); w[10] = s
+        let (s, c) = std.u64.carrying_add(w[11],f.mul_hi(n[11]),c); w[11] = s
+        let (s, c) = std.u64.carrying_add(w[12],f.mul_hi(n[12]),c); w[12] = s
+        let (s, c) = std.u64.carrying_add(w[13],f.mul_hi(n[13]),c); w[13] = s
+        let (s, c) = std.u64.carrying_add(w[14],f.mul_hi(n[14]),c); w[14] = s
+        let (s, c) = std.u64.carrying_add(w[15],f.mul_hi(n[15]),c); w[15] = s
+        let (s, c) = std.u64.carrying_add(w[16],f.mul_hi(n[16]),c); w[16] = s
+        let (s, c) = std.u64.carrying_add(w[17],f.mul_hi(n[17]),c); w[17] = s
+        let (s, c) = std.u64.carrying_add(w[18],f.mul_hi(n[18]),c); w[18] = s
+        let (s, c) = std.u64.carrying_add(w[19],f.mul_hi(n[19]),c); w[19] = s
+        let (s, c) = std.u64.carrying_add(w[20],f.mul_hi(n[20]),c); w[20] = s
+        let (s, c) = std.u64.carrying_add(w[21],f.mul_hi(n[21]),c); w[21] = s
+        let (s, c) = std.u64.carrying_add(w[22],f.mul_hi(n[22]),c); w[22] = s
+        let (s, c) = std.u64.carrying_add(w[23],f.mul_hi(n[23]),c); w[23] = s
+        let (s, c) = std.u64.carrying_add(w[24],f.mul_hi(n[24]),c); w[24] = s
+        let (s, c) = std.u64.carrying_add(w[25],f.mul_hi(n[25]),c); w[25] = s
+        let (s, c) = std.u64.carrying_add(w[26],f.mul_hi(n[26]),c); w[26] = s
+        let (s, c) = std.u64.carrying_add(w[27],f.mul_hi(n[27]),c); w[27] = s
+        let (s, c) = std.u64.carrying_add(w[28],f.mul_hi(n[28]),c); w[28] = s
+        let (s, c) = std.u64.carrying_add(w[29],f.mul_hi(n[29]),c); w[29] = s
+        let (s, c) = std.u64.carrying_add(w[30],f.mul_hi(n[30]),c); w[30] = s
+        let (s, _) = std.u64.carrying_add(w[31],0u64,c); w[31] = s
+    }
+    let c = false
+    for b in 0..8 {
+        let j = b * 4
+        let (s0, c0) = std.u64.carrying_add(w[j],t[32 + j],c)
+        let (s1, c1) = std.u64.carrying_add(w[j + 1],t[33 + j],c0)
+        let (s2, c2) = std.u64.carrying_add(w[j + 2],t[34 + j],c1)
+        let (s3, c3) = std.u64.carrying_add(w[j + 3],t[35 + j],c2)
+        w[j] = s0; w[j + 1] = s1; w[j + 2] = s2; w[j + 3] = s3
+        c = c3
+    }
+    let d: [u64; 32] = [0u64; 32]
+    let bw = false
+    for b in 0..8 {
+        let j = b * 4
+        let (d0, b0) = std.u64.borrowing_sub(w[j],n[j],bw)
+        let (d1, b1) = std.u64.borrowing_sub(w[j + 1],n[j + 1],b0)
+        let (d2, b2) = std.u64.borrowing_sub(w[j + 2],n[j + 2],b1)
+        let (d3, b3) = std.u64.borrowing_sub(w[j + 3],n[j + 3],b2)
+        d[j] = d0; d[j + 1] = d1; d[j + 2] = d2; d[j + 3] = d3
+        bw = b3
+    }
+    if bw && !c { w } else { d }
+}
+
+@inline(never) @overflow(wrap)
+priv fn rsa2048_mont_mul(a: [u64; 32], b: [u64; 32], n: [u64; 32], n0: u64) -> [u64; 32] {
+    rsa2048_reduce(rsa2048_mul_wide(a,b),n,n0)
+}
+
+@inline(never) @overflow(wrap)
+priv fn rsa2048_mont_sqr(a: [u64; 32], n: [u64; 32], n0: u64) -> [u64; 32] {
+    rsa2048_reduce(rsa2048_sqr_wide(a),n,n0)
+}
+
+@inline(never) @overflow(wrap)
+priv fn rsa2048_mont_from(a: [u64; 32], n: [u64; 32], n0: u64) -> [u64; 32] {
+    let t: [u64; 64] = [0u64; 64]
+    for i in 0..32 { t[i] = a[i] }
+    rsa2048_reduce(t,n,n0)
+}
+
+@inline(always) @overflow(wrap)
+priv fn rsa2048_double_mod(mut x: [u64; 32], n: [u64; 32]) {
+    let c: u64 = 0
+    for i in 0..32 {
+        let next = x[i] >> 63
+        x[i] = (x[i] << 1) | c
+        c = next
+    }
+    let d: [u64; 32] = [0u64; 32]
+    let bw = false
+    for b in 0..8 {
+        let j = b * 4
+        let (d0, b0) = std.u64.borrowing_sub(x[j],n[j],bw)
+        let (d1, b1) = std.u64.borrowing_sub(x[j + 1],n[j + 1],b0)
+        let (d2, b2) = std.u64.borrowing_sub(x[j + 2],n[j + 2],b1)
+        let (d3, b3) = std.u64.borrowing_sub(x[j + 3],n[j + 3],b2)
+        d[j] = d0; d[j + 1] = d1; d[j + 2] = d2; d[j + 3] = d3
+        bw = b3
+    }
+    if c != 0 || !bw { x = d }
+}
+
+// Compute `base * 2^2048 mod n` directly via 32 steps of 64-bit Granlund-Moller
+// quotient reduction, avoiding `R^2 mod n` (4 squarings + 1 mul + 128 doublings).
+// Requires `n[31] >= 2^63` and `base < n`.
+@inline(never) @overflow(wrap)
+priv fn rsa2048_to_mont(base: [u64; 32], n: [u64; 32]) -> [u64; 32] {
+    let d = n[31]
+    // Exact reciprocal v = floor((2^128 - 1) / d) - 2^64 for d >= 2^63.
+    let rem = (0u64 - 1u64) - d
+    let v = 0u64
+    for _ in 0..64 {
+        let hi = rem >> 63
+        rem = (rem << 1) | 1u64
+        v = v << 1
+        if hi != 0 || rem >= d {
+            rem = rem - d
+            v = v | 1u64
+        }
+    }
+    let x = base
+    let y: [u64; 32] = [0u64; 32]
+    for _ in 0..32 {
+        let u1 = x[31]
+        let u0 = x[30]
+        let q: u64 = if u1 >= d {
+            0xffffffffffffffffu64
+        } else {
+            let lo = u1 * v
+            let hi = u1.mul_hi(v)
+            let (_, c1) = std.u64.carrying_add(lo,u0,false)
+            let (qh, c2) = std.u64.carrying_add(hi,u1,c1)
+            if c2 { 0xffffffffffffffffu64 } else { qh }
+        }
+        // Compute (top, y[0..32]) = (x * 2^64) - q * n via two-pass borrowing_sub.
+        let (r, bw) = std.u64.borrowing_sub(0u64,q * n[0],false); y[0] = r
+        let (r, bw) = std.u64.borrowing_sub(x[0],q * n[1],bw); y[1] = r
+        let (r, bw) = std.u64.borrowing_sub(x[1],q * n[2],bw); y[2] = r
+        let (r, bw) = std.u64.borrowing_sub(x[2],q * n[3],bw); y[3] = r
+        let (r, bw) = std.u64.borrowing_sub(x[3],q * n[4],bw); y[4] = r
+        let (r, bw) = std.u64.borrowing_sub(x[4],q * n[5],bw); y[5] = r
+        let (r, bw) = std.u64.borrowing_sub(x[5],q * n[6],bw); y[6] = r
+        let (r, bw) = std.u64.borrowing_sub(x[6],q * n[7],bw); y[7] = r
+        let (r, bw) = std.u64.borrowing_sub(x[7],q * n[8],bw); y[8] = r
+        let (r, bw) = std.u64.borrowing_sub(x[8],q * n[9],bw); y[9] = r
+        let (r, bw) = std.u64.borrowing_sub(x[9],q * n[10],bw); y[10] = r
+        let (r, bw) = std.u64.borrowing_sub(x[10],q * n[11],bw); y[11] = r
+        let (r, bw) = std.u64.borrowing_sub(x[11],q * n[12],bw); y[12] = r
+        let (r, bw) = std.u64.borrowing_sub(x[12],q * n[13],bw); y[13] = r
+        let (r, bw) = std.u64.borrowing_sub(x[13],q * n[14],bw); y[14] = r
+        let (r, bw) = std.u64.borrowing_sub(x[14],q * n[15],bw); y[15] = r
+        let (r, bw) = std.u64.borrowing_sub(x[15],q * n[16],bw); y[16] = r
+        let (r, bw) = std.u64.borrowing_sub(x[16],q * n[17],bw); y[17] = r
+        let (r, bw) = std.u64.borrowing_sub(x[17],q * n[18],bw); y[18] = r
+        let (r, bw) = std.u64.borrowing_sub(x[18],q * n[19],bw); y[19] = r
+        let (r, bw) = std.u64.borrowing_sub(x[19],q * n[20],bw); y[20] = r
+        let (r, bw) = std.u64.borrowing_sub(x[20],q * n[21],bw); y[21] = r
+        let (r, bw) = std.u64.borrowing_sub(x[21],q * n[22],bw); y[22] = r
+        let (r, bw) = std.u64.borrowing_sub(x[22],q * n[23],bw); y[23] = r
+        let (r, bw) = std.u64.borrowing_sub(x[23],q * n[24],bw); y[24] = r
+        let (r, bw) = std.u64.borrowing_sub(x[24],q * n[25],bw); y[25] = r
+        let (r, bw) = std.u64.borrowing_sub(x[25],q * n[26],bw); y[26] = r
+        let (r, bw) = std.u64.borrowing_sub(x[26],q * n[27],bw); y[27] = r
+        let (r, bw) = std.u64.borrowing_sub(x[27],q * n[28],bw); y[28] = r
+        let (r, bw) = std.u64.borrowing_sub(x[28],q * n[29],bw); y[29] = r
+        let (r, bw) = std.u64.borrowing_sub(x[29],q * n[30],bw); y[30] = r
+        let (r, bw) = std.u64.borrowing_sub(x[30],q * n[31],bw); y[31] = r
+        let (top1, _) = std.u64.borrowing_sub(x[31],0u64,bw)
+        let (r, bw) = std.u64.borrowing_sub(y[1],q.mul_hi(n[0]),false); y[1] = r
+        let (r, bw) = std.u64.borrowing_sub(y[2],q.mul_hi(n[1]),bw); y[2] = r
+        let (r, bw) = std.u64.borrowing_sub(y[3],q.mul_hi(n[2]),bw); y[3] = r
+        let (r, bw) = std.u64.borrowing_sub(y[4],q.mul_hi(n[3]),bw); y[4] = r
+        let (r, bw) = std.u64.borrowing_sub(y[5],q.mul_hi(n[4]),bw); y[5] = r
+        let (r, bw) = std.u64.borrowing_sub(y[6],q.mul_hi(n[5]),bw); y[6] = r
+        let (r, bw) = std.u64.borrowing_sub(y[7],q.mul_hi(n[6]),bw); y[7] = r
+        let (r, bw) = std.u64.borrowing_sub(y[8],q.mul_hi(n[7]),bw); y[8] = r
+        let (r, bw) = std.u64.borrowing_sub(y[9],q.mul_hi(n[8]),bw); y[9] = r
+        let (r, bw) = std.u64.borrowing_sub(y[10],q.mul_hi(n[9]),bw); y[10] = r
+        let (r, bw) = std.u64.borrowing_sub(y[11],q.mul_hi(n[10]),bw); y[11] = r
+        let (r, bw) = std.u64.borrowing_sub(y[12],q.mul_hi(n[11]),bw); y[12] = r
+        let (r, bw) = std.u64.borrowing_sub(y[13],q.mul_hi(n[12]),bw); y[13] = r
+        let (r, bw) = std.u64.borrowing_sub(y[14],q.mul_hi(n[13]),bw); y[14] = r
+        let (r, bw) = std.u64.borrowing_sub(y[15],q.mul_hi(n[14]),bw); y[15] = r
+        let (r, bw) = std.u64.borrowing_sub(y[16],q.mul_hi(n[15]),bw); y[16] = r
+        let (r, bw) = std.u64.borrowing_sub(y[17],q.mul_hi(n[16]),bw); y[17] = r
+        let (r, bw) = std.u64.borrowing_sub(y[18],q.mul_hi(n[17]),bw); y[18] = r
+        let (r, bw) = std.u64.borrowing_sub(y[19],q.mul_hi(n[18]),bw); y[19] = r
+        let (r, bw) = std.u64.borrowing_sub(y[20],q.mul_hi(n[19]),bw); y[20] = r
+        let (r, bw) = std.u64.borrowing_sub(y[21],q.mul_hi(n[20]),bw); y[21] = r
+        let (r, bw) = std.u64.borrowing_sub(y[22],q.mul_hi(n[21]),bw); y[22] = r
+        let (r, bw) = std.u64.borrowing_sub(y[23],q.mul_hi(n[22]),bw); y[23] = r
+        let (r, bw) = std.u64.borrowing_sub(y[24],q.mul_hi(n[23]),bw); y[24] = r
+        let (r, bw) = std.u64.borrowing_sub(y[25],q.mul_hi(n[24]),bw); y[25] = r
+        let (r, bw) = std.u64.borrowing_sub(y[26],q.mul_hi(n[25]),bw); y[26] = r
+        let (r, bw) = std.u64.borrowing_sub(y[27],q.mul_hi(n[26]),bw); y[27] = r
+        let (r, bw) = std.u64.borrowing_sub(y[28],q.mul_hi(n[27]),bw); y[28] = r
+        let (r, bw) = std.u64.borrowing_sub(y[29],q.mul_hi(n[28]),bw); y[29] = r
+        let (r, bw) = std.u64.borrowing_sub(y[30],q.mul_hi(n[29]),bw); y[30] = r
+        let (r, bw) = std.u64.borrowing_sub(y[31],q.mul_hi(n[30]),bw); y[31] = r
+        let (top, _) = std.u64.borrowing_sub(top1,q.mul_hi(n[31]),bw)
+        while top.cast_signed() < 0 {
+            let c = false
+            for b in 0..8 {
+                let j = b * 4
+                let (s0, c0) = std.u64.carrying_add(y[j],n[j],c)
+                let (s1, c1) = std.u64.carrying_add(y[j + 1],n[j + 1],c0)
+                let (s2, c2) = std.u64.carrying_add(y[j + 2],n[j + 2],c1)
+                let (s3, c3) = std.u64.carrying_add(y[j + 3],n[j + 3],c2)
+                y[j] = s0; y[j + 1] = s1; y[j + 2] = s2; y[j + 3] = s3
+                c = c3
+            }
+            if c { top = top + 1u64 }
+        }
+        while top != 0 {
+            let b = false
+            for blk in 0..8 {
+                let j = blk * 4
+                let (d0, b0) = std.u64.borrowing_sub(y[j],n[j],b)
+                let (d1, b1) = std.u64.borrowing_sub(y[j + 1],n[j + 1],b0)
+                let (d2, b2) = std.u64.borrowing_sub(y[j + 2],n[j + 2],b1)
+                let (d3, b3) = std.u64.borrowing_sub(y[j + 3],n[j + 3],b2)
+                y[j] = d0; y[j + 1] = d1; y[j + 2] = d2; y[j + 3] = d3
+                b = b3
+            }
+            if b { top = top - 1u64 }
+        }
+        // Final conditional subtraction if y >= n.
+        let sub: [u64; 32] = [0u64; 32]
+        let b = false
+        for blk in 0..8 {
+            let j = blk * 4
+            let (d0, b0) = std.u64.borrowing_sub(y[j],n[j],b)
+            let (d1, b1) = std.u64.borrowing_sub(y[j + 1],n[j + 1],b0)
+            let (d2, b2) = std.u64.borrowing_sub(y[j + 2],n[j + 2],b1)
+            let (d3, b3) = std.u64.borrowing_sub(y[j + 3],n[j + 3],b2)
+            sub[j] = d0; sub[j + 1] = d1; sub[j + 2] = d2; sub[j + 3] = d3
+            b = b3
+        }
+        x = if b { y } else { sub }
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn rsa2048_modpow(base: [u64; 32], e: u64, n: [u64; 32]) -> [u64; 32] {
+    let n0 = rsa_mont_n0(n[0])
+    let base_m: [u64; 32] = if (n[31] >> 63) != 0 {
+        rsa2048_to_mont(base,n)
+    } else {
+        let top_lz = n[31].leading_zeros()
+        let rr: [u64; 32] = [0u64; 32]
+        rr[31] = 1u64 << (63 - top_lz)
+        for _ in 0..top_lz + 1 { rsa2048_double_mod(mut rr,n) }
+        for _ in 0..128 { rsa2048_double_mod(mut rr,n) }
+        rr = rsa2048_mont_sqr(rr,n,n0)
+        rr = rsa2048_mont_sqr(rr,n,n0)
+        rr = rsa2048_mont_sqr(rr,n,n0)
+        rr = rsa2048_mont_sqr(rr,n,n0)
+        rsa2048_mont_mul(base,rr,n,n0)
+    }
+    let r = base_m
+    let bits = 64 - e.leading_zeros()
+    let i = bits - 1
+    while i > 0 {
+        i -= 1
+        r = rsa2048_mont_sqr(r,n,n0)
+        if ((e >> i) & 1) == 1 { r = rsa2048_mont_mul(r,base_m,n,n0) }
+    }
+    rsa2048_mont_from(r,n,n0)
+}
+
+// Modular exponentiation `base^e mod n` for odd `n` (`n[k-1] != 0`), `base < n`,
+// `e >= 2`, `1 <= k <= 64`, written into `out[0..k]`.
+@overflow(wrap)
+priv fn rsa_modpow_limbs(base: [u64; 64], e: u64, n: [u64; 64], k: u64, mut out: [u64; 64]) {
+    if k == 32 {
+        let b32: [u64; 32] = [0u64; 32]
+        let n32: [u64; 32] = [0u64; 32]
+        for i in 0..32 {
+            b32[i] = base[i]
+            n32[i] = n[i]
+        }
+        let r32 = rsa2048_modpow(b32,e,n32)
+        for i in 0..32 { out[i] = r32[i] }
+        return
+    }
+    let n0 = rsa_mont_n0(n[0])
+    let rr: [u64; 64] = [0u64; 64]
+    rsa_compute_rr(n,n0,k,mut rr)
+    let base_m: [u64; 64] = [0u64; 64]
+    rsa_mont_mul(base,rr,n,n0,k,mut base_m)
+    let r: [u64; 64] = [0u64; 64]
+    let tmp: [u64; 64] = [0u64; 64]
+    for i in 0..k { r[i] = base_m[i] }
+    let bits = 64 - e.leading_zeros()
+    let i = bits - 1
+    while i > 0 {
+        i -= 1
+        rsa_mont_sqr(r,n,n0,k,mut tmp)
+        if ((e >> i) & 1) == 1 {
+            rsa_mont_mul(tmp,base_m,n,n0,k,mut r)
+        } else {
+            for j in 0..k { r[j] = tmp[j] }
+        }
+    }
+    rsa_mont_from(r,n,n0,k,mut out)
+}
+
+// Write the expected PKCS#1 v1.5 EM (00 01 FF.. 00 || DigestInfo || hash) into
+// `em[0..size]`. Returns `false` if `size < t + 11`.
+priv fn rsa_build_em(algorithm: u8, data: [u8], size: u64, mut em: [u8; 512]) -> Option<bool> {
+    let t: u64 = match algorithm {
+        RSASHA1 | RSASHA1NSEC3SHA1 => 15 + 20
+        RSASHA256 => 19 + 32
+        RSASHA512 => 19 + 64
+        _ => return .None
+    }
+    if size < t + 11 { return .Some(false) }
+    em[0] = 0
+    em[1] = 1
+    let pad_end = size - t - 1
+    for i in 2..pad_end { em[i] = 0xff }
+    em[pad_end] = 0
+    let pos = pad_end + 1
     match algorithm {
         RSASHA1 | RSASHA1NSEC3SHA1 => {
-            for b in [0x30u8,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14] { prefix.push(b) }
-            for b in std.crypto.sha1(data) { hash.push(b) }
+            let p: [u8; 15] = [0x30u8,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14]
+            for i in 0..15 { em[pos + i] = p[i] }
+            let h = std.crypto.sha1(data)
+            for i in 0..20 { em[pos + 15 + i] = h[i] }
         }
         RSASHA256 => {
-            for b in [0x30u8,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20] { prefix.push(b) }
-            for b in std.crypto.sha256(data) { hash.push(b) }
+            let p: [u8; 19] = [0x30u8,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20]
+            for i in 0..19 { em[pos + i] = p[i] }
+            let h = std.crypto.sha256(data)
+            for i in 0..32 { em[pos + 19 + i] = h[i] }
         }
         RSASHA512 => {
-            for b in [0x30u8,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40] { prefix.push(b) }
-            for b in std.crypto.sha512(data) { hash.push(b) }
+            let p: [u8; 19] = [0x30u8,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40]
+            for i in 0..19 { em[pos + i] = p[i] }
+            let h = std.crypto.sha512(data)
+            for i in 0..64 { em[pos + 19 + i] = h[i] }
         }
         _ => return .None
     }
-    .Some((prefix, hash))
+    .Some(true)
 }
 
 // The RSA verifier for `RSASHA1`, `RSASHA1NSEC3SHA1`, `RSASHA256` and
 // `RSASHA512` (`.Alg` for any other algorithm, which `signature_check`
-// does not pass): `.Key` where `rsa_public_key` rejects the key; then Go's
+// does not pass): `.Key` where `rsa_key_meta` rejects the key; then Go's
 // `crypto/rsa` public key checks, in its order (an even modulus, an
 // exponent under 2, an even exponent); then `.RsaVerification` for a
 // signature that is not the modulus size, not under the modulus, or whose
@@ -129,27 +862,28 @@ priv fn rsa_digest(algorithm: u8, data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 // `rsa1024min=0`. Callers that want a larger minimum check
 // `Dnskey.rsa_bits` themselves.
 priv fn rsa_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
-    let (prefix, hash) = rsa_digest(algorithm,data) ?? return .Err(.Alg)
-    let k = rsa_public_key(key) ?? return .Err(.Key)
-    if k.n.bit_and(std.bigint.BigInt.one()).is_zero() { return .Err(.RsaEvenModulus) }
-    if k.e < 2 { return .Err(.RsaSmallExponent) }
-    if k.e & 1 == 0 { return .Err(.RsaEvenExponent) }
-    if signature.len() != k.size { return .Err(.RsaVerification) }
-    let s = bigint_of(signature)
-    if s >= k.n { return .Err(.RsaVerification) }
-    let t = prefix.len() + hash.len()
-    if k.size < t + 11 { return .Err(.RsaVerification) }
-    let em: Vec<u8> = Vec.new()
-    em.push(0)
-    em.push(1)
-    for _ in 0..k.size - t - 3 { em.push(0xff) }
-    em.push(0)
-    for b in prefix { em.push(b) }
-    for b in hash { em.push(b) }
-    // `rsa_public_key` gives a modulus of 64 or more bytes, so not 0.
-    let p = try { modpow(s,k.e,k.n)? } catch { std.DivByZero => return .Err(.Key) }
-    let got = bytes_of(p,k.size)
-    if std.crypto.ct_eq(got.view_of(),em.view_of()) { .Ok(()) } else { .Err(.RsaVerification) }
+    if algorithm != RSASHA1 && algorithm != RSASHA1NSEC3SHA1 && algorithm != RSASHA256 && algorithm != RSASHA512 {
+        return .Err(.Alg)
+    }
+    let meta = rsa_key_meta(key) ?? return .Err(.Key)
+    let mod_bytes = key[meta.modoff..key.len()]
+    if (mod_bytes[meta.size - 1] & 1) == 0 { return .Err(.RsaEvenModulus) }
+    if meta.e < 2 { return .Err(.RsaSmallExponent) }
+    if (meta.e & 1) == 0 { return .Err(.RsaEvenExponent) }
+    if signature.len() != meta.size { return .Err(.RsaVerification) }
+    let n: [u64; 64] = [0u64; 64]
+    let k = rsa_load_be(mod_bytes,mut n)
+    let s: [u64; 64] = [0u64; 64]
+    let _ = rsa_load_be(signature,mut s)
+    if rsa_ge(s,n,k) { return .Err(.RsaVerification) }
+    let em: [u8; 512] = [0u8; 512]
+    let ok_len = rsa_build_em(algorithm,data,meta.size,mut em) ?? return .Err(.Alg)
+    if !ok_len { return .Err(.RsaVerification) }
+    let p: [u64; 64] = [0u64; 64]
+    rsa_modpow_limbs(s,meta.e,n,k,mut p)
+    let got: [u8; 512] = [0u8; 512]
+    rsa_store_be(p,meta.size,mut got)
+    if std.crypto.ct_eq(got[0..meta.size],em[0..meta.size]) { .Ok(()) } else { .Err(.RsaVerification) }
 }
 
 /// The bit length of an RSA DNSKEY's modulus: `.None` unless the key's
@@ -164,8 +898,11 @@ priv fn rsa_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Resu
 pub fn Dnskey.rsa_bits(k: Dnskey) -> Option<u64> {
     match k.algorithm {
         RSASHA1 | RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512 => {
-            let r = rsa_public_key(k.public_key.view_of()) ?? return .None
-            .Some(r.n.bit_len())
+            let key = k.public_key.view_of()
+            let meta = rsa_key_meta(key) ?? return .None
+            let top = key[meta.modoff].to_u64()
+            let top_bits = 64 - top.leading_zeros()
+            .Some((meta.size - 1) * 8 + top_bits)
         }
         _ => .None
     }

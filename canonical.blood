@@ -45,12 +45,15 @@ pub fn Dnskey.key_tag(k: Dnskey) -> u16 {
         if n < 3 { return 0 }
         return (k.public_key[n-3].to_u16() << 8) | k.public_key[n-2].to_u16()
     }
-    let wire = key_wire(k) ?? return 0
-    let sum: u64 = 0
-    let w = wire.view_of()
-    for i in 0..w.len() {
-        sum += if i & 1 != 0 { w[i].to_u64() } else { w[i].to_u64() << 8 }
+    if 4 + k.public_key.len() > KEY_WIRE_MAX { return 0 }
+    let sum: u64 = k.flags.to_u64() + (k.protocol.to_u64() << 8) + k.algorithm.to_u64()
+    let pk = k.public_key.view_of()
+    let i: u64 = 0
+    while i + 1 < pk.len() {
+        sum += (pk[i].to_u64() << 8) + pk[i + 1].to_u64()
+        i += 2
     }
+    if i < pk.len() { sum += pk[i].to_u64() << 8 }
     sum += (sum >> 16) & 0xffff
     (sum & 0xffff).to_u16()
 }
@@ -98,13 +101,17 @@ pub fn RR.to_ds(rr: RR, digest_type: u8) -> Option<RR> {
 /// case (RFC 4034 section 6.2). It works on the text, so an escaped octet
 /// such as `\065` keeps its case, as in miekg.
 pub fn canonical_name(s: str) -> str {
-    let f = fqdn(s)
-    let b = std.bytes.Bytes.new()
-    for i in 0..f.len() {
-        let c = f.byte(i)
+    let fq = is_fqdn(s)
+    let sb: [u8] = s
+    let has_upper = for c in sb { if c >= 'A' && c <= 'Z' { break true } } else { false }
+    if fq && !has_upper { return s.clone() }
+    if !has_upper { return "$s." }
+    let b = std.bytes.Bytes.with_capacity(sb.len() + 1)
+    for c in sb {
         b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
     }
-    b.to_str() ?? f
+    if !fq { b.push_byte('.') }
+    b.to_str() ?? fqdn(s)
 }
 
 /// The record in canonical form as miekg's `rawSignatureData` makes it:
@@ -181,26 +188,35 @@ priv fn compare_from(a: [u8], i: u64, b: [u8], j: u64) -> Ordering {
 /// but whose wire differs (not one RRset) may come in another order there
 /// once there are more than 12. Fails where a record does not pack.
 pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fails { Error } {
-    let wires: Vec<CanonicalWire> = []
+    let wires: Vec<CanonicalWire> = Vec.with_capacity(rrset.len())
+    let label_cap = labels.to_u64()
     for rr in rrset {
         let c = rr.canonical()
         c.ttl = orig_ttl
-        let parts = split_domain_name(rr.name)
-        if parts.len() > labels.to_u64() {
+        if count_label(rr.name) > label_cap {
+            let parts = split_domain_name(rr.name)
             // miekg joins the kept labels with dots, so 0 labels give
             // `*..`, which does not pack.
-            let first = parts.len()-labels.to_u64()
+            let first = parts.len() - label_cap
             let tail = ""
             for i in first..parts.len() { tail = if i == first { parts[i].clone() } else { "$tail.${parts[i]}" } }
             c.name = canonical_name("*.$tail.")
         }
-        let e = Encoder { buf: std.bytes.Bytes.new(), compress: false, suffixes: Map.new() }
-        put_record(mut e,c)?
-        let rdata = name_bytes(c.name)?.len() + 10
+        let e = encoder_new(64,false)
+        write_name_plain(mut e.buf,c.name)?
+        let rdata = e.buf.len() + 10
+        e.buf.push_u16_be(c.rtype())
+        e.buf.push_u16_be(c.class)
+        e.buf.push_u32_be(c.ttl)
+        let start = e.buf.len()
+        e.buf.push_u16_be(0)
+        put_data(mut e,c.data)?
+        let size = checked16(e.buf.len() - start - 2)?
+        e.buf.put_u16_be(start,size)
         wires.push(CanonicalWire { bytes: std.bytes.Bytes.into_vec(move e.buf), rdata })
     }
     wires.sort_by({ a, b => compare_from(a.bytes.view_of(),a.rdata,b.bytes.view_of(),b.rdata) })
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(wires.len() * 64)
     for i in 0..wires.len() {
         if i > 0 && wires[i].bytes == wires[i-1].bytes { continue }
         out.push_bytes(wires[i].bytes.view_of())
