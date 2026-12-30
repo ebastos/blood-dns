@@ -1,0 +1,33 @@
+namespace dns_bench
+
+// The benchmarks' inputs do what the benchmarks claim: bench functions
+// cannot fail, so an input that errored would time the error path.
+
+test "the response unpacks and packs back to miekg's octets" {
+    let w = response_wire()
+    assert w.len() == 279
+    let m = dns.unpack(w.view_of())?
+    assert m.answer.len() == 5 && m.authority.len() == 3 && m.additional.len() == 5
+    assert m.pack(true)? == w
+}
+
+test "the zone parses to 86 records without error" {
+    let zp = dns.ZoneParser.new(ZONE,".","bench.zone")
+    let n: u64 = 0
+    while zp.next()?.is_some() { n = n + 1 }
+    assert n == 86
+}
+
+test "every signature verifies" {
+    let rrset = records(WWW_RRSET)
+    assert rrset.len() == 3
+    let p = ed25519_key()
+    defer p.wipe()
+    let key = ed25519_dnskey(p)
+    let sig = ed25519_template(key)
+    sig.sign(p,rrset)?
+    assert sig.to_string() == record(ED25519_SIG).to_string()
+    sig.verify(key,rrset)?
+    record(ECDSA_SIG).verify(record(ECDSA_KEY),rrset)?
+    record(RSA_SIG).verify(record(RSA_KEY),rrset)?
+}

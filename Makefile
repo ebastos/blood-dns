@@ -1,4 +1,4 @@
-.PHONY: test interop check fuzz
+.PHONY: test interop check fuzz bench
 
 test:
 	blood test
@@ -19,3 +19,9 @@ check: test interop
 fuzz:
 	blood build oracle.main -o interop/oracle
 	cd interop && DNS_FUZZ_N=$${DNS_FUZZ_N:-300000} go test -count=1 -timeout=600s -run 'Fuzz' -v .
+
+# Benchmarks, reported and never gated: Blood's (bench/bench.blood),
+# then miekg v1.1.57's on the same inputs (interop/bench_test.go).
+bench:
+	blood bench bench
+	cd interop && go test -count=1 -run '^$$' -bench . -benchmem .

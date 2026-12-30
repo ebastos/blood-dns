@@ -1,0 +1,278 @@
+namespace dns_bench
+
+// Micro-benchmarks for `make bench` (`blood bench bench`): pack, unpack,
+// zone parsing and DNSSEC sign and verify. interop/bench_test.go runs
+// miekg v1.1.57 on the same inputs, read from the constants below, for
+// comparison; neither run has thresholds.
+
+// A response to www.example.org. A: a CNAME, four A records, three NS
+// records and four glue records, with an OPT record (miekg `Msg.Pack`
+// with compression, 279 octets).
+pub const RESPONSE_HEX: str = "12348500000100050003000503777777076578616d706c65036f72670000010001c00c000500010000012c000603776562c010c02d000100010000012c0004c000020ac02d000100010000012c0004c000020bc02d000100010000012c0004c000020cc02d000100010000012c0004c000020dc0100002000100000e100006036e7331c010c0100002000100000e100006036e7332c010c0100002000100000e100011036e7333076578616d706c65036e657400c07f0001000100000e100004c0000235c07f001c000100000e10001020010db8000000000000000000000053c0910001000100000e100004c6336435c091001c000100000e10001020010db800010000000000000000005300002904d0000080000000"
+
+// A zone of 86 records: SOA, NS, MX, TXT, A, AAAA, CNAME, SRV and DS
+// records under `$ORIGIN` and `$TTL`, as a small zone file would have.
+pub const ZONE: str = r#"$ORIGIN example.org.
+$TTL 3600
+@ IN SOA ns1 hostmaster 2026010101 7200 3600 1209600 300
+@ IN NS ns1
+@ IN NS ns2.example.net.
+@ IN MX 10 mail
+@ IN MX 20 mail2.example.net.
+@ IN TXT "v=spf1 mx -all"
+ns1 IN A 192.0.2.53
+ns1 IN AAAA 2001:db8::53
+host1 300 IN A 192.0.2.1
+host2 300 IN A 192.0.2.2
+host2 300 IN AAAA 2001:db8::2
+host3 300 IN A 192.0.2.3
+host4 300 IN A 192.0.2.4
+host4 300 IN AAAA 2001:db8::4
+host5 300 IN A 192.0.2.5
+alias5 IN CNAME host5
+host6 300 IN A 192.0.2.6
+host6 300 IN AAAA 2001:db8::6
+host7 300 IN A 192.0.2.7
+host8 300 IN A 192.0.2.8
+host8 300 IN AAAA 2001:db8::8
+host8 IN TXT "record 8" "second string"
+host9 300 IN A 192.0.2.9
+host10 300 IN A 192.0.2.10
+host10 300 IN AAAA 2001:db8::a
+alias10 IN CNAME host10
+host11 300 IN A 192.0.2.11
+host12 300 IN A 192.0.2.12
+host12 300 IN AAAA 2001:db8::c
+host13 300 IN A 192.0.2.13
+host14 300 IN A 192.0.2.14
+host14 300 IN AAAA 2001:db8::e
+host15 300 IN A 192.0.2.15
+alias15 IN CNAME host15
+host16 300 IN A 192.0.2.16
+host16 300 IN AAAA 2001:db8::10
+host16 IN TXT "record 16" "second string"
+host17 300 IN A 192.0.2.17
+host18 300 IN A 192.0.2.18
+host18 300 IN AAAA 2001:db8::12
+host19 300 IN A 192.0.2.19
+host20 300 IN A 192.0.2.20
+host20 300 IN AAAA 2001:db8::14
+alias20 IN CNAME host20
+host21 300 IN A 192.0.2.21
+host22 300 IN A 192.0.2.22
+host22 300 IN AAAA 2001:db8::16
+host23 300 IN A 192.0.2.23
+host24 300 IN A 192.0.2.24
+host24 300 IN AAAA 2001:db8::18
+host24 IN TXT "record 24" "second string"
+host25 300 IN A 192.0.2.25
+alias25 IN CNAME host25
+host26 300 IN A 192.0.2.26
+host26 300 IN AAAA 2001:db8::1a
+host27 300 IN A 192.0.2.27
+host28 300 IN A 192.0.2.28
+host28 300 IN AAAA 2001:db8::1c
+host29 300 IN A 192.0.2.29
+host30 300 IN A 192.0.2.30
+host30 300 IN AAAA 2001:db8::1e
+alias30 IN CNAME host30
+host31 300 IN A 192.0.2.31
+host32 300 IN A 192.0.2.32
+host32 300 IN AAAA 2001:db8::20
+host32 IN TXT "record 32" "second string"
+host33 300 IN A 192.0.2.33
+host34 300 IN A 192.0.2.34
+host34 300 IN AAAA 2001:db8::22
+host35 300 IN A 192.0.2.35
+alias35 IN CNAME host35
+host36 300 IN A 192.0.2.36
+host36 300 IN AAAA 2001:db8::24
+host37 300 IN A 192.0.2.37
+host38 300 IN A 192.0.2.38
+host38 300 IN AAAA 2001:db8::26
+host39 300 IN A 192.0.2.39
+host40 300 IN A 192.0.2.40
+host40 300 IN AAAA 2001:db8::28
+alias40 IN CNAME host40
+host40 IN TXT "record 40" "second string"
+_sip._tcp IN SRV 10 60 5060 host1
+www IN CNAME host1
+sub IN NS ns1.sub
+ns1.sub IN A 198.51.100.1
+sub IN DS 60485 5 1 2BB183AF5F22588179A53B0A98631FAD1A292118
+"#
+
+// An RRSIG over WWW_RRSET and its DNSKEY for each algorithm Blood only
+// verifies, made by miekg `DNSKEY.Generate` (RSA 2048 bits) and
+// `RRSIG.Sign`.
+pub const RSA_KEY: str = "example.org. 3600 IN DNSKEY 256 3 8 AwEAAe1F7P7lsFS+BcR7ur+W7oGNNT+hswq69sVQSb5q94qRXMsn45/bIlRC1zIPgpqpGRRF+FsqIYiViaqocBya//F1aPpF46npJjlNC05FYhBZVBnfZdM3dFBWXkZO8wZn+ENZyS4l7LLl6/B1ct4Ze1s/I5I3USac1j70bYHWZhq3w/LYlS9tJX+7NhsUy9Q2ot9bkgHBf3i5cqnc0SUMUg0ldO2ozRV2VWAZcEEI75TiCEHhc9GDe61X7U0BpxQjkOY7vtjlqn5HodEAnmCK6KnDMTJA5FYqBmxUvZcO4t78RPyrz5avMo/xU+7atx6CbDBJydwKFavPEBU1Bncz1/0="
+pub const RSA_SIG: str = "www.example.org. 3600 IN RRSIG A 8 3 3600 20300101000000 20250101000000 38614 example.org. yL8CDsIpSx0fDNlZZT4KBFHwT6iyckWXmkqnr/e9/KfUqdT4E2YVkv2fSv3rTaJ8GF/r4ETJ8oXwo6YH+PvOIXffDpYi7suxr7Kuer6qzv2QF8AEzf8BOawcbrEXgxMqdIR6N/I+ZySCogQ7/QHfMGZYci+Qh6am7khi1a1Rl4NgFYyy4gdkxlC5/vyK2GXGySsU/sdfuJk23a6r6ahOnC6Q9vsS4nGaCvzaFUSRq3yA8rznxCs90pL5n8ntpb6OrSackF3mj7tUS8jwFPP4eKbLwal5SDZ6OgimCnSAXGQut+4Rh3ygNxYwizh7Gop8pFkU6SPtS32SJvSY3lcT9w=="
+pub const ECDSA_KEY: str = "example.org. 3600 IN DNSKEY 256 3 13 HG1JhjgRly3CmfhFl+THh0jM2fkIQKqmRExzJ3dYFPLQguWOu1zrhRRVFk7rCpvQy5f8Rh1A1u7f377kt6NyjA=="
+pub const ECDSA_SIG: str = "www.example.org. 3600 IN RRSIG A 13 3 3600 20300101000000 20250101000000 108 example.org. C1U1HAx5DGHfuWe9N+z+ITSPK4IlIboHkPjLpZVtyjx3PQpWvLRvEv0zJwwNOdJlDOz8IxdI5E7DgQWRIqL9CA=="
+
+// What miekg's `RRSIG.Sign` makes of WWW_RRSET with the key of
+// ed25519_key, which RR.sign must reproduce (Ed25519 is deterministic).
+pub const ED25519_SIG: str = "www.example.org. 3600 IN RRSIG A 15 3 3600 20300101000000 20250101000000 36559 example.org. ANEBx2cdQpVtWo+Gb0Jd8iGYUFo3qvjlwyW3aaIRs6HSJeO1tc6UiA/C4sEergTSFFGJjnCIn0UWw4BcTi4XBg=="
+
+// The signed RRset.
+pub const WWW_RRSET: [str; 3] = ["www.example.org. 3600 IN A 192.0.2.1","www.example.org. 3600 IN A 192.0.2.2","www.example.org. 3600 IN A 192.0.2.3"]
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= 0x61 { c - 0x61 + 10 } else { c - 0x30 }
+}
+
+// RESPONSE_HEX as octets.
+priv fn response_wire() -> Vec<u8> {
+    let w: Vec<u8> = []
+    let h = std.bytes.of_str(RESPONSE_HEX)
+    let i: u64 = 0
+    while i + 1 < h.len() {
+        w.push(hex_value(h[i]) * 16 + hex_value(h[i + 1]))
+        i = i + 2
+    }
+    w
+}
+
+priv fn response() -> dns.Msg { dns.unpack(response_wire().view_of()) ?? dns.Msg { id: 0 } }
+
+priv fn records(texts: [str]) -> Vec<dns.RR> {
+    let rrs: Vec<dns.RR> = []
+    for t in texts {
+        match try dns.new_rr(t) {
+            .Ok(.Some(rr)) => rrs.push(rr),
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+    }
+    rrs
+}
+
+priv fn record(text: str) -> dns.RR {
+    let rrs = records([text.clone()])
+    rrs.pop() ?? dns.RR { name: ".", data: .Ns(".") }
+}
+
+/// `Msg.pack` of the response, with compression.
+pub fn bench_pack(mut b: std.perf.Bencher) -> u64 {
+    let m = response()
+    let acc: u64 = 0u64
+    while b.step() {
+        let w = m.pack(true) ?? []
+        acc = acc.wrapping_add(w.len())
+    }
+    acc
+}
+
+/// `Msg.pack` of the response, without compression.
+pub fn bench_pack_uncompressed(mut b: std.perf.Bencher) -> u64 {
+    let m = response()
+    let acc: u64 = 0u64
+    while b.step() {
+        let w = m.pack(false) ?? []
+        acc = acc.wrapping_add(w.len())
+    }
+    acc
+}
+
+/// `unpack` of the response.
+pub fn bench_unpack(mut b: std.perf.Bencher) -> u64 {
+    let w = response_wire()
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = dns.unpack(w.view_of()) ?? dns.Msg { id: 0 }
+        acc = acc.wrapping_add(m.answer.len() + m.additional.len())
+    }
+    acc
+}
+
+/// `ZoneParser` over the 86-record zone.
+pub fn bench_zone_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let zp = dns.ZoneParser.new(ZONE,".","bench.zone")
+        let more = true
+        while more {
+            match try zp.next() {
+                .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
+                .Ok(.None) => more = false,
+                .Err(_) => more = false
+            }
+        }
+    }
+    acc
+}
+
+// The Ed25519 key from the seed 1, 2, .., 32, its DNSKEY (owner
+// example.org., flags 256) and an RRSIG template for WWW_RRSET.
+priv fn ed25519_key() -> dns.PrivateKey {
+    let seed: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = (i + 1).to_u8()
+        i = i + 1
+    }
+    dns.PrivateKey.from_seed(mut seed)
+}
+
+priv fn ed25519_dnskey(p: dns.PrivateKey) -> dns.RR {
+    let k = dns.Dnskey { flags: 256, protocol: 3, algorithm: dns.ED25519, public_key: p.public_key() }
+    dns.RR { name: "example.org.", ttl: 3600, data: .Dnskey(k) }
+}
+
+priv fn ed25519_template(key: dns.RR) -> dns.RR {
+    let tag = match key.data {
+        .Dnskey(k) => k.key_tag(),
+        _ => 0
+    }
+    let s = dns.Rrsig { type_covered: 0, algorithm: dns.ED25519, labels: 0, orig_ttl: 0, expiration: 1893456000, inception: 1735689600, key_tag: tag, signer_name: "example.org.", signature: Vec.new() }
+    dns.RR { name: ".", ttl: 3600, data: .Rrsig(s) }
+}
+
+/// `RR.sign` of WWW_RRSET with Ed25519.
+pub fn bench_sign_ed25519(mut b: std.perf.Bencher) -> u64 {
+    let p = ed25519_key()
+    defer p.wipe()
+    let template = ed25519_template(ed25519_dnskey(p))
+    let rrset = records(WWW_RRSET)
+    let acc: u64 = 0u64
+    while b.step() {
+        let sig = template.clone()
+        let done: Option<()> = try sig.sign(p,rrset)
+        if done.is_some() { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+// `RR.verify` of `sig` over WWW_RRSET with `key`, counting
+// those that verify.
+priv fn verify_loop(mut b: std.perf.Bencher, sig: dns.RR, key: dns.RR) -> u64 {
+    let rrset = records(WWW_RRSET)
+    let acc: u64 = 0u64
+    while b.step() {
+        let done: Option<()> = try sig.verify(key,rrset)
+        if done.is_some() { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+/// `RR.verify` of an Ed25519 RRSIG made by `RR.sign`.
+pub fn bench_verify_ed25519(mut b: std.perf.Bencher) -> u64 {
+    let p = ed25519_key()
+    defer p.wipe()
+    let key = ed25519_dnskey(p)
+    let sig = ed25519_template(key)
+    // bench_tests.blood checks this signs; if it did not, verify
+    // would fail and count 0.
+    let _signed: Option<()> = try sig.sign(p,records(WWW_RRSET))
+    verify_loop(mut b,sig,key)
+}
+
+/// `RR.verify` of an ECDSA P-256 RRSIG.
+pub fn bench_verify_ecdsa_p256(mut b: std.perf.Bencher) -> u64 {
+    verify_loop(mut b,record(ECDSA_SIG),record(ECDSA_KEY))
+}
+
+/// `RR.verify` of an RSA/SHA-256 RRSIG, 2048-bit key.
+pub fn bench_verify_rsa_2048(mut b: std.perf.Bencher) -> u64 {
+    verify_loop(mut b,record(RSA_SIG),record(RSA_KEY))
+}

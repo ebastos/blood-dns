@@ -1587,6 +1587,7 @@ make test       # Blood unit tests, no external DNS service
 make interop    # build the Blood peer, run Go loopback tests
 make check      # both suites, type checking, lint, example build
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
+make bench      # Blood benchmarks, then miekg's on the same inputs
 ```
 
 The Go harness needs Go 1.23+ and fetches its pinned dependencies on first
@@ -1639,6 +1640,32 @@ agrees with miekg on what it accepts:
 - fuzz_tests.blood runs the same kinds of input through `unpack` (what
   packs must unpack to the same message and text), `ZoneParser` and
   `new_rr` in Blood alone.
+
+## Benchmarks
+
+`make bench` runs bench/bench.blood (`blood bench bench`), then miekg
+v1.1.57 on the same inputs (interop/bench_test.go reads them from the
+Blood source; bench_tests.blood and `TestBenchInputs`, both run by
+`make check`, check that they parse and verify in each and that both
+sign to the same Ed25519 signature). Nothing is gated. The inputs: a
+279-octet response (a CNAME, four A, three NS, four glue records and an
+OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
+Ed25519 only, and verifies Ed25519, ECDSA and RSA.
+
+One run on an Apple M4 (macOS, arm64), blood 0.0.26 (`-O3`) and Go
+1.26.1. Blood's column is the median, miekg's `ns/op`; runs vary by
+10 to 50 percent, and compressed pack by more:
+
+| Operation             | Blood (ns) | miekg (ns), same machine |
+| --------------------- | ---------: | -----------------------: |
+| pack, compressed      | 1900-2900  |                      920 |
+| pack, uncompressed    |        780 |                      740 |
+| unpack                |        890 |                     1550 |
+| zone parse, 86 RRs    |      60000 |                    42000 |
+| sign, Ed25519         |       9700 |                    14600 |
+| verify, Ed25519       |      18000 |                    30000 |
+| verify, ECDSA P-256   |     530000 |                    37500 |
+| verify, RSA 2048      |      34000 |                    23300 |
 
 ## Scope
 
