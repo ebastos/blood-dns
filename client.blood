@@ -176,6 +176,14 @@ pub fn Client.exchange_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
 /// while waiting to write or read.
 pub fn Client.exchange_with_conn_context(c: Client, mut conn: Conn, m: Msg, deadline: Option<u64>) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    exchange_checked(c,mut conn,m,deadline,.None)?
+}
+
+// exchange_with_conn_context, and with `check` a reply with the right ID
+// must also pass it: over TCP one that does not fails `.Mismatch`, over
+// UDP it is skipped as one with another ID is (`Client.notify`).
+priv fn exchange_checked(c: Client, mut conn: Conn, m: Msg, deadline: Option<u64>, check: Option<fn(Msg, Msg) -> bool>) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     if std.tasks.scope_cancelled() { fail ConnError.Canceled }
     match last_opt(m) {
         .Some(i) => {
@@ -191,14 +199,16 @@ pub fn Client.exchange_with_conn_context(c: Client, mut conn: Conn, m: Msg, dead
     if conn.transport == .Tcp {
         let r = conn.read_msg()?
         if r.id != m.id { fail ConnError.Id }
+        if check is .Some(f) { if !f(m,r) { fail Error.Mismatch } }
         return Exchange { message: r, elapsed_ns: std.sys.Clock.now()-t, transport: conn.transport }
     }
-    let r = udp_answer(mut conn,m.id)?
+    let r = udp_answer(mut conn,m,check)?
     Exchange { message: r, elapsed_ns: std.sys.Clock.now()-t, transport: conn.transport }
 }
 
-// The UDP reply to the request `id` on `conn` (see `exchange_with_conn`).
-priv fn udp_answer(mut conn: Conn, id: u16) -> Msg
+// The UDP reply to the request `m` on `conn` (see `exchange_with_conn`),
+// one failing `check` skipped as one with another ID is.
+priv fn udp_answer(mut conn: Conn, m: Msg, check: Option<fn(Msg, Msg) -> bool>) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     let signed = conn.tsig_pin().is_some()
     let last: Option<TsigError> = .None
@@ -214,24 +224,26 @@ priv fn udp_answer(mut conn: Conn, id: u16) -> Msg
             }
             _ => ?
         }
-        if std.bytes.load_u16_be(p.view_of(),0) != id { continue }
-        if !signed { return conn.verify_msg(p.view_of())? }
-        let decoded: Option<Msg> = try unpack(p.view_of())
-        if decoded.is_none() { continue }
-        let r = conn.verify_msg(p.view_of()) catch {
-            TsigError.Sig => { last = .Some(.Sig); continue }
-            TsigError.Time => { last = .Some(.Time); continue }
-            TsigError.KeyAlg => { last = .Some(.KeyAlg); continue }
-            TsigError.NoSig => { last = .Some(.NoSig); continue }
-            TsigError.Auth => { last = .Some(.Auth); continue }
-            TsigError.NotLast => { last = .Some(.NotLast); continue }
-            TsigError.HexOverflow => { last = .Some(.HexOverflow); continue }
-            TsigError.Base64 { at } => { last = .Some(.Base64 { at }); continue }
-            TsigError.EmptyKey => { last = .Some(.EmptyKey); continue }
-            TsigError.Secret => { last = .Some(.Secret); continue }
-            TsigError.BadKey => { last = .Some(.BadKey); continue }
-            _ => ?
+        if std.bytes.load_u16_be(p.view_of(),0) != m.id { continue }
+        let r = if !signed { conn.verify_msg(p.view_of())? } else {
+            let decoded: Option<Msg> = try unpack(p.view_of())
+            if decoded.is_none() { continue }
+            conn.verify_msg(p.view_of()) catch {
+                TsigError.Sig => { last = .Some(.Sig); continue }
+                TsigError.Time => { last = .Some(.Time); continue }
+                TsigError.KeyAlg => { last = .Some(.KeyAlg); continue }
+                TsigError.NoSig => { last = .Some(.NoSig); continue }
+                TsigError.Auth => { last = .Some(.Auth); continue }
+                TsigError.NotLast => { last = .Some(.NotLast); continue }
+                TsigError.HexOverflow => { last = .Some(.HexOverflow); continue }
+                TsigError.Base64 { at } => { last = .Some(.Base64 { at }); continue }
+                TsigError.EmptyKey => { last = .Some(.EmptyKey); continue }
+                TsigError.Secret => { last = .Some(.Secret); continue }
+                TsigError.BadKey => { last = .Some(.BadKey); continue }
+                _ => ?
+            }
         }
+        if check is .Some(f) { if !f(m,r) { continue } }
         return r
     }
 }

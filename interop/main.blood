@@ -299,13 +299,15 @@ priv fn xo_serve(mut w: dns.ResponseWriter, r: dns.Msg, name: str) needs { std.s
     }
 }
 
-// serve-tsig's handler, as servetsig_test.go's miekg one: an `axfr<n>.`
-// name gets n messages of one A record each (the SOA first and last),
-// signed under the request's key if its tsig_status is none (each later
-// one timers-only, as miekg's Transfer.Out has it); any other a NOERROR
-// reply whose TXT is the status ("nil" or its error), signed if it
-// verified, NOTAUTH with TSIG error BADTIME (signed) or BADKEY or BADSIG
-// (no MAC, RFC 8945 section 5.3.2) if not; forge.* signed regardless.
+// serve-tsig's handler, as servetsig_test.go's miekg one: a NOTIFY
+// acknowledged for example. and below, refused for any other zone; an
+// `axfr<n>.` name gets n messages of one A record each (the SOA first
+// and last), signed under the request's key if its tsig_status is none
+// (each later one timers-only, as miekg's Transfer.Out has it); any
+// other a NOERROR reply whose TXT is the status ("nil" or its error),
+// signed if it verified, NOTAUTH with TSIG error BADTIME (signed) or
+// BADKEY or BADSIG (no MAC, RFC 8945 section 5.3.2) if not; forge.*
+// signed regardless.
 priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, dns.WriterError, dns.ConnError, dns.TsigError, dns.TransferError, std.tasks.Cancelled } {
     if r.question.len() != 1 { return true }
     let name = r.question[0].name
@@ -313,6 +315,19 @@ priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool needs { std
     let key = r.tsig()
     let algorithm = match key { .Some(rr) => match rr.data { .Tsig(t) => t.algorithm.clone(), _ => "" }, .None => "" }
     if name.starts_with("xo") { xo_serve(mut w,r,name)?; return true }
+    if r.opcode() == dns.NOTIFY {
+        // A secondary of example. (and below) through a ServeMux, as
+        // the README shows: AA acknowledgment, signed if it verified;
+        // another zone refused (unsigned, as miekg's mux refuses it).
+        let mux: dns.ServeMux<u8> = dns.ServeMux.new()
+        mux.handle("example.",0)
+        let m = mux.serve(r,{ _, q => dns.notify_reply(q) })
+        if m.rcode() == dns.NOERROR && status.is_none() {
+            if key is .Some(rr) { if rr.data is .Tsig(t) { m.set_tsig(rr.name,t.algorithm,t.fudge,0) } }
+        }
+        w.write_msg(m)?
+        return true
+    }
     if name.starts_with("axfr") {
         let n = (try std.num.parse_u64(name[4..name.find(".") ?? 4])).ok() ?? 0
         for i in 0..n {
@@ -449,12 +464,12 @@ priv fn set_reply() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error }
 
 // update: stdin is cases of a 2-byte op count and ops, each an op byte,
 // a 2-byte length and a payload: 'm' a message to start from (first),
-// 'z' set_update of the payload as a zone name, 'a' set_axfr of it, 'f'
-// set_ixfr of "serial\tns\tmbox\tzone", else a builder applied
-// to the answer records of the payload message (u used, i insert, n
-// name_used, N name_not_used, r rrset_used, R rrset_not_used, x remove,
-// X remove_rrset, Y remove_name). Writes each result's uncompressed
-// pack in hex, a line per case.
+// 'z' set_update of the payload as a zone name, 'a' set_axfr of it, 'o'
+// set_notify of it, 'f' set_ixfr of "serial\tns\tmbox\tzone", else a
+// builder applied to the answer records of the payload message (u used,
+// i insert, n name_used, N name_not_used, r rrset_used, R
+// rrset_not_used, x remove, X remove_rrset, Y remove_name). Writes each
+// result's uncompressed pack in hex, a line per case.
 priv fn update() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
     let raw = std.sys.Stdio.read_all_bytes(16777216)?
     let w = raw.view_of()
@@ -486,6 +501,7 @@ priv fn update_case(w: [u8], ops: u64) -> str fails { dns.Error } {
         if op == 0x6d { m = dns.unpack(payload)?; continue }
         if op == 0x7a { m.set_update(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
         if op == 0x61 { m.set_axfr(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
+        if op == 0x6f { m.set_notify(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
         if op == 0x66 {
             let f = std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy().split("\t")
             if f.len() != 4 { fail .InvalidMessage }
@@ -1809,7 +1825,51 @@ priv fn xfr() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } 
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow } {
+// notify: a line per NOTIFY to send, "<net>\t<addr>\t<id>\t<zone>\t<soa
+// in hex text or ->\t<keys>": dns.Client.notify_id, signed under the
+// first key if any. Out, a line each: the reply's ID, rcode, flags and
+// question, or "!<error>" ("!Mismatch" for a TCP reply that is not to
+// the NOTIFY).
+priv fn notify_case(f: Vec<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, std.Malformed, std.Overflow, dns.ParseError } {
+    if f.len() < 6 { fail std.Malformed { at: 0 } }
+    // 1 s: over UDP an unsigned reply to a signed NOTIFY is dropped
+    // until the read timeout.
+    let c = tsig_client(f[0],1000)?
+    let addr = std.sys.SocketAddr.parse(f[1])?
+    let soa: Option<dns.RR> = if f[4] == "-" { .None } else { dns.new_rr(hex_text(f[4])?)? }
+    let key: Option<(str, str)> = if f[5] == "-" { .None } else {
+        let p = f[5].split(",")[0].split(":")
+        .Some((p[0].clone(), p[1].clone()))
+    }
+    let ring = dns.TsigKeyring.new()
+    defer ring.wipe()
+    add_keys(mut ring,f[5])?
+    provide { dns.TsigProvider.Keyring(ring) } {
+        let x = c.notify_id(addr,num(f[2])?.to_u16(),f[3],soa,key)?
+        let m = x.message
+        let q = if m.question.len() == 1 { "${m.question[0].name}/${m.question[0].qtype}/${m.question[0].qclass}" } else { "${m.question.len()}q" }
+        "${m.id} ${m.rcode()} ${m.flags} $q ${m.answer.len()}"
+    }
+}
+
+priv fn notify() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.ConnError, dns.Error, dns.TsigError, dns.ParseError } {
+    let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = try { notify_case(line.split("\t"))? } catch {
+            dns.ConnError.Timeout => "!${dns.ConnError.Timeout.to_string()}",
+            dns.TsigError.NoSig => "!${dns.TsigError.NoSig.to_string()}",
+            dns.TsigError.Sig => "!${dns.TsigError.Sig.to_string()}",
+            dns.Error.Mismatch => "!Mismatch",
+            e => fail e,
+        }
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow, dns.ParseError } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
@@ -1838,6 +1898,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "set-reply" { set_reply()?; return }
         if mode == "update" { update()?; return }
         if mode == "xfr" { xfr()?; return }
+        if mode == "notify" { notify()?; return }
         if mode == "mux" { mux()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

@@ -1,0 +1,101 @@
+namespace dns
+
+// NOTIFY (RFC 1996), miekg's `SetNotify`: the builder, the send helpers,
+// and (in the README and below) how a handler answers one.
+
+/// miekg `SetNotify`, minus the random ID: a NOTIFY (RFC 1996) that
+/// `zone` has changed: opcode NOTIFY, AA set and the one question
+/// `zone` SOA IN. The other fields are kept, as miekg keeps them, but
+/// RFC 1996 section 3.2 has every field it does not describe zero (and a
+/// secondary may ignore a NOTIFY otherwise), so start from a new `Msg`
+/// with only an ID, as `Client.notify` does.
+pub fn Msg.set_notify(mut m: Msg, zone: str) {
+    m.flags = (m.flags & (0xffff ^ OPCODE_MASK)) | (NOTIFY << 11) | AA
+    m.question = [Question { name: zone.clone(), qtype: SOA, qclass: IN }]
+}
+
+/// Blood extra (miekg sends one with `Client.Exchange`): sends `addr`
+/// a NOTIFY of `zone` with a random ID, as miekg's `SetNotify` and RFC
+/// 1996 section 4.5 have it (`.RandomUnavailable` without random bytes),
+/// and returns its reply. A predictable ID would let an off-path
+/// attacker forge the acknowledgment. Otherwise it is `notify_id`.
+pub fn Client.notify(c: Client, addr: std.sys.SocketAddr, zone: str, soa: Option<RR>, key: Option<(str, str)>) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let random = std.sys.Random.bytes(2) ?? fail Error.RandomUnavailable
+    c.notify_id(addr,std.bytes.load_u16_be(random.view_of(),0),zone,soa,key)?
+}
+
+/// Blood extra: `Client.notify` with the ID `id` (for tests, or an ID
+/// the caller draws): `set_notify` on `Msg { id }`, sent as
+/// `exchange_once` sends a message, and its reply.
+/// - `soa`, if any, goes in the answer section, the zone's new SOA as a
+///   hint to the secondary (RFC 1996 section 3.7). It must be a SOA
+///   record owned by `zone` (names compared as `canonical_name`), or the
+///   NOTIFY is not sent and this fails `.InvalidMessage`.
+/// - `key`, a key name and algorithm, signs it under TSIG (fudge 300)
+///   with the ambient `dns.TsigProvider`, and the reply is verified as
+///   by `exchange_once`. An unsigned reply then fails `TsigError.NoSig`
+///   where miekg's client takes it: at once over TCP, and over UDP after
+///   the read timeout, as replies that do not verify are skipped until
+///   then.
+/// - Stricter than miekg, which checks only the ID: the reply must also
+///   have QR set, opcode NOTIFY and the NOTIFY's question (the name
+///   compared case-insensitively, SOA, IN), or no question at all with an
+///   error rcode, as miekg's server rejects an opcode it does not take
+///   (NOTIMP, no question). Over UDP a reply that does not match is
+///   skipped, as one with another ID is, until the read timeout; over
+///   TCP it fails `.Mismatch` (another ID, `ConnError.Id`).
+/// - Read the outcome from `x.message.rcode()`: a secondary acknowledges
+///   with NOERROR (section 4.7), and a NOTIMP also completes the NOTIFY
+///   for that server (section 3.12): it does not implement NOTIFY.
+/// RFC 1996 sends a NOTIFY over UDP and retries it unanswered, 5 times
+/// at 60-second intervals by default (section 3.6): `c.transport`,
+/// `c.read_timeout_ms` and the caller's loop.
+pub fn Client.notify_id(c: Client, addr: std.sys.SocketAddr, id: u16, zone: str, soa: Option<RR>, key: Option<(str, str)>) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let m = notify_msg(id,zone,soa,key)?
+    let conn = c.dial_context(addr,.None)?
+    defer conn.close_quiet()
+    notify_with_conn(c,mut conn,m)?
+}
+
+// The exchange of the NOTIFY `m` on `conn`, under notify_matches.
+priv fn notify_with_conn(c: Client, mut conn: Conn, m: Msg) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    exchange_checked(c,mut conn,m,.None,.Some(notify_matches))?
+}
+
+// The NOTIFY Client.notify_id sends.
+priv fn notify_msg(id: u16, zone: str, soa: Option<RR>, key: Option<(str, str)>) -> Msg fails { Error } {
+    let m = Msg { id }
+    m.set_notify(zone)
+    if soa is .Some(rr) {
+        if !(rr.data is .Soa(_)) || canonical_name(rr.name) != canonical_name(zone) { fail .InvalidMessage }
+        m.answer = [rr.clone()]
+    }
+    if key is .Some((name, alg)) { m.set_tsig(name,alg,300,0) }
+    m
+}
+
+// Whether `reply` answers the NOTIFY `request`: see Client.notify_id.
+priv fn notify_matches(request: Msg, reply: Msg) -> bool {
+    if reply.id != request.id || !reply.is_response() || reply.opcode() != NOTIFY { return false }
+    if reply.question.len() == 0 { return reply.rcode() != NOERROR }
+    if reply.question.len() != 1 || request.question.len() != 1 { return false }
+    let q = reply.question[0]
+    q.qtype == SOA && q.qclass == IN && q.name.eq_ignore_ascii_case(request.question[0].name)
+}
+
+/// Blood extra: the acknowledgment a primary expects for the NOTIFY
+/// `request` (RFC 1996 section 4.7): `set_reply` (opcode NOTIFY, the
+/// question, NOERROR) with AA set, as BIND sends it. For a `ServeMux`
+/// dispatch (see the README), or `ResponseWriter.write_msg` signed under
+/// the request's key if it verified. Send it only for a NOTIFY from a
+/// known primary of the zone or under a verified key (sections 3.10 and
+/// 5; see the README): the handler checks, this does not.
+pub fn notify_reply(request: Msg) -> Msg {
+    let m = Msg { id: request.id }
+    m.set_reply(request)
+    m.flags = m.flags | AA
+    m
+}

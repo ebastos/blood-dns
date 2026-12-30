@@ -1,0 +1,277 @@
+namespace dns
+
+test "set_notify is miekg's SetNotify, the ID and other fields kept" {
+    let m = Msg { id: 5, flags: QR | RD | (UPDATE << 11) | REFUSED, question: [Question { name: "a.", qtype: A }, Question { name: "b.", qtype: MX }] }
+    m.answer = [RR { name: "x.", ttl: 1, data: .A(std.sys.Ipv4Addr.from_bits(1)) }]
+    m.set_notify("Example.ORG.")
+    assert m.id == 5 && m.flags == QR | RD | AA | (NOTIFY << 11) | REFUSED
+    assert m.question == [Question { name: "Example.ORG.", qtype: SOA, qclass: IN }]
+    assert m.answer.len() == 1 && m.opcode() == NOTIFY
+}
+
+test "notify_reply acknowledges with AA, the question and NOERROR" {
+    let q = Msg { id: 9, flags: RD | CD }
+    q.set_notify("example.")
+    q.answer = [RR { name: "example.", ttl: 60, data: .Soa(Soa { ns: "ns.example.", mbox: "h.example.", serial: 7, refresh: 1, retry: 1, expire: 1, minimum: 1 }) }]
+    let r = notify_reply(q)
+    // Not QUERY, so RD and CD are not copied (miekg's SetReply).
+    assert r.id == 9 && r.flags == QR | AA | (NOTIFY << 11) && r.rcode() == NOERROR
+    assert r.question == q.question && r.answer.len() == 0
+}
+
+// A ServeMux dispatch that acknowledges a NOTIFY for its zone and
+// answers anything else NOTIMP; a zone it does not serve is refused.
+priv fn nt_dispatch(m: Msg) -> Msg {
+    if m.opcode() == NOTIFY { notify_reply(m) } else { Msg.reply(m,NOTIMP) }
+}
+
+test "a ServeMux handler answers a NOTIFY for its zone" {
+    let mux: ServeMux<u8> = ServeMux.new()
+    mux.handle("example.",0)
+    let q = Msg { id: 3 }
+    q.set_notify("example.")
+    let ok = mux.serve(q,{ _, m => nt_dispatch(m) })
+    assert ok.flags == QR | AA | (NOTIFY << 11) && ok.rcode() == NOERROR
+    let other = Msg { id: 4 }
+    other.set_notify("other.org.")
+    let no = mux.serve(other,{ _, m => nt_dispatch(m) })
+    assert no.rcode() == REFUSED && (no.flags & AA) == 0 && no.opcode() == NOTIFY
+}
+
+test "default_msg_accept screens a NOTIFY as miekg's" {
+    let n = AA | (NOTIFY << 11)
+    // Its SOA and a TSIG record.
+    assert default_msg_accept(sv_header(n,1,1,0,1)) == .Accept
+    assert default_msg_accept(sv_header(n,1,0,0,2)) == .Accept
+    // More than one answer, or no question: FORMERR.
+    assert default_msg_accept(sv_header(n,1,2,0,0)) == .Reject
+    assert default_msg_accept(sv_header(n,0,0,0,0)) == .Reject
+    // A NOTIFY response is not a request.
+    assert default_msg_accept(sv_header(QR | n,1,0,0,0)) == .Ignore
+}
+
+// The README's NOTIFY handler: `from` and `status` are the writer's
+// remote_addr and tsig_status.
+priv fn nt_answer(mux: ServeMux<u8>, r: Msg, from: Option<std.sys.SocketAddr>, status: Option<TsigError>, primaries: [std.sys.IpAddr]) -> Msg {
+    if r.opcode() != NOTIFY { return Msg.reply(r,NOTIMP) }
+    // A signed NOTIFY must verify; a verified key is trusted anywhere.
+    if r.tsig().is_some() && status.is_some() { return Msg.reply(r,NOTAUTH) }
+    let primary = match from {
+        .Some(a) => primaries.any({ p => p == a.ip() })
+        .None => false
+    }
+    if r.tsig().is_none() && !primary { return Msg.reply(r,REFUSED) }
+    // The mux refuses a zone it does not serve.
+    mux.serve(r,{ _, q => notify_reply(q) })
+}
+
+test "the README handler trusts a NOTIFY from a primary or under a key" {
+    let mux: ServeMux<u8> = ServeMux.new()
+    mux.handle("example.",0)
+    let primaries: Vec<std.sys.IpAddr> = [std.sys.SocketAddr.localhost(0).ip()]
+    let primary = std.sys.SocketAddr.localhost(5300)
+    let stranger = std.sys.SocketAddr.parse("192.0.2.1:5300") ?? return assert false
+    let q = Msg { id: 1 }
+    q.set_notify("example.")
+    let signed = Msg { id: 2 }
+    signed.set_notify("example.")
+    signed.set_tsig("key.",HMAC_SHA256,300,0)
+    let other = Msg { id: 3 }
+    other.set_notify("other.org.")
+    let out: Vec<str> = []
+    let cases: Vec<(Msg, Option<std.sys.SocketAddr>, Option<TsigError>)> = [
+        (q.clone(), .Some(primary), .None),
+        (q.clone(), .Some(stranger), .None),
+        (q.clone(), .None, .None),
+        (signed.clone(), .Some(stranger), .None),
+        (signed.clone(), .Some(primary), .Some(TsigError.Sig)),
+        (other.clone(), .Some(primary), .None),
+        (Msg.query(4,"example.",SOA), .Some(primary), .None),
+    ]
+    for (r, from, status) in cases {
+        let m = nt_answer(mux,r,from,status,primaries.view_of())
+        out.push("${m.id}:${m.rcode()}:${(m.flags & AA) != 0}")
+    }
+    assert out == ["1:0:true","1:5:false","1:5:false","2:0:true","2:9:false","3:5:false","4:4:false"]
+}
+
+// The secondary: respond_udp_once on `server`, answering as the README
+// handler with the loopback a primary (signed if the NOTIFY verified and
+// `sign`); the NOTIFY's ID, SOA serial and whether it verified, as the
+// handler saw them.
+priv fn nt_serve(server: std.os.Fd, at: std.sys.SocketAddr, sign: bool) -> str needs { std.sys.Net, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError, WriterError, ConnError } {
+    let mux: ServeMux<u8> = ServeMux.new()
+    mux.handle("example.",0)
+    let primaries: Vec<std.sys.IpAddr> = [at.ip()]
+    let saw = ""
+    let _ = respond_udp_once(server,at,{ w, r =>
+        let serial = if r.answer.len() == 1 { match r.answer[0].data { .Soa(s) => "${s.serial}", _ => "?" } } else { "-" }
+        saw = "${r.id} $serial ${w.tsig_status().is_none()}"
+        let m = nt_answer(mux,r,w.remote_addr(),w.tsig_status(),primaries.view_of())
+        if sign && w.tsig_status().is_none() {
+            if r.tsig() is .Some(rr) { if tsig_of(rr) is .Some(ts) { m.set_tsig(rr.name,ts.algorithm,ts.fudge,0) } }
+        }
+        w.write_msg(m)?
+    })?
+    saw
+}
+
+// The primary, on a task of its own with its own keyring (a keyring is
+// not shared across tasks): notify_id with `id`, or notify.
+priv fn nt_notify(at: std.sys.SocketAddr, id: Option<u16>, soa: RR, key: Option<(str, str)>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Error, ConnError, TsigError } {
+    let ring = st_ring()?
+    defer ring.wipe()
+    provide { dns.TsigProvider.Keyring(ring) } {
+        let c = Client { read_timeout_ms: 1000 }
+        let x = try {
+            match id {
+                .Some(n) => c.notify_id(at,n,"example.",.Some(soa.clone()),key)?
+                .None => c.notify(at,"example.",.Some(soa.clone()),key)?
+            }
+        } catch {
+            TsigError.NoSig => return "!${TsigError.NoSig.to_string()}"
+            e => fail e
+        }
+        "${x.message.id} ${x.message.rcode()} ${x.message.flags == QR | AA | (NOTIFY << 11)}"
+    }
+}
+
+// Client.notify against nt_serve on loopback: the reply's ID, rcode and
+// flags or the client's error, then what the secondary saw.
+priv fn nt_run(key: Option<(str, str)>, sign: bool, id: Option<u16>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError } {
+    let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move server)
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+    let soa = RR { name: "Example.", ttl: 60, data: .Soa(Soa { ns: "ns.example.", mbox: "h.example.", serial: 2026, refresh: 1, retry: 1, expire: 1, minimum: 1 }) }
+    let seen = ""
+    let got = ""
+    scope {
+        // Another failure shows as "client failed".
+        let t = fork { nt_notify(at,id,soa,key) ?? "client failed" }
+        seen = nt_serve(server,at,sign) ?? "server failed"
+        got = t.join_ok()
+    }
+    "$got / $seen"
+}
+
+test "Client.notify sends a NOTIFY with its SOA, signed with a key" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.Keyring(ring) } {
+        let v: Vec<str> = [
+            nt_run(.None,false,.Some(77))?,
+            nt_run(.Some(("key.",HMAC_SHA256)),true,.Some(77))?,
+            // The secondary acknowledges unsigned: the client refuses it.
+            nt_run(.Some(("key.",HMAC_SHA256)),false,.Some(77))?,
+        ]
+        v
+    }
+    assert out == ["77 0 true / 77 2026 true","77 0 true / 77 2026 true","!dns: no signature found / 77 2026 true"]
+}
+
+// The reply's ID, and whether the secondary saw that ID.
+priv fn nt_random_id() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError } {
+    let out = nt_run(.None,false,.None)?
+    let parts = std.text.split(out," ")
+    if parts.len() != 7 || parts[0] != parts[4] { return "bad $out" }
+    parts[0].clone()
+}
+
+test "Client.notify draws a random ID" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let ids = provide { std.sys.Host, std.tasks.PoolTasks, dns.TsigProvider.Keyring(ring) } {
+        let v: Vec<str> = [nt_random_id()?, nt_random_id()?, nt_random_id()?]
+        v
+    }
+    for id in ids { assert !id.starts_with("bad") }
+    // All three equal by chance: 1 in 2^32.
+    assert ids[0] != ids[1] || ids[1] != ids[2]
+}
+
+test "notify_id takes only a SOA for the zone as its hint" {
+    let soa = Soa { ns: "ns.example.", mbox: "h.example.", serial: 1, refresh: 1, retry: 1, expire: 1, minimum: 1 }
+    let ok = notify_msg(5,"example.",.Some(RR { name: "EXAMPLE.", ttl: 1, data: .Soa(soa.clone()) }),.None)?
+    assert ok.id == 5 && ok.answer.len() == 1 && ok.question[0].name == "example."
+    assert (try notify_msg(5,"example.",.Some(RR { name: "a.example.", ttl: 1, data: .Soa(soa) }),.None)) is .Err(Error.InvalidMessage)
+    assert (try notify_msg(5,"example.",.Some(RR { name: "example.", ttl: 1, data: .A(std.sys.Ipv4Addr.from_bits(1)) }),.None)) is .Err(Error.InvalidMessage)
+    let none = notify_msg(6,"example.",.None,.None)?
+    assert none.answer.len() == 0 && none.additional.len() == 0
+}
+
+// A reply to the NOTIFY of example. with ID `id`: `flags`, and the
+// question `name` `qtype` `qclass` unless `name` is empty.
+priv fn nt_wire(id: u16, flags: u16, name: str, qtype: u16, qclass: u16 = IN) -> Vec<u8> fails { Error } {
+    let m = Msg { id, flags }
+    if name != "" { m.question = [Question { name: name.clone(), qtype, qclass }] }
+    m.pack()?
+}
+
+// Client.notify_id's exchange of the NOTIFY `id` of example. on `conn`.
+priv fn nt_checked(c: Client, mut conn: Conn, id: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, Error, TsigError, ConnError } {
+    let x = notify_with_conn(c,mut conn,notify_msg(id,"example.",.None,.None)?) catch {
+        ConnError.Id => return ConnError.Id.to_string()
+        ConnError.Timeout => return ConnError.Timeout.to_string()
+        Error.Mismatch => return "Mismatch"
+        e => fail e
+    }
+    // The question's name tells the replies apart.
+    let q = if x.message.question.len() == 1 { x.message.question[0].name.clone() } else { "${x.message.question.len()}q" }
+    "ok ${x.message.id} ${x.message.rcode()} $q"
+}
+
+test "Client.notify takes only a reply to its NOTIFY" {
+    let ack = QR | AA | (NOTIFY << 11)
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let client = Client { read_timeout_ms: 50 }
+        let server = std.sys.bind_udp(client_sim_addr())?
+        defer std.sys.Net.close_quiet(move server)
+        let conn = client.dial(client_sim_addr())?
+        defer conn.close_quiet()
+        let _ = conn.write([7u8])?
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server,mut b,10)?
+        // Each skipped over UDP, as another ID is: QR clear, opcode
+        // QUERY, another name, type or class, and no question with
+        // NOERROR; then the ack, its name in another case.
+        for w in [
+            nt_wire(9,AA | (NOTIFY << 11),"example.",SOA)?,
+            nt_wire(9,QR | AA,"example.",SOA)?,
+            nt_wire(9,ack,"other.",SOA)?,
+            nt_wire(9,ack,"example.",A)?,
+            nt_wire(9,ack,"example.",SOA,CH)?,
+            nt_wire(9,ack,"",SOA)?,
+            nt_wire(9,ack,"EXAMPLE.",SOA)?,
+        ] { let _ = std.sys.Net.send_to(server,from.addr,w.view_of())? }
+        let skipped = nt_checked(client,mut conn,9)?
+        // Only a mismatch: reads until the read timeout.
+        let _ = std.sys.Net.send_to(server,from.addr,nt_wire(10,QR | AA,"example.",SOA)?.view_of())?
+        let only = nt_checked(client,mut conn,10)?
+        // NOTIMP with no question, as miekg's server rejects an opcode.
+        let _ = std.sys.Net.send_to(server,from.addr,nt_wire(11,QR | (NOTIFY << 11) | NOTIMP,"",SOA)?.view_of())?
+        let notimp = nt_checked(client,mut conn,11)?
+
+        let tcp = Client { transport: .Tcp }
+        let l = std.sys.Net.listen(client_sim_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let tc = tcp.dial(client_sim_addr())?
+        defer tc.close_quiet()
+        let s = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move s)
+        let frames = std.bytes.Bytes.new()
+        for r in [
+            nt_wire(8,ack,"example.",SOA)?,
+            nt_wire(9,ack,"other.",SOA)?,
+            nt_wire(9,QR | AA,"example.",SOA)?,
+            nt_wire(9,ack,"Example.",SOA)?,
+        ] {
+            frames.push_u16_be(r.len().to_u16())
+            frames.push_bytes(r.view_of())
+        }
+        std.sys.Net.send(s,frames.view_of())?
+        let v: Vec<str> = [skipped, only, notimp]
+        for _ in 0..4 { v.push(nt_checked(tcp,mut tc,9)?) }
+        v
+    }
+    assert std.text.join(out,"|") == "ok 9 0 EXAMPLE.|i/o timeout|ok 11 4 0q|dns: id mismatch|Mismatch|Mismatch|ok 9 0 Example."
+}

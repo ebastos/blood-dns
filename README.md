@@ -788,6 +788,68 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   producer blocked on 46 KB envelopes), `max_records` and a producer that
   stalls past `timeout_ms`, each failure's reason checked from the server's
   log.
+- NOTIFY (RFC 1996; miekg's `SetNotify`): `msg.set_notify(zone)` makes a
+  NOTIFY of `zone` (opcode NOTIFY, AA, the question `zone` SOA IN; the ID
+  and other fields kept, as miekg keeps them, but RFC 1996 section 3.2 has
+  the rest zero, so start from a new `Msg`).
+  - `c.notify(addr, zone, soa, key)` sends one with a random ID, as miekg's
+    `SetNotify` and section 4.5 have it (a predictable ID lets an off-path
+    attacker forge the acknowledgment); `c.notify_id(addr, id, ...)` takes
+    the ID. It is sent as `exchange_once` sends: `soa`, if any, is the hint
+    in the answer section (section 3.7) and must be a SOA owned by `zone`
+    (else `.InvalidMessage`), and `key` (a key name and algorithm) signs it
+    with the ambient `dns.TsigProvider`, the reply then verified: an
+    unsigned reply fails `TsigError.NoSig` (over UDP after the read
+    timeout, as unverified replies are skipped till then), where miekg's
+    client takes it.
+  - Stricter than miekg, which checks only the ID: the reply must have QR,
+    opcode NOTIFY and the NOTIFY's question (name case-insensitive, SOA,
+    IN), or no question and an error rcode (miekg's server rejects an
+    opcode it does not take with a NOTIMP without one). Over UDP another
+    reply is skipped, as another ID is, until the read timeout; over TCP it
+    fails `.Mismatch`. A NOERROR reply acknowledges the NOTIFY (section
+    4.7), and NOTIMP completes it too (section 3.12). Retrying an
+    unanswered NOTIFY (section 3.6) is the caller's loop.
+  - On the secondary, `default_msg_accept` passes a NOTIFY, as miekg's
+    does, and a handler answers it with `dns.notify_reply(request)`
+    (`set_reply` with AA). A NOTIFY only prompts a SOA query, but trust it
+    only from a known primary of the zone or under a verified key
+    (sections 3.10 and 5): check `w.remote_addr()` against the primaries
+    and `r.tsig()` with `w.tsig_status()`, and answer REFUSED or NOTAUTH
+    otherwise. For example, with `from` and `status` the writer's
+    `remote_addr()` and `tsig_status()`:
+
+  ```blood
+  fn answer(mux: dns.ServeMux<u8>, r: dns.Msg,
+            from: Option<std.sys.SocketAddr>,
+            status: Option<dns.TsigError>,
+            primaries: [std.sys.IpAddr]) -> dns.Msg {
+      if r.opcode() != dns.NOTIFY { return dns.Msg.reply(r,dns.NOTIMP) }
+      // A signed NOTIFY must verify; a verified key is trusted anywhere.
+      if r.tsig().is_some() && status.is_some() {
+          return dns.Msg.reply(r,dns.NOTAUTH)
+      }
+      let primary = match from {
+          .Some(a) => primaries.any({ p => p == a.ip() })
+          .None => false
+      }
+      if r.tsig().is_none() && !primary {
+          return dns.Msg.reply(r,dns.REFUSED)
+      }
+      // The mux refuses a zone it does not serve.
+      mux.serve(r,{ _, q => dns.notify_reply(q) })
+  }
+  ```
+
+  Sign the reply with the request's key when it verified, as for any
+  answer. `TestNotify` sends NOTIFYs over UDP and TCP, with and without a
+  SOA, signed, unsigned and under a wrong secret, from miekg's client to
+  Blood's server and miekg's (the replies compared, byte for byte
+  unsigned), and with `c.notify_id` to both (what miekg's server read
+  compared with miekg's `SetNotify`); `TestNotifyChecked` has miekg
+  servers answer NOTIMP with no question (taken) and another question
+  (skipped, or `.Mismatch`); `TestXfrBuilders` compares `set_notify` byte
+  for byte.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
   defaults are 1232 and false. DO requests records; it does not validate
   DNSSEC. `msg.rcode()` includes the extended RCODE.
@@ -1465,6 +1527,10 @@ PLAN item 8, miekg names and their Blood names, so far:
 | `Envelope.Error`               | `dns.TransferFailure`                 |
 | `ErrSoa`, `errXFR`             | `TransferError.Soa`, `.Rcode`         |
 | `Transfer.Out(w, q, ch)`       | `t.out(mut w, q, ch)`, `out_all`      |
+| `SetNotify(z)`                 | `msg.set_notify(zone)` (ID kept)      |
+| `Client.Exchange` of a NOTIFY  | `c.notify(addr, zone, soa, key)`      |
+| the same, ID given             | `c.notify_id(addr, id, zone, ...)`    |
+| `SetReply`, AA, for a NOTIFY   | `dns.notify_reply(request)`           |
 
 ## Verification
 

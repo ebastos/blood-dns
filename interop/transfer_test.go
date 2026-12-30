@@ -527,10 +527,10 @@ func TestTransferInEdges(t *testing.T) {
 	}
 }
 
-// TestXfrBuilders applies SetAxfr and SetIxfr (the ID kept, as Blood's
-// set_axfr and set_ixfr) to random messages with miekg and with the
-// oracle's update mode, and compares the uncompressed packs byte for
-// byte.
+// TestXfrBuilders applies SetAxfr, SetIxfr and SetNotify (the ID kept,
+// as Blood's set_axfr, set_ixfr and set_notify) to random messages
+// with miekg and with the oracle's update mode, and compares the
+// uncompressed packs byte for byte.
 func TestXfrBuilders(t *testing.T) {
 	r := rand.New(rand.NewSource(5936))
 	zones := []string{"example.org.", ".", "Sub.Example.ORG.", "x\\.y.example."}
@@ -559,11 +559,16 @@ func TestXfrBuilders(t *testing.T) {
 		for k := 1 + r.Intn(3); k > 0; k-- {
 			z := zones[r.Intn(len(zones))]
 			id := m.Id
-			if r.Intn(2) == 0 {
+			switch r.Intn(3) {
+			case 0:
 				m.SetAxfr(z)
 				ops = append(ops, updateFrame('a', []byte(z)))
 				used['a']++
-			} else {
+			case 1:
+				m.SetNotify(z)
+				ops = append(ops, updateFrame('o', []byte(z)))
+				used['o']++
+			default:
 				serial := r.Uint32()
 				ns, mbox := zones[r.Intn(len(zones))], zones[r.Intn(len(zones))]
 				m.SetIxfr(z, serial, ns, mbox)
@@ -583,7 +588,7 @@ func TestXfrBuilders(t *testing.T) {
 			in = append(in, o...)
 		}
 	}
-	if used['a'] < 100 || used['f'] < 100 {
+	if used['a'] < 100 || used['f'] < 100 || used['o'] < 100 {
 		t.Fatalf("ops %v", used)
 	}
 	cmd := oracle(t, "update")

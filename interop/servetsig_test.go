@@ -42,6 +42,10 @@ func tsigServeHandler(w dns.ResponseWriter, r *dns.Msg) {
 		xoServe(w, r, name)
 		return
 	}
+	if r.Opcode == dns.OpcodeNotify {
+		notifyServe(w, r)
+		return
+	}
 	if strings.HasPrefix(name, "axfr") {
 		n, _ := strconv.Atoi(name[4:strings.Index(name, ".")])
 		for i := 0; i < n; i++ {

@@ -405,7 +405,7 @@ priv fn forged_udp(signed: bool, kinds: Vec<str>, good: bool) -> str needs { std
         if good { sends.push(ring_reply(request.view_of(),mac.view_of(),if signed { "signed" } else { "unsigned" },now)?) }
         for w in sends { let _ = std.sys.Net.send_to(server,from.addr,w.view_of())? }
         c.set_read_deadline(.Some(std.sys.Clock.now()+50000000))
-        let r = udp_answer(mut c,0x1234) catch {
+        let r = udp_answer(mut c,Msg { id: 0x1234 },.None) catch {
             ConnError.Timeout => return ConnError.Timeout.to_string()
             ConnError.ShortRead => return ConnError.ShortRead.to_string()
             TsigError.Sig => return tsig_error_text(.Sig)
