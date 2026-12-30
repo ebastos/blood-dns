@@ -1,0 +1,260 @@
+namespace dns
+
+// miekg's remaining small helpers: the record comparisons of
+// duplicate.go and sanitize.go, the message ID of msg.go, and the dnsutil
+// package's origin helpers (miekg/dns/dnsutil, here in package dns).
+
+/// miekg `Id`: a random message ID from `std.sys.Random`, or
+/// `.RandomUnavailable` without random bytes (miekg panics). miekg's `Id`
+/// is a variable a test may reassign; pass an ID instead (`notify_id`,
+/// `Msg.query`).
+pub fn id() -> u16 needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(2) ?? fail Error.RandomUnavailable
+    std.bytes.load_u16_be(random.view_of(),0)
+}
+
+/// dnsutil `AddOrigin`: `s` made absolute under `origin`, the zone file
+/// convention of RFC 1035 section 5.1. A fully qualified `s` is kept,
+/// `@` and "" give `origin`, an empty `origin` keeps `s`, and `.` adds
+/// only the dot; otherwise `s.origin`, which is absolute only if `origin`
+/// is. No validation.
+pub fn add_origin(s: str, origin: str) -> str {
+    if is_fqdn(s) || origin.is_empty() { return s.clone() }
+    if s == "@" || s.is_empty() { return origin.clone() }
+    if origin == "." { return fqdn(s) }
+    "$s.$origin"
+}
+
+/// dnsutil `TrimDomainName`: `s` relative to `origin` if it is at or below
+/// it (`is_sub_domain`, so ASCII case-insensitive), with `@` for the apex
+/// (also for `.x.` under `x.`); otherwise `s` as given. "" gives `@`. An
+/// `origin` of `.` only drops a final dot (so `.` gives "", as in miekg).
+/// Either may be relative. Where miekg panics, for an empty `origin`
+/// (Fqdn makes it `.`, no labels match, and it indexes its label list at
+/// its length: "index out of range [len]"), this gives `s` as given; so
+/// it does, as a guard, wherever the labels to drop would start at the
+/// name's start.
+pub fn trim_domain_name(s: str, origin: str) -> str {
+    if s.is_empty() { return "@" }
+    if origin == "." {
+        if s.byte(s.len()-1) == '.' { return s[0..s.len()-1].clone() }
+        return s.clone()
+    }
+    let f = fqdn(s)
+    let o = fqdn(origin)
+    if !is_sub_domain(o,f) { return s.clone() }
+    let sl = split(f)
+    let ol = split(o)
+    let m = compare_domain_name(f,o)
+    if ol.len() == m {
+        if ol.len() == sl.len() { return "@" }
+        if f.byte(0) == '.' && sl.len() == ol.len()+1 { return "@" }
+    }
+    if m == 0 || m > sl.len() || sl[sl.len()-m] == 0 { return s.clone() }
+    f[0..sl[sl.len()-m]-1].clone()
+}
+
+// ASCII lower case, as miekg's `equal` compares names.
+priv fn fold(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn fold_gateway(g: Gateway) -> Gateway {
+    match g {
+        .Host { name } => .Host { name: fold(name) }
+        _ => g.clone()
+    }
+}
+
+// The SVCB parameters by key, as miekg's areSVCBPairArraysEqual sorts
+// them before comparing their packed values, and a mandatory key list
+// sorted, as SVCBMandatory.pack sorts it. Unpack rejects repeated keys
+// (they must be strictly increasing, decode.blood) and pack rejects
+// them as miekg does ("repeated SVCB keys"); new_rr accepts them, as
+// miekg's parser does, and then miekg's unstable sort leaves which of
+// two same-key values meets which unspecified.
+priv fn sorted_params(v: Svcb) -> Svcb {
+    let s = v.clone()
+    s.target = fold(v.target)
+    s.params = []
+    for p in v.params {
+        match p {
+            .Mandatory(keys) => {
+                let k = keys.clone()
+                k.sort_by({ a, b => a.cmp(b) })
+                s.params.push(.Mandatory(k))
+            }
+            _ => s.params.push(p.clone())
+        }
+    }
+    s.params.sort_by({ a, b => a.key().cmp(b.key()) })
+    s
+}
+
+// Whether miekg fails to pack a parameter of `v`: an empty or over 255
+// octet ALPN ID (Blood's typed hints cannot hold the other failures,
+// an IPv6 ipv4hint or an IPv4 ipv6hint). miekg's areSVCBPairArraysEqual
+// says such a record is no duplicate, even of itself.
+priv fn unpackable(d: Data) -> bool {
+    let params = match d { .Svcb(v) => v.params.clone(), .Https(v) => v.params.clone(), _ => return false }
+    params.any({ p => match p { .Alpn(ids) => ids.any({ id => id.is_empty() || id.len() > 255 }), _ => false } })
+}
+
+// `d` with the names miekg's generated isDuplicate compares with `equal`
+// in ASCII lower case, and SVCB parameters sorted by key.
+priv fn fold_names(d: Data) -> Data {
+    match d {
+        .Ns { name } => .Ns { name: fold(name) }
+        .Cname { name } => .Cname { name: fold(name) }
+        .Ptr { name } => .Ptr { name: fold(name) }
+        .Dname { name } => .Dname { name: fold(name) }
+        .Mx { preference, exchange } => .Mx { preference, exchange: fold(exchange) }
+        .Soa { value } => {
+            let s = value.clone()
+            s.ns = fold(value.ns)
+            s.mbox = fold(value.mbox)
+            .Soa { value: s }
+        }
+        .Srv { priority, weight, port, target } => .Srv { priority, weight, port, target: fold(target) }
+        .Rp { mbox, txt } => .Rp { mbox: fold(mbox), txt: fold(txt) }
+        .Afsdb { subtype, hostname } => .Afsdb { subtype, hostname: fold(hostname) }
+        .Naptr { value } => {
+            let n = value.clone()
+            n.replacement = fold(value.replacement)
+            .Naptr { value: n }
+        }
+        .Svcb { value } => .Svcb { value: sorted_params(value) }
+        .Https { value } => .Https { value: sorted_params(value) }
+        .Rrsig { value } => {
+            let r = value.clone()
+            r.signer_name = fold(value.signer_name)
+            .Rrsig { value: r }
+        }
+        .Sig { value } => {
+            let r = value.clone()
+            r.signer_name = fold(value.signer_name)
+            .Sig { value: r }
+        }
+        .Nsec { next, types } => .Nsec { next: fold(next), types: types.clone() }
+        .Mb { name } => .Mb { name: fold(name) }
+        .Md { name } => .Md { name: fold(name) }
+        .Mf { name } => .Mf { name: fold(name) }
+        .Mg { name } => .Mg { name: fold(name) }
+        .Mr { name } => .Mr { name: fold(name) }
+        .Minfo { rmail, email } => .Minfo { rmail: fold(rmail), email: fold(email) }
+        .Nsapptr { name } => .Nsapptr { name: fold(name) }
+        .Talink { previous, next } => .Talink { previous: fold(previous), next: fold(next) }
+        .Kx { preference, exchanger } => .Kx { preference, exchanger: fold(exchanger) }
+        .Px { preference, map822, mapx400 } => .Px { preference, map822: fold(map822), mapx400: fold(mapx400) }
+        .Rt { preference, host } => .Rt { preference, host: fold(host) }
+        .Lp { preference, fqdn } => .Lp { preference, fqdn: fold(fqdn) }
+        .Hip { value } => {
+            let h = value.clone()
+            h.servers = []
+            for n in value.servers { h.servers.push(fold(n)) }
+            .Hip { value: h }
+        }
+        .Ipseckey { value } => {
+            let k = value.clone()
+            k.gateway = fold_gateway(value.gateway)
+            .Ipseckey { value: k }
+        }
+        .Amtrelay { precedence, discovery, gateway } => .Amtrelay { precedence, discovery, gateway: fold_gateway(gateway) }
+        .Tkey { value } => {
+            let t = value.clone()
+            t.algorithm = fold(value.algorithm)
+            .Tkey { value: t }
+        }
+        .Tsig { value } => {
+            let t = value.clone()
+            t.algorithm = fold(value.algorithm)
+            .Tsig { value: t }
+        }
+        _ => d.clone()
+    }
+}
+
+/// miekg `IsDuplicate`: whether `r1` and `r2` are the same record but
+/// for the TTL: the same class and type, the owner names equal ignoring
+/// ASCII case, and the same RDATA, its domain names (those miekg's
+/// generated comparisons fold: NS, CNAME, SOA, MX, SRV, RRSIG signer,
+/// NSEC next name, SVCB target and the rest) also ignoring ASCII case.
+/// SVCB and HTTPS parameters are compared by key, in any order, and a
+/// mandatory list in any order; one with an ALPN ID miekg cannot pack
+/// (empty or over 255 octets) is no duplicate. As in miekg, an OPT
+/// record is never a duplicate, names are compared as text (`a.` and
+/// `A.` match, `a` and `a.` or `\065.` and `A.` do not), and other text
+/// fields, such as HINFO's, keep their case. One difference: miekg keeps
+/// hex, base64 and base32 fields (a DS digest, a DNSKEY key, an NSEC3
+/// hash) as the text they were given, so `DS ... ABCD` and `DS ... abcd`
+/// from text are not duplicates there; Blood holds and compares the
+/// octets, so they are. From the wire, both agree (miekg prints one way).
+pub fn is_duplicate(r1: RR, r2: RR) -> bool {
+    if r1.data is .Opt(_) || r2.data is .Opt(_) { return false }
+    if r1.class != r2.class || r1.rtype() != r2.rtype() { return false }
+    if fold(r1.name) != fold(r2.name) { return false }
+    if unpackable(r1.data) || unpackable(r2.data) { return false }
+    fold_names(r1.data) == fold_names(r2.data)
+}
+
+// miekg normalizedString: `rr.to_string()` with the TTL field cut out and
+// the owner name (what comes before the first unescaped tab) in ASCII
+// lower case, a letter after a backslash kept.
+priv fn dedup_key(rr: RR) -> str {
+    let t = rr.to_string()
+    let b = std.bytes.Bytes.new()
+    let esc = false
+    let start: u64 = 0
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < t.len() && end == 0 {
+        let c = t.byte(i)
+        if c == '\\' {
+            esc = !esc
+        } else if c == '\t' && !esc {
+            if start == 0 { start = i } else { end = i }
+        } else if c >= 'A' && c <= 'Z' && !esc {
+            b.push_byte(c + 32)
+            i += 1
+            continue
+        } else {
+            esc = false
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    // b holds t[0..i] with the owner folded; drop t[start..end].
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_of()[0..start])
+    out.push_bytes(b.view_of()[end..b.len()])
+    out.push_str(t[i..t.len()])
+    out.to_str() ?? t.clone()
+}
+
+/// miekg `Dedup`: `rrs` without its duplicates, in order, each kept
+/// record with the lowest TTL among its duplicates. Records are
+/// duplicates when their presentation (`to_string`) matches but for the
+/// TTL and the owner's ASCII case: stricter than `is_duplicate`, so
+/// RDATA names must match in case too (as in miekg). miekg changes the
+/// TTLs in its argument and takes a scratch map; this returns new
+/// records.
+pub fn dedup(rrs: [RR]) -> Vec<RR> {
+    let out: Vec<RR> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    for rr in rrs {
+        let k = dedup_key(rr)
+        match try at.get(k) {
+            .Ok(j) => { if out[j].ttl > rr.ttl { out[j].ttl = rr.ttl } }
+            .Err(_) => {
+                at.insert(k,out.len())
+                out.push(rr.clone())
+            }
+        }
+    }
+    out
+}

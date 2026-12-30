@@ -174,12 +174,16 @@ pub fn is_fqdn(s: str) -> bool {
 /// miekg `Fqdn`: append a final dot unless already fully qualified. No validation.
 pub fn fqdn(s: str) -> str { if is_fqdn(s) { s.clone() } else { "$s." } }
 
-// miekg `NextLabel`: the start of the label after `offset`, and whether the
-// end was reached. A dot preceded by an odd number of backslashes is escaped.
-priv fn next_label(s: str, offset: u64) -> (u64, bool) {
+/// miekg `NextLabel`: the start of the label after `offset`, and whether
+/// the end was reached (then one past the last octet looked at, as
+/// miekg returns it: `offset+1` for an offset at or past the last octet).
+/// A dot after an odd number of backslashes is escaped. miekg panics on a
+/// negative offset; this one is unsigned. That end result wraps as
+/// miekg's int does: `u64::MAX` gives `(0, true)`, never a trap.
+pub fn next_label(s: str, offset: u64) -> (u64, bool) {
     if s.is_empty() { return (0, true) }
     let i = offset
-    while i+1 < s.len() {
+    while i < s.len()-1 {
         if s.byte(i) == '.' {
             let slashes: u64 = 0
             while slashes < i && s.byte(i-1-slashes) == '\\' { slashes += 1 }
@@ -187,11 +191,38 @@ priv fn next_label(s: str, offset: u64) -> (u64, bool) {
         }
         i += 1
     }
-    (i+1, true)
+    (i.wrapping_add(1), true)
 }
 
-// miekg `Split`: label start offsets; the root name has none.
-priv fn label_starts(s: str) -> Vec<u64> {
+/// miekg `PrevLabel`: the start of the label `n` labels left of the end
+/// of `s` (a final dot ignored), and whether the start was overshot.
+/// `n` of 0 gives the length. As in miekg, reaching the first label
+/// gives 0 with `start` false only when exactly one label was left
+/// (miekg returns `n > 1`), and "" gives `(0, true)`.
+pub fn prev_label(s: str, n: u64) -> (u64, bool) {
+    if s.is_empty() { return (0, true) }
+    if n == 0 { return (s.len(), false) }
+    let left = n
+    let l = s.len()
+    if s.byte(l-1) == '.' { l -= 1 }
+    // `l` is one past the octet looked at, so it stays unsigned.
+    while l > 0 && left > 0 {
+        let i = l-1
+        l -= 1
+        if s.byte(i) != '.' { continue }
+        let slashes: u64 = 0
+        while slashes < i && s.byte(i-1-slashes) == '\\' { slashes += 1 }
+        if slashes % 2 == 1 { continue }
+        left -= 1
+        if left == 0 { return (i+1, false) }
+    }
+    (0, left > 1)
+}
+
+/// miekg `Split`: the offsets where the labels of `s` start, so
+/// `www.miek.nl.` and `www.miek.nl` give `[0, 4, 9]`; the root name `.`
+/// gives none. Like miekg, it assumes a valid name: "" gives `[0]`.
+pub fn split(s: str) -> Vec<u64> {
     let idx: Vec<u64> = []
     if s == "." { return idx }
     idx.push(0)
@@ -209,7 +240,7 @@ priv fn label_starts(s: str) -> Vec<u64> {
 pub fn split_domain_name(s: str) -> Vec<str> {
     let labels: Vec<str> = []
     if s.is_empty() { return labels }
-    let idx = label_starts(s)
+    let idx = split(s)
     if idx.is_empty() { return labels }
     let last = if is_fqdn(s) { s.len()-1 } else { s.len() }
     let begin: u64 = 0
@@ -247,8 +278,8 @@ priv fn equal_fold(s1: str, a1: u64, b1: u64, s2: str, a2: u64, b2: u64) -> bool
 /// from the right and ignoring ASCII case. Root shares nothing.
 pub fn compare_domain_name(s1: str, s2: str) -> u64 {
     if s1 == "." || s2 == "." { return 0 }
-    let l1 = label_starts(s1)
-    let l2 = label_starts(s2)
+    let l1 = split(s1)
+    let l2 = split(s2)
     // Each label is compared with its trailing dot, as miekg does.
     if !equal_fold(s1, l1[l1.len()-1], s1.len(), s2, l2[l2.len()-1], s2.len()) { return 0 }
     let n: u64 = 1

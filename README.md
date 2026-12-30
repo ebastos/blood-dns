@@ -588,7 +588,19 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
 - Name helpers follow miekg on presentation text: `is_fqdn`, `fqdn` (adds
   a dot, no validation), `split_domain_name`, `count_label`,
   `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
-  `is_domain_name`, which returns the label count or `.None`.
+  `is_domain_name`, which returns the label count or `.None`; `split`
+  gives the label start offsets, `next_label` and `prev_label` step
+  through them. dnsutil's `add_origin` and `trim_domain_name` are in
+  package `dns` (`trim_domain_name` keeps the name where miekg panics, an
+  empty origin). `is_duplicate(r1, r2)` compares records but for the TTL,
+  names in any ASCII case and SVCB parameters (and mandatory keys) in any
+  order; `dedup(rrs)` returns new records, the first of each with the
+  lowest TTL, matching on the text (RDATA names keep their case), as
+  miekg. `dns.id()` is a random message ID. Known divergence: miekg keeps
+  hex, base64 and base32 fields given as text as that text, so its
+  `IsDuplicate` finds `DS 1 8 2 ABCD` and `DS 1 8 2 abcd` different;
+  Blood compares the octets, so they are duplicates. Records from the
+  wire agree.
 - `msg.question`, `answer`, `authority` and `additional` are ordered vectors.
   Each RR holds a name, class, TTL and tagged `dns.Data`. Supported types: A,
   AAAA, NS, CNAME, DNAME, PTR, MX, SOA, TXT, SRV, CAA, OPT, NULL, HINFO, RP,
@@ -1531,6 +1543,40 @@ PLAN item 8, miekg names and their Blood names, so far:
 | `Client.Exchange` of a NOTIFY  | `c.notify(addr, zone, soa, key)`      |
 | the same, ID given             | `c.notify_id(addr, id, zone, ...)`    |
 | `SetReply`, AA, for a NOTIFY   | `dns.notify_reply(request)`           |
+
+### Utility API map
+
+PLAN item 9, miekg's name and record helpers and dnsutil's. An unnamed
+type or class is `TYPEn` or `CLASSn`, the fallback of miekg's
+`Type.String` and `Class.String` (its `TypeToString` map gives ""); an
+unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `Split`                        | `dns.split(s)`                        |
+| `NextLabel`, `PrevLabel`       | `dns.next_label`, `prev_label`        |
+| `SplitDomainName`              | `dns.split_domain_name(s)`            |
+| `CountLabel`, `IsDomainName`   | `dns.count_label`, `is_domain_name`   |
+| `CompareDomainName`            | `dns.compare_domain_name(a, b)`       |
+| `IsSubDomain`                  | `dns.is_sub_domain(parent, child)`    |
+| `IsFqdn`, `Fqdn`               | `dns.is_fqdn`, `fqdn`                 |
+| `CanonicalName`                | `dns.canonical_name(s)`               |
+| `ReverseAddr`                  | `dns.reverse_addr(ip)` (`IpAddr`)     |
+| `IsDuplicate`                  | `dns.is_duplicate(r1, r2)`            |
+| `Dedup(rrs, m)`                | `dns.dedup(rrs)` (new records)        |
+| `Id`                           | `dns.id()` (fails, never panics)      |
+| `dnsutil.AddOrigin`            | `dns.add_origin(s, origin)`           |
+| `dnsutil.TrimDomainName`       | `dns.trim_domain_name(s, origin)`     |
+| `TypeToString`, `Type.String`  | `dns.type_to_string` (`TYPEn`)        |
+| `StringToType`                 | `dns.string_to_type(s)`               |
+| `ClassToString`, `Class.String` | `dns.class_to_string` (`CLASSn`)      |
+| `StringToClass`                | `dns.string_to_class(s)`              |
+| `RcodeToString`                | `dns.rcode_to_string` (`RCODEn`)      |
+| `OpcodeToString`               | `dns.opcode_to_string` (`OPCODEn`)    |
+| `StringToRcode`                | `dns.string_to_rcode(s)`              |
+| `StringToOpcode`               | `dns.string_to_opcode(s)`             |
+| `Copy(rr)`, `Msg.Copy`         | `.clone()`                            |
+| `RR.Header()`                  | `rr.name`, `class`, `ttl`, `rtype()`  |
 
 ## Verification
 

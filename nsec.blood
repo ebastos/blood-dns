@@ -59,7 +59,7 @@ priv fn nsec3_of(rr: RR) -> Option<Nsec3> {
 // zone after it, `.None` for an owner of fewer than two labels.
 priv fn nsec3_owner(owner: str) -> Option<(str, str)> {
     let o = std.text.upper(owner)
-    let idx = label_starts(o)
+    let idx = split(o)
     if idx.len() < 2 { return .None }
     .Some((o[0..idx[1] - 1].clone(), o[idx[1]..o.len()].clone()))
 }

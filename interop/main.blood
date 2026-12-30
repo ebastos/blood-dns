@@ -664,6 +664,74 @@ priv fn names() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// util: a line per case, tab-separated, out a line each.
+// - "n <name hex> <other hex> <k>": split, next_label and prev_label at
+//   k, add_origin and trim_domain_name of the name under the other,
+//   canonical_name, and the names mode's helpers.
+// - "r <message hex>": is_duplicate of each pair of the answer and then
+//   additional records (i < j, a 1 or a 0 each), then the records dedup
+//   keeps of them (to_string), joined by "|".
+// - "c <kind> <code>" or "s <kind> <name hex>": type_to_string and the
+//   other code maps (kind type, class, rcode, opcode), and the reverse.
+priv fn util_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow, dns.Error } {
+    if f[0] == "n" {
+        let a = hex_text(f[1])?
+        let b = hex_text(f[2])?
+        let k = num(f[3])?
+        let (next, end) = dns.next_label(a,k)
+        let (prev, start) = dns.prev_label(a,k)
+        let starts: Vec<str> = []
+        for i in dns.split(a) { starts.push("$i") }
+        let valid = match dns.is_domain_name(a) { .Some(n) => "$n", .None => "-" }
+        let v: Vec<str> = [
+            std.text.join(starts,","), "$next ${bool_text(end)}", "$prev ${bool_text(start)}",
+            dns.add_origin(a,b), dns.trim_domain_name(a,b), dns.canonical_name(a),
+            bool_text(dns.is_fqdn(a)), dns.fqdn(a), std.text.join(dns.split_domain_name(a),"|"),
+            "${dns.count_label(a)}", "${dns.compare_domain_name(a,b)}", bool_text(dns.is_sub_domain(a,b)), valid,
+        ]
+        return std.text.join(v,"\t")
+    }
+    if f[0] == "r" {
+        let m = dns.unpack(std.enc.hex_decode_vec(f[1])?.view_of())?
+        let rrs = m.answer.clone()
+        for rr in m.additional { rrs.push(rr.clone()) }
+        let bits = std.bytes.Bytes.new()
+        for i in 0..rrs.len() {
+            for j in i+1..rrs.len() { bits.push_byte(if dns.is_duplicate(rrs[i],rrs[j]) { '1' } else { '0' }) }
+        }
+        let kept: Vec<str> = []
+        for rr in dns.dedup(rrs.view_of()) { kept.push(rr.to_string()) }
+        let k = std.text.join(kept,"|")
+        bits.push_byte('\t')
+        // Records whose text spans lines (OPT, TSIG) keep to one row.
+        for i in 0..k.len() { if k.byte(i) == '\n' { bits.push_str("\\n") } else { bits.push_byte(k.byte(i)) } }
+        return bits.to_str() ?? ""
+    }
+    if f[0] == "c" {
+        let n = num(f[2])?
+        if n > 0xffff { fail std.Overflow {} }
+        let c = n.to_u16()
+        if f[1] == "type" { return dns.type_to_string(c) }
+        if f[1] == "class" { return dns.class_to_string(c) }
+        if f[1] == "rcode" { return dns.rcode_to_string(c) }
+        return dns.opcode_to_string(c)
+    }
+    let name = hex_text(f[2])?
+    let got = if f[1] == "type" { dns.string_to_type(name) } else if f[1] == "class" { dns.string_to_class(name) } else if f[1] == "rcode" { dns.string_to_rcode(name) } else { dns.string_to_opcode(name) }
+    match got { .Some(c) => "$c", .None => "-" }
+}
+
+priv fn util() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error } {
+    let input = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = util_case(line.split("\t"))?
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 // ServeMux ops, one per line, tab-separated: "+ pattern" handles the
 // pattern (its handler is the pattern as given), "- pattern" removes it,
 // and "? id flags qtype name..." serves a request with those questions.
@@ -1874,6 +1942,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
         if mode == "names" { names()?; return }
+        if mode == "util" { util()?; return }
         if mode == "names-wire" { names_wire()?; return }
         if mode == "truncate" { truncate()?; return }
         if mode == "present" { present()?; return }

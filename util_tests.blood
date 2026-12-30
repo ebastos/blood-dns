@@ -1,0 +1,227 @@
+namespace dns
+
+// Cases from miekg v1.1.57's labels_test.go, dnsutil/util_test.go and
+// duplicate_test.go / sanitize_test.go, plus the edges interop found.
+
+priv fn util_rr(s: str) -> RR fails { ParseError, std.Malformed } { new_rr(s)? ?? fail std.Malformed { at: 0 } }
+
+priv fn starts_text(s: str) -> str {
+    let v: Vec<str> = []
+    for i in split(s) { v.push("$i") }
+    std.text.join(v,",")
+}
+
+priv fn next_text(s: str, k: u64) -> str {
+    let (i, end) = next_label(s,k)
+    "$i $end"
+}
+
+priv fn prev_text(s: str, k: u64) -> str {
+    let (i, start) = prev_label(s,k)
+    "$i $start"
+}
+
+test "split gives the label starts, escapes and the root as miekg's Split" {
+    assert starts_text("www.miek.nl.") == "0,4,9"
+    assert starts_text("www.miek.nl") == "0,4,9"
+    assert starts_text("www..miek.nl") == "0,4,5,10"
+    assert starts_text("www\\.miek.nl.") == "0,10"
+    assert starts_text("www\\\\.miek.nl.") == "0,6,11"
+    assert starts_text("www\\\\\\.miek.nl.") == "0,12"
+    assert starts_text(".") == ""
+    assert starts_text("") == "0"
+    assert starts_text("nl") == "0"
+    assert starts_text(".com.") == "0,1"
+}
+
+test "next_label steps over an unescaped dot, past the end at the last" {
+    assert next_text("",1) == "0 true"
+    assert next_text("www.miek.nl.",0) == "4 false"
+    assert next_text("www.miek.nl.",4) == "9 false"
+    assert next_text("www.miek.nl.",9) == "12 true"
+    assert next_text("a\\.b.c",0) == "5 false"
+    assert next_text("a\\\\.b",0) == "4 false"
+    // An offset past the end gives offset+1, as in miekg.
+    assert next_text("ab",5) == "6 true"
+    // and wraps as miekg's int does, without a trap.
+    assert next_text("ab",std.u64.MAX) == "0 true"
+    assert next_text("ab",std.u64.MAX-1) == "${std.u64.MAX} true"
+    assert next_text("a",std.u64.MAX) == "0 true"
+}
+
+test "prev_label counts n labels back from the end" {
+    assert prev_text("",1) == "0 true"
+    assert prev_text("www.miek.nl.",0) == "12 false"
+    assert prev_text("www.miek.nl.",1) == "9 false"
+    assert prev_text("www.miek.nl.",2) == "4 false"
+    assert prev_text("www.miek.nl",0) == "11 false"
+    assert prev_text("www.miek.nl",1) == "9 false"
+    assert prev_text("www.miek.nl",2) == "4 false"
+    // Exactly the labels there gives (0, false); more gives (0, true).
+    assert prev_text("www.miek.nl.",3) == "0 false"
+    assert prev_text("www.miek.nl.",4) == "0 true"
+    assert prev_text("www.miek.nl",5) == "0 true"
+    assert prev_text("a\\.b.c.",1) == "5 false"
+    assert prev_text("a\\.b.c.",2) == "0 false"
+    assert prev_text(".",1) == "0 false"
+}
+
+test "add_origin is dnsutil's AddOrigin" {
+    let cases: Vec<(str, str, str)> = [
+        ("@","example.com","example.com"), ("foo","example.com","foo.example.com"),
+        ("foo.","example.com","foo."), ("@","example.com.","example.com."),
+        ("foo","example.com.","foo.example.com."), ("foo.","example.com.","foo."),
+        ("example.com",".","example.com."), ("example.com.",".","example.com."),
+        ("*.","","*."), ("@","","@"), ("foobar","",  "foobar"), ("foobar.","","foobar."),
+        ("*.",".","*."), ("@",".","."), ("foobar",".","foobar."), ("foobar.",".","foobar."),
+        ("","origin.","origin."),
+    ]
+    for (s, o, want) in cases { assert add_origin(s,o) == want }
+}
+
+test "trim_domain_name is dnsutil's TrimDomainName" {
+    let ex: Vec<(str, str)> = [
+        ("foo.example.com","foo"), ("foo.example.com.","foo"), (".foo.example.com",".foo"),
+        (".foo.example.com.",".foo"), ("*.example.com","*"), ("example.com","@"),
+        ("example.com.","@"), ("com.","com."), ("foo.","foo."),
+        ("serverfault.com.","serverfault.com."), ("serverfault.com","serverfault.com"),
+        (".foo.ronco.com",".foo.ronco.com"), (".foo.ronco.com.",".foo.ronco.com."),
+        ("FOO.Example.COM.","FOO"),
+    ]
+    for o in ["example.com","example.com."] {
+        for (s, want) in ex { assert trim_domain_name(s,o) == want }
+    }
+    let f: Vec<(str, str)> = [
+        ("","@"), (".","."), ("a.b.c.d.e.f.","a.b.c.d.e"), ("e.f.","e"), ("f.","@"),
+        (".a.b.c.d.e.f.",".a.b.c.d.e"), (".e.f.",".e"), (".f.","@"), ("a.b.c.d.e.f","a.b.c.d.e"),
+        ("a.b.c.d.e.","a.b.c.d.e."), ("a.","a."), ("a","a"), (".a.b.c.d.e.f",".a.b.c.d.e"),
+        (".a.",".a."), (".a",".a"),
+    ]
+    for o in ["f","f."] {
+        for (s, want) in f { assert trim_domain_name(s,o) == want }
+    }
+    assert trim_domain_name("mathoverflow.net.",".") == "mathoverflow.net"
+    assert trim_domain_name("mathoverflow.net",".") == "mathoverflow.net"
+    assert trim_domain_name("",".") == "@"
+    assert trim_domain_name("@",".") == "@"
+    assert trim_domain_name(".",".") == ""
+    // An empty origin, where miekg panics (index out of range [len]): the
+    // name as given.
+    assert trim_domain_name("foo.","") == "foo."
+    assert trim_domain_name("x","") == "x"
+    assert trim_domain_name("..f.","f.") == "."
+}
+
+test "is_duplicate ignores the TTL and name case, not other text" {
+    let a = util_rr("a.example. 300 IN MX 10 Mail.example.")?
+    assert is_duplicate(a,util_rr("A.EXAMPLE. 0 IN MX 10 mail.EXAMPLE.")?)
+    assert !is_duplicate(a,util_rr("a.example. 300 IN MX 20 mail.example.")?)
+    assert !is_duplicate(a,util_rr("a.example. 300 CH MX 10 mail.example.")?)
+    assert !is_duplicate(a,util_rr("b.example. 300 IN MX 10 mail.example.")?)
+    assert !is_duplicate(a,util_rr("a.example. 300 IN KX 10 mail.example.")?)
+    // Names compare as text: an escape is not its letter.
+    let a4: Data = .A(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    assert !is_duplicate(RR { name: "\\065.example.", data: a4.clone() },RR { name: "a.example.", data: a4.clone() })
+    assert !is_duplicate(RR { name: "a.example", data: a4.clone() },RR { name: "a.example.", data: a4.clone() })
+    // HINFO, TXT and CAA text keep their case.
+    assert !is_duplicate(util_rr("a. 1 IN HINFO \"Intel\" \"Linux\"")?,util_rr("a. 1 IN HINFO \"intel\" \"Linux\"")?)
+    assert is_duplicate(util_rr("a. 1 IN HINFO \"Intel\" \"Linux\"")?,util_rr("A. 2 IN HINFO \"Intel\" \"Linux\"")?)
+    assert !is_duplicate(util_rr("a. 1 IN TXT \"Hi\"")?,util_rr("a. 1 IN TXT \"hi\"")?)
+    // Each field miekg folds.
+    let pairs: Vec<(str, str)> = [
+        ("a. 1 IN NS Ns.x.","a. 1 IN NS ns.X."), ("a. 1 IN CNAME C.x.","a. 1 IN CNAME c.x."),
+        ("a. 1 IN DNAME D.x.","a. 1 IN DNAME d.x."), ("a. 1 IN PTR P.x.","a. 1 IN PTR p.x."),
+        ("a. 1 IN SOA Ns.x. Mb.x. 1 2 3 4 5","a. 1 IN SOA ns.x. mb.x. 1 2 3 4 5"),
+        ("a. 1 IN SRV 1 2 3 S.x.","a. 1 IN SRV 1 2 3 s.x."), ("a. 1 IN RP M.x. T.x.","a. 1 IN RP m.x. t.x."),
+        ("a. 1 IN AFSDB 1 H.x.","a. 1 IN AFSDB 1 h.x."),
+        ("a. 1 IN NAPTR 1 2 \"u\" \"s\" \"r\" R.x.","a. 1 IN NAPTR 1 2 \"u\" \"s\" \"r\" r.x."),
+        ("a. 1 IN SVCB 1 T.x. alpn=h2 port=1","a. 1 IN SVCB 1 t.x. port=1 alpn=h2"),
+        ("a. 1 IN HTTPS 1 T.x. alpn=h2 port=1","a. 1 IN HTTPS 1 t.x. port=1 alpn=h2"),
+        ("a. 1 IN RRSIG A 8 1 1 20300101000000 20200101000000 1 S.x. AAAA","a. 1 IN RRSIG A 8 1 1 20300101000000 20200101000000 1 s.x. AAAA"),
+        ("a. 1 IN NSEC N.x. A","a. 1 IN NSEC n.x. A"), ("a. 1 IN MB M.x.","a. 1 IN MB m.x."),
+        ("a. 1 IN MD M.x.","a. 1 IN MD m.x."), ("a. 1 IN MF M.x.","a. 1 IN MF m.x."),
+        ("a. 1 IN MG M.x.","a. 1 IN MG m.x."), ("a. 1 IN MR M.x.","a. 1 IN MR m.x."),
+        ("a. 1 IN MINFO R.x. E.x.","a. 1 IN MINFO r.x. e.x."), ("a. 1 IN NSAP-PTR N.x.","a. 1 IN NSAP-PTR n.x."),
+        ("a. 1 IN TALINK P.x. N.x.","a. 1 IN TALINK p.x. n.x."), ("a. 1 IN KX 1 K.x.","a. 1 IN KX 1 k.x."),
+        ("a. 1 IN PX 1 M.x. X.x.","a. 1 IN PX 1 m.x. x.x."), ("a. 1 IN RT 1 R.x.","a. 1 IN RT 1 r.x."),
+        ("a. 1 IN LP 1 L.x.","a. 1 IN LP 1 l.x."),
+        ("a. 1 IN HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAQ== R.x. S.x.","a. 1 IN HIP 2 200100107B1A74DF365639CC39F1D578 AwEAAQ== r.x. s.x."),
+        ("a. 1 IN IPSECKEY 10 3 2 G.x. AwEAAQ==","a. 1 IN IPSECKEY 10 3 2 g.x. AwEAAQ=="),
+        ("a. 1 IN AMTRELAY 10 0 3 R.x.","a. 1 IN AMTRELAY 10 0 3 r.x."),
+    ]
+    for (x, y) in pairs {
+        assert is_duplicate(util_rr(x)?,util_rr(y)?)
+        let both: Vec<RR> = [util_rr(x)?,util_rr(y)?]
+        assert dedup(both.view_of()).len() == 2
+    }
+    // A mandatory list compares sorted, as miekg packs it.
+    assert is_duplicate(util_rr("a. 1 IN SVCB 1 t.x. mandatory=alpn,port alpn=h2 port=1")?,util_rr("a. 1 IN SVCB 1 t.x. port=1 alpn=h2 mandatory=port,alpn")?)
+    assert is_duplicate(util_rr("a. 1 IN HTTPS 1 t.x. mandatory=alpn,port alpn=h2 port=1")?,util_rr("a. 1 IN HTTPS 1 t.x. mandatory=port,alpn alpn=h2 port=1")?)
+    assert !is_duplicate(util_rr("a. 1 IN SVCB 1 t.x. mandatory=alpn alpn=h2 port=1")?,util_rr("a. 1 IN SVCB 1 t.x. mandatory=port alpn=h2 port=1")?)
+    // An ALPN ID miekg cannot pack is no duplicate, even of itself.
+    let bad: Data = .Svcb(Svcb { priority: 1, target: "t.x.", params: [.Alpn([[]])] })
+    assert !is_duplicate(RR { name: "a.", data: bad.clone() },RR { name: "a.", data: bad.clone() })
+    let long: Vec<u8> = []
+    for _ in 0..256 { long.push('a') }
+    let big: Data = .Https(Svcb { priority: 1, target: "t.x.", params: [.Alpn([long])] })
+    assert !is_duplicate(RR { name: "a.", data: big.clone() },RR { name: "a.", data: big.clone() })
+    // Repeated keys parse (as in miekg), though pack and unpack refuse them.
+    assert util_rr("a. 1 IN SVCB 1 t.x. port=1 port=2")?.data is .Svcb(_)
+    // Hex and base64 fields compare as octets (miekg compares the text).
+    assert is_duplicate(util_rr("a. 1 IN DS 1 8 2 ABCD")?,util_rr("a. 1 IN DS 1 8 2 abcd")?)
+    // But SVCB parameter values are not names.
+    assert !is_duplicate(util_rr("a. 1 IN SVCB 1 t.x. alpn=H2")?,util_rr("a. 1 IN SVCB 1 t.x. alpn=h2")?)
+    assert !is_duplicate(util_rr("a. 1 IN SVCB 1 t.x. alpn=h2")?,util_rr("a. 1 IN SVCB 1 t.x. alpn=h2 port=1")?)
+}
+
+test "is_duplicate of TSIG and TKEY folds the algorithm, never an OPT" {
+    let t = Tsig { algorithm: "HMAC-SHA256.", time_signed: 1, fudge: 300, mac: [], orig_id: 0, error: 0, other: [] }
+    let u = t.clone()
+    u.algorithm = "hmac-sha256."
+    assert is_duplicate(RR { name: "k.", class: ANY, data: .Tsig(t) },RR { name: "K.", class: ANY, ttl: 5, data: .Tsig(u) })
+    let k = Tkey { algorithm: "GSS-TSIG.", inception: 0, expiration: 0, mode: 3, error: 0, key: [], other: [] }
+    let l = k.clone()
+    l.algorithm = "gss-tsig."
+    assert is_duplicate(RR { name: "k.", class: ANY, data: .Tkey(k) },RR { name: "k.", class: ANY, data: .Tkey(l) })
+    let opt = RR { name: ".", class: 1232, data: .Opt([]) }
+    assert !is_duplicate(opt,opt)
+}
+
+test "dedup keeps first records in order with the lowest TTL" {
+    let rrs: Vec<RR> = [
+        util_rr("a.example. 300 IN A 192.0.2.1")?, util_rr("b.example. 50 IN A 192.0.2.1")?,
+        util_rr("A.Example. 100 IN A 192.0.2.1")?, util_rr("a.example. 200 IN A 192.0.2.2")?,
+        util_rr("a.EXAMPLE. 400 IN A 192.0.2.1")?, util_rr("B.example. 10 IN A 192.0.2.1")?,
+    ]
+    let out = dedup(rrs.view_of())
+    assert out.len() == 3
+    assert out[0].to_string() == "a.example.\t100\tIN\tA\t192.0.2.1"
+    assert out[1].to_string() == "b.example.\t10\tIN\tA\t192.0.2.1"
+    assert out[2].to_string() == "a.example.\t200\tIN\tA\t192.0.2.2"
+    // The input is not changed.
+    assert rrs[0].ttl == 300
+    // An escaped letter in the owner keeps its case after the backslash.
+    // Only the octet right after a backslash keeps its case.
+    let a4: Data = .A(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    let escaped: Vec<RR> = [
+        RR { name: "a\\Bc.", data: a4.clone() }, RR { name: "A\\bc.", data: a4.clone() },
+        RR { name: "A\\BC.", data: a4.clone() }, RR { name: "x\\.Y.", data: a4.clone() }, RR { name: "X\\.y.", data: a4.clone() },
+    ]
+    let esc = dedup(escaped.view_of())
+    assert esc.len() == 3
+    assert esc[1].name == "A\\bc."
+    assert esc[2].name == "x\\.Y."
+    // An escaped backslash escapes nothing after it.
+    let pair: Vec<RR> = [RR { name: "a\\\\B.", data: a4.clone() },RR { name: "A\\\\b.", data: a4.clone() }]
+    assert dedup(pair.view_of()).len() == 1
+    let none: Vec<RR> = []
+    assert dedup(none.view_of()).len() == 0
+}
+
+test "id is two random octets" {
+    provide { std.sys.Random.Live } {
+        let seen: Vec<u16> = []
+        for _ in 0..8 { seen.push(id()?) }
+        assert seen.any({ x => x != seen[0] })
+    }
+}

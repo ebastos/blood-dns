@@ -76,6 +76,7 @@ Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `
 
 9. Utilities and polish
    - `dnsutil`-style helpers (`AddOrigin`, `TrimDomainName`), RR `Header()` and `Copy`, `IsDuplicate`, `Dedup`.
+   - Done: the helpers (9a): `split`, `next_label` (an end offset wraps as miekg's int, no trap), `prev_label` (miekg's labels.go), dnsutil's `add_origin` and `trim_domain_name` (in package `dns`; an empty origin, where miekg panics, keeps the name), `is_duplicate` (miekg's generated comparisons: names ASCII case-folded, SVCB parameters by key and mandatory keys sorted, an unpackable ALPN ID never, OPT never; divergence: hex, base64 and base32 fields compare as octets, where miekg compares the text it was given) and `dedup` (miekg's `normalizedString` key, the lowest TTL; new records where miekg rewrites its argument), `id`; `Copy` and `Header()` are `.clone()` and the `RR` fields. Interop: `TestUtilNames` (6000 random names and origins: every label and name helper, `canonical_name`; bucket: the empty-origin panic, asserted to be the only one), `TestUtilDuplicates` (1500 random record sets with case and TTL variation over 44 types, TSIG, TKEY, OPT and empty RDATA, from the same wire: every pair's `IsDuplicate` and the `Dedup` result) and `TestUtilCodes` (every type, class, rcode and opcode and each map's names, cased and not; bucket: `RCODEn`/`OPCODEn` for unnamed codes).
    - Fuzz-style tests for unpack and the zone parser, plus benchmarks.
    - Update the README with an API map from miekg names to Blood names (item 6's is done).
 
