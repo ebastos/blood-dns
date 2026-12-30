@@ -6,7 +6,10 @@ namespace dns
 // 6.4.2), on `std.bigint`. Verification only: the inputs are public, so
 // the variable-time arithmetic leaks nothing secret. Points are in
 // Jacobian coordinates, with the point at infinity as Z = 0 and handled
-// in every addition and doubling.
+// in every addition and doubling. P-256 is verified by the fixed-limb
+// code of p256.blood instead, which is much faster; this file still
+// verifies P-384, and its P-256 is what p256_tests.blood checks that
+// code against.
 
 // A short Weierstrass curve y^2 = x^3 - 3x + b over the field of `p`, of
 // prime order `n` with base point (gx, gy), and its field size in bytes.
@@ -196,6 +199,13 @@ priv fn on_curve(c: EcCurve, x: std.bigint.BigInt, y: std.bigint.BigInt) -> bool
 // u1 G + u2 Q (e the hash mod n, w = s^-1, u1 = e w, u2 = r w, mod n) is
 // not at infinity and is r mod n. Like Go, a high s (n - s) verifies.
 priv fn ecdsa_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
+    if algorithm == ECDSAP256SHA256 { return p256_check(key,data,signature) }
+    ecdsa_bigint_check(algorithm,key,data,signature)
+}
+
+// `ecdsa_check` on `std.bigint`, for either curve: what verifies P-384,
+// and what the P-256 code of p256.blood is tested against.
+priv fn ecdsa_bigint_check(algorithm: u8, key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
     let (c, hash) = ec_params(algorithm,data) ?? return .Err(.Alg)
     let (qx, qy) = ec_public_key(c,key) ?? return .Err(.Key)
     let half = signature.len() / 2

@@ -299,10 +299,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   under p, for r or s not in [1, n-1], and for a signature that does not
   verify; the signature is split in half whatever its length (r first), so
   zero-padded halves verify, and a high s (n - s) verifies. ECDSA also runs
-  on `std.bigint` in variable time, in Jacobian coordinates with the point at
-  infinity handled: a verify takes about 0.5 ms on P-256 and 1.2 ms on P-384,
-  against Go's 0.035 and 0.33 ms (measured on Apple M-series). ECDSA does not
-  sign (see below).
+  in variable time, in Jacobian coordinates with the point at infinity
+  handled. P-256 (p256.blood) is on four 64-bit limbs in Montgomery form:
+  u1 G + u2 Q in one pass over both scalars' non-adjacent forms, with the
+  odd multiples of G precomputed, 1/s by a binary Euclid, and the final x
+  compared without a division; a verify takes about 0.025 ms against Go's
+  0.037. P-384 is still on `std.bigint`: about 1.2 ms against Go's 0.33
+  (measured on Apple M-series). p256_tests.blood holds the P-256 code to
+  the `std.bigint` one on edge cases and seeded random values. ECDSA does
+  not sign (see below).
   As in miekg, the caller checks the rest: that the RRSIG's owner is the
   RRset's, and the validity period. The label count is not checked
   against the owner: a count over the owner's is not rejected, though RFC
@@ -2013,14 +2018,18 @@ name and 118 not ported, blocked or not applicable, each with a reason
 v1.1.57 on the same inputs (interop/bench_test.go reads them from the
 Blood source; bench_tests.blood and `TestBenchInputs`, both run by
 `make check`, check that they parse and verify in each and that both
-sign to the same Ed25519 signature). Nothing is gated. The inputs: a
+sign to the same Ed25519 signature). `make bench` gates nothing;
+`make bench-ecdsa` (bench/ecdsa_gate.sh, not part of `make check`) fails
+unless ECDSA P-256 verify takes at most 0.90 of miekg's time, on the
+medians of three runs of each in turn. The inputs: a
 279-octet response (a CNAME, four A, three NS, four glue records and an
 OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
 Ed25519 only, and verifies Ed25519, ECDSA and RSA.
 
 One run on an Apple M4 (macOS, arm64), blood 0.0.26 (`-O3`) and Go
 1.26.1. Blood's column is the median, miekg's `ns/op`; runs vary by
-10 to 50 percent, and compressed pack by more:
+10 to 50 percent, and compressed pack by more (the ECDSA row is from
+blood 0.0.27, after p256.blood; it was 530000):
 
 | Operation             | Blood (ns) | miekg (ns), same machine |
 | --------------------- | ---------: | -----------------------: |
@@ -2030,7 +2039,7 @@ One run on an Apple M4 (macOS, arm64), blood 0.0.26 (`-O3`) and Go
 | zone parse, 86 RRs    |      60000 |                    42000 |
 | sign, Ed25519         |       9700 |                    14600 |
 | verify, Ed25519       |      18000 |                    30000 |
-| verify, ECDSA P-256   |     530000 |                    37500 |
+| verify, ECDSA P-256   |      25000 |                    37500 |
 | verify, RSA 2048      |      34000 |                    23300 |
 
 ## Scope

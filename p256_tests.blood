@@ -1,0 +1,308 @@
+namespace dns
+
+// The fixed-limb P-256 verifier of p256.blood against the `std.bigint`
+// one of ecdsa.blood, which it replaced for algorithm 13 and which the
+// RFC 6605 and miekg cases of ecdsa_tests.blood were first checked with:
+// the field and scalar arithmetic, u1 G + u2 Q and whole verifications
+// must agree, on fixed edge cases and on values from a seeded generator.
+
+// SplitMix64: the test values, the same on every run.
+@overflow(wrap)
+priv fn p256_test_next(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn p256_test_limbs(mut state: u64) -> [u64; 4] {
+    [p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state)]
+}
+
+// The integer of four little-endian limbs.
+priv fn p256_test_int(w: [u64; 4]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    for i in 0..4 { x = x.shl(64).bit_or(std.bigint.BigInt.from_u64(w[3 - i])) }
+    x
+}
+
+// The limbs of an integer under 2^256.
+priv fn p256_test_words(x: std.bigint.BigInt) -> [u64; 4] {
+    p256_limbs(bytes_of(x,32).view_of()) ?? [0u64, 0u64, 0u64, 0u64]
+}
+
+priv fn p256_test_mont(x: std.bigint.BigInt) -> [u64; 4] { p256_fp_mul(p256_test_words(x),P256_RR) }
+
+// The plain integer of a field element in Montgomery form.
+priv fn p256_test_plain(a: [u64; 4]) -> std.bigint.BigInt { p256_test_int(p256_fp_mul(a,[1u64, 0u64, 0u64, 0u64])) }
+
+// k G as affine (x, y), for k not 0 mod n.
+priv fn p256_test_point(k: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) fails { std.DivByZero } {
+    let c = p256()
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let q = mul_add(c,k,g,std.bigint.BigInt.zero())?
+    let zi = inv_mod(q.z,c.p)?
+    let zi2 = mod_of(zi.mul(zi),c.p)?
+    (mod_of(q.x.mul(zi2),c.p)?, mod_of(q.y.mul(zi2).mul(zi),c.p)?)
+}
+
+// X || Y, or r || s: two 32-octet integers.
+priv fn p256_test_pair(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Vec<u8> {
+    let out = bytes_of(a,32)
+    for x in bytes_of(b,32) { out.push(x) }
+    out
+}
+
+// 0 for ok, 1 for a bad key, 2 for a bad signature, 3 for any other.
+priv fn p256_test_code(r: Result<(), DnssecError>) -> u8 {
+    match r {
+        .Ok(_) => 0
+        .Err(.Key) => 1
+        .Err(.Sig) => 2
+        .Err(_) => 3
+    }
+}
+
+test "the P-256 constants are the curve's" {
+    let c = p256()
+    let r = std.bigint.BigInt.one().shl(256)
+    assert p256_test_int([P256_P0, P256_P1, 0u64, P256_P3]) == c.p
+    assert p256_test_int(P256_N) == c.n
+    assert p256_test_int(P256_ONE) == mod_of(r,c.p)?
+    assert p256_test_int(P256_RR) == mod_of(r.mul(r),c.p)?
+    assert p256_test_int(P256_N_ONE) == mod_of(r,c.n)?
+    assert p256_test_int(P256_N_RR) == mod_of(r.mul(r),c.n)?
+    assert p256_test_plain(P256_B) == c.b
+    assert p256_test_int(P256_P_MINUS_N) == c.p.sub(c.n)
+    // n (-1/n) is -1 mod 2^64.
+    assert P256_N[0].wrapping_mul(P256_N0) == std.u64.MAX
+    // Entry k of the table is (2k + 1) G.
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let g2 = jac_double(c,g)?
+    let at = g.clone()
+    for k in 0..128 {
+        let zi = inv_mod(at.z,c.p)?
+        let zi2 = mod_of(zi.mul(zi),c.p)?
+        assert p256_test_plain(p256_ld4(P256_G_ODD,8 * k)) == mod_of(at.x.mul(zi2),c.p)?
+        assert p256_test_plain(p256_ld4(P256_G_ODD,8 * k + 4)) == mod_of(at.y.mul(zi2).mul(zi),c.p)?
+        at = jac_add(c,at,g2)?
+    }
+}
+
+test "the P-256 field and scalar arithmetic match std.bigint" {
+    let c = p256()
+    let p1 = c.p.sub(std.bigint.BigInt.one())
+    let n1 = c.n.sub(std.bigint.BigInt.one())
+    let state: u64 = 1
+    let values: Vec<std.bigint.BigInt> = [std.bigint.BigInt.zero(), std.bigint.BigInt.one(), std.bigint.BigInt.from_u64(2), p1.clone(), p1.sub(std.bigint.BigInt.one()), n1.clone(), c.n.clone(), std.bigint.BigInt.one().shl(255), std.bigint.BigInt.one().shl(128).sub(std.bigint.BigInt.one()), std.bigint.BigInt.one().shl(64), std.bigint.BigInt.one().shl(127), std.bigint.BigInt.one().shl(192), std.bigint.BigInt.from_u64(3).shl(190), n1.sub(std.bigint.BigInt.one()), c.n.add(std.bigint.BigInt.one()).shr(1)]
+    for _ in 0..40 { values.push(mod_of(p256_test_int(p256_test_limbs(mut state)),c.p)?) }
+    let two = std.bigint.BigInt.from_u64(2)
+    for a in values {
+        let am = p256_test_mont(a)
+        assert p256_test_plain(am) == a
+        assert p256_test_plain(p256_fp_sqr(am)) == mod_of(a.mul(a),c.p)?
+        assert p256_test_plain(p256_fp_neg(am)) == mod_of(c.p.sub(a),c.p)?
+        assert mod_of(p256_test_plain(p256_fp_half(am)).mul(two),c.p)? == a
+        assert p256_is_zero(am) == a.is_zero()
+        for b in values {
+            let bm = p256_test_mont(b)
+            assert p256_test_plain(p256_fp_mul(am,bm)) == mod_of(a.mul(b),c.p)?
+            assert p256_test_plain(p256_fp_add(am,bm)) == mod_of(a.add(b),c.p)?
+            assert p256_test_plain(p256_fp_sub(am,bm)) == mod_of(a.sub(b),c.p)?
+            assert p256_eq(am,bm) == (a == b)
+            assert p256_lt(p256_test_words(a),p256_test_words(b)) == (a < b)
+            // Mod n: x R times y R is x y R.
+            let x = mod_of(a,c.n)?
+            let y = mod_of(b,c.n)?
+            let xm = p256_ord_mul(p256_test_words(x),P256_N_RR)
+            let ym = p256_ord_mul(p256_test_words(y),P256_N_RR)
+            assert p256_test_int(p256_ord_mul(p256_ord_mul(xm,ym),[1u64, 0u64, 0u64, 0u64])) == mod_of(x.mul(y),c.n)?
+        }
+        // p256_ord_inv gives R / x for a plain x.
+        let x = mod_of(a,c.n)?
+        let inv = p256_test_int(p256_ord_mul(p256_ord_inv(p256_test_words(x)),[1u64, 0u64, 0u64, 0u64]))
+        if x.is_zero() { assert inv.is_zero() } else { assert inv == inv_mod(x,c.n)? }
+    }
+}
+
+test "P-256 scalar inverses multiply back to one" {
+    // (R / x) x / R = 1, for many x: the Euclid loop's every path.
+    let state: u64 = 5
+    for i in 0..3000 {
+        let x = p256_test_limbs(mut state)
+        // Short and sparse values too: few limbs, and long runs of zeros.
+        if i % 3 == 1 { x[3] = 0; x[2] = x[2] >> (i % 64) }
+        if i % 3 == 2 { x[0] = x[0] << (i % 64); x[1] = 0 }
+        if i % 7 == 0 { x[0] = 0 }
+        if p256_is_zero(x) || !p256_lt(x,P256_N) { continue }
+        assert p256_eq(p256_ord_mul(p256_ord_inv(x),x),[1u64, 0u64, 0u64, 0u64])
+    }
+}
+
+test "p256_limbs reads big-endian integers under 2^256" {
+    assert p256_limbs([]) == .Some([0u64, 0u64, 0u64, 0u64])
+    assert p256_limbs([0u8, 0, 0]) == .Some([0u64, 0u64, 0u64, 0u64])
+    assert p256_limbs([1u8, 2]) == .Some([0x102u64, 0u64, 0u64, 0u64])
+    assert p256_limbs([1u8, 0, 0, 0, 0, 0, 0, 0, 2]) == .Some([2u64, 1u64, 0u64, 0u64])
+    let b: Vec<u8> = Vec.new()
+    for i in 0..32 { b.push((i + 1).to_u8()) }
+    assert p256_limbs(b.view_of()) == .Some([0x191a1b1c1d1e1f20u64, 0x1112131415161718u64, 0x090a0b0c0d0e0f10u64, 0x0102030405060708u64])
+    // Leading zeros do not count; a 33rd significant octet is too many.
+    let long: Vec<u8> = [0u8, 0]
+    for x in b { long.push(x) }
+    assert p256_limbs(long.view_of()) == p256_limbs(b.view_of())
+    long[1] = 1
+    assert p256_limbs(long.view_of()) == .None
+}
+
+test "the P-256 non-adjacent forms add up to their scalars" {
+    let state: u64 = 2
+    let ks: Vec<[u64; 4]> = [[0u64, 0u64, 0u64, 0u64], [1u64, 0u64, 0u64, 0u64], [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX], [0u64, 0u64, 0u64, 0x8000000000000000u64], [std.u64.MAX, 0u64, std.u64.MAX, 0u64], [0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64], [P256_N[0] - 1, P256_N[1], P256_N[2], P256_N[3]]]
+    for _ in 0..60 { ks.push(p256_test_limbs(mut state)) }
+    let two = std.bigint.BigInt.from_u64(2)
+    for k in ks {
+        for width in [2u64, 5, 9] {
+            let naf: [i16; 257] = [0i16; 257]
+            let top = p256_wnaf(k,width,mut naf)
+            let sum = std.bigint.BigInt.zero()
+            let gap = width
+            for j in 0..257 {
+                let i = 256 - j
+                let d = naf[i].to_i64()
+                sum = sum.mul(two).add(std.bigint.BigInt.from_i64(d))
+                if d == 0 { gap = gap + 1 } else {
+                    assert i <= top
+                    // Odd, under 2^(width - 1) in size, and `width` apart.
+                    assert d % 2 != 0 && d < (1i64 << (width.to_i64() - 1)) && d > 0i64 - (1i64 << (width.to_i64() - 1))
+                    assert gap >= width - 1
+                    gap = 0
+                }
+            }
+            assert sum == p256_test_int(k)
+            assert naf[top] != 0 || p256_is_zero(k)
+        }
+    }
+}
+
+// Whether p256_mul_add gives the x that the std.bigint mul_add does for
+// u1 G + u2 (k G), infinity included.
+priv fn p256_test_mul_add(u1: std.bigint.BigInt, k: std.bigint.BigInt, u2: std.bigint.BigInt) -> bool fails { std.DivByZero } {
+    let c = p256()
+    let (qx, qy) = p256_test_point(k)?
+    let q = Jac { x: qx.clone(), y: qy.clone(), z: std.bigint.BigInt.one() }
+    let want = jac_x(c,mul_add(c,u1,q,u2)?)?
+    let got = p256_mul_add(p256_test_words(u1),p256_test_mont(qx),p256_test_mont(qy),p256_test_words(u2))
+    match want {
+        .None => p256_is_zero(got.z)
+        // The affine x is X / Z^2.
+        .Some(x) => !p256_is_zero(got.z) && p256_eq(p256_fp_mul(p256_test_mont(x),p256_fp_sqr(got.z)),got.x)
+    }
+}
+
+priv fn p256_test_of(v: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(v) }
+
+test "P-256 u1 G + u2 Q matches std.bigint" {
+    let c = p256()
+    let n1 = c.n.sub(std.bigint.BigInt.one())
+    let zero = std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    // Infinity, sums that double a table entry or cancel it, and Q a small
+    // multiple of G, so that the two tables hold the same points.
+    assert p256_test_mul_add(zero,one,zero)?
+    assert p256_test_mul_add(one,one,zero)?
+    assert p256_test_mul_add(zero,one,one)?
+    assert p256_test_mul_add(one,one,one)?
+    assert p256_test_mul_add(p256_test_of(2),one,zero)?
+    assert p256_test_mul_add(n1,one,zero)?
+    assert p256_test_mul_add(n1,one,one)?
+    assert p256_test_mul_add(one,n1,one)?
+    assert p256_test_mul_add(p256_test_of(5),n1,p256_test_of(5))?
+    assert p256_test_mul_add(p256_test_of(7),one,p256_test_of(9))?
+    assert p256_test_mul_add(p256_test_of(17),p256_test_of(3),p256_test_of(5))?
+    assert p256_test_mul_add(p256_test_of(15),p256_test_of(15),one)?
+    assert p256_test_mul_add(p256_test_of(255),p256_test_of(255),n1)?
+    assert p256_test_mul_add(one,p256_test_of(2),zero)?
+    assert p256_test_mul_add(zero,p256_test_of(12345),n1)?
+    assert p256_test_mul_add(n1,p256_test_of(12345),n1)?
+    assert p256_test_mul_add(one.shl(128),one,one.shl(200))?
+    assert p256_test_mul_add(p256_test_of(std.u64.MAX),p256_test_of(77),p256_test_of(0xffffffff))?
+    // Q = (2/3) G: with u1 = 2 and u2 = 3 the sum so far, 2 G, is the
+    // table's 3 Q when it is added (a doubling), and with Q negated it is
+    // minus that (infinity).
+    let k = mod_of(p256_test_of(2).mul(inv_mod(p256_test_of(3),c.n)?),c.n)?
+    assert p256_test_mul_add(p256_test_of(2),k,p256_test_of(3))?
+    assert p256_test_mul_add(p256_test_of(2),c.n.sub(k),p256_test_of(3))?
+    let state: u64 = 3
+    for _ in 0..12 {
+        let u1 = mod_of(p256_test_int(p256_test_limbs(mut state)),c.n)?
+        let k = mod_of(p256_test_int(p256_test_limbs(mut state)),n1)?.add(one)
+        let u2 = mod_of(p256_test_int(p256_test_limbs(mut state)),c.n)?
+        assert p256_test_mul_add(u1,k,u2)?
+    }
+}
+
+test "P-256 verification agrees with std.bigint" {
+    let c = p256()
+    let n1 = c.n.sub(std.bigint.BigInt.one())
+    let one = std.bigint.BigInt.one()
+    let state: u64 = 4
+    for round in 0..8 {
+        // A key d and its point, a message, and a signature with nonce k.
+        let d = mod_of(p256_test_int(p256_test_limbs(mut state)),n1)?.add(one)
+        let k = mod_of(p256_test_int(p256_test_limbs(mut state)),n1)?.add(one)
+        let (qx, qy) = p256_test_point(d)?
+        let data: Vec<u8> = Vec.new()
+        for i in 0..(round * 7 + 1) { data.push((p256_test_next(mut state) >> (i % 8)).to_u8()) }
+        let e = bigint_of(std.crypto.sha256(data.view_of()))
+        let (rx, _ry) = p256_test_point(k)?
+        let r = mod_of(rx,c.n)?
+        let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
+        if r.is_zero() || s.is_zero() { continue }
+        let key = p256_test_pair(qx,qy)
+        let sig = p256_test_pair(r,s)
+        assert p256_test_code(p256_check(key.view_of(),data.view_of(),sig.view_of())) == 0
+        // The signature, key and message changed in turn: the two agree on
+        // each, and a high s still verifies.
+        let sigs: Vec<Vec<u8>> = [sig.clone(), p256_test_pair(r,c.n.sub(s)), p256_test_pair(mod_of(r.add(one),c.n)?,s), p256_test_pair(r,mod_of(s.add(one),c.n)?), p256_test_pair(std.bigint.BigInt.zero(),s), p256_test_pair(r,std.bigint.BigInt.zero()), p256_test_pair(c.n,s), p256_test_pair(r,c.n), p256_test_pair(r.add(c.n),s), p256_test_pair(s,r)]
+        // Odd lengths and padded halves, as miekg splits them.
+        let cut = sig.clone()
+        let _ = cut.pop()?
+        sigs.push(cut)
+        let padded: Vec<u8> = [0u8]
+        for x in bytes_of(r,32) { padded.push(x) }
+        padded.push(0)
+        for x in bytes_of(s,32) { padded.push(x) }
+        sigs.push(padded)
+        sigs.push(Vec.new())
+        let keys: Vec<Vec<u8>> = [key.clone(), p256_test_pair(qx,c.p.sub(qy)), p256_test_pair(qx,mod_of(qy.add(one),c.p)?), p256_test_pair(qy,qx), p256_test_pair(std.bigint.BigInt.zero(),std.bigint.BigInt.zero()), p256_test_pair(c.p,qy), bytes_of(qx,32), Vec.new()]
+        let other = data.clone()
+        other.push(1)
+        for kb in keys {
+            for sb in sigs {
+                for m in [data.view_of(), other.view_of()] {
+                    let want = p256_test_code(ecdsa_bigint_check(ECDSAP256SHA256,kb.view_of(),m,sb.view_of()))
+                    assert p256_test_code(p256_check(kb.view_of(),m,sb.view_of())) == want
+                    assert p256_test_code(ecdsa_check(ECDSAP256SHA256,kb.view_of(),m,sb.view_of())) == want
+                }
+            }
+        }
+        // The first key and signature verify, and only they do with the
+        // first key and message.
+        assert p256_test_code(ecdsa_bigint_check(ECDSAP256SHA256,key.view_of(),data.view_of(),sig.view_of())) == 0
+        assert p256_test_code(p256_check(key.view_of(),other.view_of(),sig.view_of())) == 2
+    }
+}
+
+test "P-256 u1 G + u2 Q at infinity does not verify" {
+    // With Q = d G and e = -r d mod n, u1 G + u2 Q is (e + r d) / s G, at
+    // infinity for any s.
+    let c = p256()
+    let d = std.bigint.BigInt.from_u64(0x1234567)
+    let (qx, qy) = p256_test_point(d)?
+    let r = std.bigint.BigInt.from_u64(0x89abcdef)
+    let s = std.bigint.BigInt.from_u64(0x13579)
+    let e = mod_of(c.n.sub(mod_of(r.mul(d),c.n)?),c.n)?
+    assert !p256_verify(p256_test_words(qx),p256_test_words(qy),p256_test_words(r),p256_test_words(s),p256_test_words(e))
+    assert !ecdsa_math(c,qx,qy,r,s,bytes_of(e,32).view_of())?
+}

@@ -1,4 +1,4 @@
-.PHONY: test interop check fuzz bench
+.PHONY: test interop check fuzz bench bench-ecdsa
 
 test:
 	blood test
@@ -25,3 +25,10 @@ fuzz:
 bench:
 	blood bench bench
 	cd interop && go test -count=1 -run '^$$' -bench . -benchmem .
+
+# The one gated benchmark: ECDSA P-256 verify must take at most 0.90 of
+# miekg's time on the same input (ECDSA_GATE_RATIO), medians of
+# ECDSA_GATE_ROUNDS (3) runs of each in turn. Not part of make check: a
+# busy machine can fail it.
+bench-ecdsa:
+	bench/ecdsa_gate.sh
