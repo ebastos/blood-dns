@@ -22,6 +22,7 @@ type benchInputs struct {
 	zone               string
 	rsaKey, rsaSig     dns.RR
 	ecdsaKey, ecdsaSig dns.RR
+	p384Key, p384Sig   dns.RR
 	rrset              []dns.RR
 }
 
@@ -63,6 +64,7 @@ func loadBench(tb testing.TB) (benchInputs, func(string) dns.RR) {
 	in.zone = z[1]
 	in.rsaKey, in.rsaSig = rr("RSA_KEY"), rr("RSA_SIG")
 	in.ecdsaKey, in.ecdsaSig = rr("ECDSA_KEY"), rr("ECDSA_SIG")
+	in.p384Key, in.p384Sig = rr("ECDSA_P384_KEY"), rr("ECDSA_P384_SIG")
 	set := regexp.MustCompile(`(?m)^pub const WWW_RRSET: \[str; 3\] = \[(.*)\]$`).FindStringSubmatch(s)
 	if set == nil {
 		tb.Fatal("no WWW_RRSET in bench.blood")
@@ -119,7 +121,7 @@ func TestBenchInputs(t *testing.T) {
 	if want := rr("ED25519_SIG"); sig.String() != want.String() {
 		t.Fatalf("Ed25519 signature %s, want %s", sig, want)
 	}
-	for _, c := range []struct{ sig, key dns.RR }{{sig, k}, {in.ecdsaSig, in.ecdsaKey}, {in.rsaSig, in.rsaKey}} {
+	for _, c := range []struct{ sig, key dns.RR }{{sig, k}, {in.ecdsaSig, in.ecdsaKey}, {in.p384Sig, in.p384Key}, {in.rsaSig, in.rsaKey}} {
 		if err := c.sig.(*dns.RRSIG).Verify(c.key.(*dns.DNSKEY), in.rrset); err != nil {
 			t.Fatal(err)
 		}
@@ -201,6 +203,11 @@ func BenchmarkVerifyEd25519(b *testing.B) {
 func BenchmarkVerifyECDSAP256(b *testing.B) {
 	in := loadBenchInputs(b)
 	benchVerify(b, in.ecdsaSig, in.ecdsaKey, in.rrset)
+}
+
+func BenchmarkVerifyECDSAP384(b *testing.B) {
+	in := loadBenchInputs(b)
+	benchVerify(b, in.p384Sig, in.p384Key, in.rrset)
 }
 
 func BenchmarkVerifyRSA2048(b *testing.B) {

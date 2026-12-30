@@ -1,9 +1,10 @@
 namespace dns
 
 // ECDSA P-256 verification on fixed 256-bit arithmetic, for
-// `ecdsa_check`: the same outcomes as the `std.bigint` verifier of
-// ecdsa.blood (Go's `ecdsa.Verify`), about twenty times faster. Field and
-// scalar values are four little-endian 64-bit limbs in Montgomery form;
+// `ecdsa_check`: the same outcomes as the `std.bigint` verifier it
+// replaced (ecdsa_bigint_tests.blood, Go's `ecdsa.Verify`), about twenty
+// times faster. Field and scalar values are four little-endian 64-bit
+// limbs in Montgomery form;
 // u1 G + u2 Q is one pass over both scalars' non-adjacent forms, with the
 // odd multiples of G precomputed below, and the final x is compared
 // without a division. Verification only: every input is public, so the
@@ -155,93 +156,61 @@ priv const P256_G_ODD: [u64; 1024] = [
 
 // ---- Field arithmetic mod p, in Montgomery form (x R mod p, R = 2^256),
 // on four little-endian 64-bit limbs, every value fully reduced.
+//
+// Each function below is whole in itself: it is written on the compiler's
+// own `carrying_add`, `borrowing_sub` and `mul_hi`, and calls at most one
+// function of this file. The compiler only inlines a body it has copied
+// next to the caller, and it does not always copy the helpers of a
+// helper; the worst a missing copy can cost here is one call for a whole
+// field operation, where layered helpers once cost nine for each
+// multiplication and doubled the time to verify.
 
 priv const P256_P0: u64 = 0xffffffffffffffffu64
 priv const P256_P1: u64 = 0x00000000ffffffffu64
 priv const P256_P3: u64 = 0xffffffff00000001u64
 
-// One Montgomery step, (t + t0 p) / 2^64 for the limbs t0..t3: p is -1
-// mod 2^64, so the multiple of p to add is t0 itself, and p's limbs make
-// it two shifts and one wide product.
+// The eight limbs of a b. Row i adds a[i] b at limb i: the low words of
+// its four products on one carry chain, the high words on the next, which
+// settles limb i.
 @inline(always) @overflow(wrap)
-priv fn p256_red_step(t0: u64, t1: u64, t2: u64, t3: u64) -> (u64, u64, u64, u64) {
-    let w = t0.mul_wide(P256_P3)
-    let (r0, c) = std.u64.add_carry(t1, t0 << 32, 0u64)
-    let (r1, c) = std.u64.add_carry(t2, t0 >> 32, c)
-    let (r2, c) = std.u64.add_carry(t3, w.lo, c)
-    (r0, r1, r2, w.hi + c)
-}
-
-// r or r - p, r being the five limbs r0..r3 and the carry c, under 2p.
-@inline(always) @overflow(wrap)
-priv fn p256_fp_final(r0: u64, r1: u64, r2: u64, r3: u64, c: u64) -> [u64; 4] {
-    let (s0, bw) = std.u64.sub_borrow(r0, P256_P0, 0u64)
-    let (s1, bw) = std.u64.sub_borrow(r1, P256_P1, bw)
-    let (s2, bw) = std.u64.sub_borrow(r2, 0u64, bw)
-    let (s3, bw) = std.u64.sub_borrow(r3, P256_P3, bw)
-    let (_, bw) = std.u64.sub_borrow(c, 0u64, bw)
-    // A borrow out means r is under p.
-    let m = 0u64 - bw
-    [(r0 & m) | (s0 & ~m), (r1 & m) | (s1 & ~m), (r2 & m) | (s2 & ~m), (r3 & m) | (s3 & ~m)]
-}
-
-// t / R mod p for the eight limbs of t, t under p R.
-@inline(always) @overflow(wrap)
-priv fn p256_fp_reduce(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64, t6: u64, t7: u64) -> [u64; 4] {
-    let (a0, a1, a2, a3) = p256_red_step(t0, t1, t2, t3)
-    let (a0, a1, a2, a3) = p256_red_step(a0, a1, a2, a3)
-    let (a0, a1, a2, a3) = p256_red_step(a0, a1, a2, a3)
-    let (a0, a1, a2, a3) = p256_red_step(a0, a1, a2, a3)
-    let (r0, c) = std.u64.add_carry(a0, t4, 0u64)
-    let (r1, c) = std.u64.add_carry(a1, t5, c)
-    let (r2, c) = std.u64.add_carry(a2, t6, c)
-    let (r3, c) = std.u64.add_carry(a3, t7, c)
-    p256_fp_final(r0, r1, r2, r3, c)
-}
-
-// s + ai b for the four limbs of s and of b, as five limbs.
-@inline(always) @overflow(wrap)
-priv fn p256_mul_row(s0: u64, s1: u64, s2: u64, s3: u64, ai: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> (u64, u64, u64, u64, u64) {
-    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2); let p3 = ai.mul_wide(b3)
-    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
-    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
-    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
-    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
-    let r4 = p3.hi + c
-    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
-    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
-    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
-    (r0, r1, r2, r3, r4 + c)
-}
-
-// The eight limbs of a b.
-@inline(always) @overflow(wrap)
-priv fn p256_mul_wide(a: [u64; 4], b: [u64; 4]) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+priv fn p256_mul_wide(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let t: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]
-    let (r0, r1, r2, r3, r4) = p256_mul_row(0u64, 0u64, 0u64, 0u64, a[0], b0, b1, b2, b3)
-    let (r1, r2, r3, r4, r5) = p256_mul_row(r1, r2, r3, r4, a[1], b0, b1, b2, b3)
-    let (r2, r3, r4, r5, r6) = p256_mul_row(r2, r3, r4, r5, a[2], b0, b1, b2, b3)
-    let (r3, r4, r5, r6, r7) = p256_mul_row(r3, r4, r5, r6, a[3], b0, b1, b2, b3)
-    (r0, r1, r2, r3, r4, r5, r6, r7)
+    // The window: the four limbs above those already settled.
+    let w0 = 0u64; let w1 = 0u64; let w2 = 0u64; let w3 = 0u64
+    for i in 0..4 {
+        let ai = a[i]
+        let (r0, c) = std.u64.carrying_add(w0, ai * b0, false)
+        let (r1, c) = std.u64.carrying_add(w1, ai * b1, c)
+        let (r2, c) = std.u64.carrying_add(w2, ai * b2, c)
+        let (r3, c) = std.u64.carrying_add(w3, ai * b3, c)
+        let (r4, _) = std.u64.carrying_add(ai.mul_hi(b3), 0u64, c)
+        let (r1, c) = std.u64.carrying_add(r1, ai.mul_hi(b0), false)
+        let (r2, c) = std.u64.carrying_add(r2, ai.mul_hi(b1), c)
+        let (r3, c) = std.u64.carrying_add(r3, ai.mul_hi(b2), c)
+        let (r4, _) = std.u64.carrying_add(r4, 0u64, c)
+        t[i] = r0
+        w0 = r1; w1 = r2; w2 = r3; w3 = r4
+    }
+    t[4] = w0; t[5] = w1; t[6] = w2; t[7] = w3
+    t
 }
 
 // The eight limbs of a^2: the six cross products doubled, plus the four
 // squares.
 @inline(always) @overflow(wrap)
-priv fn p256_sqr_wide(a: [u64; 4]) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+priv fn p256_sqr_wide(a: [u64; 4]) -> [u64; 8] {
     let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]
-    let p01 = a0.mul_wide(a1); let p02 = a0.mul_wide(a2); let p03 = a0.mul_wide(a3)
-    let p12 = a1.mul_wide(a2); let p13 = a1.mul_wide(a3); let p23 = a2.mul_wide(a3)
-    let t1 = p01.lo
-    let (t2, c) = std.u64.add_carry(p02.lo, p01.hi, 0u64)
-    let (t3, c) = std.u64.add_carry(p03.lo, p02.hi, c)
-    let (t4, c) = std.u64.add_carry(p13.lo, p03.hi, c)
-    let (t5, c) = std.u64.add_carry(p23.lo, p13.hi, c)
-    let t6 = p23.hi + c
-    let (t3, c) = std.u64.add_carry(t3, p12.lo, 0u64)
-    let (t4, c) = std.u64.add_carry(t4, p12.hi, c)
-    let (t5, c) = std.u64.add_carry(t5, 0u64, c)
-    let t6 = t6 + c
+    let t1 = a0 * a1
+    let (t2, c) = std.u64.carrying_add(a0 * a2, a0.mul_hi(a1), false)
+    let (t3, c) = std.u64.carrying_add(a0 * a3, a0.mul_hi(a2), c)
+    let (t4, c) = std.u64.carrying_add(a1 * a3, a0.mul_hi(a3), c)
+    let (t5, c) = std.u64.carrying_add(a2 * a3, a1.mul_hi(a3), c)
+    let (t6, _) = std.u64.carrying_add(a2.mul_hi(a3), 0u64, c)
+    let (t3, c) = std.u64.carrying_add(t3, a1 * a2, false)
+    let (t4, c) = std.u64.carrying_add(t4, a1.mul_hi(a2), c)
+    let (t5, c) = std.u64.carrying_add(t5, 0u64, c)
+    let (t6, _) = std.u64.carrying_add(t6, 0u64, c)
     // Doubled by shifts, which leave the carry flag to the sums.
     let r1 = t1 << 1
     let r2 = (t2 << 1) | (t1 >> 63)
@@ -250,64 +219,102 @@ priv fn p256_sqr_wide(a: [u64; 4]) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
     let r5 = (t5 << 1) | (t4 >> 63)
     let r6 = (t6 << 1) | (t5 >> 63)
     let r7 = t6 >> 63
-    let d0 = a0.mul_wide(a0); let d1 = a1.mul_wide(a1); let d2 = a2.mul_wide(a2); let d3 = a3.mul_wide(a3)
-    let (r1, c) = std.u64.add_carry(r1, d0.hi, 0u64)
-    let (r2, c) = std.u64.add_carry(r2, d1.lo, c)
-    let (r3, c) = std.u64.add_carry(r3, d1.hi, c)
-    let (r4, c) = std.u64.add_carry(r4, d2.lo, c)
-    let (r5, c) = std.u64.add_carry(r5, d2.hi, c)
-    let (r6, c) = std.u64.add_carry(r6, d3.lo, c)
-    (d0.lo, r1, r2, r3, r4, r5, r6, r7 + d3.hi + c)
+    let (r1, c) = std.u64.carrying_add(r1, a0.mul_hi(a0), false)
+    let (r2, c) = std.u64.carrying_add(r2, a1 * a1, c)
+    let (r3, c) = std.u64.carrying_add(r3, a1.mul_hi(a1), c)
+    let (r4, c) = std.u64.carrying_add(r4, a2 * a2, c)
+    let (r5, c) = std.u64.carrying_add(r5, a2.mul_hi(a2), c)
+    let (r6, c) = std.u64.carrying_add(r6, a3 * a3, c)
+    let (r7, _) = std.u64.carrying_add(r7, a3.mul_hi(a3), c)
+    [a0 * a0, r1, r2, r3, r4, r5, r6, r7]
 }
 
+// t / R mod p for the eight limbs of t, t under p R.
 @inline(always) @overflow(wrap)
-priv fn p256_fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (t0, t1, t2, t3, t4, t5, t6, t7) = p256_mul_wide(a, b)
-    p256_fp_reduce(t0, t1, t2, t3, t4, t5, t6, t7)
+priv fn p256_fp_reduce(t: [u64; 8]) -> [u64; 4] {
+    let a0 = t[0]; let a1 = t[1]; let a2 = t[2]; let a3 = t[3]
+    for _i in 0..4 {
+        // One Montgomery step, (a + a0 p) / 2^64: p is -1 mod 2^64, so
+        // the multiple of p to add is a0 itself, and p's limbs make it
+        // two shifts and one wide product.
+        let (r0, c) = std.u64.carrying_add(a1, a0 << 32, false)
+        let (r1, c) = std.u64.carrying_add(a2, a0 >> 32, c)
+        let (r2, c) = std.u64.carrying_add(a3, a0 * P256_P3, c)
+        let (r3, _) = std.u64.carrying_add(a0.mul_hi(P256_P3), 0u64, c)
+        a0 = r0; a1 = r1; a2 = r2; a3 = r3
+    }
+    let (r0, c) = std.u64.carrying_add(a0, t[4], false)
+    let (r1, c) = std.u64.carrying_add(a1, t[5], c)
+    let (r2, c) = std.u64.carrying_add(a2, t[6], c)
+    let (r3, c) = std.u64.carrying_add(a3, t[7], c)
+    // The sum is under 2p: it stays when it is under p, which takes no
+    // carry and a borrow, and p comes off it otherwise.
+    let (s0, bw) = std.u64.borrowing_sub(r0, P256_P0, false)
+    let (s1, bw) = std.u64.borrowing_sub(r1, P256_P1, bw)
+    let (s2, bw) = std.u64.borrowing_sub(r2, 0u64, bw)
+    let (s3, bw) = std.u64.borrowing_sub(r3, P256_P3, bw)
+    if bw && !c { [r0, r1, r2, r3] } else { [s0, s1, s2, s3] }
 }
 
-@inline(always) @overflow(wrap)
-priv fn p256_fp_sqr(a: [u64; 4]) -> [u64; 4] {
-    let (t0, t1, t2, t3, t4, t5, t6, t7) = p256_sqr_wide(a)
-    p256_fp_reduce(t0, t1, t2, t3, t4, t5, t6, t7)
-}
+// Kept out of line: one copy each of the two functions nearly all the
+// time goes to, with its two halves inlined into it.
+@inline(never) @overflow(wrap)
+priv fn p256_fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { p256_fp_reduce(p256_mul_wide(a, b)) }
+
+@inline(never) @overflow(wrap)
+priv fn p256_fp_sqr(a: [u64; 4]) -> [u64; 4] { p256_fp_reduce(p256_sqr_wide(a)) }
 
 @inline(always) @overflow(wrap)
 priv fn p256_fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (r0, c) = std.u64.add_carry(a[0], b[0], 0u64)
-    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
-    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
-    let (r3, c) = std.u64.add_carry(a[3], b[3], c)
-    p256_fp_final(r0, r1, r2, r3, c)
+    let (r0, c) = std.u64.carrying_add(a[0], b[0], false)
+    let (r1, c) = std.u64.carrying_add(a[1], b[1], c)
+    let (r2, c) = std.u64.carrying_add(a[2], b[2], c)
+    let (r3, c) = std.u64.carrying_add(a[3], b[3], c)
+    // As in `p256_fp_reduce`: the sum, or the sum less p.
+    let (s0, bw) = std.u64.borrowing_sub(r0, P256_P0, false)
+    let (s1, bw) = std.u64.borrowing_sub(r1, P256_P1, bw)
+    let (s2, bw) = std.u64.borrowing_sub(r2, 0u64, bw)
+    let (s3, bw) = std.u64.borrowing_sub(r3, P256_P3, bw)
+    if bw && !c { [r0, r1, r2, r3] } else { [s0, s1, s2, s3] }
 }
 
 @inline(always) @overflow(wrap)
 priv fn p256_fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
-    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
-    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
-    let (r3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (r0, bw) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (r1, bw) = std.u64.borrowing_sub(a[1], b[1], bw)
+    let (r2, bw) = std.u64.borrowing_sub(a[2], b[2], bw)
+    let (r3, bw) = std.u64.borrowing_sub(a[3], b[3], bw)
     // Add p back after a borrow.
-    let m = 0u64 - bw
-    let (r0, c) = std.u64.add_carry(r0, m, 0u64)
-    let (r1, c) = std.u64.add_carry(r1, m & P256_P1, c)
-    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
-    [r0, r1, r2, r3 + (m & P256_P3) + c]
+    let m = if bw { ~0u64 } else { 0u64 }
+    let (r0, c) = std.u64.carrying_add(r0, m, false)
+    let (r1, c) = std.u64.carrying_add(r1, m & P256_P1, c)
+    let (r2, c) = std.u64.carrying_add(r2, 0u64, c)
+    let (r3, _) = std.u64.carrying_add(r3, m & P256_P3, c)
+    [r0, r1, r2, r3]
 }
 
 // a / 2: a, or a + p when a is odd, shifted right.
 @inline(always) @overflow(wrap)
 priv fn p256_fp_half(a: [u64; 4]) -> [u64; 4] {
     let m = 0u64 - (a[0] & 1u64)
-    let (r0, c) = std.u64.add_carry(a[0], m, 0u64)
-    let (r1, c) = std.u64.add_carry(a[1], m & P256_P1, c)
-    let (r2, c) = std.u64.add_carry(a[2], 0u64, c)
-    let (r3, c) = std.u64.add_carry(a[3], m & P256_P3, c)
-    [(r0 >> 1) | (r1 << 63), (r1 >> 1) | (r2 << 63), (r2 >> 1) | (r3 << 63), (r3 >> 1) | (c << 63)]
+    let (r0, c) = std.u64.carrying_add(a[0], m, false)
+    let (r1, c) = std.u64.carrying_add(a[1], m & P256_P1, c)
+    let (r2, c) = std.u64.carrying_add(a[2], 0u64, c)
+    let (r3, c) = std.u64.carrying_add(a[3], m & P256_P3, c)
+    let top = if c { 1u64 << 63 } else { 0u64 }
+    [(r0 >> 1) | (r1 << 63), (r1 >> 1) | (r2 << 63), (r2 >> 1) | (r3 << 63), (r3 >> 1) | top]
 }
 
 @inline(always) @overflow(wrap)
-priv fn p256_fp_neg(a: [u64; 4]) -> [u64; 4] { p256_fp_sub([0u64, 0u64, 0u64, 0u64], a) }
+priv fn p256_fp_neg(a: [u64; 4]) -> [u64; 4] {
+    // p - a, or 0 for a = 0.
+    let m = if (a[0] | a[1] | a[2] | a[3]) == 0u64 { 0u64 } else { ~0u64 }
+    let (r0, bw) = std.u64.borrowing_sub(m, a[0], false)
+    let (r1, bw) = std.u64.borrowing_sub(m & P256_P1, a[1], bw)
+    let (r2, bw) = std.u64.borrowing_sub(0u64, a[2], bw)
+    let (r3, _) = std.u64.borrowing_sub(m & P256_P3, a[3], bw)
+    [r0, r1, r2, r3]
+}
 
 @inline(always)
 priv fn p256_is_zero(a: [u64; 4]) -> bool { (a[0] | a[1] | a[2] | a[3]) == 0u64 }
@@ -320,69 +327,59 @@ priv fn p256_eq(a: [u64; 4], b: [u64; 4]) -> bool {
 // Whether a < b as 256-bit integers.
 @inline(always) @overflow(wrap)
 priv fn p256_lt(a: [u64; 4], b: [u64; 4]) -> bool {
-    let (_, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
-    let (_, bw) = std.u64.sub_borrow(a[1], b[1], bw)
-    let (_, bw) = std.u64.sub_borrow(a[2], b[2], bw)
-    let (_, bw) = std.u64.sub_borrow(a[3], b[3], bw)
-    bw != 0u64
+    let (_, bw) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (_, bw) = std.u64.borrowing_sub(a[1], b[1], bw)
+    let (_, bw) = std.u64.borrowing_sub(a[2], b[2], bw)
+    let (_, bw) = std.u64.borrowing_sub(a[3], b[3], bw)
+    bw
 }
 
 // ---- Scalar arithmetic mod the group order n, Montgomery form again.
 
-// One Montgomery step mod n: (t + m n) / 2^64 for m = t0 (-1/n).
-@inline(always) @overflow(wrap)
-priv fn p256_ord_step(t0: u64, t1: u64, t2: u64, t3: u64) -> (u64, u64, u64, u64) {
-    let m = t0 * P256_N0
-    let p0 = m.mul_wide(P256_N[0]); let p1 = m.mul_wide(P256_N[1]); let p2 = m.mul_wide(P256_N[2]); let p3 = m.mul_wide(P256_N[3])
-    let (_, c) = std.u64.add_carry(t0, p0.lo, 0u64)
-    let (r0, c) = std.u64.add_carry(t1, p1.lo, c)
-    let (r1, c) = std.u64.add_carry(t2, p2.lo, c)
-    let (r2, c) = std.u64.add_carry(t3, p3.lo, c)
-    let r3 = p3.hi + c
-    let (r0, c) = std.u64.add_carry(r0, p0.hi, 0u64)
-    let (r1, c) = std.u64.add_carry(r1, p1.hi, c)
-    let (r2, c) = std.u64.add_carry(r2, p2.hi, c)
-    (r0, r1, r2, r3 + c)
-}
-
-// t / R mod n for the eight limbs of t, t under n R.
-@inline(always) @overflow(wrap)
-priv fn p256_ord_reduce(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64, t6: u64, t7: u64) -> [u64; 4] {
-    let (a0, a1, a2, a3) = p256_ord_step(t0, t1, t2, t3)
-    let (a0, a1, a2, a3) = p256_ord_step(a0, a1, a2, a3)
-    let (a0, a1, a2, a3) = p256_ord_step(a0, a1, a2, a3)
-    let (a0, a1, a2, a3) = p256_ord_step(a0, a1, a2, a3)
-    let (r0, c) = std.u64.add_carry(a0, t4, 0u64)
-    let (r1, c) = std.u64.add_carry(a1, t5, c)
-    let (r2, c) = std.u64.add_carry(a2, t6, c)
-    let (r3, c) = std.u64.add_carry(a3, t7, c)
-    let (s0, bw) = std.u64.sub_borrow(r0, P256_N[0], 0u64)
-    let (s1, bw) = std.u64.sub_borrow(r1, P256_N[1], bw)
-    let (s2, bw) = std.u64.sub_borrow(r2, P256_N[2], bw)
-    let (s3, bw) = std.u64.sub_borrow(r3, P256_N[3], bw)
-    let (_, bw) = std.u64.sub_borrow(c, 0u64, bw)
-    let m = 0u64 - bw
-    [(r0 & m) | (s0 & ~m), (r1 & m) | (s1 & ~m), (r2 & m) | (s2 & ~m), (r3 & m) | (s3 & ~m)]
-}
-
-@inline(always) @overflow(wrap)
+// a b / R mod n. Only a handful of these run for each signature.
+@overflow(wrap)
 priv fn p256_ord_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (t0, t1, t2, t3, t4, t5, t6, t7) = p256_mul_wide(a, b)
-    p256_ord_reduce(t0, t1, t2, t3, t4, t5, t6, t7)
+    let t = p256_mul_wide(a, b)
+    let a0 = t[0]; let a1 = t[1]; let a2 = t[2]; let a3 = t[3]
+    for _i in 0..4 {
+        // One Montgomery step, (a + m n) / 2^64 for m = a0 (-1/n).
+        let m = a0 * P256_N0
+        let (_, c) = std.u64.carrying_add(a0, m * P256_N[0], false)
+        let (r0, c) = std.u64.carrying_add(a1, m * P256_N[1], c)
+        let (r1, c) = std.u64.carrying_add(a2, m * P256_N[2], c)
+        let (r2, c) = std.u64.carrying_add(a3, m * P256_N[3], c)
+        let (r3, _) = std.u64.carrying_add(m.mul_hi(P256_N[3]), 0u64, c)
+        let (r0, c) = std.u64.carrying_add(r0, m.mul_hi(P256_N[0]), false)
+        let (r1, c) = std.u64.carrying_add(r1, m.mul_hi(P256_N[1]), c)
+        let (r2, c) = std.u64.carrying_add(r2, m.mul_hi(P256_N[2]), c)
+        let (r3, _) = std.u64.carrying_add(r3, 0u64, c)
+        a0 = r0; a1 = r1; a2 = r2; a3 = r3
+    }
+    let (r0, c) = std.u64.carrying_add(a0, t[4], false)
+    let (r1, c) = std.u64.carrying_add(a1, t[5], c)
+    let (r2, c) = std.u64.carrying_add(a2, t[6], c)
+    let (r3, c) = std.u64.carrying_add(a3, t[7], c)
+    // Under 2n: the sum, or the sum less n.
+    let (s0, bw) = std.u64.borrowing_sub(r0, P256_N[0], false)
+    let (s1, bw) = std.u64.borrowing_sub(r1, P256_N[1], bw)
+    let (s2, bw) = std.u64.borrowing_sub(r2, P256_N[2], bw)
+    let (s3, bw) = std.u64.borrowing_sub(r3, P256_N[3], bw)
+    if bw && !c { [r0, r1, r2, r3] } else { [s0, s1, s2, s3] }
 }
 
 @inline(always) @overflow(wrap)
 priv fn p256_ord_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
-    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
-    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
-    let (r3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (r0, bw) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (r1, bw) = std.u64.borrowing_sub(a[1], b[1], bw)
+    let (r2, bw) = std.u64.borrowing_sub(a[2], b[2], bw)
+    let (r3, bw) = std.u64.borrowing_sub(a[3], b[3], bw)
     // Add n back after a borrow.
-    let m = 0u64 - bw
-    let (r0, c) = std.u64.add_carry(r0, m & P256_N[0], 0u64)
-    let (r1, c) = std.u64.add_carry(r1, m & P256_N[1], c)
-    let (r2, c) = std.u64.add_carry(r2, m & P256_N[2], c)
-    [r0, r1, r2, r3 + (m & P256_N[3]) + c]
+    let m = if bw { ~0u64 } else { 0u64 }
+    let (r0, c) = std.u64.carrying_add(r0, m & P256_N[0], false)
+    let (r1, c) = std.u64.carrying_add(r1, m & P256_N[1], c)
+    let (r2, c) = std.u64.carrying_add(r2, m & P256_N[2], c)
+    let (r3, _) = std.u64.carrying_add(r3, m & P256_N[3], c)
+    [r0, r1, r2, r3]
 }
 
 // a / 2^k mod n for a under n and 0 < k < 64: (a + m n) / 2^k for the m
@@ -390,16 +387,15 @@ priv fn p256_ord_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
 @inline(always) @overflow(wrap)
 priv fn p256_ord_shr(a: [u64; 4], k: u64) -> [u64; 4] {
     let m = (a[0] * P256_N0) & ((1u64 << k) - 1u64)
-    let p0 = m.mul_wide(P256_N[0]); let p1 = m.mul_wide(P256_N[1]); let p2 = m.mul_wide(P256_N[2]); let p3 = m.mul_wide(P256_N[3])
-    let (t0, c) = std.u64.add_carry(a[0], p0.lo, 0u64)
-    let (t1, c) = std.u64.add_carry(a[1], p1.lo, c)
-    let (t2, c) = std.u64.add_carry(a[2], p2.lo, c)
-    let (t3, c) = std.u64.add_carry(a[3], p3.lo, c)
-    let t4 = p3.hi + c
-    let (t1, c) = std.u64.add_carry(t1, p0.hi, 0u64)
-    let (t2, c) = std.u64.add_carry(t2, p1.hi, c)
-    let (t3, c) = std.u64.add_carry(t3, p2.hi, c)
-    let t4 = t4 + c
+    let (t0, c) = std.u64.carrying_add(a[0], m * P256_N[0], false)
+    let (t1, c) = std.u64.carrying_add(a[1], m * P256_N[1], c)
+    let (t2, c) = std.u64.carrying_add(a[2], m * P256_N[2], c)
+    let (t3, c) = std.u64.carrying_add(a[3], m * P256_N[3], c)
+    let (t4, _) = std.u64.carrying_add(m.mul_hi(P256_N[3]), 0u64, c)
+    let (t1, c) = std.u64.carrying_add(t1, m.mul_hi(P256_N[0]), false)
+    let (t2, c) = std.u64.carrying_add(t2, m.mul_hi(P256_N[1]), c)
+    let (t3, c) = std.u64.carrying_add(t3, m.mul_hi(P256_N[2]), c)
+    let (t4, _) = std.u64.carrying_add(t4, 0u64, c)
     let l = 64 - k
     [(t0 >> k) | (t1 << l), (t1 >> k) | (t2 << l), (t2 >> k) | (t3 << l), (t3 >> k) | (t4 << l)]
 }
@@ -424,19 +420,20 @@ priv fn p256_ord_inv(a: [u64; 4]) -> [u64; 4] {
             u = [(u[0] >> k) | (u[1] << l), (u[1] >> k) | (u[2] << l), (u[2] >> k) | (u[3] << l), u[3] >> k]
             x1 = p256_ord_shr(x1, k)
         }
-        let (d0, bw) = std.u64.sub_borrow(u[0], v[0], 0u64)
-        let (d1, bw) = std.u64.sub_borrow(u[1], v[1], bw)
-        let (d2, bw) = std.u64.sub_borrow(u[2], v[2], bw)
-        let (d3, bw) = std.u64.sub_borrow(u[3], v[3], bw)
+        let (d0, bw) = std.u64.borrowing_sub(u[0], v[0], false)
+        let (d1, bw) = std.u64.borrowing_sub(u[1], v[1], bw)
+        let (d2, bw) = std.u64.borrowing_sub(u[2], v[2], bw)
+        let (d3, bw) = std.u64.borrowing_sub(u[3], v[3], bw)
         if (d0 | d1 | d2 | d3) == 0 { break }
         // For u under v (a borrow), go on with (v - u, u) and (x2 - x1,
         // x1): the difference negated, and the others swapped.
-        let m = 0u64 - bw
+        let m = if bw { ~0u64 } else { 0u64 }
         v = [v[0] ^ ((u[0] ^ v[0]) & m), v[1] ^ ((u[1] ^ v[1]) & m), v[2] ^ ((u[2] ^ v[2]) & m), v[3] ^ ((u[3] ^ v[3]) & m)]
-        let (n0, c) = std.u64.add_carry(d0 ^ m, bw, 0u64)
-        let (n1, c) = std.u64.add_carry(d1 ^ m, 0u64, c)
-        let (n2, c) = std.u64.add_carry(d2 ^ m, 0u64, c)
-        u = [n0, n1, n2, (d3 ^ m) + c]
+        let (n0, c) = std.u64.carrying_add(d0 ^ m, 0u64, bw)
+        let (n1, c) = std.u64.carrying_add(d1 ^ m, 0u64, c)
+        let (n2, c) = std.u64.carrying_add(d2 ^ m, 0u64, c)
+        let (n3, _) = std.u64.carrying_add(d3 ^ m, 0u64, c)
+        u = [n0, n1, n2, n3]
         let s: [u64; 4] = [(x1[0] ^ x2[0]) & m, (x1[1] ^ x2[1]) & m, (x1[2] ^ x2[2]) & m, (x1[3] ^ x2[3]) & m]
         x2 = [x2[0] ^ s[0], x2[1] ^ s[1], x2[2] ^ s[2], x2[3] ^ s[3]]
         x1 = p256_ord_sub([x1[0] ^ s[0], x1[1] ^ s[1], x1[2] ^ s[2], x1[3] ^ s[3]], x2)
@@ -673,18 +670,20 @@ priv fn p256_verify(qx: [u64; 4], qy: [u64; 4], r: [u64; 4], s: [u64; 4], e: [u6
 // wraps.
 @inline(always) @overflow(wrap)
 priv fn p256_int_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (r0, c) = std.u64.add_carry(a[0], b[0], 0u64)
-    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
-    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
-    [r0, r1, r2, a[3] + b[3] + c]
+    let (r0, c) = std.u64.carrying_add(a[0], b[0], false)
+    let (r1, c) = std.u64.carrying_add(a[1], b[1], c)
+    let (r2, c) = std.u64.carrying_add(a[2], b[2], c)
+    let (r3, _) = std.u64.carrying_add(a[3], b[3], c)
+    [r0, r1, r2, r3]
 }
 
 @inline(always) @overflow(wrap)
 priv fn p256_int_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
-    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
-    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
-    [r0, r1, r2, a[3] - b[3] - bw]
+    let (r0, bw) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (r1, bw) = std.u64.borrowing_sub(a[1], b[1], bw)
+    let (r2, bw) = std.u64.borrowing_sub(a[2], b[2], bw)
+    let (r3, _) = std.u64.borrowing_sub(a[3], b[3], bw)
+    [r0, r1, r2, r3]
 }
 
 // The big-endian integer `b` as four little-endian limbs, `.None` for one

@@ -1,0 +1,320 @@
+namespace dns
+
+// The fixed-limb P-384 verifier of p384.blood against the `std.bigint`
+// one of ecdsa_bigint_tests.blood, as p256_tests.blood does for P-256 (whose value
+// generator and outcome codes are used here): the arithmetic mod p and
+// mod n, u1 G + u2 Q and whole verifications must agree, on fixed edge
+// cases and on seeded values.
+
+priv const P384_TEST_ZERO: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+priv const P384_TEST_ONE: [u64; 6] = [1u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+priv fn p384_test_limbs(mut state: u64) -> [u64; 6] {
+    [p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state), p256_test_next(mut state)]
+}
+
+// The integer of six little-endian limbs.
+priv fn p384_test_int(w: [u64; 6]) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    for i in 0..6 { x = x.shl(64).bit_or(std.bigint.BigInt.from_u64(w[5 - i])) }
+    x
+}
+
+// The limbs of an integer under 2^384.
+priv fn p384_test_words(x: std.bigint.BigInt) -> [u64; 6] {
+    p384_limbs(bytes_of(x,48).view_of()) ?? P384_TEST_ZERO
+}
+
+priv fn p384_test_mont(x: std.bigint.BigInt) -> [u64; 6] { p384_fp_mul(p384_test_words(x),P384_RR) }
+
+// The plain integer of a field element in Montgomery form.
+priv fn p384_test_plain(a: [u64; 6]) -> std.bigint.BigInt { p384_test_int(p384_fp_mul(a,P384_TEST_ONE)) }
+
+// k G as affine (x, y), for k not 0 mod n.
+priv fn p384_test_point(k: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) fails { std.DivByZero } {
+    let c = p384()
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let q = mul_add(c,k,g,std.bigint.BigInt.zero())?
+    let zi = inv_mod(q.z,c.p)?
+    let zi2 = mod_of(zi.mul(zi),c.p)?
+    (mod_of(q.x.mul(zi2),c.p)?, mod_of(q.y.mul(zi2).mul(zi),c.p)?)
+}
+
+// X || Y, or r || s: two 48-octet integers.
+priv fn p384_test_pair(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Vec<u8> {
+    let out = bytes_of(a,48)
+    for x in bytes_of(b,48) { out.push(x) }
+    out
+}
+
+test "the P-384 constants are the curve's" {
+    let c = p384()
+    let r = std.bigint.BigInt.one().shl(384)
+    assert p384_test_int(P384_P) == c.p
+    assert p384_test_int(P384_N) == c.n
+    assert p384_test_int(P384_ONE) == mod_of(r,c.p)?
+    assert p384_test_int(P384_RR) == mod_of(r.mul(r),c.p)?
+    assert p384_test_int(P384_N_ONE) == mod_of(r,c.n)?
+    assert p384_test_plain(P384_B) == c.b
+    assert p384_test_int(P384_P_MINUS_N) == c.p.sub(c.n)
+    // p (-1/p) and n (-1/n) are -1 mod 2^64.
+    assert P384_P[0].wrapping_mul(P384_P_INV) == std.u64.MAX
+    assert P384_N[0].wrapping_mul(P384_N_INV) == std.u64.MAX
+    // Entry k of the table is (2k + 1) G.
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let g2 = jac_double(c,g)?
+    let at = g.clone()
+    for k in 0..64 {
+        let zi = inv_mod(at.z,c.p)?
+        let zi2 = mod_of(zi.mul(zi),c.p)?
+        assert p384_test_plain(p384_ld6(P384_G_ODD,12 * k)) == mod_of(at.x.mul(zi2),c.p)?
+        assert p384_test_plain(p384_ld6(P384_G_ODD,12 * k + 6)) == mod_of(at.y.mul(zi2).mul(zi),c.p)?
+        at = jac_add(c,at,g2)?
+    }
+}
+
+test "the P-384 field and scalar arithmetic match std.bigint" {
+    let c = p384()
+    let one = std.bigint.BigInt.one()
+    let r = one.shl(384)
+    let p1 = c.p.sub(one)
+    let n1 = c.n.sub(one)
+    let state: u64 = 11
+    let values: Vec<std.bigint.BigInt> = [std.bigint.BigInt.zero(), one.clone(), std.bigint.BigInt.from_u64(2), p1.clone(), p1.sub(one), n1.clone(), c.n.clone(), n1.sub(one), c.n.add(one).shr(1), one.shl(383), one.shl(64), one.shl(127), one.shl(192), one.shl(320), std.bigint.BigInt.from_u64(3).shl(318), one.shl(128).sub(one), one.shl(384).sub(one.shl(320))]
+    for _ in 0..24 { values.push(mod_of(p384_test_int(p384_test_limbs(mut state)),c.p)?) }
+    let two = std.bigint.BigInt.from_u64(2)
+    for a in values {
+        // The last value is over p: only mod n below.
+        let af = mod_of(a,c.p)?
+        let am = p384_test_mont(af)
+        assert p384_test_plain(am) == af
+        assert p384_test_plain(p384_fp_sqr(am)) == mod_of(af.mul(af),c.p)?
+        assert p384_test_plain(p384_fp_neg(am)) == mod_of(c.p.sub(af),c.p)?
+        // 0 for 0, not p.
+        assert p384_is_zero(p384_fp_neg(am)) == af.is_zero()
+        assert mod_of(p384_test_plain(p384_fp_half(am)).mul(two),c.p)? == af
+        assert p384_is_zero(am) == af.is_zero()
+        for b in values {
+            let bf = mod_of(b,c.p)?
+            let bm = p384_test_mont(bf)
+            assert p384_test_plain(p384_fp_mul(am,bm)) == mod_of(af.mul(bf),c.p)?
+            assert p384_test_plain(p384_fp_add(am,bm)) == mod_of(af.add(bf),c.p)?
+            assert p384_test_plain(p384_fp_sub(am,bm)) == mod_of(af.sub(bf),c.p)?
+            assert p384_eq(am,bm) == (af == bf)
+            assert p384_lt(p384_test_words(a),p384_test_words(b)) == (a < b)
+            // Mod n: the Montgomery product of x and y is x y / R.
+            let x = mod_of(a,c.n)?
+            let y = mod_of(b,c.n)?
+            let xy = p384_test_int(p384_ord_mul(p384_test_words(x),p384_test_words(y)))
+            assert mod_of(xy.mul(r),c.n)? == mod_of(x.mul(y),c.n)?
+        }
+        // p384_ord_inv gives R / x for a plain x.
+        let x = mod_of(a,c.n)?
+        let inv = p384_test_int(p384_ord_mul(p384_ord_inv(p384_test_words(x)),P384_TEST_ONE))
+        if x.is_zero() { assert inv.is_zero() } else { assert inv == inv_mod(x,c.n)? }
+    }
+}
+
+test "P-384 scalar inverses multiply back to one" {
+    // (R / x) x / R = 1, for many x: the Euclid loop's every path.
+    let state: u64 = 12
+    for i in 0..3000 {
+        let x = p384_test_limbs(mut state)
+        // Short and sparse values too: few limbs, and long runs of zeros.
+        if i % 3 == 1 { x[5] = 0; x[4] = 0; x[3] = x[3] >> (i % 64) }
+        if i % 3 == 2 { x[0] = x[0] << (i % 64); x[1] = 0; x[2] = 0 }
+        if i % 7 == 0 { x[0] = 0 }
+        if p384_is_zero(x) || !p384_lt(x,P384_N) { continue }
+        assert p384_eq(p384_ord_mul(p384_ord_inv(x),x),P384_TEST_ONE)
+    }
+    // n - k 2^320: the first difference has five zero limbs below its
+    // top one, so negating it carries all the way up.
+    for k in 1u64..4u64 {
+        let x: [u64; 6] = [P384_N[0], P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5] - k]
+        assert p384_eq(p384_ord_mul(p384_ord_inv(x),x),P384_TEST_ONE)
+    }
+}
+
+test "p384_limbs reads big-endian integers under 2^384" {
+    assert p384_limbs([]) == .Some(P384_TEST_ZERO)
+    assert p384_limbs([0u8, 0, 0]) == .Some(P384_TEST_ZERO)
+    assert p384_limbs([1u8, 2]) == .Some([0x102u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+    assert p384_limbs([1u8, 0, 0, 0, 0, 0, 0, 0, 2]) == .Some([2u64, 1u64, 0u64, 0u64, 0u64, 0u64])
+    let b: Vec<u8> = Vec.new()
+    for i in 0..48 { b.push((i + 1).to_u8()) }
+    assert p384_limbs(b.view_of()) == .Some([0x292a2b2c2d2e2f30u64, 0x2122232425262728u64, 0x191a1b1c1d1e1f20u64, 0x1112131415161718u64, 0x090a0b0c0d0e0f10u64, 0x0102030405060708u64])
+    // Leading zeros do not count; a 49th significant octet is too many.
+    let long: Vec<u8> = [0u8, 0]
+    for x in b { long.push(x) }
+    assert p384_limbs(long.view_of()) == p384_limbs(b.view_of())
+    long[1] = 1
+    assert p384_limbs(long.view_of()) == .None
+}
+
+test "the P-384 non-adjacent forms add up to their scalars" {
+    let state: u64 = 13
+    let max = std.u64.MAX
+    let ks: Vec<[u64; 6]> = [P384_TEST_ZERO, P384_TEST_ONE, [max, max, max, max, max, max], [0u64, 0u64, 0u64, 0u64, 0u64, 0x8000000000000000u64], [max, 0u64, max, 0u64, max, 0u64], [0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64], [P384_N[0] - 1, P384_N[1], P384_N[2], P384_N[3], P384_N[4], P384_N[5]]]
+    for _ in 0..60 { ks.push(p384_test_limbs(mut state)) }
+    let two = std.bigint.BigInt.from_u64(2)
+    for k in ks {
+        for width in [2u64, 5, 8, 9] {
+            let naf: [i16; 385] = [0i16; 385]
+            let top = p384_wnaf(k,width,mut naf)
+            let sum = std.bigint.BigInt.zero()
+            let gap = width
+            for j in 0..385 {
+                let i = 384 - j
+                let d = naf[i].to_i64()
+                sum = sum.mul(two).add(std.bigint.BigInt.from_i64(d))
+                if d == 0 { gap = gap + 1 } else {
+                    assert i <= top
+                    // Odd, under 2^(width - 1) in size, and `width` apart.
+                    assert d % 2 != 0 && d < (1i64 << (width.to_i64() - 1)) && d > 0i64 - (1i64 << (width.to_i64() - 1))
+                    assert gap >= width - 1
+                    gap = 0
+                }
+            }
+            assert sum == p384_test_int(k)
+            assert naf[top] != 0 || p384_is_zero(k)
+        }
+    }
+}
+
+// Whether p384_mul_add gives the x that the std.bigint mul_add does for
+// u1 G + u2 (k G), infinity included.
+priv fn p384_test_mul_add(u1: std.bigint.BigInt, k: std.bigint.BigInt, u2: std.bigint.BigInt) -> bool fails { std.DivByZero } {
+    let c = p384()
+    let (qx, qy) = p384_test_point(k)?
+    let q = Jac { x: qx.clone(), y: qy.clone(), z: std.bigint.BigInt.one() }
+    let want = jac_x(c,mul_add(c,u1,q,u2)?)?
+    let got = p384_mul_add(p384_test_words(u1),p384_test_mont(qx),p384_test_mont(qy),p384_test_words(u2))
+    match want {
+        .None => p384_is_zero(got.z)
+        // The affine x is X / Z^2.
+        .Some(x) => !p384_is_zero(got.z) && p384_eq(p384_fp_mul(p384_test_mont(x),p384_fp_sqr(got.z)),got.x)
+    }
+}
+
+test "P-384 u1 G + u2 Q matches std.bigint" {
+    let c = p384()
+    let n1 = c.n.sub(std.bigint.BigInt.one())
+    let zero = std.bigint.BigInt.zero()
+    let one = std.bigint.BigInt.one()
+    // Infinity, sums that double a table entry or cancel it, and Q a small
+    // multiple of G, so that the two tables hold the same points.
+    assert p384_test_mul_add(zero,one,zero)?
+    assert p384_test_mul_add(one,one,zero)?
+    assert p384_test_mul_add(zero,one,one)?
+    assert p384_test_mul_add(one,one,one)?
+    assert p384_test_mul_add(p256_test_of(2),one,zero)?
+    assert p384_test_mul_add(n1,one,zero)?
+    assert p384_test_mul_add(n1,one,one)?
+    assert p384_test_mul_add(one,n1,one)?
+    assert p384_test_mul_add(p256_test_of(5),n1,p256_test_of(5))?
+    assert p384_test_mul_add(p256_test_of(7),one,p256_test_of(9))?
+    assert p384_test_mul_add(p256_test_of(17),p256_test_of(3),p256_test_of(5))?
+    assert p384_test_mul_add(p256_test_of(15),p256_test_of(15),one)?
+    assert p384_test_mul_add(p256_test_of(127),p256_test_of(127),n1)?
+    assert p384_test_mul_add(one,p256_test_of(2),zero)?
+    assert p384_test_mul_add(zero,p256_test_of(12345),n1)?
+    assert p384_test_mul_add(n1,p256_test_of(12345),n1)?
+    assert p384_test_mul_add(one.shl(128),one,one.shl(300))?
+    assert p384_test_mul_add(p256_test_of(std.u64.MAX),p256_test_of(77),p256_test_of(0xffffffff))?
+    // Q = (2/3) G: with u1 = 2 and u2 = 3 the sum so far, 2 G, is the
+    // table's 3 Q when it is added (a doubling), and with Q negated it is
+    // minus that (infinity).
+    let k = mod_of(p256_test_of(2).mul(inv_mod(p256_test_of(3),c.n)?),c.n)?
+    assert p384_test_mul_add(p256_test_of(2),k,p256_test_of(3))?
+    assert p384_test_mul_add(p256_test_of(2),c.n.sub(k),p256_test_of(3))?
+    let state: u64 = 14
+    for _ in 0..8 {
+        let u1 = mod_of(p384_test_int(p384_test_limbs(mut state)),c.n)?
+        let k = mod_of(p384_test_int(p384_test_limbs(mut state)),n1)?.add(one)
+        let u2 = mod_of(p384_test_int(p384_test_limbs(mut state)),c.n)?
+        assert p384_test_mul_add(u1,k,u2)?
+    }
+}
+
+test "P-384 verification agrees with std.bigint" {
+    let c = p384()
+    let n1 = c.n.sub(std.bigint.BigInt.one())
+    let one = std.bigint.BigInt.one()
+    let state: u64 = 15
+    for round in 0..4 {
+        // A key d and its point, a message, and a signature with nonce k.
+        let d = mod_of(p384_test_int(p384_test_limbs(mut state)),n1)?.add(one)
+        let k = mod_of(p384_test_int(p384_test_limbs(mut state)),n1)?.add(one)
+        let (qx, qy) = p384_test_point(d)?
+        let data: Vec<u8> = Vec.new()
+        for i in 0..(round * 7 + 1) { data.push((p256_test_next(mut state) >> (i % 8)).to_u8()) }
+        let e = bigint_of(std.crypto.sha384(data.view_of()))
+        let (rx, _ry) = p384_test_point(k)?
+        let r = mod_of(rx,c.n)?
+        let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
+        if r.is_zero() || s.is_zero() { continue }
+        let key = p384_test_pair(qx,qy)
+        let sig = p384_test_pair(r,s)
+        assert p256_test_code(p384_check(key.view_of(),data.view_of(),sig.view_of())) == 0
+        // The signature, key and message changed in turn: the two agree on
+        // each, and a high s still verifies.
+        let sigs: Vec<Vec<u8>> = [sig.clone(), p384_test_pair(r,c.n.sub(s)), p384_test_pair(mod_of(r.add(one),c.n)?,s), p384_test_pair(r,mod_of(s.add(one),c.n)?), p384_test_pair(std.bigint.BigInt.zero(),s), p384_test_pair(r,std.bigint.BigInt.zero()), p384_test_pair(c.n,s), p384_test_pair(r,c.n), p384_test_pair(s,r)]
+        // Odd lengths and padded halves, as miekg splits them.
+        let cut = sig.clone()
+        let _ = cut.pop()?
+        sigs.push(cut)
+        let padded: Vec<u8> = [0u8]
+        for x in bytes_of(r,48) { padded.push(x) }
+        padded.push(0)
+        for x in bytes_of(s,48) { padded.push(x) }
+        sigs.push(padded)
+        sigs.push(Vec.new())
+        let keys: Vec<Vec<u8>> = [key.clone(), p384_test_pair(qx,c.p.sub(qy)), p384_test_pair(qx,mod_of(qy.add(one),c.p)?), p384_test_pair(std.bigint.BigInt.zero(),std.bigint.BigInt.zero()), p384_test_pair(c.p,qy), bytes_of(qx,48), Vec.new()]
+        let other = data.clone()
+        other.push(1)
+        for kb in keys {
+            for sb in sigs {
+                for m in [data.view_of(), other.view_of()] {
+                    let want = p256_test_code(ecdsa_bigint_check(ECDSAP384SHA384,kb.view_of(),m,sb.view_of()))
+                    assert p256_test_code(p384_check(kb.view_of(),m,sb.view_of())) == want
+                    assert p256_test_code(ecdsa_check(ECDSAP384SHA384,kb.view_of(),m,sb.view_of())) == want
+                }
+            }
+        }
+        // The first key and signature verify, and only they do with the
+        // first key and message.
+        assert p256_test_code(ecdsa_bigint_check(ECDSAP384SHA384,key.view_of(),data.view_of(),sig.view_of())) == 0
+        assert p256_test_code(p384_check(key.view_of(),other.view_of(),sig.view_of())) == 2
+    }
+}
+
+test "P-384 u1 G + u2 Q at infinity does not verify" {
+    // With Q = d G and e = -r d mod n, u1 G + u2 Q is (e + r d) / s G, at
+    // infinity for any s.
+    let c = p384()
+    let d = std.bigint.BigInt.from_u64(0x1234567)
+    let (qx, qy) = p384_test_point(d)?
+    let r = std.bigint.BigInt.from_u64(0x89abcdef)
+    let s = std.bigint.BigInt.from_u64(0x13579)
+    let e = mod_of(c.n.sub(mod_of(r.mul(d),c.n)?),c.n)?
+    assert !p384_verify(p384_test_words(qx),p384_test_words(qy),p384_test_words(r),p384_test_words(s),p384_test_words(e))
+    assert !ecdsa_math(c,qx,qy,r,s,bytes_of(e,48).view_of())?
+}
+
+test "P-384 reduces a hash of n or more" {
+    // A signature over the hash e verifies over e + n too, which is still
+    // under 2^384: the hash is taken mod n.
+    let c = p384()
+    let one = std.bigint.BigInt.one()
+    let d = std.bigint.BigInt.from_u64(0x7654321)
+    let k = std.bigint.BigInt.from_u64(0xfedcba987)
+    let e = std.bigint.BigInt.from_u64(0x1234567)
+    let (qx, qy) = p384_test_point(d)?
+    let (rx, _ry) = p384_test_point(k)?
+    let r = mod_of(rx,c.n)?
+    let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
+    for (hash, want) in [(e.clone(), true), (e.add(c.n), true), (e.add(one), false), (e.add(c.n).add(one), false)] {
+        assert p384_verify(p384_test_words(qx),p384_test_words(qy),p384_test_words(r),p384_test_words(s),p384_test_words(hash)) == want
+        assert ecdsa_math(c,qx,qy,r,s,bytes_of(hash,48).view_of())? == want
+    }
+}

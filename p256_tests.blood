@@ -1,7 +1,7 @@
 namespace dns
 
 // The fixed-limb P-256 verifier of p256.blood against the `std.bigint`
-// one of ecdsa.blood, which it replaced for algorithm 13 and which the
+// one of ecdsa_bigint_tests.blood, which it replaced and which the
 // RFC 6605 and miekg cases of ecdsa_tests.blood were first checked with:
 // the field and scalar arithmetic, u1 G + u2 Q and whole verifications
 // must agree, on fixed edge cases and on values from a seeded generator.
@@ -103,6 +103,8 @@ test "the P-256 field and scalar arithmetic match std.bigint" {
         assert p256_test_plain(am) == a
         assert p256_test_plain(p256_fp_sqr(am)) == mod_of(a.mul(a),c.p)?
         assert p256_test_plain(p256_fp_neg(am)) == mod_of(c.p.sub(a),c.p)?
+        // 0 for 0, not p.
+        assert p256_is_zero(p256_fp_neg(am)) == a.is_zero()
         assert mod_of(p256_test_plain(p256_fp_half(am)).mul(two),c.p)? == a
         assert p256_is_zero(am) == a.is_zero()
         for b in values {
@@ -136,6 +138,12 @@ test "P-256 scalar inverses multiply back to one" {
         if i % 3 == 2 { x[0] = x[0] << (i % 64); x[1] = 0 }
         if i % 7 == 0 { x[0] = 0 }
         if p256_is_zero(x) || !p256_lt(x,P256_N) { continue }
+        assert p256_eq(p256_ord_mul(p256_ord_inv(x),x),[1u64, 0u64, 0u64, 0u64])
+    }
+    // n - k 2^192: the first difference has three zero limbs below its
+    // top one, so negating it carries all the way up.
+    for k in 1u64..4u64 {
+        let x: [u64; 4] = [P256_N[0], P256_N[1], P256_N[2], P256_N[3] - k]
         assert p256_eq(p256_ord_mul(p256_ord_inv(x),x),[1u64, 0u64, 0u64, 0u64])
     }
 }
@@ -305,4 +313,22 @@ test "P-256 u1 G + u2 Q at infinity does not verify" {
     let e = mod_of(c.n.sub(mod_of(r.mul(d),c.n)?),c.n)?
     assert !p256_verify(p256_test_words(qx),p256_test_words(qy),p256_test_words(r),p256_test_words(s),p256_test_words(e))
     assert !ecdsa_math(c,qx,qy,r,s,bytes_of(e,32).view_of())?
+}
+
+test "P-256 reduces a hash of n or more" {
+    // A signature over the hash e verifies over e + n too, which is still
+    // under 2^256: the hash is taken mod n.
+    let c = p256()
+    let one = std.bigint.BigInt.one()
+    let d = std.bigint.BigInt.from_u64(0x7654321)
+    let k = std.bigint.BigInt.from_u64(0xfedcba987)
+    let e = std.bigint.BigInt.from_u64(0x1234567)
+    let (qx, qy) = p256_test_point(d)?
+    let (rx, _ry) = p256_test_point(k)?
+    let r = mod_of(rx,c.n)?
+    let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
+    for (hash, want) in [(e.clone(), true), (e.add(c.n), true), (e.add(one), false), (e.add(c.n).add(one), false)] {
+        assert p256_verify(p256_test_words(qx),p256_test_words(qy),p256_test_words(r),p256_test_words(s),p256_test_words(hash)) == want
+        assert ecdsa_math(c,qx,qy,r,s,bytes_of(hash,32).view_of())? == want
+    }
 }

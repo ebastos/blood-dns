@@ -1,0 +1,653 @@
+namespace dns
+
+// ECDSA P-384 verification on fixed 384-bit arithmetic, for
+// `ecdsa_check`: p256.blood's method on six limbs, with the same outcomes
+// as the `std.bigint` verifier it replaced (ecdsa_bigint_tests.blood,
+// Go's `ecdsa.Verify`), about thirteen times faster.
+// Field and scalar values are six little-endian 64-bit limbs in
+// Montgomery form; u1 G + u2 Q is one pass over both scalars'
+// non-adjacent forms, with the odd multiples of G precomputed below, and
+// the final x is compared without a division. Verification only: every
+// input is public, so the code branches on values and is not
+// constant-time. It must not be used to sign.
+
+// p, -1/p mod 2^64, and R mod p, R^2 mod p and b R mod p (R = 2^384).
+priv const P384_P: [u64; 6] = [0x00000000ffffffffu64, 0xffffffff00000000u64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64]
+priv const P384_P_INV: u64 = 0x0000000100000001u64
+priv const P384_ONE: [u64; 6] = [0xffffffff00000001u64, 0x00000000ffffffffu64, 0x0000000000000001u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64]
+priv const P384_RR: [u64; 6] = [0xfffffffe00000001u64, 0x0000000200000000u64, 0xfffffffe00000000u64, 0x0000000200000000u64, 0x0000000000000001u64, 0x0000000000000000u64]
+priv const P384_B: [u64; 6] = [0x081188719d412dccu64, 0xf729add87a4c32ecu64, 0x77f2209b1920022eu64, 0xe3374bee94938ae2u64, 0xb62b21f41f022094u64, 0xcd08114b604fbff9u64]
+// The group order n, -1/n mod 2^64 and R mod n.
+priv const P384_N: [u64; 6] = [0xecec196accc52973u64, 0x581a0db248b0a77au64, 0xc7634d81f4372ddfu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64]
+priv const P384_N_INV: u64 = 0x6ed46089e88fdc45u64
+priv const P384_N_ONE: [u64; 6] = [0x1313e695333ad68du64, 0xa7e5f24db74f5885u64, 0x389cb27e0bc8d220u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64]
+// p - n: an x under it has x + n under p too.
+priv const P384_P_MINUS_N: [u64; 6] = [0x1313e696333ad68cu64, 0xa7e5f24cb74f5885u64, 0x389cb27e0bc8d21fu64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64]
+// The odd multiples (2k + 1) G, k = 0..63, as affine x then y in Montgomery form.
+priv const P384_G_ODD: [u64; 768] = [
+    0x3dd0756649c0b528u64, 0x20e378e2a0d6ce38u64, 0x879c3afc541b4d6eu64, 0x6454868459a30effu64, 0x812ff723614ede2bu64, 0x4d3aadc2299e1513u64, 0x23043dad4b03a4feu64, 0xa1bfa8bf7bb4a9acu64, 0x8bade7562e83b050u64, 0xc6c3521968f4ffd9u64, 0xdd8002263969a840u64, 0x2b78abc25a15c5e9u64,
+    0x05e4dbe6c1dc4073u64, 0xc54ea9fff04f779cu64, 0x6b2034e9a170ccf0u64, 0x3a48d732d51c6c3eu64, 0xe36f7e2d263aa470u64, 0xd283fe68e7c1c3acu64, 0x7e284821c04ee157u64, 0x92d789a77ae0e36du64, 0x132663c04ef67446u64, 0x68012d5ad2e1d0b4u64, 0xf6db68b15102b339u64, 0x465465fc983292afu64,
+    0xbb595eba68f1f0dfu64, 0xc185c0cbcc873466u64, 0x7f1eb1b5293c703bu64, 0x60db2cf5aacc05e6u64, 0xc676b987e2e8e4c6u64, 0xe1bb26b11d178ffbu64, 0x2b694ba07073fa21u64, 0x22c16e2e72f34566u64, 0x80b61b3101c35b99u64, 0x4b237faf982c0411u64, 0xe6c5944024de236du64, 0x4db1c9d6e209e4a3u64,
+    0xdf13b9d17d69222bu64, 0x4ce6415f874774b1u64, 0x731edcf8211faa95u64, 0x5f4215d1659753edu64, 0xf893db589db2df55u64, 0x932c9f811c89025bu64, 0x0996b2207706a61eu64, 0x135349d5a8641c79u64, 0x65aad76f50130844u64, 0x0ff37c0401fff780u64, 0xf57f238e693b0706u64, 0xd90a16b6af6c9b3eu64,
+    0x2f5d200e2353b92fu64, 0xe35d87293fd7e4f9u64, 0x26094833a96d745du64, 0xdc351dc13cbfff3fu64, 0x26d464c6dad54d6au64, 0x5cab1d1d53636c6au64, 0xf2813072b18ec0b0u64, 0x3777e270d742aa2fu64, 0x27f061c7033ca7c2u64, 0xa6ecaccc68ead0d8u64, 0x7d9429f4ee69a754u64, 0xe770633431e8f5c6u64,
+    0xc7708b19b68b8c7du64, 0x4532077c44377abau64, 0x0dcc67706cdad64fu64, 0x01b8bf56147b6602u64, 0xf8d89885f0561d79u64, 0x9c19e9fc7ba9c437u64, 0x764eb146bdc4ba25u64, 0x604fe46bac144b83u64, 0x3ce813298a77e780u64, 0x2e070f36fe9e682eu64, 0x41821d0c3a53287au64, 0x9aa62f9f3533f918u64,
+    0x9b7aeb7e75ccbdfbu64, 0xb25e28c5f6749a95u64, 0x8a7a8e4633b7d4aeu64, 0xdb5203a8d9c1bd56u64, 0xd2657265ed22df97u64, 0xb51c56e18cf23c94u64, 0xf4d394596c3d812du64, 0xd8e88f1a87cae0c2u64, 0x789a2a48cf4d0fe3u64, 0xb7feac2dfec38d60u64, 0x81fdbd1c3b490ec3u64, 0x4617adb7cc6979e1u64,
+    0x446ad8884709f4a9u64, 0x2b7210e2ec3dabd8u64, 0x83ccf19550e07b34u64, 0x59500917789b3075u64, 0x0fc01fd4eb085993u64, 0xfb62d26f4903026bu64, 0x2309cc9d6fe989bbu64, 0x61609cbd144bd586u64, 0x4b23d3a0de06610cu64, 0xdddc2866d898f470u64, 0x8733fc41400c5797u64, 0x5a68c6fed0bc2716u64,
+    0x8903e1304b4a3cd0u64, 0x3ea4ea4c8ff1f43eu64, 0xe6fc3f2af655a10du64, 0x7be3737d524ffefcu64, 0x9f6928555330455eu64, 0x524f166ee475ce70u64, 0x3fcc69cd6c12f055u64, 0x4e23b6ffd5b9c0dau64, 0x49ce6993336bf183u64, 0xf87d6d854a54504au64, 0x25eb5df1b3c2677au64, 0xac37986f55b164c9u64,
+    0x82a2ed4abaa84c08u64, 0x22c4cc5f41a8c912u64, 0xca109c3b154aad5eu64, 0x23891298fc38538eu64, 0xb3b6639c539802aeu64, 0xfa0f1f450390d706u64, 0x46b78e5db0dc21d0u64, 0xa8c72d3cc3da2eacu64, 0x9170b3786ff2f643u64, 0x3f5a799bb67f30c3u64, 0x15d1dc778264b672u64, 0xa1d47b23e9577764u64,
+    0x08265e510422ce2fu64, 0x88e0d496dd2f9e21u64, 0x30128aa06177f75du64, 0x2e59ab62bd9ebe69u64, 0x1b1a0f6c5df0e537u64, 0xab16c626dac012b5u64, 0x8014214b008c5de7u64, 0xaa740a9e38f17beau64, 0x262ebb498a149098u64, 0xb454111e8527cd59u64, 0x266ad15aacea5817u64, 0x21824f411353ccbau64,
+    0xd1b4e74d12e3683bu64, 0x990ed20b569b8ef6u64, 0xb9d3dd25429c0a18u64, 0x1c75b8ab2a351783u64, 0x61e4ca2b905432f0u64, 0x80826a69eea8f224u64, 0x7fc33a6bec52abadu64, 0x0bcca3f0a65e4813u64, 0x7ad8a132a527cebeu64, 0xf0138950eaf22c7eu64, 0x282d2437566718c1u64, 0x9dfccb0de2212559u64,
+    0x1e93722758ce3b83u64, 0xbb280dfa3cb3fb36u64, 0x57d0f3d2e2be174au64, 0x9bd51b99208abe1eu64, 0x3809ab50de248024u64, 0xc29c6e2ca5bb7331u64, 0x9944fd2e61124f05u64, 0x83ccbc4e9009e391u64, 0x01628f059424a3ccu64, 0xd6a2f51dea8e4344u64, 0xda3e1a3d4cebc96eu64, 0x1fe6fb42e97809dcu64,
+    0xa04482d2467d66e4u64, 0xcf1912934d78291du64, 0x8e0d4168482396f9u64, 0x7228e2d5d18f14d0u64, 0x2f7e8d509c6a58feu64, 0xe8ca780e373e5aecu64, 0x42aad1d61b68e9f8u64, 0x58a6d7f569e2f8f4u64, 0xd779adfe31da1beau64, 0x7d26540638c85a85u64, 0x67e67195d44d3cdfu64, 0x17820a0bc5134ed7u64,
+    0x019d6ac5d3021470u64, 0x25846b66780443d6u64, 0xce3c15ed55c97647u64, 0x3dc22d490e3feb0fu64, 0x2065b7cba7df26e4u64, 0xc8b00ae8187cea1fu64, 0x1a5284a0865dded3u64, 0x293c164920c83de2u64, 0xab178d26cce851b3u64, 0x8e6db10b404505fbu64, 0xf6f57e7190c82033u64, 0x1d2a1c015977f16cu64,
+    0xa39c89317c8906a4u64, 0xb6e7ecdd9e821ee6u64, 0x2ecf8340f0df4fe6u64, 0xd42f7dc953c14965u64, 0x1afb51a3e3ba8285u64, 0x6c07c4040a3305d1u64, 0xdab83288127fc1dau64, 0xbc0a699b374c4b08u64, 0x402a9bab42eb20ddu64, 0xd7dd464f045a7a1cu64, 0x5b3d0d6d36beecc4u64, 0x475a3e756398a19du64,
+    0x61333a382fb3ba63u64, 0xdf330d9d5b943c86u64, 0xbbc7c7ee955ef3afu64, 0xda631fc160f09efbu64, 0x68af622641d5c400u64, 0xcc9e97a46c833e9du64, 0x7fd73e8e3a625e76u64, 0x13bf6124c209e55eu64, 0x08467cea48b90b91u64, 0x8a416eb9bb6f0abau64, 0x6fcc93a1b8c31072u64, 0xa7fd2b619057dad7u64,
+    0x58a5b5433720ec9bu64, 0xbb3800d52d7c2fb4u64, 0x4a508620dde6bd0au64, 0x65f16273a02583fdu64, 0x832bd8e34fc78523u64, 0xd6149f75e9417bc6u64, 0xfeb026e93deeb52au64, 0x0ce18088a55e0956u64, 0x50018998988092a2u64, 0x22f19fab28f35eeeu64, 0xac8a877f52ccd35cu64, 0xb13a8ad830e23f26u64,
+    0x0202d57de44f61a3u64, 0x4027704bb5630ef2u64, 0xa129e2dff5b54a5du64, 0xacb60a7597482b86u64, 0x9261ede87ef27114u64, 0x1eba28f3defc58b5u64, 0x6c91c0c98be5589eu64, 0x2f1643d514594beeu64, 0x2ea912435d2ca034u64, 0xb50649a894047d1fu64, 0x284fcbb5638ca337u64, 0xfa0e07b7fe85bf85u64,
+    0x7d894f80506e0e42u64, 0xd984244a8e3d2c46u64, 0x6d7edf642b7f006fu64, 0x36a1cd6dde9b6230u64, 0xc9985040b76c0665u64, 0x587df4d6b89b1fc2u64, 0x4c0638476a71ae7au64, 0x7b2b0ab3e8294747u64, 0x345c553ab53153b8u64, 0xb646e453436d9fe2u64, 0x1a95355f1cd60340u64, 0x2d7bc128074968fbu64,
+    0xad148e87bca6d14cu64, 0x41dfd24d456a201eu64, 0x73a82933a80d68f3u64, 0x89746c8d852ca035u64, 0xe3bc778895fd71aeu64, 0x8764cd2cda92245du64, 0xa2fe2c4782eb23e2u64, 0x5ac762e00f3c9d6eu64, 0x57860ce121646f31u64, 0xbdc9d6c34f9f589au64, 0x679952c7d193272eu64, 0x82ea702eeb18f1c5u64,
+    0x37fa935500846d44u64, 0x09112fc50578bc8cu64, 0xdad9f5b239c4943du64, 0x7314f5f0416dbd86u64, 0x5cf095a901fefb56u64, 0x35178bad22dab393u64, 0xcf79fc1b36baf1a7u64, 0x1b7ee42d749e5498u64, 0xbce78aa9ede314bbu64, 0xaaf8e0f6bd0628dfu64, 0xa974b09415cbf948u64, 0x8f3f1f63c9632b78u64,
+    0xd4c411564fddda5bu64, 0xd4af65c673ad9112u64, 0xffe8e0bb39eb8f59u64, 0xb0040c0e8d6fcf13u64, 0x99e1c0c61f2bb599u64, 0x9c94c858b2ac3405u64, 0x8f8878d76eeed85du64, 0x62b2f54351fcca3fu64, 0xeb3b44a9e5b56918u64, 0x16f96676b7234e93u64, 0x17477722bd2af19eu64, 0x42eb2979db83a485u64,
+    0x6f888f7df0c668cau64, 0x65c788785f0dc66cu64, 0xbfb185125f5b07a0u64, 0x780abff7d878acd0u64, 0x504f21b1570cf950u64, 0xea5b37c5da233371u64, 0x487ae8bd22437ed1u64, 0x9c701758249cf9b7u64, 0xf86562a898fb34ffu64, 0xdfeea1a265e0fc91u64, 0xeef006912e20fc23u64, 0xac9dfec7dfa72a8bu64,
+    0xfa5c3aef697136c6u64, 0x8ea5af63a5ea6fb8u64, 0xa669156542e365a4u64, 0x47c56c115b6e3386u64, 0x1197832bcea03f56u64, 0x0b470bb250e4ea9eu64, 0x3113c74313b25712u64, 0x8d6c174ed2497d48u64, 0xfc4486ee49c9ebe8u64, 0x2487edd57f82bdd3u64, 0x771e64415b57be2fu64, 0x2d1cc518e28b2bdbu64,
+    0x2c4ccac72070ac8du64, 0x1947c0caec4a22b8u64, 0xa5e0fb598c5a78d9u64, 0x464ae8d241a84de7u64, 0x3dba16e9daaabc27u64, 0x16634a504f35cb3cu64, 0xadc18bf9b16ec84fu64, 0x324d067e7359dd35u64, 0xdaeac0c3570543f0u64, 0x0b2240003c887d36u64, 0xc69489e2373f1a0du64, 0x518b047dcbaa0d97u64,
+    0x3b1bddc6fbde49efu64, 0xdaed7c268a0915ccu64, 0x0b0110610f0422a2u64, 0xcf485c74a7c54b16u64, 0x642ec4e615c3aae2u64, 0xa8ba8f10e0f383eau64, 0x2a2054b495618501u64, 0xebec6442089efa8bu64, 0x5786a19a4e2fa83eu64, 0xd2c71ad139069963u64, 0xadc93d9a481765e2u64, 0xedf2e3eb7ecc9485u64,
+    0xbcab5f60069f3367u64, 0xfd6622bc1718ec3cu64, 0xa4fb7867e3a142d6u64, 0x6078d8bf085faeb3u64, 0xfa5cbfda60f4554fu64, 0xb3fcd5d1690cd408u64, 0x4ebdee7d281f7884u64, 0x82af23aa180a63a7u64, 0x8de3107c3d079f61u64, 0x17c6b5cbbe2334f8u64, 0x6a91e73997d0fa06u64, 0x7460257314ceeed4u64,
+    0xb14ba61cf97f865cu64, 0x73bae4c1694b8b0du64, 0xa14967dfac4bbf62u64, 0x1e9dd1509bf446e0u64, 0xc052f3eb1c99ceefu64, 0x814d7fa07a78c189u64, 0xa101a483ab74b05du64, 0x7788c258a1737b65u64, 0x0d60bab7e809a13cu64, 0x8f427bc473c81d5bu64, 0xd2e130552952c1fcu64, 0x0a823b9a4b26df63u64,
+    0xaf467ce227bf64c9u64, 0xdfca6897f929974cu64, 0x64473b595c322738u64, 0x96a917cf1ed0e315u64, 0x3703435b0de64db9u64, 0x9ba039679267b646u64, 0xdf0c2aae3a522fbeu64, 0x41bdb741b335eff0u64, 0xaccf2edd7b059703u64, 0x6fb34b3028463cceu64, 0x96d9ba0bd9e3ca19u64, 0xff336f12504655c1u64,
+    0x48da1fd3fc60a6e0u64, 0x54fb5a34222241e8u64, 0x6035e34f772ae080u64, 0x5ff77ff2332982d0u64, 0x2366467300fe51fdu64, 0xc93ea049ef6ba006u64, 0x6640f1177d381266u64, 0x394d32cd6ae9f4acu64, 0xe6a7885370d303ebu64, 0x0dda19ffe5275767u64, 0xb0a6c77201466d23u64, 0xc4cc11451fc69829u64,
+    0xc5c0e6d7aaed89c0u64, 0x6ce8ead6149a1896u64, 0x7a50f7458c949f8fu64, 0xcd7e35f76e2b71aau64, 0xf6159e519a049f7au64, 0x1c9bf0b0f1e52d1eu64, 0x3bb6c1f518202c80u64, 0x8d3a5f621ecd7b1au64, 0x3bb034e888d17f19u64, 0xdc89bd4997d4048du64, 0xf5af7b8e3735df22u64, 0x52bb3712a0a689e8u64,
+    0x8e469454839b9679u64, 0xbecda43b0d1d279fu64, 0xcf9edc15edb63c80u64, 0x4597ec8abdd5f002u64, 0x8b0350b2650b2253u64, 0xb84c3a6a5fd4266fu64, 0x0e16d83d30fc79f9u64, 0xb6a487833ad995d3u64, 0xab784b2cde2bc266u64, 0x19763d6d889d66ddu64, 0xa2866c24c8f9f087u64, 0xea6f2528a55bb1c9u64,
+    0x6efc5cbc8b1772cau64, 0xeac7dd3b0b634f68u64, 0x65d75edaa55d6185u64, 0x556e637e6ef3d8f7u64, 0xf9af3e4d90909d25u64, 0xe462ca48e153035au64, 0x52763b7b0a109ed1u64, 0x104ab1a642785d06u64, 0x1a7e35ed3f59e4bcu64, 0x5990b746c6ebc003u64, 0x096a6bf01362c5f9u64, 0x8322cb8aac794994u64,
+    0xf8d3df74670c2752u64, 0x5ccb2859a1115e28u64, 0xcc66c8aa0f19981bu64, 0xd4bcc8b125abfd65u64, 0x2c86ee164fdd3ccau64, 0x59d65d78a3f735f4u64, 0x035ade287c0c55ceu64, 0x57769d6245d3994du64, 0xd13ae4892bd423a4u64, 0x0aceee4882ed66bcu64, 0x6f2c9e8b73167a32u64, 0xfbcd0100271dbd7au64,
+    0xc42ece45effefcb1u64, 0xbf5731b3abb11441u64, 0x93ba15cfe58d0a92u64, 0x27bbde143508ac54u64, 0x2b123738fe255ddau64, 0x0b4faa5a537ecd70u64, 0x6a44d084ddec83c6u64, 0x86793c4d0801523du64, 0x154f285025b3e319u64, 0x2144daf1ce64373au64, 0xbdb924ee07139566u64, 0xf9a7ea28732ad01cu64,
+    0x43385c32d851a702u64, 0xa9c2a9b11de8963bu64, 0x5b8d230bdf8b9b24u64, 0x9029a9252d3731c2u64, 0xb08db04de8caa7d2u64, 0xb89d83e72bf4673cu64, 0xa8fd39bfe1f24424u64, 0x9f89b6d6e1e8d616u64, 0xaf9fc87b4f1d216eu64, 0x04e21e0392265a59u64, 0x0b15740387b86373u64, 0x6f65af3b7c98a162u64,
+    0x6b5d4014867303deu64, 0xc8cbc40a420ab7efu64, 0x5b28cf8991549a96u64, 0x5d4631b4392f8f66u64, 0x4a7ee23df367b5c8u64, 0xa1e0ae0fe6ca7a15u64, 0x2a655ee1139fa27cu64, 0xa531c2c450fab901u64, 0x6762ab69430aed71u64, 0x64e239e3f0402e1du64, 0xd7870042957fe445u64, 0xfd42d862417d6562u64,
+    0x9f2134c12a501a3fu64, 0x114a9b40334793a7u64, 0x27ccb6c0212a6125u64, 0x0ca930b998ce78a3u64, 0x742e060b28a12627u64, 0x63d23607fa5c9816u64, 0x774dcba4ec1f91dcu64, 0x34cd7e2ef34d1d23u64, 0x1500850e49fd3c3du64, 0xdd03950030c9cfb2u64, 0xce61c3e5572941a6u64, 0xd44b1075302cfd2eu64,
+    0xca11d9d4e9a6c224u64, 0x2cdac248c3b74585u64, 0xe58901a204ca5571u64, 0x491c312dd15d01f0u64, 0xb3cc818a7069cb7cu64, 0x23b245a5d53912dau64, 0x30f7838ba6b0b163u64, 0xa052eb3e32775552u64, 0x403243e9eeb95ec1u64, 0x617b301b08632eb3u64, 0x941c66c9f30281f9u64, 0x4b9728f81d7ab255u64,
+    0x3cbdd3cbdb06f682u64, 0xde45473e86c08785u64, 0xd8cb3560e07b1bfbu64, 0xf2c3118feaf138afu64, 0x11238a859f436fafu64, 0x0984c2e37cdf344fu64, 0xe1083c17c382584fu64, 0x959a14d4736fa240u64, 0x56add2f018f2637du64, 0x01047a5ee5dd278du64, 0x5de38d63ae2706a7u64, 0x9dd7b7609745b87eu64,
+    0x8e61f0bf44e94071u64, 0x44cf847ed2f05eb4u64, 0x8487aa0d4a6694ebu64, 0xeeb88ca1c7a4aab5u64, 0xc25baa03520a8926u64, 0xa075b16ac03d7805u64, 0xc357a48a13d970c3u64, 0x4e3c13706009643eu64, 0xcf21a95749e60429u64, 0x0aa262ba2251bcdau64, 0xb72a7cd0563c78e4u64, 0x773dfeda69ce1cf9u64,
+    0x935d2cdf9b06762du64, 0x2148bbb88207255au64, 0x7bbdcadd053153d8u64, 0xd953aaff73256a57u64, 0xb0a08fe1114e6f01u64, 0xc835025446e64d4du64, 0xe7cfbad800dbc157u64, 0x392aae0271fbe969u64, 0x7422a72a0bebe314u64, 0xc3d455d22caf52f2u64, 0xa231839fe2895195u64, 0x6c218d92c993f213u64,
+    0x4f11a02e4aa0372eu64, 0x5942473010967775u64, 0xdf0ec1ba8b809195u64, 0xf30a928d9a3c3af1u64, 0xc4840320387b6b2eu64, 0x1c1b3417a500bb22u64, 0x690ee6c7bf3266f2u64, 0x18246d74a7909681u64, 0xdedf2454f984a88fu64, 0x31944175e7559f09u64, 0xbdac81880e7b4db7u64, 0x9f046faee996fe68u64,
+    0x0c62094b2d71d4acu64, 0x18a49fdc4bf163e0u64, 0x463df30b0096721fu64, 0x67d3644ac8e55b7bu64, 0xd63dd29d19e0e2b6u64, 0xd0d105de164b7361u64, 0xe5865c4e0217188eu64, 0x7861b71b2093cf7eu64, 0x65ccf0512daa253cu64, 0x147701090b4de4c0u64, 0x1d28243540b962d9u64, 0x01c7e939b8df37f3u64,
+    0x5dea409c9cba0858u64, 0x35c2421b14ae3f63u64, 0xa4f6e534bbc2618au64, 0xb04b977d42d74f5fu64, 0xe7e7382759dc3eb7u64, 0xeb0f52348bf223b0u64, 0x991c51670fc75158u64, 0xd012811a3fde2c6du64, 0x09d0b3319236343du64, 0xcb78e0c863a2cba0u64, 0x0b09b3bd9ab88478u64, 0x47cac703f116c6e2u64,
+    0xebd14d71e32d80afu64, 0x1b1cc24f5380675eu64, 0x1c634764b16142cdu64, 0x7a3545de7cfdb00eu64, 0x2df91689cfd15154u64, 0x813355b3430aa2d7u64, 0x16dce2c985f2ca7eu64, 0xd9e303f7e03abb79u64, 0xfe7ca8103cb06698u64, 0x572a425b71670dcbu64, 0xc71b395490a268e5u64, 0xc071f38f66bf9d09u64,
+    0x0fc0f2630dbc3c91u64, 0x9f74ca169bc0cbb1u64, 0x4a607b9d0ef98977u64, 0x0be90befa27d2b79u64, 0x257b0bb5ad7f23e1u64, 0xb8f42fe52fead1e4u64, 0xde78e4315f93b592u64, 0x505fe7ebfd79617du64, 0x45cc3f14dd99f9fbu64, 0x8c0f64e83bc7b591u64, 0x65364ded55ab93f9u64, 0xbb6d4ba542df286eu64,
+    0x7cd2035d7f5c54e2u64, 0xc1f0db004a49492cu64, 0x8f273e3065278f98u64, 0x10241ed16fef9d9du64, 0x87b1e51bac069616u64, 0x8c081acd170d807fu64, 0x005051ea1c73b598u64, 0xe4eb5512d6865bf4u64, 0xd7d24ef430e05dd3u64, 0xcb47e4ed7889a39eu64, 0x4c3e2491c4f56964u64, 0x83c6b78ec4f03006u64,
+    0x6e3835a9b05f84a1u64, 0xbb4f9e0f41aa174eu64, 0x1b41177c708ba469u64, 0xb9b2e6b479c8f8bdu64, 0xd49cae0982d9d6bdu64, 0x648c5f00bb28223au64, 0x04f485765d8cc4a5u64, 0xfe3096dd81a0a38du64, 0x6675138f708247e1u64, 0xd6f759d8d1a0ea08u64, 0x1f7493b176190d98u64, 0x03e1698b322d63bdu64,
+    0x8e66c6f69b8adeacu64, 0xb539f5fe50c66d70u64, 0x73ddcd2c2eccfb1au64, 0xd73b1fad8b8b5cfcu64, 0x9cdd943547a18710u64, 0x7e2392bf7bc814dbu64, 0x914193c06c8f74e8u64, 0xffeddc211d67c04du64, 0x1fef41850ad68693u64, 0xa73e1d9af53e8054u64, 0x909b656f420ec104u64, 0x73872d361702e1deu64,
+    0xd24cabaa21355d5fu64, 0xddcbb10eafd402bdu64, 0xd3f0d14329c21de1u64, 0x1ad95a94f23d84fcu64, 0x113a7902e3da530du64, 0x590da88e64671048u64, 0xf4a58282925bf0dau64, 0x1a52e4e7e62e6e0bu64, 0x97ebbb4ed86f4dfdu64, 0x601bd1c358fad1c3u64, 0xd6e2d5a62de40552u64, 0x0c9e71377273dbedu64,
+    0xe6e91985e5802845u64, 0xc367d6aea6e201bcu64, 0x077f30e5dd2c23beu64, 0x862ef39c275075e3u64, 0x022c75441a806542u64, 0xd0ab3e3a99ebd09cu64, 0x7d67ef60d99028b8u64, 0xa5cf364fa9ad136bu64, 0x372c23a9a91fff8cu64, 0xd3d57a9547202560u64, 0xcebaf145152f1923u64, 0xcc3ae72c6d8973a5u64,
+    0xd718e8e1f4363f23u64, 0x73c21e204f761490u64, 0x27c6ec25a0075d46u64, 0xccd4f456753f40d0u64, 0x50994c4960a91622u64, 0x77964d793f740b48u64, 0xf4c955e2f647ed02u64, 0x844fc79ae4193d79u64, 0x488374d1a27f3f9fu64, 0x95d6ad45b8659463u64, 0xe1d99f78c7438e39u64, 0x5182a7172afcedf2u64,
+    0x0efc2e27b2deb1fau64, 0x9c7d35833cc1184bu64, 0x5841c5f8a8dcbdc8u64, 0xa911a58af0d93abbu64, 0x3cd18c33b9cff887u64, 0x6e3c27bbf13f2403u64, 0x5b391712ea533ae6u64, 0x35cdd90b54294c05u64, 0x2db57fb4f560daf4u64, 0x75ad33caf5a1411du64, 0x87e19a4e7f7c7568u64, 0xf4c46c56198c7705u64,
+    0x8db3b74805be74b8u64, 0x08e0805000765fabu64, 0x6744720b50447fd9u64, 0x27552012c727be03u64, 0xc3907b518b02667fu64, 0xa158aabcb9bdef14u64, 0xaaddfa03f49cc56fu64, 0x1095bee4e305fb96u64, 0xa2ff54bc93c32619u64, 0xccf8e1f94aeb2685u64, 0xc64b47b82300d9feu64, 0x09ca776808279da9u64,
+    0xf85b86b79b0bda12u64, 0xd2c616d1bbe33572u64, 0xe72215ef852bd27fu64, 0xe9815b09139b7fc5u64, 0x4a5bdb048d7fa0c2u64, 0x869fcd17ff86a986u64, 0x3278521791daf6beu64, 0xb9c007f1d6664d04u64, 0x6998722ae7b12029u64, 0xbf7fded9fc31bb67u64, 0x3d0ed17c31b87757u64, 0xa10b3df255f7944bu64,
+    0xaa4e673b34498f56u64, 0x9120f7b3a043456du64, 0x33e868f326a48826u64, 0xa97accf432406bfdu64, 0x84442a4123c50746u64, 0x274c69657350982du64, 0x3106b7fb95dc9eaau64, 0x3ebf1db1ec7ae241u64, 0x00dc39b8848a5b86u64, 0xdf9a343af6312ec6u64, 0x75029e32cf121f03u64, 0xc0c5bdf6cf5a11dbu64,
+    0xfdcce7a80723559au64, 0x9532b30ea229d070u64, 0x613e5294fe857961u64, 0xad9e749a9aea738du64, 0x517a6bae23acba53u64, 0xf26774cd7823568bu64, 0x940767a1ae53114du64, 0xc6cb3a4beb8c057bu64, 0x6d99c05f06aef600u64, 0xa6729b8db2798481u64, 0x7a546582bff1585bu64, 0x70509ab082b09773u64,
+    0x732595ac7329d8d1u64, 0x59f9078dab73bcc4u64, 0xcd55e7b421cf9ddeu64, 0xa4630ba1875fab27u64, 0x13167fb8ec9cf4cdu64, 0xd2fc5c57998b0577u64, 0x761360c15ff51b6fu64, 0xb2db96f206cf9cebu64, 0xd677a64899dc8f46u64, 0xeb9ecabc9109b7e5u64, 0x9a1bb1ac9221b7a3u64, 0xb16536288a40a5cdu64,
+    0x5198ba40189dfa8du64, 0x8c9a16e3a896ab1eu64, 0x6c33d5d6ba6744e4u64, 0xc29afbd47772778au64, 0x65df3c959329f7e0u64, 0x79cd3f1e3891db81u64, 0xcaaa8f0bd784019bu64, 0xf5404f6be9028e62u64, 0x95507a54ae4d8985u64, 0x9c1d39a8b716f21bu64, 0x473d0df9f8265b7eu64, 0x11aeeda1c64d0916u64,
+    0x151198480c4c0b80u64, 0x46b07d4a2a1018feu64, 0x14a9c3ebea80907bu64, 0x4b3d05ee42954405u64, 0xd4d6fd78550418d2u64, 0x8e4a4f6321dc82a6u64, 0x1be4d7f7a178b9d9u64, 0x83c6ba0470788c9fu64, 0x5a82af3e9f30f7e8u64, 0x8a86ab0f498f447bu64, 0x03babcecc25ccf33u64, 0x74c462ed1a798addu64,
+    0x9612b8bc3cfb44bbu64, 0x70f25677719d6adau64, 0x50ea65aa46f614e2u64, 0x9436a8cf3450356du64, 0x7ad6ebad036703acu64, 0x03b2dab245cf48aeu64, 0x21953d2a4117061eu64, 0xdf3fb730ed4f55a4u64, 0xecf53641e119ab8eu64, 0x551f41bc219187aau64, 0x7cd5a74bb0095802u64, 0x8933bff572f35ccbu64,
+    0xf7753246eca101ecu64, 0x2aacfa4c569604afu64, 0xeef28f34522c6279u64, 0x96fde63874231e0fu64, 0xa92bb11bd6e0f09du64, 0xbbe34e740f395db4u64, 0xaa6e59ddbf943cf9u64, 0x5698bdbe018ad5aau64, 0x88d22a44a467c519u64, 0x9e29e339ad180b0eu64, 0xf3d6832e367b2f94u64, 0xc7e92a61e3948069u64,
+]
+
+// ---- Arithmetic mod an odd modulus m near 2^384 (p or n), in Montgomery
+// form (x R mod m, R = 2^384), on six little-endian 64-bit limbs, every
+// value fully reduced.
+//
+// As in p256.blood, each function is whole in itself: written on the
+// compiler's own `carrying_add`, `borrowing_sub` and `mul_hi`, calling at
+// most one function of this file, so that a body the compiler did not
+// copy next to its caller costs one call for a whole operation and no
+// more.
+
+// The twelve limbs of a b. Row i adds a[i] b at limb i: the low words of
+// its six products on one carry chain, the high words on the next, which
+// settles limb i.
+@inline(always) @overflow(wrap)
+priv fn p384_mul_wide(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
+    let t: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]; let b4 = b[4]; let b5 = b[5]
+    // The window: the six limbs above those already settled.
+    let w0 = 0u64; let w1 = 0u64; let w2 = 0u64; let w3 = 0u64; let w4 = 0u64; let w5 = 0u64
+    for i in 0..6 {
+        let ai = a[i]
+        let (r0, c) = std.u64.carrying_add(w0, ai * b0, false)
+        let (r1, c) = std.u64.carrying_add(w1, ai * b1, c)
+        let (r2, c) = std.u64.carrying_add(w2, ai * b2, c)
+        let (r3, c) = std.u64.carrying_add(w3, ai * b3, c)
+        let (r4, c) = std.u64.carrying_add(w4, ai * b4, c)
+        let (r5, c) = std.u64.carrying_add(w5, ai * b5, c)
+        let (r6, _) = std.u64.carrying_add(ai.mul_hi(b5), 0u64, c)
+        let (r1, c) = std.u64.carrying_add(r1, ai.mul_hi(b0), false)
+        let (r2, c) = std.u64.carrying_add(r2, ai.mul_hi(b1), c)
+        let (r3, c) = std.u64.carrying_add(r3, ai.mul_hi(b2), c)
+        let (r4, c) = std.u64.carrying_add(r4, ai.mul_hi(b3), c)
+        let (r5, c) = std.u64.carrying_add(r5, ai.mul_hi(b4), c)
+        let (r6, _) = std.u64.carrying_add(r6, 0u64, c)
+        t[i] = r0
+        w0 = r1; w1 = r2; w2 = r3; w3 = r4; w4 = r5; w5 = r6
+    }
+    t[6] = w0; t[7] = w1; t[8] = w2; t[9] = w3; t[10] = w4; t[11] = w5
+    t
+}
+
+// t / R mod m for the twelve limbs of t, t under m R, with inv = -1/m
+// mod 2^64: six Montgomery steps, then the high half and one subtraction.
+// m and inv are always constants above.
+@inline(always) @overflow(wrap)
+priv fn p384_reduce(t: [u64; 12], m: [u64; 6], inv: u64) -> [u64; 6] {
+    let w0 = t[0]; let w1 = t[1]; let w2 = t[2]; let w3 = t[3]; let w4 = t[4]; let w5 = t[5]
+    for _i in 0..6 {
+        // One step, (w + f m) / 2^64 for the f that clears the low limb:
+        // a row as in `p384_mul_wide`, whose low limb is 0 and dropped.
+        let f = w0 * inv
+        let (_, c) = std.u64.carrying_add(w0, f * m[0], false)
+        let (r0, c) = std.u64.carrying_add(w1, f * m[1], c)
+        let (r1, c) = std.u64.carrying_add(w2, f * m[2], c)
+        let (r2, c) = std.u64.carrying_add(w3, f * m[3], c)
+        let (r3, c) = std.u64.carrying_add(w4, f * m[4], c)
+        let (r4, c) = std.u64.carrying_add(w5, f * m[5], c)
+        let (r5, _) = std.u64.carrying_add(f.mul_hi(m[5]), 0u64, c)
+        let (r0, c) = std.u64.carrying_add(r0, f.mul_hi(m[0]), false)
+        let (r1, c) = std.u64.carrying_add(r1, f.mul_hi(m[1]), c)
+        let (r2, c) = std.u64.carrying_add(r2, f.mul_hi(m[2]), c)
+        let (r3, c) = std.u64.carrying_add(r3, f.mul_hi(m[3]), c)
+        let (r4, c) = std.u64.carrying_add(r4, f.mul_hi(m[4]), c)
+        let (r5, _) = std.u64.carrying_add(r5, 0u64, c)
+        w0 = r0; w1 = r1; w2 = r2; w3 = r3; w4 = r4; w5 = r5
+    }
+    let a: [u64; 6] = [w0, w1, w2, w3, w4, w5]
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(a[j], t[j + 6], c)
+        a[j] = s
+        c = k
+    }
+    // The sum is under 2m: it stays when it is under m, which takes no
+    // carry and a borrow, and m comes off it otherwise.
+    let d = a
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(a[j], m[j], bw)
+        d[j] = s
+        bw = k
+    }
+    if bw && !c { a } else { d }
+}
+
+// a - b as six limbs, and whether it borrowed.
+@inline(always) @overflow(wrap)
+priv fn p384_int_sub(a: [u64; 6], b: [u64; 6]) -> ([u64; 6], bool) {
+    let r = a
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(a[j], b[j], bw)
+        r[j] = s
+        bw = k
+    }
+    (r, bw)
+}
+
+// a + b as six limbs, for callers that know it does not carry.
+@inline(always) @overflow(wrap)
+priv fn p384_int_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let r = a
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(a[j], b[j], c)
+        r[j] = s
+        c = k
+    }
+    r
+}
+
+// ---- The field, mod p.
+
+// The two products are kept out of line, one copy each of where nearly
+// all the time goes, with both halves inlined into it.
+@inline(never) @overflow(wrap)
+priv fn p384_fp_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] { p384_reduce(p384_mul_wide(a, b), P384_P, P384_P_INV) }
+
+@inline(never) @overflow(wrap)
+priv fn p384_fp_sqr(a: [u64; 6]) -> [u64; 6] { p384_reduce(p384_mul_wide(a, a), P384_P, P384_P_INV) }
+
+@inline(always) @overflow(wrap)
+priv fn p384_fp_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let r = a
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(a[j], b[j], c)
+        r[j] = s
+        c = k
+    }
+    // As in `p384_reduce`: the sum, or the sum less p.
+    let d = r
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(r[j], P384_P[j], bw)
+        d[j] = s
+        bw = k
+    }
+    if bw && !c { r } else { d }
+}
+
+@inline(always) @overflow(wrap)
+priv fn p384_fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let r = a
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(a[j], b[j], bw)
+        r[j] = s
+        bw = k
+    }
+    // Add p back after a borrow.
+    let f = if bw { ~0u64 } else { 0u64 }
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(r[j], P384_P[j] & f, c)
+        r[j] = s
+        c = k
+    }
+    r
+}
+
+// a / 2: a, or a + p when a is odd, shifted right.
+@inline(always) @overflow(wrap)
+priv fn p384_fp_half(a: [u64; 6]) -> [u64; 6] {
+    let f = 0u64 - (a[0] & 1u64)
+    let r = a
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(a[j], P384_P[j] & f, c)
+        r[j] = s
+        c = k
+    }
+    let top = if c { 1u64 << 63 } else { 0u64 }
+    [(r[0] >> 1) | (r[1] << 63), (r[1] >> 1) | (r[2] << 63), (r[2] >> 1) | (r[3] << 63), (r[3] >> 1) | (r[4] << 63), (r[4] >> 1) | (r[5] << 63), (r[5] >> 1) | top]
+}
+
+// p - a, or 0 for a = 0.
+@inline(always) @overflow(wrap)
+priv fn p384_fp_neg(a: [u64; 6]) -> [u64; 6] {
+    let f = if (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0u64 { 0u64 } else { ~0u64 }
+    let r = a
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(P384_P[j] & f, a[j], bw)
+        r[j] = s
+        bw = k
+    }
+    r
+}
+
+@inline(always)
+priv fn p384_is_zero(a: [u64; 6]) -> bool { (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0u64 }
+
+@inline(always)
+priv fn p384_eq(a: [u64; 6], b: [u64; 6]) -> bool {
+    ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4]) | (a[5] ^ b[5])) == 0u64
+}
+
+// Whether a < b as 384-bit integers.
+@inline(always) @overflow(wrap)
+priv fn p384_lt(a: [u64; 6], b: [u64; 6]) -> bool {
+    let bw = false
+    for j in 0..6 {
+        let (_, k) = std.u64.borrowing_sub(a[j], b[j], bw)
+        bw = k
+    }
+    bw
+}
+
+// ---- Scalars, mod the group order n.
+
+// Only a handful of these run for each signature.
+@inline(never) @overflow(wrap)
+priv fn p384_ord_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] { p384_reduce(p384_mul_wide(a, b), P384_N, P384_N_INV) }
+
+@inline(always) @overflow(wrap)
+priv fn p384_ord_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let r = a
+    let bw = false
+    for j in 0..6 {
+        let (s, k) = std.u64.borrowing_sub(a[j], b[j], bw)
+        r[j] = s
+        bw = k
+    }
+    // Add n back after a borrow.
+    let f = if bw { ~0u64 } else { 0u64 }
+    let c = false
+    for j in 0..6 {
+        let (s, k) = std.u64.carrying_add(r[j], P384_N[j] & f, c)
+        r[j] = s
+        c = k
+    }
+    r
+}
+
+// a / 2^k mod n for a under n and 0 < k < 64: (a + f n) / 2^k for the f
+// under 2^k that makes the sum a multiple of 2^k, which is under n too.
+@inline(always) @overflow(wrap)
+priv fn p384_ord_shr(a: [u64; 6], k: u64) -> [u64; 6] {
+    let f = (a[0] * P384_N_INV) & ((1u64 << k) - 1u64)
+    // a + f n, seven limbs: a row as in `p384_mul_wide`.
+    let t: [u64; 7] = [a[0], a[1], a[2], a[3], a[4], a[5], 0u64]
+    let c = false
+    for j in 0..6 {
+        let (s, kk) = std.u64.carrying_add(t[j], f * P384_N[j], c)
+        t[j] = s
+        c = kk
+    }
+    let (top, _) = std.u64.carrying_add(f.mul_hi(P384_N[5]), 0u64, c)
+    c = false
+    for j in 0..5 {
+        let (s, kk) = std.u64.carrying_add(t[j + 1], f.mul_hi(P384_N[j]), c)
+        t[j + 1] = s
+        c = kk
+    }
+    let (top, _) = std.u64.carrying_add(top, 0u64, c)
+    t[6] = top
+    let l = 64 - k
+    [(t[0] >> k) | (t[1] << l), (t[1] >> k) | (t[2] << l), (t[2] >> k) | (t[3] << l), (t[3] >> k) | (t[4] << l), (t[4] >> k) | (t[5] << l), (t[5] >> k) | (t[6] << l)]
+}
+
+// R / a mod n, the Montgomery form of 1/a, for a plain a in [1, n - 1]
+// (0 for a = 0): a binary extended Euclid. u = x1 a / R and v = x2 a / R
+// mod n throughout; each round makes u odd, subtracts the smaller of u
+// and v from the larger and keeps the smaller, until both are the
+// greatest common divisor, 1 as n is prime.
+@overflow(wrap)
+priv fn p384_ord_inv(a: [u64; 6]) -> [u64; 6] {
+    if p384_is_zero(a) { return a }
+    let u = a
+    let v = P384_N
+    let x1 = P384_N_ONE
+    let x2: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    while true {
+        // u is not 0: 2^63 divides it when its low limb is 0.
+        while (u[0] & 1u64) == 0 {
+            let k = if u[0] == 0 { 63u64 } else { u[0].trailing_zeros() }
+            let l = 64 - k
+            u = [(u[0] >> k) | (u[1] << l), (u[1] >> k) | (u[2] << l), (u[2] >> k) | (u[3] << l), (u[3] >> k) | (u[4] << l), (u[4] >> k) | (u[5] << l), u[5] >> k]
+            x1 = p384_ord_shr(x1, k)
+        }
+        let (d, bw) = p384_int_sub(u, v)
+        if p384_is_zero(d) { break }
+        // For u under v (a borrow), go on with (v - u, u) and (x2 - x1,
+        // x1): the difference negated, and the others swapped.
+        let m = if bw { ~0u64 } else { 0u64 }
+        let c = bw
+        for i in 0..6 {
+            v[i] = v[i] ^ ((u[i] ^ v[i]) & m)
+            let (ni, nc) = std.u64.carrying_add(d[i] ^ m, 0u64, c)
+            u[i] = ni
+            c = nc
+            let s = (x1[i] ^ x2[i]) & m
+            x1[i] = x1[i] ^ s
+            x2[i] = x2[i] ^ s
+        }
+        x1 = p384_ord_sub(x1, x2)
+    }
+    x2
+}
+
+// ---- Points, in Jacobian coordinates (X/Z^2, Y/Z^3) with Z = 0 the point
+// at infinity. Every step may branch on its values: they are all public.
+
+priv struct P384Jac { x: [u64; 6], y: [u64; 6], z: [u64; 6] }
+
+// 2P in place (a = -3): 4 multiplications and 4 squarings. Infinity
+// stays, and a point with Y = 0 goes to it, as Z3 = 2 Y Z.
+@overflow(wrap)
+priv fn p384_double(mut q: P384Jac) {
+    if p384_is_zero(q.z) { return }
+    let zz = p384_fp_sqr(q.z)
+    let t = p384_fp_add(q.y, q.y)
+    let z3 = p384_fp_mul(t, q.z)
+    let t2 = p384_fp_sqr(t)
+    let s = p384_fp_mul(q.x, t2)
+    let y4 = p384_fp_half(p384_fp_sqr(t2))
+    let m = p384_fp_mul(p384_fp_add(q.x, zz), p384_fp_sub(q.x, zz))
+    let m = p384_fp_add(p384_fp_add(m, m), m)
+    let x3 = p384_fp_sub(p384_fp_sub(p384_fp_sqr(m), s), s)
+    q.y = p384_fp_sub(p384_fp_mul(m, p384_fp_sub(s, x3)), y4)
+    q.x = x3
+    q.z = z3
+}
+
+// P + (x, y) in place for an affine (x, y), in Montgomery form: 8
+// multiplications and 3 squarings. Complete: P at infinity, P = (x, y)
+// (a doubling) and P = -(x, y) (infinity) are handled.
+@overflow(wrap)
+priv fn p384_add_affine(mut q: P384Jac, x: [u64; 6], y: [u64; 6]) {
+    if p384_is_zero(q.z) {
+        q.x = x; q.y = y; q.z = P384_ONE
+        return
+    }
+    let zz = p384_fp_sqr(q.z)
+    let u2 = p384_fp_mul(x, zz)
+    let s2 = p384_fp_mul(y, p384_fp_mul(q.z, zz))
+    let h = p384_fp_sub(u2, q.x)
+    let r = p384_fp_sub(s2, q.y)
+    if p384_is_zero(h) {
+        if p384_is_zero(r) { p384_double(mut q) } else { q.z = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        return
+    }
+    let hh = p384_fp_sqr(h)
+    let hhh = p384_fp_mul(h, hh)
+    let v = p384_fp_mul(q.x, hh)
+    let x3 = p384_fp_sub(p384_fp_sub(p384_fp_sub(p384_fp_sqr(r), hhh), v), v)
+    q.y = p384_fp_sub(p384_fp_mul(r, p384_fp_sub(v, x3)), p384_fp_mul(q.y, hhh))
+    q.x = x3
+    q.z = p384_fp_mul(q.z, h)
+}
+
+// P + (x, y, z) in place for a Jacobian point not at infinity whose z^2
+// and z^3 are zz and zzz: 11 multiplications and 3 squarings. Complete
+// as p384_add_affine is.
+@overflow(wrap)
+priv fn p384_add_jac(mut q: P384Jac, x: [u64; 6], y: [u64; 6], z: [u64; 6], zz: [u64; 6], zzz: [u64; 6]) {
+    if p384_is_zero(q.z) {
+        q.x = x; q.y = y; q.z = z
+        return
+    }
+    let z1z1 = p384_fp_sqr(q.z)
+    let u1 = p384_fp_mul(q.x, zz)
+    let u2 = p384_fp_mul(x, z1z1)
+    let s1 = p384_fp_mul(q.y, zzz)
+    let s2 = p384_fp_mul(y, p384_fp_mul(q.z, z1z1))
+    let h = p384_fp_sub(u2, u1)
+    let r = p384_fp_sub(s2, s1)
+    if p384_is_zero(h) {
+        if p384_is_zero(r) { p384_double(mut q) } else { q.z = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        return
+    }
+    let hh = p384_fp_sqr(h)
+    let hhh = p384_fp_mul(h, hh)
+    let v = p384_fp_mul(u1, hh)
+    let x3 = p384_fp_sub(p384_fp_sub(p384_fp_sub(p384_fp_sqr(r), hhh), v), v)
+    q.y = p384_fp_sub(p384_fp_mul(r, p384_fp_sub(v, x3)), p384_fp_mul(s1, hhh))
+    q.x = x3
+    q.z = p384_fp_mul(p384_fp_mul(q.z, z), h)
+}
+
+// ---- Scalars as signed digits.
+
+// The width-`width` non-adjacent form of k: k is the sum of naf[i] 2^i,
+// each digit zero or odd and under 2^(width - 1) in size, and at most
+// one in any `width` consecutive digits not zero. `naf` comes in all
+// zero; the result is the index of the top digit that is not zero (0 for
+// k = 0). A k up to 2^384 - 1 can carry into digit 384.
+@overflow(wrap)
+priv fn p384_wnaf(k: [u64; 6], width: u64, mut naf: [i16; 385]) -> u64 requires width >= 2 && width <= 9 {
+    let w: [u64; 8] = [k[0], k[1], k[2], k[3], k[4], k[5], 0u64, 0u64]
+    let mask: u64 = (1u64 << width) - 1u64
+    let half: u64 = 1u64 << (width - 1)
+    let pos: u64 = 0
+    let top: u64 = 0
+    while pos < 385 {
+        let wi = pos >> 6
+        let bi = pos & 63
+        let cur = w[wi] >> bi
+        if (cur & 1u64) == 0 {
+            if cur == 0 { pos = (wi + 1) << 6 } else { pos = pos + cur.trailing_zeros() }
+            continue
+        }
+        let val = cur & mask
+        if bi + width > 64 { val = (val | (w[wi + 1] << (64 - bi))) & mask }
+        top = pos
+        if val >= half {
+            naf[pos] = (val.to_i64() - (1i64 << width.to_i64())).to_i16()
+            // Carry 2^(pos + width) into the rest.
+            let at = pos + width
+            let ci = at >> 6
+            let bit = 1u64 << (at & 63)
+            while ci < 8 {
+                let nw = w[ci] + bit
+                let carried = nw < bit
+                w[ci] = nw
+                if !carried { break }
+                bit = 1u64
+                ci = ci + 1
+            }
+        } else {
+            naf[pos] = val.to_i16()
+        }
+        pos = pos + width
+    }
+    top
+}
+
+// ---- u1 G + u2 Q and the verification.
+
+@inline(always) @overflow(wrap)
+priv fn p384_ld6(t: [u64], at: u64) -> [u64; 6] { [t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5]] }
+
+// u1 G + u2 Q for the point Q = (qx, qy) on the curve, in Montgomery
+// form: one pass over both scalars' non-adjacent forms (Straus), a
+// doubling per bit, adding an odd multiple of G from P384_G_ODD (width 8)
+// or of Q from a table built here (width 5: Q, 3Q, .., 15Q, Jacobian,
+// with z^2 and z^3 kept).
+@overflow(wrap)
+priv fn p384_mul_add(u1: [u64; 6], qx: [u64; 6], qy: [u64; 6], u2: [u64; 6]) -> P384Jac {
+    let n1: [i16; 385] = [0i16; 385]
+    let n2: [i16; 385] = [0i16; 385]
+    let top1 = p384_wnaf(u1, 8, mut n1)
+    let top2 = p384_wnaf(u2, 5, mut n2)
+    // Entry k of each is that coordinate of (2k + 1) Q, k = 1..7.
+    let tx: [u64; 48] = [0u64; 48]
+    let ty: [u64; 48] = [0u64; 48]
+    let tz: [u64; 48] = [0u64; 48]
+    let tzz: [u64; 48] = [0u64; 48]
+    let tzzz: [u64; 48] = [0u64; 48]
+    let d = P384Jac { x: qx, y: qy, z: P384_ONE }
+    p384_double(mut d)
+    let dzz = p384_fp_sqr(d.z)
+    let dzzz = p384_fp_mul(d.z, dzz)
+    let t = d.clone()
+    p384_add_affine(mut t, qx, qy)
+    let k: u64 = 1
+    while k < 8 {
+        if k > 1 { p384_add_jac(mut t, d.x, d.y, d.z, dzz, dzzz) }
+        let zz = p384_fp_sqr(t.z)
+        let zzz = p384_fp_mul(t.z, zz)
+        let o = 6 * k
+        let j: u64 = 0
+        while j < 6 {
+            tx[o + j] = t.x[j]; ty[o + j] = t.y[j]; tz[o + j] = t.z[j]; tzz[o + j] = zz[j]; tzzz[o + j] = zzz[j]
+            j = j + 1
+        }
+        k = k + 1
+    }
+    let acc = P384Jac { x: P384_ONE, y: P384_ONE, z: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+    let i = (if top1 > top2 { top1 } else { top2 }) + 1
+    while i > 0 {
+        i = i - 1
+        p384_double(mut acc)
+        let d1 = n1[i].to_i64()
+        if d1 != 0 {
+            let neg = d1 < 0
+            let at = ((if neg { 0i64 - d1 } else { d1 }).to_u64() >> 1) * 12
+            let y = p384_ld6(P384_G_ODD, at + 6)
+            p384_add_affine(mut acc, p384_ld6(P384_G_ODD, at), if neg { p384_fp_neg(y) } else { y })
+        }
+        let d2 = n2[i].to_i64()
+        if d2 != 0 {
+            let neg = d2 < 0
+            let at = ((if neg { 0i64 - d2 } else { d2 }).to_u64() >> 1) * 6
+            if at == 0 {
+                p384_add_affine(mut acc, qx, if neg { p384_fp_neg(qy) } else { qy })
+            } else {
+                let y = p384_ld6(ty, at)
+                p384_add_jac(mut acc, p384_ld6(tx, at), if neg { p384_fp_neg(y) } else { y }, p384_ld6(tz, at), p384_ld6(tzz, at), p384_ld6(tzzz, at))
+            }
+        }
+    }
+    acc
+}
+
+// FIPS 186-5 section 6.4.2 on P-384 as Go's `ecdsa.Verify` does it, for
+// plain integers as six little-endian limbs: the key (qx, qy), the
+// signature (r, s) and the hash e (any 384-bit value). False unless the
+// key is a point on the curve with both coordinates under p, r and s are
+// in [1, n - 1], and u1 G + u2 Q (w = 1/s, u1 = e w, u2 = r w, mod n) is
+// not at infinity and has an x that is r mod n.
+priv fn p384_verify(qx: [u64; 6], qy: [u64; 6], r: [u64; 6], s: [u64; 6], e: [u64; 6]) -> bool {
+    if !p384_lt(qx, P384_P) || !p384_lt(qy, P384_P) { return false }
+    let x = p384_fp_mul(qx, P384_RR)
+    let y = p384_fp_mul(qy, P384_RR)
+    // y^2 = x^3 - 3x + b.
+    let x3 = p384_fp_sub(p384_fp_mul(p384_fp_sqr(x), x), p384_fp_add(p384_fp_add(x, x), x))
+    if !p384_eq(p384_fp_sqr(y), p384_fp_add(x3, P384_B)) { return false }
+    if p384_is_zero(r) || p384_is_zero(s) || !p384_lt(r, P384_N) || !p384_lt(s, P384_N) { return false }
+    // The hash is the field size, so it is not truncated (SEC 1 section
+    // 4.1.3 step 5); under 2^384, it is under 2n.
+    let (reduced, bw) = p384_int_sub(e, P384_N)
+    let em = if bw { e } else { reduced }
+    // w R, so that a Montgomery product with it is a plain product with w.
+    let w = p384_ord_inv(s)
+    let acc = p384_mul_add(p384_ord_mul(em, w), x, y, p384_ord_mul(r, w))
+    if p384_is_zero(acc.z) { return false }
+    // The affine x is X / Z^2 and is r or r + n (when that is under p):
+    // compare X with each times Z^2 rather than divide.
+    let zz = p384_fp_sqr(acc.z)
+    if p384_eq(p384_fp_mul(p384_fp_mul(r, P384_RR), zz), acc.x) { return true }
+    if !p384_lt(r, P384_P_MINUS_N) { return false }
+    // r + n is under p, so the sum does not carry.
+    p384_eq(p384_fp_mul(p384_fp_mul(p384_int_add(r, P384_N), P384_RR), zz), acc.x)
+}
+
+// The big-endian integer `b` as six little-endian limbs, `.None` for one
+// of 2^384 or more.
+priv fn p384_limbs(b: [u8]) -> Option<[u64; 6]> {
+    let start: u64 = 0
+    while start < b.len() && b[start] == 0 { start = start + 1 }
+    let len = b.len() - start
+    if len > 48 { return .None }
+    let w: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let i: u64 = 0
+    while i < len {
+        let at = len - 1 - i
+        w[at / 8] = w[at / 8] | (b[start + i].to_u64() << ((at % 8) * 8))
+        i = i + 1
+    }
+    .Some(w)
+}
+
+// `ecdsa_check` for `ECDSAP384SHA384`: `.Key` for a key that is not 96
+// octets, else `.Sig` unless the signature, split in half whatever its
+// length (r first, as miekg splits it), verifies over the SHA-384 of
+// `data`. A half of 2^384 or more is over n, so it fails as r or s out
+// of range does.
+priv fn p384_check(key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
+    if key.len() != 96 { return .Err(.Key) }
+    let half = signature.len() / 2
+    let hash = std.crypto.sha384(data)
+    let qx = p384_limbs(key[0..48]) ?? return .Err(.Sig)
+    let qy = p384_limbs(key[48..96]) ?? return .Err(.Sig)
+    let r = p384_limbs(signature[0..half]) ?? return .Err(.Sig)
+    let s = p384_limbs(signature[half..signature.len()]) ?? return .Err(.Sig)
+    let e = p384_limbs(hash) ?? return .Err(.Sig)
+    if p384_verify(qx, qy, r, s, e) { .Ok(()) } else { .Err(.Sig) }
+}

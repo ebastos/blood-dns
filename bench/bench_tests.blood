@@ -29,5 +29,6 @@ test "every signature verifies" {
     assert sig.to_string() == record(ED25519_SIG).to_string()
     sig.verify(key,rrset)?
     record(ECDSA_SIG).verify(record(ECDSA_KEY),rrset)?
+    record(ECDSA_P384_SIG).verify(record(ECDSA_P384_KEY),rrset)?
     record(RSA_SIG).verify(record(RSA_KEY),rrset)?
 }

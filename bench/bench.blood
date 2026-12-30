@@ -109,6 +109,8 @@ pub const RSA_KEY: str = "example.org. 3600 IN DNSKEY 256 3 8 AwEAAe1F7P7lsFS+Bc
 pub const RSA_SIG: str = "www.example.org. 3600 IN RRSIG A 8 3 3600 20300101000000 20250101000000 38614 example.org. yL8CDsIpSx0fDNlZZT4KBFHwT6iyckWXmkqnr/e9/KfUqdT4E2YVkv2fSv3rTaJ8GF/r4ETJ8oXwo6YH+PvOIXffDpYi7suxr7Kuer6qzv2QF8AEzf8BOawcbrEXgxMqdIR6N/I+ZySCogQ7/QHfMGZYci+Qh6am7khi1a1Rl4NgFYyy4gdkxlC5/vyK2GXGySsU/sdfuJk23a6r6ahOnC6Q9vsS4nGaCvzaFUSRq3yA8rznxCs90pL5n8ntpb6OrSackF3mj7tUS8jwFPP4eKbLwal5SDZ6OgimCnSAXGQut+4Rh3ygNxYwizh7Gop8pFkU6SPtS32SJvSY3lcT9w=="
 pub const ECDSA_KEY: str = "example.org. 3600 IN DNSKEY 256 3 13 HG1JhjgRly3CmfhFl+THh0jM2fkIQKqmRExzJ3dYFPLQguWOu1zrhRRVFk7rCpvQy5f8Rh1A1u7f377kt6NyjA=="
 pub const ECDSA_SIG: str = "www.example.org. 3600 IN RRSIG A 13 3 3600 20300101000000 20250101000000 108 example.org. C1U1HAx5DGHfuWe9N+z+ITSPK4IlIboHkPjLpZVtyjx3PQpWvLRvEv0zJwwNOdJlDOz8IxdI5E7DgQWRIqL9CA=="
+pub const ECDSA_P384_KEY: str = "example.org. 3600 IN DNSKEY 256 3 14 nSccDJ1AO6e31DyflNsSHxR1OufUoiJLIvDat/O/8RIUuC9VSMi/E8qravIwydlJIfuAo6W5X0pFe62Bfb7QV3XpvmRiqro/c4UKgjpZm3ynYe1zLsXG+6/UW59c9WSD"
+pub const ECDSA_P384_SIG: str = "www.example.org. 3600 IN RRSIG A 14 3 3600 20300101000000 20250101000000 52038 example.org. jzLGTGDlqca1aCKILYNCLBB00RSe0TbJbOGSSvyhIuqA5qeIQJ+u8Xv3cUCDptvIBCpYygkLEsewcCJnt1WebVW08UBN3cUEsFWL5pfQ0eI0Gc5r1rNoLeJbWZQ+sJUl"
 
 // What miekg's `RRSIG.Sign` makes of WWW_RRSET with the key of
 // ed25519_key, which RR.sign must reproduce (Ed25519 is deterministic).
@@ -270,6 +272,11 @@ pub fn bench_verify_ed25519(mut b: std.perf.Bencher) -> u64 {
 /// `RR.verify` of an ECDSA P-256 RRSIG.
 pub fn bench_verify_ecdsa_p256(mut b: std.perf.Bencher) -> u64 {
     verify_loop(mut b,record(ECDSA_SIG),record(ECDSA_KEY))
+}
+
+/// `RR.verify` of an ECDSA P-384 RRSIG.
+pub fn bench_verify_ecdsa_p384(mut b: std.perf.Bencher) -> u64 {
+    verify_loop(mut b,record(ECDSA_P384_SIG),record(ECDSA_P384_KEY))
 }
 
 /// `RR.verify` of an RSA/SHA-256 RRSIG, 2048-bit key.
