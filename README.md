@@ -1426,6 +1426,310 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     miekg's `Transfer.In` and frame by frame, and one whose request
     failed (sent unsigned).
 
+### Message API map
+
+The API map lists every name miekg v1.1.57 exports, in packages `dns`
+and `dnsutil`: each type, function, method, field, constant and
+variable has its Blood name, or says why it is not ported, blocked or
+not applicable. Interop `TestApiMap`, in `make check`, reads these
+tables and fails on an export no row covers, a miekg name that does not
+exist, a `dns.` name the Blood package does not declare, a constant of
+another value, or a missing reason. In the miekg column:
+
+- `T.M` is the method or field M of T; a bare name after it in the same
+  row is another member of T (`Conn.ReadMsg`, `ReadMsgHeader`).
+- `T.*` is T and all its members.
+- `X*` is every constant whose name starts with X. A Blood cell
+  `dns.P<NAME>` maps each to P and the rest of the name upper-cased
+  (`Type*`, `dns.<NAME>`: `TypeAAAA` is `dns.AAAA`), unless a row names
+  the constant itself; `dns.<SAME>` keeps the name.
+- `<RR>`, `<EDNS0>` and `<SVCB>` are every record type, EDNS0 option
+  type and SVCB key type, with their fields and `Header`, `Option`,
+  `Key` and `String` methods. Each has the variant of its name in
+  `dns.Data`, `dns.EdnsOption` or `dns.SvcParam` (`EDNS0_SUBNET` is
+  `.Subnet`, `SVCBDoHPath` is `.DohPath`), its fields that variant's
+  fields, and `String` the text of the record, option or parameter.
+
+Messages, questions and record headers. Blood's `Msg` keeps the header
+bits in `flags`, with the rcode's low 4 bits; the OPT record holds the
+rest of an extended rcode, as on the wire.
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `Msg`                          | `dns.Msg`                             |
+| `Msg.Question`, `Answer`,      | `question`, `answer`, `authority`,    |
+| `Ns`, `Extra`                  | `additional`                          |
+| `MsgHdr`, `MsgHdr.Id`          | `msg.id` and `msg.flags`              |
+| `MsgHdr.Response`,             | the `flags` bits `dns.QR`, `dns.AA`,  |
+| `Authoritative`, `Truncated`,  | `dns.TC`, `dns.RD`, `dns.RA`,         |
+| `RecursionDesired`,            | `dns.AD`, `dns.CD`                    |
+| `RecursionAvailable`,          |                                       |
+| `AuthenticatedData`,           |                                       |
+| `CheckingDisabled`             |                                       |
+| `MsgHdr.Zero`                  | `flags` bit 0x40 (no constant)        |
+| `MsgHdr.Opcode`, `Rcode`       | `msg.opcode()`, `set_opcode`,         |
+|                                | `rcode()`, `set_rcode`                |
+| `MsgHdr.String`, `Msg.String`  | `msg.to_string()`                     |
+|                                | (`dns.Msg.to_string`)                 |
+| `Msg.Compress`                 | the `compress` argument of            |
+|                                | `msg.pack`, `Conn.compress`           |
+| `Msg.Pack`, `PackBuffer`       | `msg.pack(compress)` (`dns.Msg.pack`) |
+| `Msg.Unpack`                   | `dns.unpack(octets)`                  |
+| `Msg.Len`                      | `msg.len(compress)`                   |
+| `Msg.SetQuestion`              | `msg.set_question`, `dns.Msg.query`   |
+| `Msg.SetReply`                 | `msg.set_reply(request)`,             |
+|                                | `dns.Msg.reply`                       |
+| `Msg.SetRcode`                 | `msg.set_reply(request)`, then        |
+|                                | `set_rcode(rcode)`                    |
+| `Msg.SetRcodeFormatError`      | `msg.id = request.id`,                |
+|                                | `set_opcode(dns.QUERY)`,              |
+|                                | `set_rcode(dns.FORMERR)`, set         |
+|                                | `dns.QR` and clear `dns.AA`           |
+| `Msg.Truncate`                 | `msg.truncate(size)`, `dns.udp_reply` |
+| `Question`                     | `dns.Question`                        |
+| `Question.Name`, `Qtype`,      | `name`, `qtype`, `qclass`             |
+| `Qclass`                       |                                       |
+| `Question.String`              | `q.to_string()`                       |
+| `RR`, `RR.String`              | `dns.RR`, `rr.to_string()`            |
+| `RR.Header()`                  | `rr.name`, `class`, `ttl`, `rtype()`  |
+| `RR_Header`,                   | the `name`, `class` and `ttl` of      |
+| `RR_Header.Header`             | `dns.RR`                              |
+| `RR_Header.Name`, `Rrtype`,    | `rr.name`, `rr.rtype()`, `class`,     |
+| `Class`, `Ttl`                 | `ttl`                                 |
+| `RR_Header.Rdlength`           | not applicable: `pack` computes it    |
+| `RR_Header.String`             | not ported: `rr.to_string()` prints   |
+|                                | the whole record                      |
+| `PackRR`, `UnpackRR`,          | not ported: records pack and unpack   |
+| `UnpackRRWithHeader`           | inside a message (`msg.pack`,         |
+|                                | `dns.unpack`)                         |
+| `PackDomainName`,              | not ported: names pack inside a       |
+| `UnpackDomainName`             | message, as records                   |
+| `Len(rr)`                      | not ported: `msg.len` measures the    |
+|                                | message                               |
+| `IsMsg`                        | not ported: `dns.unpack` checks the   |
+|                                | whole message                         |
+| `MinMsgSize`                   | `dns.MIN_MSG_SIZE`                    |
+| `DefaultMsgSize`, `MaxMsgSize` | not ported: plain sizes (4096,        |
+|                                | 65535); `dns.unpack` fails `TooLarge` |
+|                                | past 65535                            |
+| `Error`, `Error.Error`,        | the error enums and their `to_string` |
+| `ParseError.Error`             |                                       |
+
+### Record API map
+
+Record types and their codes. A record is `dns.RR` with its RDATA in
+`data: dns.Data`, one variant per type miekg's `TypeToRR` knows.
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `<RR>`                         | the `dns.Data` variant of its name    |
+|                                | (`AAAA` is `.Aaaa`)                   |
+| `ANY`                          | `dns.Data.Empty`,                     |
+|                                | `dns.empty_data(dns.ANY)`             |
+| `RFC3597`, `RFC3597.*`         | `dns.Data.Unknown` (code and octets)  |
+| `RFC3597.ToRFC3597`            | not ported: a record's octets are     |
+|                                | `rr.data` packed                      |
+| `PrivateRR.*`,                 | not ported: no type registry, no      |
+| `PrivateRdata.*`,              | mutable package state; private types  |
+| `PrivateHandle`,               | come back as `dns.Data.Unknown`       |
+| `PrivateHandleRemove`          |                                       |
+| `APLPrefix`,                   | `dns.AplPrefix` (`negation`,          |
+| `APLPrefix.Negation`,          | `prefix`, `address`)                  |
+| `Network`                      |                                       |
+| `TypeToRR`                     | not applicable:                       |
+|                                | `dns.has_typed_variant`,              |
+|                                | `dns.empty_data`                      |
+| `TypeNone`                     | not ported: 0 is no type (Blood's     |
+|                                | NONE is the class 254)                |
+| `TypeReserved`                 | not ported: 65535 is no type          |
+| `Type*`                        | `dns.<NAME>`                          |
+| `ClassINET`, `ClassCSNET`,     | `dns.IN`, `dns.CS`, `dns.CH`,         |
+| `ClassCHAOS`, `ClassHESIOD`    | `dns.HS`                              |
+| `Class*`                       | `dns.<NAME>`                          |
+| `RcodeSuccess`,                | `dns.NOERROR`, `dns.FORMERR`,         |
+| `RcodeFormatError`,            | `dns.SERVFAIL`, `dns.NXDOMAIN`,       |
+| `RcodeServerFailure`,          | `dns.NOTIMP`                          |
+| `RcodeNameError`,              |                                       |
+| `RcodeNotImplemented`          |                                       |
+| `Rcode*`                       | `dns.<NAME>`                          |
+| `Opcode*`                      | `dns.<NAME>`                          |
+| `AMTRELAY*`, `IPSECGateway*`   | `dns.Gateway` `.None`, `.Ipv4`,       |
+|                                | `.Ipv6`, `.Host`                      |
+| `Cert*`, `CertTypeToString`,   | not ported: `cert_type` is a `u16`;   |
+| `StringToCertType`             | CERT text reads and prints the        |
+|                                | mnemonics                             |
+| `LOC_*`                        | not ported: presentation internals of |
+|                                | LOC                                   |
+| `ZoneMD*`                      | not ported: `scheme` and `hash` are   |
+|                                | plain `u8` fields                     |
+
+### Error API map
+
+miekg's `Err*` variables and their Blood error variants:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `ErrAlg`                       | `dns.DnssecError.Alg`                 |
+| `ErrAuth`                      | `dns.TsigError.Auth`                  |
+| `ErrBuf`                       | `dns.DnssecError.Buf`                 |
+| `ErrConnEmpty`                 | not applicable: a `dns.Conn` always   |
+|                                | has a socket                          |
+| `ErrExtendedRcode`, `ErrRcode` | the `set_rcode` contract (rcode at    |
+|                                | most 0xfff)                           |
+| `ErrFqdn`                      | not applicable: relative names pack   |
+|                                | as absolute                           |
+| `ErrId`                        | `dns.ConnError.Id`,                   |
+|                                | `dns.Error.Mismatch`                  |
+| `ErrKey`                       | `dns.DnssecError.Key`                 |
+| `ErrKeyAlg`                    | `dns.TsigError.KeyAlg`,               |
+|                                | `dns.DnssecError.KeyAlg`              |
+| `ErrKeySize`                   | `dns.DnssecError.KeySize`             |
+| `ErrLongDomain`                | `dns.Error.InvalidName`               |
+| `ErrNoSig`                     | `dns.DnssecError.NoSig`,              |
+|                                | `dns.TsigError.NoSig`                 |
+| `ErrPrivKey`                   | `dns.DnssecError.PrivKey`             |
+| `ErrRRset`                     | `dns.DnssecError.Rrset`               |
+| `ErrRdata`                     | `dns.Error.InvalidRecord`             |
+| `ErrSecret`                    | `dns.TsigError.Secret`                |
+| `ErrShortRead`                 | `dns.ConnError.ShortRead`             |
+| `ErrSig`                       | `dns.DnssecError.Sig`,                |
+|                                | `dns.TsigError.Sig`                   |
+| `ErrTime`                      | `dns.TsigError.Time`,                 |
+|                                | `dns.DnssecError.Time`                |
+
+### Zone file API map
+
+Presentation format, records from text and zone files:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `NewRR`                        | `dns.new_rr(s)`                       |
+| `ReadRR`, `NewZoneParser`      | `dns.ZoneParser.new`, then `next`     |
+| `ZoneParser`                   | `dns.ZoneParser`                      |
+| `ZoneParser.Next`, `Err`       | `p.next()`, `next_including`, and     |
+|                                | their failure                         |
+| `ZoneParser.Comment`           | `p.comment()`                         |
+| `ZoneParser.SetDefaultTTL`,    | `p.set_default_ttl`,                  |
+| `SetIncludeAllowed`            | `set_include_allowed`                 |
+| `ParseError`                   | `dns.ParseError` (`file`, `message`,  |
+|                                | `token`, `line`, `column`)            |
+| `TimeToString`                 | `dns.time_to_string(t)`               |
+| `StringToTime`                 | not ported: RRSIG text reads times    |
+|                                | itself                                |
+
+### EDNS0 API map
+
+The OPT record and its options:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `<EDNS0>`                      | the `dns.EdnsOption` variant of its   |
+|                                | name (`EDNS0_NSID` is `.Nsid`)        |
+| `EDNS0`, `EDNS0.Option`        | `dns.EdnsOption`, `o.code()`          |
+|                                | (`dns.EdnsOption.code`)               |
+| `EDNS0.String`                 | the option's line in the OPT          |
+|                                | pseudo-section of `msg.to_string()`   |
+| `EDNS0*`                       | `dns.EDNS0<NAME>`                     |
+| `Msg.SetEdns0`, `Msg.IsEdns0`  | `msg.set_edns(size, dnssec_ok)`,      |
+|                                | `msg.opt_index()`                     |
+| `OPT.UDPSize`, `SetUDPSize`    | the OPT record's `class`,             |
+|                                | `msg.set_edns(size)`                  |
+| `OPT.Do`, `SetDo`              | the `dns.DO` bit of its `ttl`,        |
+|                                | `msg.set_edns(size, true)`            |
+| `OPT.ExtendedRcode`,           | `msg.rcode()`, `msg.set_rcode(rcode)` |
+| `SetExtendedRcode`             |                                       |
+| `OPT.Version`, `SetVersion`,   | bits of the OPT record's `ttl` (no    |
+| `Z`, `SetZ`                    | accessor)                             |
+| `ExtendedErrorCodeToString`    | `dns.extended_error_code_to_string`   |
+| `StringToExtendedErrorCode`    | `dns.string_to_extended_error_code`   |
+| `ExtendedErrorCode*`           | not ported: EDE codes 0 to 24 are     |
+|                                | plain `u16` values                    |
+
+### SVCB API map
+
+SVCB and HTTPS parameters:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `<SVCB>`                       | the `dns.SvcParam` variant of its     |
+|                                | name                                  |
+| `SVCBECHConfig`                | `dns.SvcParam.Ech`                    |
+| `SVCBKeyValue`,                | `dns.SvcParam`, `p.key()`             |
+| `SVCBKeyValue.Key`             | (`dns.SvcParam.key`)                  |
+| `SVCBKeyValue.String`          | the parameter's text in               |
+|                                | `rr.to_string()`                      |
+| `SVCBKey`, `SVCBKey.String`    | `u16`, `dns.svc_key_to_string`        |
+| `SVCB_ECHCONFIG`               | `dns.SVC_ECH`                         |
+| `SVCB_*`                       | `dns.SVC_<NAME>`                      |
+
+### DNSSEC API map
+
+Keys, signatures and denial of existence:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `RSAMD5`, `DH`, `DSA`,         | `dns.<SAME>`                          |
+| `RSASHA1`, `DSANSEC3SHA1`,     |                                       |
+| `RSASHA1NSEC3SHA1`,            |                                       |
+| `RSASHA256`, `RSASHA512`,      |                                       |
+| `ECCGOST`, `ECDSAP256SHA256`,  |                                       |
+| `ECDSAP384SHA384`, `ED25519`,  |                                       |
+| `ED448`, `INDIRECT`,           |                                       |
+| `PRIVATEDNS`, `PRIVATEOID`     |                                       |
+| `SEP`, `REVOKE`, `ZONE`        | `dns.<SAME>`                          |
+| `SHA1`, `SHA256`, `SHA384`,    | `dns.<SAME>`                          |
+| `GOST94`                       |                                       |
+| `SHA512`                       | not ported: IANA's digest type 5 is   |
+|                                | GOST R 34.11-2012 (RFC 9558), so      |
+|                                | `rr.to_ds(5)` gives `.None`           |
+| `DNSKEY.KeyTag`                | `k.key_tag()` (`dns.Dnskey.key_tag`)  |
+| `DNSKEY.ToDS`                  | `rr.to_ds(digest_type)`               |
+| `DNSKEY.ToCDNSKEY`, `DS.ToCDS` | `RR { data: .Cdnskey { value } }`,    |
+|                                | `.Cds { value }`                      |
+| `DNSKEY.Generate`              | `k.generate(bits)`                    |
+|                                | (`dns.Dnskey.generate`)               |
+| `DNSKEY.NewPrivateKey`,        | `dns.Dnskey.new_private_key`,         |
+| `ReadPrivateKey`               | `read_private_key`                    |
+| `DNSKEY.PrivateKeyString`      | `dns.Dnskey.private_key_string`       |
+| `RRSIG.Sign`, `Verify`         | `sig.sign(key, rrset)`,               |
+|                                | `sig.verify(key, rrset)`              |
+| `RRSIG.ValidityPeriod`         | `dns.Rrsig.validity_period`,          |
+|                                | `valid_now`                           |
+| `IsRRset`                      | `dns.is_rrset`                        |
+| `NSEC3.Cover`, `Match`         | `rr.nsec3_cover`, `nsec3_match`       |
+| `HashName`                     | `dns.hash_name`                       |
+| `AlgorithmToString`,           | not ported: records print algorithm   |
+| `StringToAlgorithm`,           | numbers, as miekg's text does         |
+| `HashToString`, `StringToHash` |                                       |
+| `AlgorithmToHash`              | not ported: it gives a Go             |
+|                                | `crypto.Hash`                         |
+| `TLSA.Sign`, `Verify`,         | blocked: no X.509 in std              |
+| `SMIMEA.Sign`, `Verify`,       |                                       |
+| `CertificateToDANE`            |                                       |
+| `TLSAName`, `SMIMEAName`       | not ported: they go with the blocked  |
+|                                | DANE helpers                          |
+
+### TSIG and SIG(0) API map
+
+Transaction signatures:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `TsigProvider`,                | the `dns.TsigProvider` service        |
+| `TsigProvider.Generate`,       | (`generate`, `verify`)                |
+| `Verify`                       |                                       |
+| `TsigGenerate`                 | `msg.tsig_generate`,                  |
+|                                | `tsig_generate_at`                    |
+| `TsigGenerateWithProvider`     | `msg.tsig_generate_with`              |
+| `TsigVerify`                   | `dns.tsig_verify`,                    |
+|                                | `dns.tsig_verify_at`                  |
+| `TsigVerifyWithProvider`       | `dns.tsig_verify_with`                |
+| `Msg.SetTsig`, `Msg.IsTsig`    | `msg.set_tsig`, `msg.tsig()`          |
+| `Hmac*`                        | `dns.HMAC_<NAME>`                     |
+| `SIG.Sign`                     | `rr.sig0_sign(key, m)`                |
+| `SIG.Verify`                   | `dns.sig0_verify`,                    |
+|                                | `dns.sig0_verify_at`                  |
+
 ### Client API map
 
 PLAN item 6, miekg client names and their Blood names:
@@ -1434,11 +1738,19 @@ PLAN item 6, miekg client names and their Blood names:
 | ------------------------------ | ------------------------------------- |
 | `Conn`, `&Conn{Conn: c}`       | `dns.Conn`, `dns.Conn.new(fd, t)`     |
 | `Dial`, `DialTimeout`          | `dns.dial(transport, addr, ms)`       |
-| `ReadMsg`, `ReadMsgHeader`     | `conn.read_msg()`, `read_packet()`    |
+| `Client`                       | `dns.Client`                          |
+| `Conn.ReadMsg`                 | `conn.read_msg()`                     |
+| `Conn.Read`, `ReadMsgHeader`   | `conn.read_packet()` (octets;         |
+|                                | `dns.unpack` for the header)          |
 | `Conn.WriteMsg`, `Conn.Write`  | `conn.write_msg(m)`, `conn.write(p)`  |
-| `SetDeadline` and the like     | `conn.set_deadline` and the like      |
-| `Client` (`Net`, `UDPSize`...) | `dns.Client` (`transport`, `family`,  |
-|                                | `udp_size`, `*timeout_ms`)            |
+| `Conn.UDPSize`                 | `conn.udp_size`                       |
+| `Conn.TsigSecret`,             | the `dns.TsigProvider` in scope       |
+| `TsigProvider`                 |                                       |
+| deadlines of the net.Conn      | `conn.set_deadline` and the like      |
+| `Client.Net`                   | `client.transport`, `family`          |
+| `Client.UDPSize`, `Timeout`    | `client.udp_size`, `timeout_ms`       |
+| `Client.DialTimeout`,          | `client.dial_timeout_ms`,             |
+| `ReadTimeout`, `WriteTimeout`  | `read_timeout_ms`, `write_timeout_ms` |
 | `Client.Dial`, `DialContext`   | `client.dial`, `dial_context`         |
 | `Client.Exchange`              | `client.exchange_once(addr, m)`       |
 | `Exchange(m, a)`               | `Client {}.exchange_once(addr, m)`    |
@@ -1447,15 +1759,23 @@ PLAN item 6, miekg client names and their Blood names:
 |                                | and an ID check (deprecated in miekg) |
 | `Client.ExchangeContext`       | `client.exchange_context`             |
 | `Client.ExchangeWithConn`      | `client.exchange_with_conn(conn, m)`  |
-| `ExchangeWithConnContext`      | `client.exchange_with_conn_context`   |
-| `TsigSecret`, `TsigProvider`   | `dns.TsigProvider` in scope           |
+| `Client.ExchangeWithConnContext` | `client.exchange_with_conn_context` |
+| `Client.TsigSecret`,           | the `dns.TsigProvider` in scope       |
+| `TsigProvider`                 |                                       |
+| `ClientConfig`                 | `dns.ClientConfig`                    |
+| `ClientConfig.Servers`,        | `servers`, `search`, `port`, `ndots`, |
+| `Search`, `Port`, `Ndots`,     | `timeout`, `attempts`                 |
+| `Timeout`, `Attempts`          |                                       |
 | `ClientConfigFromReader`       | `dns.client_config_from_bytes`        |
 | `ClientConfigFromFile`         | `dns.client_config_from_file`         |
 | `ClientConfig.NameList`        | `config.name_list(name)`              |
 | `Client.Net = "tcp-tls"` (DoT) | blocked: no TLS handshake in std      |
 | `DialWithTLS`                  | blocked, as `tcp-tls`                 |
 | `DialTimeoutWithTLS`           | blocked, as `tcp-tls`                 |
-| `Client.Dialer`, `TLSConfig`   | not ported                            |
+| `Client.TLSConfig`             | blocked, as `tcp-tls`                 |
+| `Client.Dialer`                | not ported: a Go `net.Dialer`;        |
+|                                | `family` and the `*timeout_ms` fields |
+|                                | cover its use                         |
 | `Client.SingleInflight`        | not ported (a no-op in v1.1.57)       |
 | (none)                         | `client.exchange`, `client.lookup`    |
 | (none)                         | `dns.Pipeline` (TCP pipelining)       |
@@ -1466,19 +1786,21 @@ ALPN, which Blood 0.0.26's std does not have (see PLAN item 6).
 
 ### Server API map
 
-PLAN item 7, miekg server names and their Blood names, so far:
+PLAN item 7, miekg server names and their Blood names:
 
 | miekg                          | Blood                                 |
 | ------------------------------ | ------------------------------------- |
 | `Header`                       | `dns.Header`                          |
+| `Header.Id`, `Bits`,           | `id`, `bits`, `qdcount`, `ancount`,   |
+| `Qdcount`, `Ancount`,          | `nscount`, `arcount`                  |
+| `Nscount`, `Arcount`           |                                       |
 | `MsgAcceptFunc`                | `fn(dns.Header) -> MsgAcceptAction`   |
 | `DefaultMsgAcceptFunc`         | `dns.default_msg_accept`              |
 | `MsgAcceptAction`, `MsgAccept` | `dns.MsgAcceptAction`, `.Accept`      |
 | `MsgReject`, `MsgIgnore`       | `.Reject`, `.Ignore`                  |
 | `MsgRejectNotImplemented`      | `.RejectNotImplemented`               |
-| `Server.MsgAcceptFunc`         | `accept` on `serve_udp_once` and      |
-|                                | `serve_tcp_once`                      |
-| `MsgInvalidFunc`               | not in v1.1.57 (added later)          |
+| `Server.MsgAcceptFunc`         | `Server.accept`, and `accept` on      |
+|                                | `serve_udp_once` and `serve_tcp_once` |
 | `ServeMux`, `NewServeMux()`    | `dns.ServeMux<H>`, `ServeMux.new()`   |
 | `ServeMux.Handle`              | `mux.handle(pattern, h)`              |
 | `ServeMux.HandleFunc`          | `mux.handle_func(pattern, f)`         |
@@ -1487,64 +1809,94 @@ PLAN item 7, miekg server names and their Blood names, so far:
 |                                | `mux.serve_func(request)`             |
 | `Handler`, `HandlerFunc`       | any `H` with a dispatch closure,      |
 |                                | `dns.HandlerFunc { f }`               |
+| `HandlerFunc.ServeDNS`         | calling its `f`                       |
 | `DefaultServeMux`, `Handle`,   | not ported: no package-level mutable  |
 | `HandleFunc`, `HandleRemove`   | state; make a `ServeMux` and pass it  |
 | `Handler.ServeDNS(w, r)`       | `handler(mut w, request)` on          |
-|                                | `respond_udp_once`, `respond_tcp_once`|
+|                                | `respond_udp_once`,                   |
+|                                | `respond_tcp_once`                    |
+| `HandleFailed`                 | `w.write_msg` of                      |
+|                                | `dns.Msg.reply(r,dns.SERVFAIL)`       |
 | `ResponseWriter`               | `dns.ResponseWriter`                  |
-| `WriteMsg`, `Write`            | `w.write_msg(m)`, `w.write(octets)`   |
-| `LocalAddr`, `RemoteAddr`      | `w.local_addr()`, `w.remote_addr()`   |
-| `Close`, `Hijack`              | `w.close()`, `w.hijack()`, then       |
-|                                | `Served.closed`, `Served.hijacked`    |
+| `ResponseWriter.WriteMsg`,     | `w.write_msg(m)`, `w.write(octets)`   |
+| `Write`                        |                                       |
+| `ResponseWriter.LocalAddr`,    | `w.local_addr()`, `w.remote_addr()`   |
+| `RemoteAddr`                   |                                       |
+| `ResponseWriter.Close`,        | `w.close()`, `w.hijack()`, then       |
+| `Hijack`                       | `Served.closed`, `Served.hijacked`    |
+| `ResponseWriter.TsigStatus`    | `w.tsig_status()`                     |
+| `ResponseWriter.TsigTimersOnly` | automatic after the first message    |
 | `Server`                       | `dns.Server`                          |
-| `ListenAndServe`               | `s.listen(addr)` and `serve`, or      |
-|                                | `s.listen_and_serve(addr, ctl, h)`    |
-| `ActivateAndServe`             | `s.serve(fd, ctl, handler)`           |
-| `Shutdown`, `ShutdownContext`  | `ctl.shutdown(timeout_ms)`            |
-| `NotifyStartedFunc`            | `ctl.wait_started()`                  |
-| `Net`, `UDPSize`               | `transport`, `family`, `udp_size`     |
-| `ReadTimeout`, `WriteTimeout`  | `read_timeout_ms`, `write_timeout_ms` |
-| `IdleTimeout`                  | `idle_timeout_ms`                     |
-| `MaxTCPQueries`                | `max_tcp_queries`                     |
-| `ReusePort`, `ReuseAddr`       | `reuse_port`, `reuse_addr` (TCP only) |
-| `Server.MsgAcceptFunc`         | `Server.accept`                       |
+| `ListenAndServe`,              | `s.listen(addr)` and `serve`, or      |
+| `Server.ListenAndServe`        | `s.listen_and_serve(addr, ctl, h)`    |
+| `Server.Addr`, `Handler`       | the `listen` argument, the `serve`    |
+|                                | handler                               |
+| `ActivateAndServe`,            | `s.serve(fd, ctl, handler)`           |
+| `Server.ActivateAndServe`      |                                       |
+| `Server.Shutdown`,             | `ctl.shutdown(timeout_ms)`            |
+| `ShutdownContext`              |                                       |
+| `Server.NotifyStartedFunc`     | `ctl.wait_started()`                  |
+| `Server.Net`, `UDPSize`        | `transport`, `family`, `udp_size`     |
+| `Server.ReadTimeout`,          | `read_timeout_ms`, `write_timeout_ms` |
+| `WriteTimeout`                 |                                       |
+| `Server.IdleTimeout`           | `idle_timeout_ms`                     |
+| `Server.MaxTCPQueries`         | `max_tcp_queries`                     |
+| `Server.ReusePort`,            | `reuse_port`, `reuse_addr` (TCP only) |
+| `ReuseAddr`                    |                                       |
 | (none)                         | `max_tcp_conns`, `max_queued`,        |
 |                                | `answer_timeout_ms`                   |
 | a goroutine per request        | `workers` tasks (`dns.WORKERS`)       |
-| AXFR written with `Write`      | `w.write` streams over TCP serve      |
+| `ResponseWriter.Write` (AXFR)  | `w.write` streams over TCP serve      |
 | (none)                         | `stop_on_handler_failure`,            |
 |                                | `ctl.handler_failures()`,             |
 |                                | `ctl.last_handler_failure()`          |
-| `DecorateReader`, `...Writer`  | not ported                            |
-| `Listener`, `PacketConn`       | the `fd` given to `serve`             |
-| `TsigSecret`, `TsigProvider`   | the `dns.TsigProvider` in scope       |
-| `TsigStatus`                   | `w.tsig_status()`                     |
-| `TsigTimersOnly`               | automatic after the first message     |
-| `ConnectionStater`             | blocked, as `tcp-tls`                 |
+| `Server.Listener`,             | the `fd` given to `serve`             |
+| `PacketConn`                   |                                       |
+| `Server.TsigSecret`,           | the `dns.TsigProvider` in scope       |
+| `TsigProvider`                 |                                       |
+| `DecorateReader`,              | not ported: the serve loop owns its   |
+| `DecorateWriter`,              | sockets and reads; wrap the handler   |
+| `Server.DecorateReader`,       | instead                               |
+| `DecorateWriter`               |                                       |
+| `Reader.*`, `Writer.*`,        | not ported, as the decorators they    |
+| `PacketConnReader.*`           | serve                                 |
+| `SessionUDP.*`,                | not ported: UDP sessions are internal |
+| `ReadFromSessionUDP`,          | to `serve` (`w.local_addr()` gives    |
+| `WriteToSessionUDP`            | the address)                          |
+| `Server.TLSConfig`,            | blocked, as `tcp-tls`                 |
+| `ListenAndServeTLS`            |                                       |
+| `ConnectionStater.*`           | blocked, as `tcp-tls`                 |
 
 ### Transfer and UPDATE API map
 
-PLAN item 8, miekg names and their Blood names, so far:
+PLAN item 8, miekg names and their Blood names:
 
 | miekg                          | Blood                                 |
 | ------------------------------ | ------------------------------------- |
-| `SetUpdate(z)`                 | `msg.set_update(zone)` (ID kept)      |
-| `NameUsed`, `NameNotUsed`      | `msg.name_used`, `name_not_used`      |
-| `Used`                         | `msg.used(rrs)`                       |
-| `RRsetUsed`, `RRsetNotUsed`    | `msg.rrset_used`, `rrset_not_used`    |
-| `Insert`, `Remove`             | `msg.insert(rrs)`, `remove(rrs)`      |
-| `RemoveRRset`, `RemoveName`    | `msg.remove_rrset`, `remove_name`     |
-| `SetAxfr`, `SetIxfr`           | `msg.set_axfr`, `set_ixfr` (ID kept)  |
+| `Msg.SetUpdate(z)`             | `msg.set_update(zone)` (ID kept)      |
+| `Msg.NameUsed`, `NameNotUsed`  | `msg.name_used`, `name_not_used`      |
+| `Msg.Used`                     | `msg.used(rrs)`                       |
+| `Msg.RRsetUsed`,               | `msg.rrset_used`, `rrset_not_used`    |
+| `RRsetNotUsed`                 |                                       |
+| `Msg.Insert`, `Remove`         | `msg.insert(rrs)`, `remove(rrs)`      |
+| `Msg.RemoveRRset`,             | `msg.remove_rrset`, `remove_name`     |
+| `RemoveName`                   |                                       |
+| `Msg.SetAxfr`, `SetIxfr`       | `msg.set_axfr`, `set_ixfr` (ID kept)  |
 | `Transfer`                     | `dns.Transfer` (timeouts, bounds)     |
+| `Transfer.DialTimeout`,        | `dial_timeout_ms`, `read_timeout_ms`, |
+| `ReadTimeout`, `WriteTimeout`  | `write_timeout_ms`                    |
+| `Transfer.TsigSecret`,         | the `dns.TsigProvider` in scope       |
+| `TsigProvider`                 |                                       |
 | `Transfer.In(q, a)`            | `t.in_addr(q, addr)`, `in_conn`       |
-| `Envelope`                     | `dns.Envelope`, from `next()`         |
+| `Transfer.ReadMsg`, `WriteMsg` | `conn.read_stream_msg`, `write_msg`   |
+| `Envelope`, `Envelope.RR`      | `dns.Envelope`, from `next()`, `rr`   |
 | `Envelope.Error`               | `dns.TransferFailure`                 |
-| `ErrSoa`, `errXFR`             | `TransferError.Soa`, `.Rcode`         |
+| `ErrSoa`, `errXFR`             | `dns.TransferError.Soa`, `.Rcode`     |
 | `Transfer.Out(w, q, ch)`       | `t.out(mut w, q, ch)`, `out_all`      |
-| `SetNotify(z)`                 | `msg.set_notify(zone)` (ID kept)      |
+| `Msg.SetNotify(z)`             | `msg.set_notify(zone)` (ID kept)      |
 | `Client.Exchange` of a NOTIFY  | `c.notify(addr, zone, soa, key)`      |
 | the same, ID given             | `c.notify_id(addr, id, zone, ...)`    |
-| `SetReply`, AA, for a NOTIFY   | `dns.notify_reply(request)`           |
+| `Msg.SetReply`, AA, for a NOTIFY | `dns.notify_reply(request)`         |
 
 ### Utility API map
 
@@ -1569,16 +1921,25 @@ unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
 | `Id`                           | `dns.id()` (fails, never panics)      |
 | `dnsutil.AddOrigin`            | `dns.add_origin(s, origin)`           |
 | `dnsutil.TrimDomainName`       | `dns.trim_domain_name(s, origin)`     |
+| `Type`, `Class`                | `u16`                                 |
 | `TypeToString`, `Type.String`  | `dns.type_to_string` (`TYPEn`)        |
 | `StringToType`                 | `dns.string_to_type(s)`               |
-| `ClassToString`, `Class.String` | `dns.class_to_string` (`CLASSn`)      |
+| `ClassToString`,               | `dns.class_to_string` (`CLASSn`)      |
+| `Class.String`                 |                                       |
 | `StringToClass`                | `dns.string_to_class(s)`              |
 | `RcodeToString`                | `dns.rcode_to_string` (`RCODEn`)      |
 | `OpcodeToString`               | `dns.opcode_to_string` (`OPCODEn`)    |
 | `StringToRcode`                | `dns.string_to_rcode(s)`              |
 | `StringToOpcode`               | `dns.string_to_opcode(s)`             |
-| `Copy(rr)`, `Msg.Copy`         | `.clone()`                            |
-| `RR.Header()`                  | `rr.name`, `class`, `ttl`, `rtype()`  |
+| `Name`, `Name.String`          | `str`                                 |
+| `Copy(rr)`, `Msg.Copy`,        | `.clone()`                            |
+| `Msg.CopyTo`                   |                                       |
+| `Version`                      | `version` in package.blood ("0.1.0")  |
+| `Field`, `NumField`            | not applicable: Go reflection over    |
+|                                | record structs; match on `rr.data`    |
+| `Fuzz`, `FuzzNewRR`            | not applicable: go-fuzz entry points; |
+|                                | see fuzz_tests.blood and              |
+|                                | `TestWireFuzz`                        |
 
 ## Verification
 
@@ -1640,6 +2001,11 @@ agrees with miekg on what it accepts:
 - fuzz_tests.blood runs the same kinds of input through `unpack` (what
   packs must unpack to the same message and text), `ZoneParser` and
   `new_rr` in Blood alone.
+
+`TestApiMap` holds the API map to miekg v1.1.57 and the Blood source:
+all 1182 exports of `dns` and `dnsutil` are covered, 1064 with a Blood
+name and 118 not ported, blocked or not applicable, each with a reason
+(see the Message API map for its rules).
 
 ## Benchmarks
 
