@@ -86,9 +86,11 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
   dropping a table row fails the suite. Change both together.
 - **A fresh clone needs `blood load .`** before the store-backed compiler
   can build it.
-- **`interop/go.mod` stays at Go 1.23.** That keeps the GODEBUG default
-  `rsa1024min=0`, matching miekg and Blood for RSA keys under 1024 bits;
-  raising it fails the RSA interop cases.
+- **`interop/go.mod` stays at Go 1.23; CI pins Go 1.26.** The module's
+  `go 1.23` directive keeps the GODEBUG default `rsa1024min=0` under
+  Go 1.24+ toolchains, so crypto/rsa accepts RSA keys under 1024 bits as
+  miekg and Blood do. Recent Go 1.23.x patch releases reject them and
+  fail the RSA interop cases.
 - **Linux arm64 builds** need `BLOOD_CPU=generic` (drops dotprod).
 - **`p256.blood`/`p384.blood` field operations stay whole in one
   function.** The compiler stops copying helpers of helpers in large

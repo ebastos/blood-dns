@@ -29,6 +29,7 @@ esac
 dir=${BLOOD_INSTALL_DIR:-$HOME/.local/blood}
 
 if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    mkdir -p "$HOME/.local"
     tmp=$(mktemp -d "$HOME/.local/blood.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     archive="blood-$version-$host.tar.gz"

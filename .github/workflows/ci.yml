@@ -28,7 +28,10 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: interop/go.mod
+          # Pinned: recent Go 1.23.x patch releases reject RSA keys under
+          # 1024 bits, which the interop cases expect miekg to accept.
+          go-version: '1.26'
+          cache-dependency-path: interop/go.sum
 
       - name: Install Blood 0.0.27
         run: sh tools/ci/install-blood.sh
