@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+Repository reorganization, no API changes.
+
+- The `dns` package is grouped into topical directories: `wire/`, `zone/`,
+  `client/`, `serve/`, `dnssec/`, `crypto/` and `rr/`, with `dns.blood` and
+  `util.blood` at the root. Every file still declares `namespace dns`; the
+  public API is unchanged.
+- Tests sit beside their sources in each directory.
+- The release tarball and `TestApiMap` now cover every source directory.
+- Verification scratch artifacts (`agony/`) are no longer tracked.
+
 ## 0.1.0 — 2026-12-30
 
 First public release. A DNS library, stub client and server for the Blood

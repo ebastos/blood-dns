@@ -286,7 +286,7 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
     }
 }
 
-// Only `parse_data`'s arm for these codes calls this (see misc.blood).
+// Only `parse_data`'s arm for these codes calls this (see rr/misc.blood).
 priv fn parse_misc(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
         MB => .Mb(r.name()?)

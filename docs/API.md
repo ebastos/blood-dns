@@ -254,14 +254,14 @@ declare, or a not-ported row without a reason fails the suite. See
   verify; the signature is split in half whatever its length (r first), so
   zero-padded halves verify, and a high s (n - s) verifies. ECDSA also runs
   in variable time, in Jacobian coordinates with the point at infinity
-  handled. P-256 (p256.blood) and P-384 (p384.blood) are on four and six
+  handled. P-256 (crypto/p256.blood) and P-384 (crypto/p384.blood) are on four and six
   64-bit limbs in Montgomery form: u1 G + u2 Q in one pass over both
   scalars' non-adjacent forms, with the odd multiples of G precomputed,
   1/s by a binary Euclid, and the final x compared without a division. A
   P-256 verify takes about 0.026 ms against Go's 0.037, a P-384 one about
-  0.09 ms against Go's 0.33 (measured on Apple M-series). p256_tests.blood
-  and p384_tests.blood hold them to a `std.bigint` verifier
-  (ecdsa_bigint_tests.blood, compiled for tests only) on edge cases and
+  0.09 ms against Go's 0.33 (measured on Apple M-series). crypto/p256_tests.blood
+  and crypto/p384_tests.blood hold them to a `std.bigint` verifier
+  (crypto/ecdsa_bigint_tests.blood, compiled for tests only) on edge cases and
   seeded random values. ECDSA does not sign (see below).
   As in miekg, the caller checks the rest: that the RRSIG's owner is the
   RRset's, and the validity period. The label count is not checked
@@ -1894,7 +1894,7 @@ unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
 | `Name`, `Name.String`          | `str`                                 |
 | `Copy(rr)`, `Msg.Copy`,        | `.clone()`                            |
 | `Msg.CopyTo`                   |                                       |
-| `Version`                      | `version` in package.blood ("0.1.0")  |
+| `Version`                      | `version` in package.blood ("0.2.0")  |
 | `Field`, `NumField`            | not applicable: Go reflection over    |
 |                                | record structs; match on `rr.data`    |
 | `Fuzz`, `FuzzNewRR`            | not applicable: go-fuzz entry points; |

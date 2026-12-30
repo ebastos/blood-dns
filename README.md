@@ -53,10 +53,12 @@ for a negative or empty answer.
 ## Use from another Blood application
 
 For local development, put the library and your app in the same Blood
-workspace. Copy the library's `package.blood`, top-level source files and
-`wire/` into a member named `dns/`. Do not copy the repository's workspace
-manifest, examples, or interop test program into that member. (Each release
-also ships a `dns-<version>.tar.gz` with exactly those files.)
+workspace. Copy the library's `package.blood`, source files (`dns.blood`,
+`util.blood` and the `wire/`, `zone/`, `client/`, `serve/`, `dnssec/`,
+`crypto/`, `rr/` directories) into a member named `dns/`. Do not copy the
+repository's workspace manifest, examples, or interop test program into
+that member. (Each release also ships a `dns-<version>.tar.gz` with
+exactly those files.)
 
 ```blood
 // workspace.blood at the common parent

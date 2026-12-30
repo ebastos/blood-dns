@@ -18,8 +18,12 @@ original.
 
 ## Layout
 
-- Root `*.blood` — the `dns` package, one file per area (e.g. `scan.blood`,
-  `serve.blood`, `tsig.blood`); `*_tests.blood` sit beside them
+- `dns.blood` and `util.blood` at the root — the `dns` package's core types
+  and shared helpers; one directory per area:
+  `wire/` (codecs, names, presentation, code tables), `zone/` (zone file
+  parsing), `client/`, `serve/`, `dnssec/`, `crypto/` (field arithmetic and
+  HMAC) and `rr/` (further typed records). Each file declares
+  `namespace dns`; `*_tests.blood` sit beside their sources.
 - `wire/codes.blood` — type, class, opcode and rcode code tables
 - `util.blood` — label helpers, `is_duplicate`, `dedup`, `id`
 - `interop/` — Go tests against miekg/dns v1.1.57; `interop/main.blood`
@@ -43,8 +47,9 @@ original.
 
 ### Changing behavior, or porting a miekg behavior
 
-1. Change the library file for the area (`scan.blood`, `decode.blood`,
-   `serve.blood`, …). If the behavior diverges from miekg, update
+1. Change the library file for the area (`zone/scan.blood`,
+   `wire/decode.blood`, `serve/serve.blood`, …). If the behavior diverges
+   from miekg, update
    `docs/API.md` in the same change.
 2. Add or extend a Blood unit test beside it (`<area>_tests.blood`).
 3. Add or extend the interop test in `interop/` that judges the same input
@@ -92,7 +97,7 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
   miekg and Blood do. Recent Go 1.23.x patch releases reject them and
   fail the RSA interop cases.
 - **Linux arm64 builds** need `BLOOD_CPU=generic` (drops dotprod).
-- **`p256.blood`/`p384.blood` field operations stay whole in one
+- **`crypto/p256.blood`/`crypto/p384.blood` field operations stay whole in one
   function.** The compiler stops copying helpers of helpers in large
   shards; `make bench-ecdsa` catches the regression.
 - **Comments that cite `docs/API.md`** point at a divergence the interop

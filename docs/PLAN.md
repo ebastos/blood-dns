@@ -10,7 +10,7 @@
 
 ## Gaps, in build order
 
-Each item lands with unit tests in `wire_tests.blood` and a round-trip case in `interop/dns_test.go`.
+Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case in `interop/dns_test.go`.
 
 1. Core wire completeness
    - Full constant tables: every RR type, class (CH, HS, NONE, ANY), opcode (QUERY, NOTIFY, UPDATE) and rcode, including extended rcodes through OPT. Add name maps (`TypeToString`, `StringToType`, and the same for rcodes).

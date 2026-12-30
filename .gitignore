@@ -1,4 +1,5 @@
 /interop/oracle
 /interop/package.lock
 /bin/
+/agony/
 .DS_Store

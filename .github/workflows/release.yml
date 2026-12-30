@@ -38,7 +38,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           git archive --format=tar.gz --prefix=dns/ \
             -o "dns-$version.tar.gz" HEAD \
-            package.blood ':(glob)*.blood' wire LICENSE NOTICE
+            package.blood ':(glob)*.blood' wire zone client serve dnssec crypto rr LICENSE NOTICE
           sha256sum "dns-$version.tar.gz" > "dns-$version.tar.gz.sha256"
 
       - name: Extract release notes
