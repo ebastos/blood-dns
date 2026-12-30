@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      oses:
+        description: JSON list of runner OSes to run on
+        required: false
+        type: string
+        default: '["ubuntu-24.04", "macos-15"]'
 
 permissions:
   contents: read
@@ -16,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJson(inputs.oses || '["ubuntu-24.04", "macos-15"]') }}
     steps:
       - uses: actions/checkout@v4
 

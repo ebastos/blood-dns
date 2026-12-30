@@ -9,7 +9,13 @@ permissions:
 
 jobs:
   verify:
+    # The full gate on Linux only: macOS (macos-15) runs the same make
+    # check and make fuzz in CI on main and PRs, and a release should
+    # not wait on the hosted macOS arm64 runner pool, which can stay
+    # unacquired for long stretches.
     uses: ./.github/workflows/ci.yml
+    with:
+      oses: '["ubuntu-24.04"]'
     permissions:
       contents: read
 
