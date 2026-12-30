@@ -332,14 +332,19 @@ func testPipeline(t *testing.T, seed int64) {
 	t.Logf("%d cases: %v", len(cases), counts)
 }
 
-// bulkListener gives each connection small socket buffers, so the
-// server blocks writing a reply the client is not reading.
+// bulkListener gives each connection a small send buffer, so the
+// server blocks writing a reply the client is not reading. The receive
+// buffer stays at 64 KiB: on Linux a 4 KB receive buffer puts a
+// client's TCP in zero-window persist mode (about 8 KB every 200 ms),
+// which cannot drain megabytes of queries before the server's 2 s idle
+// read timeout or the queries' deadlines; macOS delivers fast enough
+// that the smaller buffer works there.
 type bulkListener struct{ net.Listener }
 
 func (l bulkListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if tc, ok := c.(*net.TCPConn); ok {
-		tc.SetReadBuffer(4096)
+		tc.SetReadBuffer(65536)
 		tc.SetWriteBuffer(4096)
 	}
 	return c, err
@@ -357,10 +362,10 @@ func bulkRR(name string, n int) []dns.RR {
 
 // TestPipelineBulk pipelines large queries to miekg's server, which
 // answers one at a time (serveTCPConn) with large replies written
-// before it reads the next query. Both sides' buffers fill: the server
-// waits for its replies to be read, Blood for its queries to be. Blood
-// reads replies while a write waits, so every query is answered well
-// within its deadline.
+// before it reads the next query. The server's send buffer fills: it
+// waits for its replies to be read. Blood reads replies while a write
+// waits (and after all writes), so every query is answered well within
+// its deadline.
 func TestPipelineBulk(t *testing.T) {
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

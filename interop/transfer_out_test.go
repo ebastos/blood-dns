@@ -295,12 +295,26 @@ func TestTransferOut(t *testing.T) {
 	if i := strings.Index(got, "xo-fail "); i >= 0 {
 		served, logs = got[:i], got[i:]
 	}
-	if want := fmt.Sprintf("served ok %d ", 4*len(xoBloodZones)); !strings.HasPrefix(served, want) {
-		t.Errorf("blood server: %q, want %q...", served, want)
-	}
 	fails := map[string]int{}
 	for _, l := range strings.Split(strings.TrimSpace(logs), "\n") {
-		fails[l]++
+		if l != "" {
+			fails[l]++
+		}
+	}
+	// The wrong-secret xo40-3-c transfer: Blood's client refuses the
+	// unsigned answer on its first message and closes the connection,
+	// so the server's handler may still be writing envelopes and fail
+	// ConnError.Closed. Whether it does is a race with the close (seen
+	// on Linux, usually not on macOS); allow it, and the one extra
+	// handler failure it counts.
+	aborted := "xo-fail xo40-3-c.example. ConnError.Closed"
+	abortedN := fails[aborted]
+	delete(fails, aborted)
+	if abortedN > 1 {
+		t.Errorf("blood server: %d of %q, want at most 1", abortedN, aborted)
+	}
+	if want := fmt.Sprintf("served ok %d ", 4*len(xoBloodZones)+abortedN); !strings.HasPrefix(served, want) {
+		t.Errorf("blood server: %q, want %q...", served, want)
 	}
 	for _, z := range xoBloodZones {
 		l := "xo-fail " + z.zone + ".example. " + z.why

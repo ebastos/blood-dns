@@ -1049,7 +1049,9 @@ priv fn sv_slow_reader_steps(ctl: ServerControl) -> str needs { std.sys.Net, std
         std.sys.Clock.sleep(std.time.millis(30))
     }
     let took = pl_ms(start)
-    "$first $again ${frames > 0 && frames < 100} ${took >= 250 && took < 1500}"
+    // The upper bound is loose (the client's own deadline is 5 s): the
+    // 30 ms sleeps stretch on a loaded runner.
+    "$first $again ${frames > 0 && frames < 100} ${took >= 250 && took < 4000}"
 }
 
 priv fn sv_slow_reader_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

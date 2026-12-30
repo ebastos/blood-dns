@@ -1122,7 +1122,7 @@ declare, or a not-ported row without a reason fails the suite. See
     connections are closed or reset at a set time, and some have fewer
     slots than queries. miekg's `TsigStatus` checks each signed query.
     `TestPipelineBulk` sends 32 queries of about 50 KB to a miekg
-    server with 4 KB socket buffers that writes each 50 KB reply before
+    server with a 4 KB send buffer that writes each 50 KB reply before
     it reads on; without the reads in `send`, it stalls until the
     deadlines.
 - `dns.Msg.reply(request, rcode)` constructs a reply. `dns.serve_udp_once`
