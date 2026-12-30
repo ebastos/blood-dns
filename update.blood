@@ -18,10 +18,12 @@ pub fn Msg.set_update(mut m: Msg, zone: str) {
     m.question = [Question { name: zone.clone(), qtype: SOA, qclass: IN }]
 }
 
-// Whether a client packs `m` compressed when asked to: never for an
-// UPDATE (miekg's `SetUpdate` turns compression off, and BIND 9
-// rejects a compressed update).
-priv fn client_compress(m: Msg, compress: bool) -> bool {
+/// Whether a client packs `m` compressed when asked to: never for an
+/// UPDATE (miekg's `SetUpdate` turns compression off, and BIND 9
+/// rejects a compressed update). Public since 0.4.0 (a Blood extra):
+/// the client, `Conn` and `Pipeline` packages share it across the
+/// capability split.
+pub fn client_compress(m: Msg, compress: bool) -> bool {
     compress && m.opcode() != UPDATE
 }
 

@@ -5,7 +5,7 @@ namespace dns
 /// `Msg.Truncate`: records that do not fit are dropped and TC is set, while
 /// OPT, with the extended rcode bits and EDNS parameters, is kept.
 pub fn udp_reply(request: Msg, response: Msg, max_size: u16 = 1232) -> Vec<u8> fails { Error } {
-    if !matches(request,response) { fail .Mismatch }
+    if !response_matches(request,response) { fail .Mismatch }
     let limit: u16 = match request.opt_index() {
         .Some(i) => std.num.max(512,std.num.min(max_size,request.additional[i].class))
         .None => 512
@@ -66,7 +66,7 @@ pub fn default_msg_accept(dh: Header) -> MsgAcceptAction {
 // The header of `w`, or none under 12 octets (miekg's unpackMsgHdr).
 priv fn read_header(w: [u8]) -> Option<Header> {
     if w.len() < 12 { return .None }
-    .Some(Header { id: be16(w,0), bits: be16(w,2), qdcount: be16(w,4), ancount: be16(w,6), nscount: be16(w,8), arcount: be16(w,10) })
+    .Some(Header { id: std.bytes.load_u16_be(w,0), bits: std.bytes.load_u16_be(w,2), qdcount: std.bytes.load_u16_be(w,4), ancount: std.bytes.load_u16_be(w,6), nscount: std.bytes.load_u16_be(w,8), arcount: std.bytes.load_u16_be(w,10) })
 }
 
 // miekg serveDNS's reply to a rejected request: SetRcodeFormatError
@@ -133,7 +133,7 @@ priv fn read_request_frame(fd: std.os.Fd, mut w: Waiter) -> std.bytes.Bytes
 // Run the handler and check it answered the question it was asked.
 priv fn answer_request(request: Msg, handler: Msg -> Msg) -> Msg fails { Error } {
     let response = handler(request)
-    if !matches(request,response) { fail .Mismatch }
+    if !response_matches(request,response) { fail .Mismatch }
     response
 }
 

@@ -133,34 +133,23 @@ test "PTR names reverse IPv4 octets and individual IPv6 nibbles" {
     assert reverse_addr(std.sys.IpAddr.parse("2001:db8::ab")?) == "b.a.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
 }
 
-test "UDP truncation respects both EDNS and the server ceiling" {
-    let q = Msg.query(17,"example.org.",TXT)
-    let r = Msg.reply(q,NOERROR)
-    let chunk: Vec<u8> = Vec.filled(240,65)
-    r.answer.push(RR { name: "example.org.", data: .Txt([chunk.clone(),chunk.clone(),chunk]) })
-    let small = unpack(udp_reply(q,r)?.view_of())?
-    assert small.truncated() && small.answer.is_empty() && small.question == q.question
-    q.set_edns(1232,false)
-    assert unpack(udp_reply(q,r)?.view_of())? == r
-    assert unpack(udp_reply(q,r,600)?.view_of())?.truncated()
-}
 
 test "a forged answer cannot substitute question type, class, ID or opcode" {
     let q = Msg.query(22,"EXAMPLE.org",A)
     let r = Msg.reply(q,NOERROR)
     r.question[0].name = "example.org."
-    assert matches(q,r)
+    assert response_matches(q,r)
     r.question[0].qtype = AAAA
-    assert !matches(q,r)
+    assert !response_matches(q,r)
     r.question[0].qtype = A
     r.question[0].qclass = 3
-    assert !matches(q,r)
+    assert !response_matches(q,r)
     r.question[0].qclass = IN
     r.id = 21
-    assert !matches(q,r)
+    assert !response_matches(q,r)
     r.id = 22
     r.flags = r.flags | 0x0800
-    assert !matches(q,r)
+    assert !response_matches(q,r)
 }
 
 test "every typed variant is known and cannot be smuggled through Unknown" {
@@ -330,22 +319,6 @@ test "set_rcode splits extended rcodes between the header and OPT" {
     assert cleared == m && cleared.rcode() == REFUSED && cleared.additional[0].ttl == DO
 }
 
-test "reply carries extended rcodes instead of masking them" {
-    let q = Msg.query(10,"example.org",A)
-    let r = Msg.reply(q,BADCOOKIE)
-    assert r.rcode() == BADCOOKIE && r.opt_index() == .Some(0u64)
-    assert unpack(r.pack()?.view_of())?.rcode() == BADCOOKIE
-    assert Msg.reply(q,NXDOMAIN).additional.is_empty()
-    // A truncated UDP reply keeps OPT so the extended rcode survives.
-    let chunk: Vec<u8> = Vec.filled(240,65)
-    r.answer.push(RR { name: "example.org.", data: .Txt([chunk.clone(),chunk.clone(),chunk]) })
-    r.set_edns(1400,true)
-    r.additional[0].data = .Opt([.Cookie([1,2,3,4,5,6,7,8])])
-    let small = unpack(udp_reply(q,r)?.view_of())?
-    assert small.truncated() && small.answer.is_empty() && small.rcode() == BADCOOKIE
-    assert small.additional.len() == 1 && small.additional[0] == r.additional[0]
-    assert small.additional[0].class == 1400 && (small.additional[0].ttl & DO) != 0
-}
 
 test "set_question and set_reply follow miekg" {
     let q = Msg { id: 77 }
@@ -582,35 +555,8 @@ priv fn longest_name() -> str {
     b.to_str() ?? ""
 }
 
-test "udp_reply keeps the answers that fit and sets TC" {
-    let q = Msg.query(5,"example.org.",A)
-    let r = a_reply(60)
-    let wire = udp_reply(q,r)?
-    let small = unpack(wire.view_of())?
-    // Header and question 29, each compressed A record 16.
-    assert wire.len() <= 512 && small.truncated() && small.answer.len() == (512-29)/16
-    assert small.answer[0] == r.answer[0] && small.answer[29] == r.answer[29]
-}
 
-test "udp_reply sends a reply that fits uncompressed without compression" {
-    let q = Msg.query(5,"example.org.",A)
-    let r = a_reply(3)
-    let wire = udp_reply(q,r)?
-    assert wire == r.pack(false)? && wire.len() > r.pack()?.len()
-    assert !unpack(wire.view_of())?.truncated()
-}
 
-test "udp_reply fails TooLarge when the question and OPT alone overflow" {
-    let q = Msg.query(5,longest_name(),A)
-    let r = Msg.reply(q,NOERROR)
-    r.additional.push(RR { name: ".", class: 1232, data: .Opt([.Local { code: 65001, data: Vec.filled(300,0) }]) })
-    // 12+255+4 for the question and 11+304 for OPT exceed 512.
-    let too_large = match try udp_reply(q,r) {
-        .Err(.TooLarge) => true,
-        _ => false,
-    }
-    assert too_large
-}
 
 // Expected strings below are miekg v1.1.57 RR.String() / Msg.String() output.
 

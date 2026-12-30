@@ -190,3 +190,19 @@ pub fn ClientConfig.name_list(c: ClientConfig, name: str) -> Vec<str> {
     if !first { names.push(full) }
     names
 }
+/// The usable `servers` of `c`: each that is an IP address, with `port`
+/// (53 unless `client_config_from_*` read another). Others (host names,
+/// zoned IPv6 addresses) are skipped. A `Client.resolve` round asks them
+/// in order (a Blood extra; miekg's callers dial the strings
+/// themselves).
+pub fn ClientConfig.server_addrs(c: ClientConfig) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    let port: Option<u16> = try std.num.parse_u16(c.port)
+    let p = match port { .Some(p) => p, .None => return out }
+    for s in c.servers {
+        let a: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(s,p)
+        if a is .Some(addr) { out.push(addr) }
+    }
+    out
+}
+

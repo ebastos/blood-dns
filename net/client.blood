@@ -347,18 +347,12 @@ priv fn write_frame(fd: std.os.Fd, mut w: Waiter, packet: [u8])
     }
 }
 
-priv fn matches(request: Msg, response: Msg) -> bool {
-    if request.id != response.id || !response.is_response() { return false }
-    if (request.flags & 0x7800) != (response.flags & 0x7800) { return false }
-    if request.question.len() != response.question.len() { return false }
-    for i in 0..request.question.len() {
-        let a = request.question[i]
-        let b = response.question[i]
-        if a.qclass != b.qclass || a.qtype != b.qtype { return false }
-        let name = normalize_name(a.name) ?? return false
-        if !name.eq_ignore_ascii_case(b.name) { return false }
-    }
-    true
+// `n` as a u16, failing `TooLarge` past 65535: the TCP length prefix.
+// (The wire package's `checked16` is private; this copy keeps the client
+// package self-contained.)
+priv fn checked16(n: u64) -> u16 fails { Error } {
+    if n > 65535 { fail .TooLarge }
+    n.to_u16()
 }
 
 priv fn tcp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadline: u64) -> Msg
@@ -377,7 +371,7 @@ priv fn tcp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
     let reply = read_frame(fd,mut w)?
     // The stream is connected to the server, so a bad reply is a real failure.
     let msg = unpack(reply.view_of())?
-    if !matches(request,msg) { fail .Mismatch }
+    if !response_matches(request,msg) { fail .Mismatch }
     if msg.truncated() { fail .Truncated }
     msg
 }
@@ -402,7 +396,7 @@ priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
         // well-formed answer to this request and keep waiting until the deadline.
         if info.addr != addr { continue }
         if (try unpack(buf.view_of())) is .Ok(response) {
-            if matches(request,response) { return response }
+            if response_matches(request,response) { return response }
         }
     }
 }

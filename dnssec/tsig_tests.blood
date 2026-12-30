@@ -111,7 +111,7 @@ test "tsig_verify_at returns the record, and miekg's other cases" {
     defer key.wipe()
     let rr = tsig_verify_at(w.view_of(),key,[],false,TSIG_TEST_TIME)?
     assert rr.name == "testkey."
-    let t = tsig_of(rr) ?? fail std.Malformed { at: 0 }
+    let t = RR.tsig(rr) ?? fail std.Malformed { at: 0 }
     assert t.algorithm == "hmac-sha256." && t.mac.len() == 32 && t.orig_id == 0xc600
     // NOTAUTH comes before anything else is looked at.
     let na = w.clone()
@@ -146,7 +146,7 @@ test "tsig_generate_at gives miekg TestTsigGenerate's MACs" {
         let back = unpack(wire.view_of())?
         // The ID is the original ID; the record is the one given, signed.
         assert back.id == 42
-        let t = tsig_of(back.additional[0]) ?? fail std.Malformed { at: 0 }
+        let t = RR.tsig(back.additional[0]) ?? fail std.Malformed { at: 0 }
         assert t == Tsig { algorithm: HMAC_SHA256, time_signed: TSIG_TEST_TIME, fudge: 300, mac: mac.clone(), orig_id: 42, error: BADTIME, other: c.1.clone() }
         assert back.additional[0].name == "testkey." && back.additional[0].class == ANY
         assert tsig_outcome(wire.view_of(),TSIG_TEST_SECRET,c.0.view_of(),false,TSIG_TEST_TIME) == "ok"
@@ -207,7 +207,7 @@ test "tsig_generate_at round trips each algorithm and keeps miekg's rules" {
         assert tsig_outcome(tw.view_of(),secret,rmac.view_of(),true,1000) == "ok"
         assert tsig_outcome(tw.view_of(),secret,rmac.view_of(),false,1000) == "dns: bad signature"
         // The fudge of 0 became 300, the time of 0 now.
-        let t = tsig_of(unpack(rw.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
+        let t = RR.tsig(unpack(rw.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
         assert t.fudge == TSIG_FUDGE && t.time_signed == 1000
     }
     // As in miekg, the MAC has the names lowered as text: an escaped
@@ -230,14 +230,14 @@ test "tsig_generate_at leaves BADKEY and BADSIG unsigned and needs TSIG last" {
         let m = tsig_request(HMAC_MD5,rcode,[])
         let (wire, mac) = tsig_sign(m,TSIG_TEST_SECRET,[],false,1)?
         assert mac.len() == 0
-        let t = tsig_of(unpack(wire.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
+        let t = RR.tsig(unpack(wire.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
         assert t.mac.len() == 0 && t.time_signed == 0
     }
     // BADTIME is signed, its other data (the server's time) included.
     let bt = tsig_request(HMAC_SHA256,BADTIME,[0u8, 0, 0x5f, 0x0f, 0x8f, 0x43])
     let (wire, mac) = tsig_sign(bt,TSIG_TEST_SECRET,[],false,1)?
     assert mac.len() == 32
-    let t = tsig_of(unpack(wire.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
+    let t = RR.tsig(unpack(wire.view_of())?.additional[0]) ?? fail std.Malformed { at: 0 }
     assert t.time_signed == TSIG_TEST_TIME && t.error == BADTIME
     assert tsig_outcome(wire.view_of(),TSIG_TEST_SECRET,[],false,TSIG_TEST_TIME) == "ok"
     let changed = wire.clone()

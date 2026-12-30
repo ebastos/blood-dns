@@ -3,17 +3,6 @@ namespace dns
 // NOTIFY (RFC 1996), miekg's `SetNotify`: the builder, the send helpers,
 // and (in docs/API.md and below) how a handler answers one.
 
-/// miekg `SetNotify`, minus the random ID: a NOTIFY (RFC 1996) that
-/// `zone` has changed: opcode NOTIFY, AA set and the one question
-/// `zone` SOA IN. The other fields are kept, as miekg keeps them, but
-/// RFC 1996 section 3.2 has every field it does not describe zero (and a
-/// secondary may ignore a NOTIFY otherwise), so start from a new `Msg`
-/// with only an ID, as `Client.notify` does.
-pub fn Msg.set_notify(mut m: Msg, zone: str) {
-    m.flags = (m.flags & (0xffff ^ OPCODE_MASK)) | (NOTIFY << 11) | AA
-    m.question = [Question { name: zone.clone(), qtype: SOA, qclass: IN }]
-}
-
 /// Blood extra (miekg sends one with `Client.Exchange`): sends `addr`
 /// a NOTIFY of `zone` with a random ID, as miekg's `SetNotify` and RFC
 /// 1996 section 4.5 have it (`.RandomUnavailable` without random bytes),

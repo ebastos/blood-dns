@@ -261,7 +261,7 @@ var fieldList = regexp.MustCompile(`\{[^{}]*\}`)
 func loadBloodAPI(t *testing.T) bloodAPI {
 	api := bloodAPI{decls: map[string]bool{}, variants: map[string]map[string]bool{}, consts: map[string]string{}}
 	var files []string
-	for _, dir := range []string{".", "wire", "zone", "client", "serve", "dnssec", "crypto", "rr"} {
+	for _, dir := range []string{".", "wire", "zone", "rr", "dnssec", "crypto", "resolver", "net", "dot", "doh"} {
 		in, _ := filepath.Glob("../" + dir + "/*.blood")
 		files = append(files, in...)
 	}

@@ -183,7 +183,7 @@ priv fn ring_exchange(mut c: Conn, server: std.os.Fd, q: Msg, kind: str) -> str 
         let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
         defer key.wipe()
         let rr = tsig_verify_at(b.view_of(),key,[],false,now)?
-        mac = (tsig_of(rr) ?? zero_tsig()).mac
+        mac = (RR.tsig(rr) ?? zero_tsig()).mac
     }
     let reply = ring_reply(b.view_of(),mac.view_of(),kind,now)?
     let _ = std.sys.Net.send_to(server,from.addr,reply.view_of())?
@@ -260,7 +260,7 @@ test "conn write_msg signs what it sends, compressed or not" {
                 let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
                 defer key.wipe()
                 let rr = tsig_verify_at(b.view_of(),key,[],false,now_seconds())?
-                ok.push((tsig_of(rr) ?? zero_tsig()).mac.view_of() == c.tsig_request_mac())
+                ok.push((RR.tsig(rr) ?? zero_tsig()).mac.view_of() == c.tsig_request_mac())
                 sizes.push(b.len())
             }
         }
@@ -380,7 +380,7 @@ priv fn forged_udp(signed: bool, kinds: Vec<str>, good: bool) -> str needs { std
         if signed {
             let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
             defer key.wipe()
-            mac = (tsig_of(tsig_verify_at(b.view_of(),key,[],false,now)?) ?? zero_tsig()).mac
+            mac = (RR.tsig(tsig_verify_at(b.view_of(),key,[],false,now)?) ?? zero_tsig()).mac
         }
         let request = b.view_of().to_vec()
         let sends: Vec<Vec<u8>> = []

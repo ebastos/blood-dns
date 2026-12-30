@@ -1,0 +1,14 @@
+/// `dns.dot`: DNS over TLS 1.3 (RFC 7858) for the `dns` library, over
+/// Blood's `tls` and `tls.io` packages (pre-alpha, unaudited). Shares
+/// `namespace dns` with the pure `dns` package.
+Package {
+    name: "dns.dot"
+    version: "0.4.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "dns", caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

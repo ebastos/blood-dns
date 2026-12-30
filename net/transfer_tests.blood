@@ -65,14 +65,14 @@ priv fn xt_wires(qwire: [u8], specs: [str]) -> Vec<Vec<u8>> needs { std.sys.Cloc
     let q = unpack(qwire)?
     let signed = q.tsig()
     let mac: Vec<u8> = []
-    if signed.is_some() { mac = (tsig_of(tsig_verify_with(qwire,[],false,now_seconds())?) ?? zero_tsig()).mac }
+    if signed.is_some() { mac = (RR.tsig(tsig_verify_with(qwire,[],false,now_seconds())?) ?? zero_tsig()).mac }
     let s = TsigStream.new(mac.view_of())
     let out: Vec<Vec<u8>> = []
     for spec in specs {
         let f = xt_frame(spec)?
         let m = f.msg
         if signed is .Some(rr) {
-            if !f.unsigned { m.set_tsig(rr.name,(tsig_of(rr) ?? zero_tsig()).algorithm,300,now_seconds()) }
+            if !f.unsigned { m.set_tsig(rr.name,(RR.tsig(rr) ?? zero_tsig()).algorithm,300,now_seconds()) }
         }
         let w = s.sign(m,now_seconds())?
         if f.tamper { let i = w.len()-10; w[i] = w[i] ^ 1 }

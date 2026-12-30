@@ -1,5 +1,10 @@
 namespace dns
 
+// The TSIG RDATA of a record with none: all zero, as miekg unpacks an
+// empty TSIG. (The pure package keeps the same helper private; this copy
+// is shared by the writer and this package's TSIG tests.)
+priv fn zero_tsig() -> Tsig { Tsig { algorithm: "", time_signed: 0, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] } }
+
 /// The errors of a `ResponseWriter` used after `close`, with miekg's
 /// messages.
 @derive(Copy, Eq, Show)
@@ -245,7 +250,7 @@ pub fn ResponseWriter.remote_addr(w: ResponseWriter) -> Option<std.sys.SocketAdd
 pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = false) fails { Error, WriterError, ConnError } {
     if w.closed { fail WriterError.WriteMsgAfterClose }
     let n = m.additional.len()
-    let signed = n > 0 && m.additional[n-1].rtype() == TSIG && tsig_of(m.additional[n-1]).is_some()
+    let signed = n > 0 && m.additional[n-1].rtype() == TSIG && RR.tsig(m.additional[n-1]).is_some()
     if !signed {
         let packet = m.pack(compress)?
         let _ = w.write(packet.view_of())?
@@ -257,9 +262,8 @@ pub fn ResponseWriter.write_msg(mut w: ResponseWriter, m: Msg, compress: bool = 
     let packed = body.pack(compress)?
     // The record less its MAC, encoded here so its errors are the
     // handler's too.
-    let e = encoder_new(128,false)
-    put_record(mut e,rr)?
-    let len = packed.len()+e.buf.len()
+    let rr_wire = rr.pack(false)?
+    let len = packed.len()+rr_wire.len()
     if w.transport is .Tcp && len+TSIG_MAC_ROOM > 65535 { fail ConnError.MessageTooLarge }
     let _ = w.put(.Signed { body: packed, rr },len,TSIG_MAC_ROOM)?
 }
@@ -339,7 +343,7 @@ priv fn seal(mut c: TsigChain, o: Outbound, now: u64) -> Vec<u8> needs { dns.Tsi
     match o {
         .Wire { data } => data.clone()
         .Signed { body, rr } => {
-            let t = tsig_of(rr) ?? fail TsigError.NotLast
+            let t = RR.tsig(rr) ?? fail TsigError.NotLast
             let no_mac = t.error == BADKEY || t.error == BADSIG
             if no_mac && !first { fail TsigError.Refused }
             if !no_mac && c.pin.is_none() { fail TsigError.Refused }
@@ -401,7 +405,7 @@ priv fn seal_text(mut c: TsigChain, o: Outbound, limit: u64) -> Result<Vec<u8>, 
 // whatever the outcome.
 priv fn check_tsig(wire: [u8], request: Msg) -> TsigState needs { dns.TsigProvider, std.sys.Clock } {
     let rr = request.tsig() ?? return no_tsig()
-    let t = tsig_of(rr) ?? zero_tsig()
+    let t = RR.tsig(rr) ?? zero_tsig()
     let status: Option<TsigError> = try {
         try {
             let _ = tsig_verify_with(wire,[],false,now_seconds())?

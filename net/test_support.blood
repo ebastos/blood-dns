@@ -1,0 +1,48 @@
+namespace dns
+
+// Test scaffolding shared by this package's test files: the pieces of
+// the pure package's TSIG and zone test files that the client and
+// server tests reuse. Private here, private there; a test file of one
+// package cannot import another package's, so the copies live beside
+// their users. Not part of the public API.
+
+// miekg tsig_test.go's wire message (an UPDATE for example.com. with a
+// TSIG record under testkey., hmac-sha256), its time signed filled in.
+priv fn tsig_wire(time: u64) -> Vec<u8> fails { std.Malformed } {
+    let t = std.enc.hex_str([((time >> 40) & 0xff).to_u8(), ((time >> 32) & 0xff).to_u8(), ((time >> 24) & 0xff).to_u8(), ((time >> 16) & 0xff).to_u8(), ((time >> 8) & 0xff).to_u8(), (time & 0xff).to_u8()][..])
+    std.enc.hex_decode_vec("c60028000001000000010001076578616d706c6503636f6d00000600010161c00c0001000100000e100004c000020107746573746b65790000fa00ff00000000003d0b686d61632d73686132353600${t}012c00208cf23e0081d915478a182edcea7ff48ad102948e6c7ef8e887536957d1fa5616c60000000000")?
+}
+
+priv const TSIG_TEST_SECRET: str = "NoTCJU+DMqFWywaPyxSijrDEA/eC3nK0xi3AMEZuPVk="
+priv const TSIG_TEST_TIME: u64 = 1594855491
+
+// miekg TestTsigGenerate's request: an UPDATE for example.com. SOA with
+// a TSIG record under testkey..
+priv fn tsig_request(algorithm: str, error: u16, other: Vec<u8>) -> Msg {
+    let m = Msg { id: 0, flags: UPDATE << 11, question: [Question { name: "example.com.", qtype: SOA }] }
+    let t = Tsig { algorithm: algorithm.clone(), time_signed: TSIG_TEST_TIME, fudge: 300, mac: [], orig_id: 42, error, other: other.clone() }
+    m.additional.push(RR { name: "testkey.", class: ANY, ttl: 0, data: .Tsig(t) })
+    m
+}
+
+priv fn parsed(s: str) -> RR fails { ParseError, std.Malformed } { new_rr(s)? ?? fail std.Malformed { at: 0 } }
+
+priv fn tsig_outcome(msg: [u8], secret: str, request_mac: [u8], timers_only: bool, now: u64) -> str {
+    let key = TsigKey.from_base64(secret) ?? return "bad key"
+    defer key.wipe()
+    try { tsig_verify_at(msg,key,request_mac,timers_only,now)?; "ok" } catch {
+        TsigError.Sig => TsigError.Sig.to_string(),
+        TsigError.Time => TsigError.Time.to_string(),
+        TsigError.KeyAlg => TsigError.KeyAlg.to_string(),
+        TsigError.NoSig => TsigError.NoSig.to_string(),
+        TsigError.Auth => TsigError.Auth.to_string(),
+        TsigError.NotLast => TsigError.NotLast.to_string(),
+        TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
+        TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
+        TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
+        TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
+        e => "unpack $e",
+    }
+}

@@ -80,7 +80,7 @@ pub fn TsigStream.verify(mut s: TsigStream, msg: [u8], now: u64) -> Msg needs { 
     match m.tsig() {
         .Some(_) => {
             let rr = tsig_verify_with(msg,s.mac.view_of(),s.timers_only,now)?
-            s.mac = (tsig_of(rr) ?? zero_tsig()).mac
+            s.mac = (RR.tsig(rr) ?? zero_tsig()).mac
             s.unsigned = 0
         }
         .None => { s.unsigned += 1 }

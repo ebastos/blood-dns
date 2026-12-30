@@ -99,7 +99,7 @@ test "a TSIG stream chains each MAC into the next, timers-only after the first" 
     let got = provide { dns.TsigProvider.Hmac(key) } { stream_verify_all(wires,req[..],now) }
     assert got == ["ok", "ok", "ok", "ok", "run 0"]
     // Each later message verifies alone, timers-only over the one before.
-    let prev = (tsig_of(unpack(wires[1].view_of())?.tsig() ?? fail std.Malformed { at: 0 }) ?? zero_tsig()).mac
+    let prev = (RR.tsig(unpack(wires[1].view_of())?.tsig() ?? fail std.Malformed { at: 0 }) ?? zero_tsig()).mac
     let _ = tsig_verify_at(wires[2].view_of(),key,prev.view_of(),true,now)?
     assert tsig_outcome(wires[2].view_of(),TSIG_TEST_SECRET,prev.view_of(),false,now) == "dns: bad signature"
     // Another request MAC, another time.

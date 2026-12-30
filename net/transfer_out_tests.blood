@@ -179,7 +179,7 @@ priv fn xo_signed(status: Option<TsigError>) -> str needs { std.sys.Clock } fail
     let out: Vec<str> = []
     for o in w.out {
         out.push(match o {
-            Outbound.Signed { rr, .. } => match tsig_of(rr) { .Some(t) => "${rr.name}/${t.algorithm}/${t.fudge}", .None => "?" }
+            Outbound.Signed { rr, .. } => match RR.tsig(rr) { .Some(t) => "${rr.name}/${t.algorithm}/${t.fudge}", .None => "?" }
             Outbound.Wire { .. } => "unsigned"
         })
     }

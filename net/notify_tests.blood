@@ -109,7 +109,7 @@ priv fn nt_serve(server: std.os.Fd, at: std.sys.SocketAddr, sign: bool) -> str n
         saw = "${r.id} $serial ${w.tsig_status().is_none()}"
         let m = nt_answer(mux,r,w.remote_addr(),w.tsig_status(),primaries.view_of())
         if sign && w.tsig_status().is_none() {
-            if r.tsig() is .Some(rr) { if tsig_of(rr) is .Some(ts) { m.set_tsig(rr.name,ts.algorithm,ts.fudge,0) } }
+            if r.tsig() is .Some(rr) { if RR.tsig(rr) is .Some(ts) { m.set_tsig(rr.name,ts.algorithm,ts.fudge,0) } }
         }
         w.write_msg(m)?
     })?

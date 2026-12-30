@@ -395,3 +395,52 @@ pub fn Msg.addresses(m: Msg) -> Vec<str> {
     }
     out
 }
+
+/// Whether `response` is a well-formed answer to `request`: the same ID,
+/// QR set, the same opcode, and the same questions (name compared ASCII
+/// case-insensitively, as RFC 1035 section 2.3.3 matches them). This is
+/// the check `Client.exchange`, the server's reply path and every
+/// `Transport` resolver helper apply; it is public so callers can apply
+/// it to messages from their own transports (a Blood extra: miekg checks
+/// these inline in private code).
+pub fn response_matches(request: Msg, response: Msg) -> bool {
+    if request.id != response.id || !response.is_response() { return false }
+    if (request.flags & 0x7800) != (response.flags & 0x7800) { return false }
+    if request.question.len() != response.question.len() { return false }
+    for i in 0..request.question.len() {
+        let a = request.question[i]
+        let b = response.question[i]
+        if a.qclass != b.qclass || a.qtype != b.qtype { return false }
+        let name = normalize_name(a.name) ?? return false
+        if !name.eq_ignore_ascii_case(b.name) { return false }
+    }
+    true
+}
+
+/// miekg `SetNotify`, minus the random ID: a NOTIFY (RFC 1996) that
+/// `zone` has changed: opcode NOTIFY, AA set and the one question
+/// `zone` SOA IN. The other fields are kept, as miekg keeps them, but
+/// RFC 1996 section 3.2 has every field it does not describe zero (and a
+/// secondary may ignore a NOTIFY otherwise), so start from a new `Msg`
+/// with only an ID, as `Client.notify` does.
+pub fn Msg.set_notify(mut m: Msg, zone: str) {
+    m.flags = (m.flags & (0xffff ^ OPCODE_MASK)) | (NOTIFY << 11) | AA
+    m.question = [Question { name: zone.clone(), qtype: SOA, qclass: IN }]
+}
+
+/// miekg `SetAxfr`, minus the random ID: a query for an AXFR of `zone`
+/// in IN (the other fields kept).
+pub fn Msg.set_axfr(mut m: Msg, zone: str) {
+    m.question = [Question { name: zone.clone(), qtype: AXFR, qclass: IN }]
+}
+
+/// miekg `SetIxfr`, minus the random ID: a query for an IXFR of `zone`
+/// in IN from `serial`, whose authority section is the SOA the client
+/// holds (`ns`, `mbox` and `serial`, the other fields 0, TTL 3600, as
+/// miekg's).
+pub fn Msg.set_ixfr(mut m: Msg, zone: str, serial: u32, ns: str, mbox: str) {
+    m.question = [Question { name: zone.clone(), qtype: IXFR, qclass: IN }]
+    let soa = Soa { ns: ns.clone(), mbox: mbox.clone(), serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }
+    m.authority = [RR { name: zone.clone(), class: IN, ttl: 3600, data: .Soa(soa) }]
+}
+

@@ -1,5 +1,8 @@
 Package {
     name: "oracle"
     entry: "oracle.main"
-    deps: [Dep { name: "dns", caps: [.Clock, .Net, .Random] }]
+    deps: [
+        Dep { name: "dns", caps: [] }
+        Dep { name: "dns.net", caps: [.Clock, .Net, .Random] }
+    ]
 }

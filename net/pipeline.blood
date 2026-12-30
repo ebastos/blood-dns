@@ -161,7 +161,7 @@ priv fn send_outcome(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> Result<u
     // Signing writes the TSIG record's original ID into the header
     // (RFC 8945 section 4.2), so it must be the ID on the wire too.
     if q.tsig() is .Some(rr) {
-        let t = tsig_of(rr) ?? return .Err(.Tsig(.NotLast))
+        let t = RR.tsig(rr) ?? return .Err(.Tsig(.NotLast))
         t.orig_id = q.id
         q.additional[q.additional.len()-1].data = .Tsig(t)
     }

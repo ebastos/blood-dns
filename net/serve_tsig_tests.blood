@@ -50,7 +50,7 @@ priv fn st_answer(mut w: ResponseWriter, r: Msg) fails { Error, WriterError, Con
     }
     let n: u64 = if name == "axfr.example." { 3 } else if name == "others.example." { 42 } else if name == "badmid.example." || name == "badfirst.example." { 2 } else { 1 }
     let (key, algorithm) = match r.tsig() {
-        .Some(rr) => (rr.name.clone(), (tsig_of(rr) ?? zero_tsig()).algorithm)
+        .Some(rr) => (rr.name.clone(), (RR.tsig(rr) ?? zero_tsig()).algorithm)
         .None => ("key.", HMAC_SHA256)
     }
     for i in 0..n {
@@ -124,7 +124,7 @@ priv fn st_reply(p: [u8], mac: [u8], time: u64) -> str needs { std.sys.Clock } {
     let m = unpack(p) catch { e => return "unpack $e" }
     let txt = if m.answer.len() > 0 { match m.answer[0].data { .Txt(parts) => (std.text.from_utf8_slice(parts[0].view_of()) ?? "?"), _ => "?" } } else { "-" }
     let t = match m.tsig() {
-        .Some(rr) => tsig_of(rr) ?? zero_tsig()
+        .Some(rr) => RR.tsig(rr) ?? zero_tsig()
         .None => return "${m.rcode()}/$txt/unsigned"
     }
     if t.mac.is_empty() { return "${m.rcode()}/$txt/err=${t.error} nomac" }
@@ -143,7 +143,7 @@ priv fn st_reply(p: [u8], mac: [u8], time: u64) -> str needs { std.sys.Clock } {
 // The time signed of `q`'s TSIG record, 0 if none.
 priv fn st_time(q: Msg) -> u64 {
     match q.tsig() {
-        .Some(rr) => (tsig_of(rr) ?? zero_tsig()).time_signed
+        .Some(rr) => (RR.tsig(rr) ?? zero_tsig()).time_signed
         .None => 0
     }
 }
@@ -161,7 +161,7 @@ priv fn st_short_mac(id: u16) -> Vec<u8> needs { std.sys.Clock, dns.TsigProvider
     let (wire, _) = st_query(id,"a.example.","key.",HMAC_SHA256,0).tsig_generate_with([],false,now_seconds())?
     let m = unpack(wire.view_of())?
     let last = m.additional.len()-1
-    let t = tsig_of(m.additional[last]) ?? zero_tsig()
+    let t = RR.tsig(m.additional[last]) ?? zero_tsig()
     t.mac = [t.mac[0]]
     m.additional[last] = RR { name: m.additional[last].name.clone(), class: ANY, ttl: 0, data: .Tsig(t) }
     m.pack(false)?
@@ -455,7 +455,7 @@ priv fn st_respond(name: str, queued: u64 = MAX_QUEUED) -> str needs { std.sys.N
         let _ = std.sys.Net.recv_from(client,mut b,65535)?
         out = "$out ${st_reply(b.view_of(),prev.view_of(),0)}"
         let m = unpack(b.view_of())?
-        prev = match m.tsig() { .Some(rr) => (tsig_of(rr) ?? zero_tsig()).mac, .None => [] }
+        prev = match m.tsig() { .Some(rr) => (RR.tsig(rr) ?? zero_tsig()).mac, .None => [] }
     }
     out
 }

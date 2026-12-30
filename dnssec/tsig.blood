@@ -152,11 +152,11 @@ pub layer dns.TsigProvider.None: dns.TsigProvider {
 /// Verify compares in constant time.
 pub layer dns.TsigProvider.Hmac(key: TsigKey): dns.TsigProvider {
     fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
-        let t = tsig_of(rr) ?? zero_tsig()
+        let t = RR.tsig(rr) ?? zero_tsig()
         tsig_mac(t.algorithm,key,data)?
     }
     fn verify(rr: RR, data: [u8]) fails { TsigError } {
-        let t = tsig_of(rr) ?? zero_tsig()
+        let t = RR.tsig(rr) ?? zero_tsig()
         let mac = tsig_mac(t.algorithm,key,data)?
         if !std.crypto.ct_eq(mac.view_of(),t.mac.view_of()) { fail TsigError.Sig }
     }
@@ -251,7 +251,7 @@ pub layer dns.TsigProvider.Keyring(ring: TsigKeyring): dns.TsigProvider {
     }
     fn verify(rr: RR, data: [u8]) fails { TsigError } {
         let i = ring.key_for(rr)?
-        let t = tsig_of(rr) ?? zero_tsig()
+        let t = RR.tsig(rr) ?? zero_tsig()
         let mac = tsig_mac(ring.algorithms[i],ring.keys.view_linear()[i],data)?
         if !std.crypto.ct_eq(mac.view_of(),t.mac.view_of()) { fail TsigError.Sig }
     }
@@ -270,7 +270,7 @@ pub fn TsigPin.new(name: str, algorithm: str) -> TsigPin {
 
 /// The pin of the TSIG record `rr`.
 pub fn TsigPin.of(rr: RR) -> TsigPin {
-    let t = tsig_of(rr) ?? zero_tsig()
+    let t = RR.tsig(rr) ?? zero_tsig()
     TsigPin.new(rr.name,t.algorithm)
 }
 
@@ -311,9 +311,11 @@ pub fn Msg.tsig(m: Msg) -> Option<RR> {
     .Some(m.additional[n-1].clone())
 }
 
-// The TSIG RDATA of `rr`: an empty TSIG (RDLENGTH 0) is all zero, as
-// miekg unpacks it; `.None` for an RR without TSIG RDATA.
-priv fn tsig_of(rr: RR) -> Option<Tsig> {
+/// The TSIG RDATA of `rr`: an empty TSIG (RDLENGTH 0) is all zero, as
+/// miekg unpacks it; `.None` for an RR without TSIG RDATA. A Blood extra
+/// (miekg reads it with a Go type assertion), shared by the client, the
+/// pipelining reader and the server's TSIG writer.
+pub fn RR.tsig(rr: RR) -> Option<Tsig> {
     match rr.data {
         .Tsig(t) => .Some(t.clone())
         .Empty { code } => if code == TSIG { .Some(zero_tsig()) } else { .None }
@@ -384,8 +386,10 @@ priv fn set_u16_at(mut b: Vec<u8>, at: u64, v: u16) {
     b[at+1] = (v & 0xff).to_u8()
 }
 
-// The wall-clock time in whole seconds, 0 before 1970.
-priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+/// The wall-clock time in whole seconds, 0 before 1970. A Blood extra
+/// shared by TSIG and SIG(0) signing and the server's TSIG writer; the
+/// caller provides the clock.
+pub fn now_seconds() -> u64 needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     if ns < 0 { return 0 }
     (ns / 1000000000).to_u64()
@@ -415,13 +419,14 @@ pub fn Msg.tsig_generate_with(m: Msg, request_mac: [u8], timers_only: bool, now:
     tsig_generate_packed(m,request_mac,timers_only,now,false)?
 }
 
-// `tsig_generate_with`, the message packed compressed if `compress`, as
-// miekg's `Msg.Compress` does.
-priv fn tsig_generate_packed(m: Msg, request_mac: [u8], timers_only: bool, now: u64, compress: bool) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
+/// `tsig_generate_with`, the message packed compressed if `compress`, as
+/// miekg's `Msg.Compress` does. A Blood extra: the packing half of
+/// `Msg.tsig_generate`, shared by `Conn.write_msg` and the pipeline.
+pub fn tsig_generate_packed(m: Msg, request_mac: [u8], timers_only: bool, now: u64, compress: bool) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
     let n = m.additional.len()
     if n == 0 || m.additional[n-1].rtype() != TSIG { fail TsigError.NotLast }
     let rr = m.additional[n-1].clone()
-    let _ = tsig_of(rr) ?? fail TsigError.NotLast
+    let _ = RR.tsig(rr) ?? fail TsigError.NotLast
     let body = m.clone()
     body.additional.truncate(n-1)
     tsig_sign_body(body.pack(compress)?,rr,request_mac,timers_only,now,false)?
@@ -432,8 +437,12 @@ priv fn tsig_generate_packed(m: Msg, request_mac: [u8], timers_only: bool, now: 
 // `skip_unsigned`, a BADKEY or BADSIG record, which has no MAC, is
 // added without laying out the data a MAC would be over (which fails
 // `.HexOverflow` for a 1-octet request MAC, as in miekg).
-priv fn tsig_sign_body(move body: Vec<u8>, rr: RR, request_mac: [u8], timers_only: bool, now: u64, skip_unsigned: bool) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
-    let stub = tsig_of(rr) ?? fail TsigError.NotLast
+/// `tsig_sign_body`, with `skip_unsigned` (a key the caller cannot sign
+/// for is left with an empty MAC): the signing half of a packed message
+/// body, shared by the TSIG stream and the server's TSIG writer. A Blood
+/// extra; miekg has no exported body-level entry.
+pub fn tsig_sign_body(move body: Vec<u8>, rr: RR, request_mac: [u8], timers_only: bool, now: u64, skip_unsigned: bool) -> (Vec<u8>, Vec<u8>) needs { dns.TsigProvider } fails { TsigError, Error } {
+    let stub = RR.tsig(rr) ?? fail TsigError.NotLast
     if body.len() < 12 { fail Error.ShortPacket }
     let wire = move body
     if stub.time_signed == 0 { stub.time_signed = now }
@@ -543,7 +552,7 @@ pub fn tsig_verify_with(msg: [u8], request_mac: [u8], timers_only: bool, now: u6
         .Some(x) => x.clone()
         .None => RR { name: "", class: 0, ttl: 0, data: .Tsig(zero_tsig()) }
     }
-    let t = tsig_of(record) ?? zero_tsig()
+    let t = RR.tsig(record) ?? zero_tsig()
     let stripped = msg[0..at].to_vec()
     if found.is_some() { set_u16_at(mut stripped,10,ar - 1) }
     set_u16_at(mut stripped,0,t.orig_id)

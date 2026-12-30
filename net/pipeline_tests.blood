@@ -297,7 +297,7 @@ priv fn pl_signed(q: [u8], mac: [u8], sign: bool) -> Vec<u8> needs { std.sys.Clo
 // The MAC of the signed query packet `q`.
 priv fn pl_mac(q: [u8]) -> Vec<u8> fails { Error } {
     let rr = unpack(q)?.tsig() ?? return []
-    (tsig_of(rr) ?? zero_tsig()).mac
+    (RR.tsig(rr) ?? zero_tsig()).mac
 }
 
 test "pipeline signs each query alone and verifies each reply against its own MAC" {
@@ -319,7 +319,7 @@ test "pipeline signs each query alone and verifies each reply against its own MA
         // f. collides with a.: it goes out as another ID (0xfffe), signed
         // with it as its original ID, which signing writes into the
         // header.
-        v.push("${std.bytes.load_u16_be(q[5].view_of(),0)} ${(tsig_of(unpack(q[5].view_of())?.tsig() ?? return assert false) ?? zero_tsig()).orig_id}")
+        v.push("${std.bytes.load_u16_be(q[5].view_of(),0)} ${(RR.tsig(unpack(q[5].view_of())?.tsig() ?? return assert false) ?? zero_tsig()).orig_id}")
         let macs: Vec<Vec<u8>> = []
         for packet in q { macs.push(pl_mac(packet.view_of())?) }
         // Each query has its own MAC: none is chained into the next.

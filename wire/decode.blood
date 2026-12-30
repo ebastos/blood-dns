@@ -545,10 +545,11 @@ pub fn unpack(w: [u8]) -> Msg fails { Error } {
     unpack_into(w,mut question)?
 }
 
-// `unpack`, with the questions read into `question` as they come, which
-// keeps those read before a failure (miekg's server answers FORMERR
-// with them).
-priv fn unpack_into(w: [u8], mut question: Vec<Question>) -> Msg fails { Error } {
+/// `unpack`, with the questions read into `question` as they come, which
+/// keeps those read before a failure (miekg's server answers FORMERR
+/// with them). A Blood extra: the server's per-query fast path, which
+/// reuses one question vector across requests.
+pub fn unpack_into(w: [u8], mut question: Vec<Question>) -> Msg fails { Error } {
     if w.len() > 65535 { fail .TooLarge }
     let r = Reader { w, pos: 0 }
     let id = r.u16()?

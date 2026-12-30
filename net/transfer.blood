@@ -130,22 +130,6 @@ pub linear struct TransferIn {
     max_records: u64,
 }
 
-/// miekg `SetAxfr`, minus the random ID: a query for an AXFR of `zone`
-/// in IN (the other fields kept).
-pub fn Msg.set_axfr(mut m: Msg, zone: str) {
-    m.question = [Question { name: zone.clone(), qtype: AXFR, qclass: IN }]
-}
-
-/// miekg `SetIxfr`, minus the random ID: a query for an IXFR of `zone`
-/// in IN from `serial`, whose authority section is the SOA the client
-/// holds (`ns`, `mbox` and `serial`, the other fields 0, TTL 3600, as
-/// miekg's).
-pub fn Msg.set_ixfr(mut m: Msg, zone: str, serial: u32, ns: str, mbox: str) {
-    m.question = [Question { name: zone.clone(), qtype: IXFR, qclass: IN }]
-    let soa = Soa { ns: ns.clone(), mbox: mbox.clone(), serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }
-    m.authority = [RR { name: zone.clone(), class: IN, ttl: 3600, data: .Soa(soa) }]
-}
-
 // The serial of `rr` if it is a SOA with RDATA.
 priv fn soa_serial(rr: RR) -> Option<u32> {
     match rr.data {
@@ -389,7 +373,7 @@ priv fn out_state(t: Transfer, w: ResponseWriter, q: Msg) -> OutState needs { st
     if w.transport is .Udp { fail TransferError.UdpRefused }
     let rearm_ms = if t.timeout_ms == 0 { w.answer_ms } else { 0 }
     let key: Option<(str, str, u16)> = match q.tsig() {
-        .Some(rr) => match tsig_of(rr) { .Some(ts) => .Some((rr.name.clone(), ts.algorithm.clone(), ts.fudge)), .None => .None }
+        .Some(rr) => match RR.tsig(rr) { .Some(ts) => .Some((rr.name.clone(), ts.algorithm.clone(), ts.fudge)), .None => .None }
         .None => .None
     }
     OutState {
