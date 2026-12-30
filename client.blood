@@ -403,12 +403,15 @@ priv fn udp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadl
 /// a request with a TSIG record fails `.InvalidMessage` (use
 /// `exchange_once`). `family`, `udp_size` and the other timeouts are not
 /// used: `addr` is dialed as given and a UDP reply may take 65535 octets.
-/// In a cancelled `std.tasks` scope a wait fails as std's socket calls
-/// do then: a `std.sys.IoError` of `.Other { code: std.os.ECANCELED }`.
+/// The request is packed compressed, an UPDATE uncompressed (as miekg's
+/// `SetUpdate` has it; BIND 9 rejects a compressed update). In a
+/// cancelled `std.tasks` scope a wait fails as std's socket calls do
+/// then: a `std.sys.IoError` of `.Other { code: std.os.ECANCELED }`.
 pub fn Client.exchange(client: Client, addr: std.sys.SocketAddr, request: Msg) -> Exchange
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
     if request.is_response() || request.tsig().is_some() { fail .InvalidMessage }
-    let packet = request.pack()?
+    // Compressed, unless an UPDATE (as miekg sends one).
+    let packet = request.pack(client_compress(request,true))?
     let start = std.sys.Clock.now()
     let deadline = start+or_default(client.timeout_ms).to_u64()*1000000
     let transport = client.transport

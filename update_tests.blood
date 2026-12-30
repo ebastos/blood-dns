@@ -1,0 +1,72 @@
+namespace dns
+
+priv fn up_rr(s: str) -> RR fails { ParseError, Error } {
+    new_rr(s)? ?? fail Error.InvalidRecord
+}
+
+// One of each builder, as miekg's update.go packs it (QR and RD set
+// before SetUpdate, the ID then fixed at 0x1234; miekg packs updates
+// uncompressed).
+test "the UPDATE builders pack as miekg's" {
+    let m = Msg { id: 0x1234, flags: QR | RD }
+    m.set_update("example.org.")
+    m.name_used([up_rr("a.example.org. 300 IN A 192.0.2.1")?][..])
+    m.name_not_used([up_rr("b.example.org. 300 IN A 192.0.2.1")?][..])
+    m.used([up_rr("c.example.org. 300 CH A 192.0.2.3")?][..])
+    m.rrset_used([up_rr("d.example.org. 300 IN MX 10 mx.example.org.")?][..])
+    m.rrset_not_used([up_rr("e.example.org. 300 IN TXT \"x\"")?][..])
+    m.insert([up_rr("f.example.org. 3600 CH A 192.0.2.6")?, up_rr("f.example.org. 60 IN TXT \"hi\"")?][..])
+    m.remove_rrset([up_rr("g.example.org. 300 IN AAAA ::1")?][..])
+    m.remove_name([up_rr("h.example.org. 300 IN A 192.0.2.8")?][..])
+    m.remove([up_rr("i.example.org. 300 IN MX 5 mx.example.org.")?][..])
+    assert std.enc.hex_str(m.pack(false)?.view_of()) == "123429000001000500050000076578616d706c65036f726700000600010161076578616d706c65036f72670000ff00ff0000000000000162076578616d706c65036f72670000ff00fe0000000000000163076578616d706c65036f72670000010001000000000004c00002030164076578616d706c65036f726700000f00ff0000000000000165076578616d706c65036f726700001000fe0000000000000166076578616d706c65036f7267000001000100000e100004c00002060166076578616d706c65036f726700001000010000003c00030268690167076578616d706c65036f726700001c00ff0000000000000168076578616d706c65036f72670000ff00ff0000000000000169076578616d706c65036f726700000f00fe0000000000120005026d78076578616d706c65036f726700"
+}
+
+// The zone's class is the first question's: a CH zone inserts and
+// checks in CH, a second question in HS aside. The records passed are
+// not changed.
+test "insert and used take the zone's class" {
+    let m = Msg { id: 1 }
+    m.set_update("example.org.")
+    m.question[0].qclass = CH
+    m.question.push(Question { name: "other.", qtype: SOA, qclass: HS })
+    let a = up_rr("a.example.org. 300 IN A 192.0.2.1")?
+    m.insert([a.clone()][..])
+    m.used([a.clone()][..])
+    assert m.authority[0].class == CH && m.authority[0].ttl == 300
+    assert m.answer[0].class == CH && m.answer[0].ttl == 0
+    assert a.class == IN && a.ttl == 300
+}
+
+// The dropped RDATA packs as RDLENGTH 0 and unpacks as `empty_data`.
+test "RDATA-less update records round-trip as empty_data" {
+    let m = Msg { id: 1 }
+    m.set_update("example.org.")
+    m.remove_rrset([up_rr("a.example.org. 300 IN A 192.0.2.1")?, up_rr("a.example.org. 300 IN TXT \"t\"")?, up_rr("a.example.org. 300 IN TYPE65280 \\# 1 00")?][..])
+    m.remove_name([up_rr("a.example.org. 300 IN A 192.0.2.1")?][..])
+    let u = unpack(m.pack(false)?.view_of())?
+    assert u.opcode() == UPDATE && !u.is_response()
+    assert u.authority.len() == 4
+    assert u.authority[0].data == empty_data(A) && u.authority[0].rtype() == A
+    assert u.authority[1].data == empty_data(TXT) && u.authority[1].rtype() == TXT
+    assert u.authority[2].data == empty_data(65280) && u.authority[2].rtype() == 65280
+    assert u.authority[3].data == empty_data(ANY) && u.authority[3].rtype() == ANY
+    assert u.authority[0].class == ANY && u.authority[0].ttl == 0
+}
+
+// set_update keeps the ID and the flags other than QR and the opcode,
+// and replaces any question.
+test "set_update keeps the ID and the other flags" {
+    let m = Msg.query(77,"x.example.",A)
+    m.flags = m.flags | QR | AA | CD | TC | RA | AD | 0x0040
+    m.set_rcode(REFUSED)
+    m.set_update("example.")
+    assert m.id == 77 && m.opcode() == UPDATE && !m.is_response()
+    let kept = RD | AA | CD | TC | RA | AD | 0x0040
+    assert (m.flags & kept) == kept && m.rcode() == REFUSED
+    assert m.flags == (kept | (UPDATE << 11) | REFUSED)
+    assert m.question.len() == 1 && m.question[0].name == "example." && m.question[0].qtype == SOA && m.question[0].qclass == IN
+    let none: Vec<RR> = []
+    m.name_used(none.view_of())
+    assert m.answer.is_empty()
+}

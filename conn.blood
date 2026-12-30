@@ -78,7 +78,8 @@ pub linear struct Conn {
     /// to unpack), as Go reads it.
     pub udp_size: u16,
     /// miekg `Msg.Compress` for `write_msg`: whether names are packed
-    /// compressed. False by default, as in miekg.
+    /// compressed. False by default, as in miekg. An UPDATE is always
+    /// packed uncompressed (miekg's `SetUpdate` sets that).
     pub compress: bool,
     read_deadline: Option<u64>,
     write_deadline: Option<u64>,
@@ -403,13 +404,13 @@ pub fn Conn.write_msg(mut c: Conn, m: Msg)
         .Some(rr) => {
             c.tsig_mac = []
             c.tsig_pin = .None
-            let (packet, mac) = tsig_generate_packed(m,[],false,now_seconds(),c.compress)?
+            let (packet, mac) = tsig_generate_packed(m,[],false,now_seconds(),client_compress(m,c.compress))?
             let _ = c.write(packet.view_of())?
             c.tsig_mac = mac
             c.tsig_pin = .Some(TsigPin.of(rr))
         }
         .None => {
-            let packet = m.pack(c.compress)?
+            let packet = m.pack(client_compress(m,c.compress))?
             let _ = c.write(packet.view_of())?
         }
     }

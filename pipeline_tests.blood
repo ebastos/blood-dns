@@ -489,3 +489,31 @@ test "pipeline reads replies while a write waits" {
     }
     assert std.text.join(out,",") == "3 true,8"
 }
+
+// With compress set, queries go compressed but an UPDATE uncompressed
+// (as miekg's SetUpdate has it).
+test "pipeline sends an UPDATE uncompressed whatever compress" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let c = dial(.Tcp,pl_addr())?
+        c.compress = true
+        let s = std.sys.Net.accept(l) catch { e => { c.close_quiet(); fail e } }
+        let server = Conn.new(move s,.Tcp) catch { e => { c.close_quiet(); fail e } }
+        defer server.close_quiet()
+        let p = Pipeline.new(move c,8)?
+        defer { let _ = p.close() }
+        let rr = RR { name: "www.example.org.", ttl: 300, data: .Cname("example.org.") }
+        let q = Msg.query(1,"www.example.org.",A)
+        q.answer.push(rr.clone())
+        let u = Msg { id: 2 }
+        u.set_update("example.org.")
+        u.insert([rr][..])
+        let _ = p.send(q,pl_in(1000))?
+        let _ = p.send(u,pl_in(1000))?
+        let got = pl_queries(mut server,2)?
+        let v: Vec<bool> = [got[0] == q.pack(true)?, got[1] == u.pack(false)?, u.pack(false)?.len() > u.pack(true)?.len()]
+        v
+    }
+    assert out == [true, true, true]
+}

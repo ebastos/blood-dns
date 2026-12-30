@@ -263,3 +263,37 @@ test "client exchange extra with timeout 0 waits 2000 ms" {
     }
     assert std.text.join(out,"|") == "timeout 2000|timeout 150"
 }
+
+// What `exchange` sent a silent server for `m`: whether it is `m`
+// packed compressed, or uncompressed.
+priv fn exchange_sent(m: Msg) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let server = std.sys.bind_udp(client_sim_addr())?
+    defer std.sys.Net.close_quiet(move server)
+    let timed_out = try { let _ = Client { timeout_ms: 50 }.exchange(client_sim_addr(),m)?; false } catch {
+        Error.Timeout => true
+        e => fail e
+    }
+    if !timed_out { return "reply" }
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(server,mut b,1000)?
+    let sent = std.bytes.Bytes.into_vec(move b)
+    if sent == m.pack(true)? { return "compressed" }
+    if sent == m.pack(false)? { return "uncompressed" }
+    "other"
+}
+
+// exchange packs compressed, but an UPDATE uncompressed, as miekg sends
+// one (BIND 9 rejects a compressed update).
+test "client exchange extra sends an UPDATE uncompressed" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let rr = parsed("www.example.org. 300 IN CNAME example.org.")?
+        let q = Msg.query(1,"www.example.org.",A)
+        q.answer.push(rr.clone())
+        let u = Msg { id: 2 }
+        u.set_update("example.org.")
+        u.insert([rr][..])
+        let v: Vec<str> = [exchange_sent(q)?, exchange_sent(u)?]
+        v
+    }
+    assert std.text.join(out,"|") == "compressed|uncompressed"
+}

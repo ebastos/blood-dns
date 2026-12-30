@@ -696,6 +696,29 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   follow miekg's `SetQuestion` (without the random ID) and `SetReply`.
   `set_rcode`, `Msg.reply` and `set_opcode` trap on out-of-range codes
   (rcode above 0xfff, opcode above 15) rather than failing.
+- Dynamic UPDATE (RFC 2136, miekg's update.go): `msg.set_update(zone)`
+  is miekg's `SetUpdate` without the random ID (QR clear, opcode
+  UPDATE, the zone's SOA in IN as the question). The builders append
+  copies of the records given, where miekg rewrites them:
+  prerequisites in the answer section (`name_used`, `name_not_used`,
+  `used`, `rrset_used`, `rrset_not_used`), updates in the authority
+  section (`insert`, `remove`, `remove_rrset`, `remove_name`). `used`
+  and `insert` take the class of the first question, the zone (`used`
+  with TTL 0, `insert` with the record's), and keep the RDATA, and
+  `remove` keeps it in class NONE with TTL 0. The rest drop the RDATA
+  (`empty_data` of the type, or of ANY for the name forms; RDLENGTH 0)
+  with TTL 0 and class ANY or NONE. `used` and `insert` need a
+  question: miekg panics without one, Blood traps (a `requires`).
+  miekg's `SetUpdate` turns compression off (BIND 9 rejects it in
+  updates), so `Conn.write_msg`, `Pipeline` and `Client.exchange`
+  pack an UPDATE uncompressed whatever their `compress`; pack one
+  yourself with `pack(false)`. Differences: Blood packs a relative
+  zone (`example.org`) as absolute, where miekg fails "dns: domain
+  must be fully qualified", and fails `InvalidName` on an empty zone
+  (`""`), where miekg packs the root. `TestUpdateBuilders` applies 300
+  random sequences of them to random records and messages and
+  compares the packs with miekg's byte for byte, those two zones as
+  narrow buckets.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
   defaults are 1232 and false. DO requests records; it does not validate
   DNSSEC. `msg.rcode()` includes the extended RCODE.
@@ -1353,6 +1376,19 @@ PLAN item 7, miekg server names and their Blood names, so far:
 | `TsigTimersOnly`               | automatic after the first message     |
 | `ConnectionStater`             | blocked, as `tcp-tls`                 |
 
+### Transfer and UPDATE API map
+
+PLAN item 8, miekg names and their Blood names, so far:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `SetUpdate(z)`                 | `msg.set_update(zone)` (ID kept)      |
+| `NameUsed`, `NameNotUsed`      | `msg.name_used`, `name_not_used`      |
+| `Used`                         | `msg.used(rrs)`                       |
+| `RRsetUsed`, `RRsetNotUsed`    | `msg.rrset_used`, `rrset_not_used`    |
+| `Insert`, `Remove`             | `msg.insert(rrs)`, `remove(rrs)`      |
+| `RemoveRRset`, `RemoveName`    | `msg.remove_rrset`, `remove_name`     |
+
 ## Verification
 
 ```sh
@@ -1369,7 +1405,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, transfers, dynamic updates, RSA or ECDSA signing,
+resolution, caching, transfers, RSA or ECDSA signing,
 chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.

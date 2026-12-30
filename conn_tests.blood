@@ -227,10 +227,26 @@ test "conn write_msg packs uncompressed unless compress" {
             let _ = std.sys.Net.recv_from(server,mut b,1000)?
             sent.push(std.bytes.Bytes.into_vec(move b))
         }
-        let v: Vec<bool> = [sent[0] == m.pack(false)?, sent[1] == m.pack(true)?, sent[0].len() > sent[1].len()]
+        // An UPDATE goes uncompressed even so (miekg's SetUpdate).
+        let u = Msg { id: 8 }
+        u.set_update("example.org.")
+        u.insert(m.answer.view_of())
+        c.write_msg(u)?
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(server,mut b,1000)?
+        // Signed too: what was sent packs again the same uncompressed.
+        let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+        defer key.wipe()
+        let su = u.clone()
+        su.set_tsig("key.",HMAC_SHA256,300,0)
+        provide { dns.TsigProvider.Hmac(key) } { c.write_msg(su)? }
+        let sb = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(server,mut sb,1000)?
+        let signed = std.bytes.Bytes.into_vec(move sb)
+        let v: Vec<bool> = [sent[0] == m.pack(false)?, sent[1] == m.pack(true)?, sent[0].len() > sent[1].len(), std.bytes.Bytes.into_vec(move b) == u.pack(false)?, u.pack(false)?.len() > u.pack(true)?.len(), unpack(signed.view_of())?.pack(false)? == signed]
         v
     }
-    assert out == [true, true, true]
+    assert out == [true, true, true, true, true, true]
 }
 
 test "conn over udp reads only its peer" {

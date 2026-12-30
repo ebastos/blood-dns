@@ -364,6 +364,59 @@ priv fn set_reply() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error }
     std.sys.Stdio.write_out(m.pack()?.view_of())?
 }
 
+// update: stdin is cases of a 2-byte op count and ops, each an op byte,
+// a 2-byte length and a payload: 'm' a message to start from (first),
+// 'z' set_update of the payload as a zone name, else a builder applied
+// to the answer records of the payload message (u used, i insert, n
+// name_used, N name_not_used, r rrset_used, R rrset_not_used, x remove,
+// X remove_rrset, Y remove_name). Writes each result's uncompressed
+// pack in hex, a line per case.
+priv fn update() needs { std.sys.Stdio } fails { std.sys.IoError, dns.Error } {
+    let raw = std.sys.Stdio.read_all_bytes(16777216)?
+    let w = raw.view_of()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos+2 <= w.len() {
+        let ops = std.bytes.load_u16_be(w,pos).to_u64()
+        pos += 2
+        let start = pos
+        for _ in 0..ops {
+            if pos+3 > w.len() { fail .ShortPacket }
+            pos += 3+std.bytes.load_u16_be(w,pos+1).to_u64()
+            if pos > w.len() { fail .ShortPacket }
+        }
+        let line = try { update_case(w[start..pos],ops)? } catch { e => "err ${error_kind(e)}" }
+        out.push_str("$line\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn update_case(w: [u8], ops: u64) -> str fails { dns.Error } {
+    let m = dns.Msg { id: 0 }
+    let pos: u64 = 0
+    for k in 0..ops {
+        let op = w[pos]
+        let n = std.bytes.load_u16_be(w,pos+1).to_u64()
+        let payload = w[pos+3..pos+3+n]
+        pos += 3+n
+        if op == 0x6d { m = dns.unpack(payload)?; continue }
+        if op == 0x7a { m.set_update(std.bytes.Bytes.from_vec(payload.to_vec()).into_str_lossy()); continue }
+        let rrs = (try dns.unpack(payload)).ok() ?? return "err unpack op $k"
+        let rrs = rrs.answer
+        if op == 0x75 { m.used(rrs.view_of()) }
+        else if op == 0x69 { m.insert(rrs.view_of()) }
+        else if op == 0x6e { m.name_used(rrs.view_of()) }
+        else if op == 0x4e { m.name_not_used(rrs.view_of()) }
+        else if op == 0x72 { m.rrset_used(rrs.view_of()) }
+        else if op == 0x52 { m.rrset_not_used(rrs.view_of()) }
+        else if op == 0x78 { m.remove(rrs.view_of()) }
+        else if op == 0x58 { m.remove_rrset(rrs.view_of()) }
+        else if op == 0x59 { m.remove_name(rrs.view_of()) }
+        else { fail .InvalidMessage }
+    }
+    std.enc.hex_str(m.pack(false)?.view_of())
+}
+
 priv fn error_kind(e: dns.Error) -> str {
     match e {
         .ShortPacket => "ShortPacket", .InvalidName => "InvalidName",
@@ -1637,6 +1690,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
             return
         }
         if mode == "set-reply" { set_reply()?; return }
+        if mode == "update" { update()?; return }
         if mode == "mux" { mux()?; return }
         if mode == "reply" {
             let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0

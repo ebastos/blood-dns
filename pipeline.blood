@@ -129,7 +129,8 @@ pub fn Pipeline.is_closed(p: Pipeline) -> bool { p.closed }
 /// the socket, replies that come are read and matched. A write that
 /// fails (or times out) may leave part of a frame on the stream, so it
 /// fails the pipeline: `send` fails with the error, and the outstanding
-/// queries get it too.
+/// queries get it too. `m` is packed as the connection's `compress`
+/// says, an UPDATE always uncompressed.
 pub fn Pipeline.send(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
     match send_outcome(mut p,m,deadline) {
@@ -164,7 +165,7 @@ priv fn send_outcome(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> Result<u
         t.orig_id = q.id
         q.additional[q.additional.len()-1].data = .Tsig(t)
     }
-    let (packet, mac, pin) = sign_query(q,p.conn.compress)?
+    let (packet, mac, pin) = sign_query(q,client_compress(q,p.conn.compress))?
     if packet.len() > 65535 { return .Err(.Conn(.MessageTooLarge)) }
     let question: Vec<Question> = []
     for x in m.question { question.push(Question { name: normalize_name(x.name) ?? x.name.clone(), qtype: x.qtype, qclass: x.qclass }) }
