@@ -84,13 +84,11 @@ priv fn go_base64_into(src: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
     .None
 }
 
-priv fn lower_ascii(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c+32 } else { c } }
-
 // Whether s is word, ignoring ASCII case.
 priv fn fold_is(s: [u8], word: str) -> bool {
     if s.len() != word.len() { return false }
     for i in 0..s.len() {
-        if lower_ascii(s[i]) != word.byte(i) { return false }
+        if lower(s[i]) != word.byte(i) { return false }
     }
     true
 }
@@ -100,15 +98,15 @@ priv fn underscore_ok(s: [u8]) -> bool {
     let i: u64 = if !s.is_empty() && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
     let saw: u8 = '^'
     let hex = false
-    if i+2 <= s.len() && s[i] == '0' && (lower_ascii(s[i+1]) == 'b' || lower_ascii(s[i+1]) == 'o' || lower_ascii(s[i+1]) == 'x') {
-        hex = lower_ascii(s[i+1]) == 'x'
+    if i+2 <= s.len() && s[i] == '0' && (lower(s[i+1]) == 'b' || lower(s[i+1]) == 'o' || lower(s[i+1]) == 'x') {
+        hex = lower(s[i+1]) == 'x'
         i += 2
         saw = '0'
     }
     while i < s.len() {
         let c = s[i]
         i += 1
-        if digit(c) || (hex && lower_ascii(c) >= 'a' && lower_ascii(c) <= 'f') {
+        if digit(c) || (hex && lower(c) >= 'a' && lower(c) <= 'f') {
             saw = '0'
             continue
         }
@@ -178,7 +176,7 @@ priv fn go_parse_float(s: str) -> Option<f64> {
     let i = sign
     let neg = sign == 1 && b[0] == '-'
     let hex = false
-    if i+2 < n && b[i] == '0' && lower_ascii(b[i+1]) == 'x' {
+    if i+2 < n && b[i] == '0' && lower(b[i+1]) == 'x' {
         hex = true
         i += 2
     }
@@ -204,10 +202,10 @@ priv fn go_parse_float(s: str) -> Option<f64> {
             sawdot = true
             dp = nd
             plain.push_byte('.')
-        } else if digit(c) || (hex && lower_ascii(c) >= 'a' && lower_ascii(c) <= 'f') {
+        } else if digit(c) || (hex && lower(c) >= 'a' && lower(c) <= 'f') {
             sawdigits = true
             plain.push_byte(c)
-            let v: u64 = if digit(c) { (c-'0').to_u64() } else { (lower_ascii(c)-'a'+10).to_u64() }
+            let v: u64 = if digit(c) { (c-'0').to_u64() } else { (lower(c)-'a'+10).to_u64() }
             if v == 0 && nd == 0 {
                 dp -= 1
             } else {
@@ -231,7 +229,7 @@ priv fn go_parse_float(s: str) -> Option<f64> {
         nd_mant *= 4
     }
     let exp_char: u8 = if hex { 'p' } else { 'e' }
-    if i < n && lower_ascii(b[i]) == exp_char {
+    if i < n && lower(b[i]) == exp_char {
         i += 1
         if i >= n { return .None }
         let esign: i64 = 1

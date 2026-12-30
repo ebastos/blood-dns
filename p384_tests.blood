@@ -30,16 +30,6 @@ priv fn p384_test_mont(x: std.bigint.BigInt) -> [u64; 6] { p384_fp_mul(p384_test
 // The plain integer of a field element in Montgomery form.
 priv fn p384_test_plain(a: [u64; 6]) -> std.bigint.BigInt { p384_test_int(p384_fp_mul(a,P384_TEST_ONE)) }
 
-// k G as affine (x, y), for k not 0 mod n.
-priv fn p384_test_point(k: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) fails { std.DivByZero } {
-    let c = p384()
-    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
-    let q = mul_add(c,k,g,std.bigint.BigInt.zero())?
-    let zi = inv_mod(q.z,c.p)?
-    let zi2 = mod_of(zi.mul(zi),c.p)?
-    (mod_of(q.x.mul(zi2),c.p)?, mod_of(q.y.mul(zi2).mul(zi),c.p)?)
-}
-
 // X || Y, or r || s: two 48-octet integers.
 priv fn p384_test_pair(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Vec<u8> {
     let out = bytes_of(a,48)
@@ -185,7 +175,7 @@ test "the P-384 non-adjacent forms add up to their scalars" {
 // u1 G + u2 (k G), infinity included.
 priv fn p384_test_mul_add(u1: std.bigint.BigInt, k: std.bigint.BigInt, u2: std.bigint.BigInt) -> bool fails { std.DivByZero } {
     let c = p384()
-    let (qx, qy) = p384_test_point(k)?
+    let (qx, qy) = ec_test_point(p384(),k)?
     let q = Jac { x: qx.clone(), y: qy.clone(), z: std.bigint.BigInt.one() }
     let want = jac_x(c,mul_add(c,u1,q,u2)?)?
     let got = p384_mul_add(p384_test_words(u1),p384_test_mont(qx),p384_test_mont(qy),p384_test_words(u2))
@@ -245,11 +235,11 @@ test "P-384 verification agrees with std.bigint" {
         // A key d and its point, a message, and a signature with nonce k.
         let d = mod_of(p384_test_int(p384_test_limbs(mut state)),n1)?.add(one)
         let k = mod_of(p384_test_int(p384_test_limbs(mut state)),n1)?.add(one)
-        let (qx, qy) = p384_test_point(d)?
+        let (qx, qy) = ec_test_point(p384(),d)?
         let data: Vec<u8> = Vec.new()
         for i in 0..(round * 7 + 1) { data.push((p256_test_next(mut state) >> (i % 8)).to_u8()) }
         let e = bigint_of(std.crypto.sha384(data.view_of()))
-        let (rx, _ry) = p384_test_point(k)?
+        let (rx, _ry) = ec_test_point(p384(),k)?
         let r = mod_of(rx,c.n)?
         let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
         if r.is_zero() || s.is_zero() { continue }
@@ -293,7 +283,7 @@ test "P-384 u1 G + u2 Q at infinity does not verify" {
     // infinity for any s.
     let c = p384()
     let d = std.bigint.BigInt.from_u64(0x1234567)
-    let (qx, qy) = p384_test_point(d)?
+    let (qx, qy) = ec_test_point(p384(),d)?
     let r = std.bigint.BigInt.from_u64(0x89abcdef)
     let s = std.bigint.BigInt.from_u64(0x13579)
     let e = mod_of(c.n.sub(mod_of(r.mul(d),c.n)?),c.n)?
@@ -309,8 +299,8 @@ test "P-384 reduces a hash of n or more" {
     let d = std.bigint.BigInt.from_u64(0x7654321)
     let k = std.bigint.BigInt.from_u64(0xfedcba987)
     let e = std.bigint.BigInt.from_u64(0x1234567)
-    let (qx, qy) = p384_test_point(d)?
-    let (rx, _ry) = p384_test_point(k)?
+    let (qx, qy) = ec_test_point(p384(),d)?
+    let (rx, _ry) = ec_test_point(p384(),k)?
     let r = mod_of(rx,c.n)?
     let s = mod_of(inv_mod(k,c.n)?.mul(e.add(r.mul(d))),c.n)?
     for (hash, want) in [(e.clone(), true), (e.add(c.n), true), (e.add(one), false), (e.add(c.n).add(one), false)] {

@@ -122,6 +122,15 @@ priv fn jac_add(c: EcCurve, a: Jac, b: Jac) -> Jac fails { std.DivByZero } {
 }
 
 // The affine x of a point, `.None` at infinity.
+// k G as affine (x, y), for k not 0 mod n.
+priv fn ec_test_point(c: EcCurve, k: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) fails { std.DivByZero } {
+    let g = Jac { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let q = mul_add(c,k,g,std.bigint.BigInt.zero())?
+    let zi = inv_mod(q.z,c.p)?
+    let zi2 = mod_of(zi.mul(zi),c.p)?
+    (mod_of(q.x.mul(zi2),c.p)?, mod_of(q.y.mul(zi2).mul(zi),c.p)?)
+}
+
 priv fn jac_x(c: EcCurve, q: Jac) -> Option<std.bigint.BigInt> fails { std.DivByZero } {
     if q.z.is_zero() { return .None }
     let zi = inv_mod(q.z,c.p)?

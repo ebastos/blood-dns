@@ -822,26 +822,20 @@ test "type ANY is always empty, as miekg's ANY struct is" {
 
 priv fn ex_rr(data: Data) -> RR { RR { name: "example.com.", ttl: 300, data: data.clone() } }
 
-priv fn str_bytes(s: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_str(s)
-    b.into_vec()
-}
-
 test "the simple fixed-layout types pack and print as miekg does" {
-    let cpu = str_bytes("IN\"TEL\\")
+    let cpu = text_bytes("IN\"TEL\\")
     cpu.push(255)
     let cert = Tlsa { usage: 3, selector: 1, matching_type: 1, certificate: [0xde, 0xad, 0xbe, 0xef] }
     let m = Msg { id: 1, flags: QR, answer: [
-        ex_rr(.Hinfo { cpu, os: str_bytes("Linux") }),
-        ex_rr(.Null(str_bytes("hello\tworld"))),
+        ex_rr(.Hinfo { cpu, os: text_bytes("Linux") }),
+        ex_rr(.Null(text_bytes("hello\tworld"))),
         ex_rr(.Rp { mbox: "admin.example.com.", txt: "txt.example.com." }),
         ex_rr(.Afsdb { subtype: 1, hostname: "afs.example.com." }),
         ex_rr(.Sshfp { algorithm: 1, fp_type: 2, fingerprint: [0xab, 0xcd, 0xef, 0x01] }),
         ex_rr(.Tlsa(cert)),
         ex_rr(.Openpgpkey([1, 2, 3, 255])),
-        ex_rr(.Uri { priority: 10, weight: 1, target: str_bytes("https://example.com/\"a") }),
-        ex_rr(.Spf([str_bytes("v=spf1 -all"),str_bytes("x")])),
+        ex_rr(.Uri { priority: 10, weight: 1, target: text_bytes("https://example.com/\"a") }),
+        ex_rr(.Spf([text_bytes("v=spf1 -all"),text_bytes("x")])),
         ex_rr(.Mx { preference: 1, exchange: "afs.example.com." }),
     ] }
     // RP and AFSDB names are not compressed, but the MX points into AFSDB.
@@ -929,7 +923,7 @@ test "NULL data that is not UTF-8 prints in RFC 3597 form" {
 }
 
 test "RDATA ending between fields is rejected" {
-    // miekg accepts every case here, zeroing the missing fields (see README).
+    // miekg accepts every case here, zeroing the missing fields (see API.md).
     let cut: Vec<(u16, Vec<u8>)> = [
         (MX, [0, 1]), (SRV, [0, 1]), (SRV, [0, 1, 0, 2]), (SRV, [0, 1, 0, 2, 0, 3]),
         (SOA, [0]), (SOA, [0, 0]), (SOA, [0, 0, 0, 0, 0, 1]), (HINFO, [1, 65]), (RP, [0]),
@@ -1016,10 +1010,10 @@ test "CERT prints type and algorithm mnemonics as miekg does" {
 
 test "NAPTR prints and packs as miekg does, replacement uncompressed" {
     let head = "example.com.\t300\tIN\tNAPTR\t"
-    let a = ex_rr(.Naptr(Naptr { order: 100, preference: 10, flags: str_bytes("u"), service: str_bytes("E2U+sip"),
-        regexp: str_bytes("!^.*$!sip:info@example.com\\!\""), replacement: "." }))
+    let a = ex_rr(.Naptr(Naptr { order: 100, preference: 10, flags: text_bytes("u"), service: text_bytes("E2U+sip"),
+        regexp: text_bytes("!^.*$!sip:info@example.com\\!\""), replacement: "." }))
     assert a.to_string() == "${head}100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com\\\\!\\\"\" ."
-    let b = ex_rr(.Naptr(Naptr { order: 1, preference: 2, flags: str_bytes("s"), service: str_bytes("SIP+D2U"),
+    let b = ex_rr(.Naptr(Naptr { order: 1, preference: 2, flags: text_bytes("s"), service: text_bytes("SIP+D2U"),
         regexp: [], replacement: "_sip._udp.example.com." }))
     assert b.to_string() == "${head}1 2 \"s\" \"SIP+D2U\" \"\" _sip._udp.example.com."
     let m = Msg { id: 1, answer: [b] }
@@ -1053,14 +1047,14 @@ test "SVCB and HTTPS pack, unpack and print as miekg does" {
     let h3: Vec<u8> = [0x68, 0x33, 0x2c, 0x78, 0x5c, 0x79, 0x20, 0x22, 0x7a, 0x3b, 0x00]
     let params: Vec<SvcParam> = [
         .Local { key: 65400, value: local.clone() },
-        .Alpn([str_bytes("h2"),h3.clone()]),
+        .Alpn([text_bytes("h2"),h3.clone()]),
         .Mandatory([65400,1,9]),
         .NoDefaultAlpn,
         .Port(8443),
         .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0xc0000201),std.sys.Ipv4Addr.from_bits(0xc6336407)]),
         .Ech([1, 2, 3, 255]),
         .Ipv6Hint([ip6("2001:db8::1"),ip6("::c000:201")]),
-        .DohPath(str_bytes("/q{?dns}")),
+        .DohPath(text_bytes("/q{?dns}")),
     ]
     let m = Msg { id: 0, answer: [
         ex_rr(.Https(Svcb { priority: 1, target: ".", params: params.clone() })),
@@ -1079,10 +1073,10 @@ test "SVCB and HTTPS pack, unpack and print as miekg does" {
     assert m.answer[0].to_string() == "example.com.\t300\tIN\tHTTPS\t1 . key65400=\"a\\\"b\\;\\ \\\\\\001\\255,\" alpn=\"h2,h3\\\\\\044x\\\\\\092y\\ \\\"z\\;\\000\" mandatory=\"key65400,alpn,key9\" no-default-alpn=\"\" port=\"8443\" ipv4hint=\"192.0.2.1,198.51.100.7\" ech=\"AQID/w==\" ipv6hint=\"2001:db8::1,::c000:201\" dohpath=\"/q{?dns}\""
     // Unpack gives the pairs in key order, and the mandatory list sorted.
     let sorted: Vec<SvcParam> = [
-        .Mandatory([1,9,65400]), .Alpn([str_bytes("h2"),h3]), .NoDefaultAlpn, .Port(8443),
+        .Mandatory([1,9,65400]), .Alpn([text_bytes("h2"),h3]), .NoDefaultAlpn, .Port(8443),
         .Ipv4Hint([std.sys.Ipv4Addr.from_bits(0xc0000201),std.sys.Ipv4Addr.from_bits(0xc6336407)]),
         .Ech([1, 2, 3, 255]), .Ipv6Hint([ip6("2001:db8::1"),ip6("::c000:201")]),
-        .DohPath(str_bytes("/q{?dns}")), .Local { key: 65400, value: local },
+        .DohPath(text_bytes("/q{?dns}")), .Local { key: 65400, value: local },
     ]
     let back = unpack(wire.view_of())?
     assert back.answer[0].data == .Https(Svcb { priority: 1, target: ".", params: sorted })
@@ -1200,7 +1194,7 @@ test "the DNSSEC types pack, unpack and print as miekg does" {
     // but the last owner points into the first NSEC's next name.
     let wire = std.enc.hex_decode_vec("000000000000000c00000000076578616d706c6503636f6d00002b00010000012c000830390802deadbeefc00c003b00010000012c000500010d04abc00c003000010000012c00080101030d010203ffc00c003c00010000012c000400000300c00c002e00010000012c002200010d020000012cffffffff800000003039076578616d706c6503636f6d00010203c00c002e00010000012c0013ff780800000000006b2b4d8000000000000000c00c002f00010000012c005a0161076578616d706c6503636f6d00000762018000000380010180041b000000000000000000000000000000000000000000000000000020ff208000000000000000000000000000000000000000000000000000000000000001c00c003200010000012c00240101000a02aabb14000d1a2734414e5b6875828f9ca9b6c3d0ddeaf70006400000080002c00c003200010000012c0006010000000000c00c003300010000012c00090100000a04aabbccddc00c003300010000012c00050100000000c0b9002f00010000012c000d076578616d706c6503636f6d00")?
     assert m.pack()? == wire
-    // miekg's Len says 426, over-counting the base64 fields (see README).
+    // miekg's Len says 426, over-counting the base64 fields (see API.md).
     assert m.len()? == wire.len()
     assert unpack(wire.view_of())? == m
     let want: Vec<str> = [
@@ -1280,12 +1274,12 @@ test "the remaining simple miekg types pack, unpack and print as miekg does" {
         ex_rr(.Eui64(0x00005eef10000042)),
         ex_rr(.Uid(0xffffffff)),
         ex_rr(.Gid(0)),
-        ex_rr(.X25(str_bytes("311061700956"))),
-        ex_rr(.Uinfo(str_bytes("a \"b"))),
-        ex_rr(.Gpos { longitude: str_bytes("-32.6882"), latitude: str_bytes("116.8652"), altitude: str_bytes("10.0") }),
+        ex_rr(.X25(text_bytes("311061700956"))),
+        ex_rr(.Uinfo(text_bytes("a \"b"))),
+        ex_rr(.Gpos { longitude: text_bytes("-32.6882"), latitude: text_bytes("116.8652"), altitude: text_bytes("10.0") }),
         ex_rr(.X25([0x61, 0x20, 0x62, 0x22, 0xff])),
-        ex_rr(.Avc([str_bytes("app-name:WOLFGANG|app-class:OAM"), []])),
-        ex_rr(.Ninfo([str_bytes("zs")])),
+        ex_rr(.Avc([text_bytes("app-name:WOLFGANG|app-class:OAM"), []])),
+        ex_rr(.Ninfo([text_bytes("zs")])),
         ex_rr(.Eid([0xab, 0xcd, 0xef])),
         ex_rr(.Nimloc([0x00, 0xff])),
         ex_rr(.Dhcid(dhcid)),
@@ -1341,7 +1335,7 @@ test "the remaining simple miekg types pack, unpack and print as miekg does" {
 priv fn v4(bits: u32) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_bits(bits)) }
 priv fn v6(s: str) -> std.sys.IpAddr { .V6(ip6(s)) }
 priv fn ipsec(gateway: Gateway) -> Data {
-    .Ipseckey(Ipseckey { precedence: 10, algorithm: 2, gateway: gateway.clone(), public_key: str_bytes("0123456789abcdefg") })
+    .Ipseckey(Ipseckey { precedence: 10, algorithm: 2, gateway: gateway.clone(), public_key: text_bytes("0123456789abcdefg") })
 }
 priv fn tsig_owner(data: Data) -> RR { RR { name: "key.example.com.", class: ANY, ttl: 0, data: data.clone() } }
 
@@ -1366,7 +1360,7 @@ test "gateway hosts and TKEY and TSIG algorithms print as stored, HIP servers es
 }
 
 test "APL, HIP, IPSECKEY, AMTRELAY, RKEY, TKEY and TSIG pack, unpack and print as miekg does" {
-    let key = str_bytes("0123456789abcdefg")
+    let key = text_bytes("0123456789abcdefg")
     let mac = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")?
     let m = Msg { id: 0, answer: [
         ex_rr(.Apl([

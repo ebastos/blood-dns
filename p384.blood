@@ -233,7 +233,7 @@ priv fn p384_fp_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
 }
 
 @inline(always) @overflow(wrap)
-priv fn p384_fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+priv fn p384_sub_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6] {
     let r = a
     let bw = false
     for j in 0..6 {
@@ -241,16 +241,19 @@ priv fn p384_fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
         r[j] = s
         bw = k
     }
-    // Add p back after a borrow.
+    // Add the modulus back after a borrow.
     let f = if bw { ~0u64 } else { 0u64 }
     let c = false
     for j in 0..6 {
-        let (s, k) = std.u64.carrying_add(r[j], P384_P[j] & f, c)
+        let (s, k) = std.u64.carrying_add(r[j], m[j] & f, c)
         r[j] = s
         c = k
     }
     r
 }
+
+@inline(always) @overflow(wrap)
+priv fn p384_fp_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] { p384_sub_mod(a,b,P384_P) }
 
 // a / 2: a, or a + p when a is odd, shifted right.
 @inline(always) @overflow(wrap)
@@ -305,26 +308,6 @@ priv fn p384_lt(a: [u64; 6], b: [u64; 6]) -> bool {
 // Only a handful of these run for each signature.
 @inline(never) @overflow(wrap)
 priv fn p384_ord_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6] { p384_reduce(p384_mul_wide(a, b), P384_N, P384_N_INV) }
-
-@inline(always) @overflow(wrap)
-priv fn p384_ord_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
-    let r = a
-    let bw = false
-    for j in 0..6 {
-        let (s, k) = std.u64.borrowing_sub(a[j], b[j], bw)
-        r[j] = s
-        bw = k
-    }
-    // Add n back after a borrow.
-    let f = if bw { ~0u64 } else { 0u64 }
-    let c = false
-    for j in 0..6 {
-        let (s, k) = std.u64.carrying_add(r[j], P384_N[j] & f, c)
-        r[j] = s
-        c = k
-    }
-    r
-}
 
 // a / 2^k mod n for a under n and 0 < k < 64: (a + f n) / 2^k for the f
 // under 2^k that makes the sum a multiple of 2^k, which is under n too.
@@ -387,7 +370,7 @@ priv fn p384_ord_inv(a: [u64; 6]) -> [u64; 6] {
             x1[i] = x1[i] ^ s
             x2[i] = x2[i] ^ s
         }
-        x1 = p384_ord_sub(x1, x2)
+        x1 = p384_sub_mod(x1, x2, P384_N)
     }
     x2
 }

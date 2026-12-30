@@ -242,6 +242,10 @@ priv fn parse_nsec3param(mut r: Reader) -> Nsec3param fails { Error } {
 }
 
 // Only called for the DNSSEC codes.
+priv fn take_type_bitmap(mut r: Reader) -> Vec<u16> fails { Error } {
+    parse_type_bitmap(r.rest()?.view_of())?
+}
+
 priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
     match code {
         DS => .Ds(parse_ds(mut r)?)
@@ -251,13 +255,13 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
         RRSIG => .Rrsig(parse_rrsig(mut r)?)
         NSEC => {
             let next = r.name()?
-            .Nsec { next, types: parse_type_bitmap(r.rest()?.view_of())? }
+            .Nsec { next, types: take_type_bitmap(mut r)? }
         }
         NSEC3 => {
             let p = parse_nsec3param(mut r)?
             let n = r.u8()?.to_u64()
             let next_hashed = r.take(n)?
-            let types = parse_type_bitmap(r.rest()?.view_of())?
+            let types = take_type_bitmap(mut r)?
             .Nsec3(Nsec3 { hash: p.hash, flags: p.flags, iterations: p.iterations, salt: move p.salt, next_hashed, types })
         }
         NSEC3PARAM => .Nsec3param(parse_nsec3param(mut r)?)
@@ -269,7 +273,7 @@ priv fn parse_dnssec(mut r: Reader, code: u16) -> Data fails { Error } {
         CSYNC => {
             let serial = r.u32()?
             let flags = r.u16()?
-            .Csync { serial, flags, types: parse_type_bitmap(r.rest()?.view_of())? }
+            .Csync { serial, flags, types: take_type_bitmap(mut r)? }
         }
         ZONEMD => {
             let serial = r.u32()?

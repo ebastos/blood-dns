@@ -74,8 +74,6 @@ priv fn sv_send(mut c: Conn, m: Msg) needs { std.sys.Net, std.sys.Poll, std.sys.
 // The address served on; a port no server is on if serve ended first.
 priv fn sv_addr(ctl: ServerControl) -> std.sys.SocketAddr { ctl.wait_started() ?? std.sys.SocketAddr.localhost(1) }
 
-priv fn sv_ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now()-start)/1000000 }
-
 // Run `s` on a loopback socket, with `client` in a fork given its
 // control; "<client> | <serve>".
 priv fn sv_text(client: str, served: str) -> str { "$client | $served" }
@@ -196,7 +194,7 @@ priv fn sv_timeout_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys
     defer c.close_quiet()
     c.set_deadline(ctx_deadline(3000))
     let silent = sv_read(mut c)
-    let silent_ms = sv_ms_since(start)
+    let silent_ms = pl_ms(start)
     // Half a frame: the same.
     let start2 = std.sys.Clock.now()
     let d = dial(.Tcp,addr)?
@@ -205,7 +203,7 @@ priv fn sv_timeout_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys
     let half: Vec<u8> = [0u8, 20, 1, 2]
     let _ = std.sys.Net.send(d.fd,half.view_of())?
     let partial = sv_read(mut d)
-    let partial_ms = sv_ms_since(start2)
+    let partial_ms = pl_ms(start2)
     // After an answer: closed at the idle timeout.
     let e = dial(.Tcp,addr)?
     defer e.close_quiet()
@@ -214,7 +212,7 @@ priv fn sv_timeout_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys
     let answered = sv_read(mut e)
     let start3 = std.sys.Clock.now()
     let idle = sv_read(mut e)
-    let idle_ms = sv_ms_since(start3)
+    let idle_ms = pl_ms(start3)
     // A slowloris: a byte every read_timeout/3 does not put the
     // deadline off, so the close still comes at the read timeout.
     let start4 = std.sys.Clock.now()
@@ -230,7 +228,7 @@ priv fn sv_timeout_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys
         if got != "i/o timeout" {
             // A byte sent just after the close draws a reset instead.
             trickle = if got == "io Connection reset by peer" { "EOF" } else { got }
-            trickle_ms = sv_ms_since(start4)
+            trickle_ms = pl_ms(start4)
             break
         }
     }
@@ -312,16 +310,20 @@ test "past max_tcp_conns a connection waits, and shutdown closes idle ones" {
     assert out == "i/o timeout id=9/0 id=6/0 stopped EOF dns: server not started | served"
 }
 
+priv fn sv_pending_conn(pending: std.sync.Channel<std.os.Fd>) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    Conn.new(pending.recv()?,.Tcp)?
+}
+
 // Three connections made before serve starts, so one accept sees all
 // three pending: with max_tcp_conns 2 the third waits.
 priv fn sv_backlog_steps(ctl: ServerControl, pending: std.sync.Channel<std.os.Fd>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError, std.sync.ChannelClosed } {
     let _ = sv_addr(ctl)
     // All three kept open, so no slot frees.
-    let a = Conn.new(pending.recv()?,.Tcp)?
+    let a = sv_pending_conn(pending)?
     defer a.close_quiet()
-    let b = Conn.new(pending.recv()?,.Tcp)?
+    let b = sv_pending_conn(pending)?
     defer b.close_quiet()
-    let c = Conn.new(pending.recv()?,.Tcp)?
+    let c = sv_pending_conn(pending)?
     defer c.close_quiet()
     a.set_deadline(ctx_deadline(2000))
     b.set_deadline(ctx_deadline(2000))
@@ -392,7 +394,7 @@ priv fn sv_stall_steps(ctl: ServerControl, wait_ms: i64, timeout_ms: u32) -> str
     std.sys.Clock.sleep(std.time.millis(wait_ms))
     let start = std.sys.Clock.now()
     let stop = sv_stop(ctl,timeout_ms)
-    "$stop ${sv_ms_since(start) < 1000}"
+    "$stop ${pl_ms(start) < 1000}"
 }
 
 priv fn sv_stall_client(ctl: ServerControl, wait_ms: i64, timeout_ms: u32) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -564,7 +566,7 @@ priv fn sv_busy_steps(ctl: ServerControl, timeout_ms: u32) -> str needs { std.sy
     std.sys.Clock.sleep(std.time.millis(50))
     let start = std.sys.Clock.now()
     let stop = sv_stop(ctl,timeout_ms)
-    let took = sv_ms_since(start)
+    let took = pl_ms(start)
     let first = sv_read(mut c)
     "$stop ${sv_took(took)} $first ${sv_read(mut c)}"
 }
@@ -822,7 +824,7 @@ priv fn sv_none_steps(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Po
     let c = dial(.Tcp,addr)?
     defer c.close_quiet()
     c.set_deadline(ctx_deadline(3000))
-    "${sv_read(mut c)} ${sv_ms_since(start) < 1000}"
+    "${sv_read(mut c)} ${pl_ms(start) < 1000}"
 }
 
 priv fn sv_none_client(ctl: ServerControl) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -980,7 +982,7 @@ priv fn sv_udp_busy_steps(ctl: ServerControl, timeout_ms: u32) -> str needs { st
     std.sys.Clock.sleep(std.time.millis(50))
     let start = std.sys.Clock.now()
     let stop = sv_stop(ctl,timeout_ms)
-    let took = sv_ms_since(start)
+    let took = pl_ms(start)
     "$stop ${sv_took(took)} ${sv_read(mut c)}"
 }
 
@@ -1046,7 +1048,7 @@ priv fn sv_slow_reader_steps(ctl: ServerControl) -> str needs { std.sys.Net, std
         frames += 1
         std.sys.Clock.sleep(std.time.millis(30))
     }
-    let took = sv_ms_since(start)
+    let took = pl_ms(start)
     "$first $again ${frames > 0 && frames < 100} ${took >= 250 && took < 1500}"
 }
 

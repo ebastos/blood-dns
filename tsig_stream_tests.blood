@@ -221,18 +221,21 @@ test "a TSIG stream through BADSIG, a bad message and no provider" {
     assert d.mac().is_empty()
 }
 
+priv fn stream_test_key(rr: RR) -> TsigKey fails { TsigError } {
+    if canonical_name(rr.name) != "testkey." { fail TsigError.Secret }
+    stream_key()?
+}
+
 // A provider with a key per name, as a server would plug in its secrets:
 // testkey. has the test secret, every other name none.
 priv layer dns.TsigProvider.TestKeys: dns.TsigProvider {
     fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
-        if canonical_name(rr.name) != "testkey." { fail TsigError.Secret }
-        let key = stream_key()?
+        let key = stream_test_key(rr)?
         defer key.wipe()
         provide { dns.TsigProvider.Hmac(key) } { dns.TsigProvider.generate(rr,data)? }
     }
     fn verify(rr: RR, data: [u8]) fails { TsigError } {
-        if canonical_name(rr.name) != "testkey." { fail TsigError.Secret }
-        let key = stream_key()?
+        let key = stream_test_key(rr)?
         defer key.wipe()
         provide { dns.TsigProvider.Hmac(key) } { dns.TsigProvider.verify(rr,data)? }
     }
