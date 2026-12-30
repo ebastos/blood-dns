@@ -64,6 +64,9 @@ pub linear struct ResponseWriter {
     stream: Option<Stream>,
     // The request's TSIG status, and the MAC its answer chains from.
     tsig: TsigState,
+    // From Server.serve over TCP: its answer timeout (0 otherwise), the
+    // wait `Transfer.out` gives a producer when its `timeout_ms` is 0.
+    answer_ms: u64,
 }
 
 // A message to send: its octets, or one to sign where it is sent (the
@@ -139,11 +142,11 @@ priv linear struct Stream {
 }
 
 priv fn new_writer(transport: Transport, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, max_queued: u64 = MAX_QUEUED) -> ResponseWriter {
-    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .None, tsig: no_tsig() }
+    ResponseWriter { transport, local, remote, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .None, tsig: no_tsig(), answer_ms: 0 }
 }
 
-priv fn stream_writer(local: std.sys.SocketAddr, max_queued: u64, move stream: Stream) -> ResponseWriter {
-    ResponseWriter { transport: .Tcp, local, remote: .None, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .Some(stream), tsig: no_tsig() }
+priv fn stream_writer(local: std.sys.SocketAddr, max_queued: u64, answer_ms: u64, move stream: Stream) -> ResponseWriter {
+    ResponseWriter { transport: .Tcp, local, remote: .None, out: [], queued: 0, max_queued, closed: false, hijacked: false, stream: .Some(stream), tsig: no_tsig(), answer_ms }
 }
 
 // Free a writer, its writes left unsent.

@@ -241,6 +241,64 @@ priv fn tsig_serve_soa(name: str) -> dns.RR {
     dns.RR { name: name.clone(), ttl: 60, data: .Soa(dns.Soa { ns: "ns.$name", mbox: "h.$name", serial: 1, refresh: 2, retry: 3, expire: 4, minimum: 5 }) }
 }
 
+// The envelopes of serve-tsig's `xo<n>-<per>-<how>.` zone: n A records
+// (r<i>.<zone>, 10.0.0.0 + i) between the zone's SOA, `per` records an
+// envelope (the SOA in the first and the last), as xoEnvelopes in
+// transfer_out_test.go.
+priv fn xo_envelopes(name: str, n: u64, per: u64) -> Vec<dns.Envelope> {
+    let out: Vec<dns.Envelope> = []
+    let cur: Vec<dns.RR> = [tsig_serve_soa(name)]
+    for i in 0..n {
+        if cur.len() >= per { out.push(dns.Envelope { rr: std.mem.take(mut cur), error: .None }) }
+        cur.push(dns.RR { name: "r$i.$name", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x0a000000 + i.to_u32())) })
+    }
+    cur.push(tsig_serve_soa(name))
+    out.push(dns.Envelope { rr: cur, error: .None })
+    out
+}
+
+// serve-tsig's `xo<n>-<per>-<how>.` zone through dns.Transfer.out: how
+// `c` a channel a forked producer fills, `s` out_all; Blood's only, by
+// out_all or (with a `c` before) a channel: `e<k>` envelope k an error
+// (Blood ends the transfer there), `m<k>` max_messages k, `r<k>`
+// max_records k; `ct<k>` a producer that stalls after k envelopes, with
+// a timeout_ms of 500. The producer stops when out closes the channel:
+// if it did not, the handler would never return.
+priv fn xo_serve(mut w: dns.ResponseWriter, r: dns.Msg, name: str) needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, dns.WriterError, dns.ConnError, dns.TsigError, dns.TransferError, std.tasks.Cancelled } {
+    let label = name[2..name.find(".") ?? 2].clone()
+    let f = label.split("-")
+    if f.len() != 3 { return }
+    let n = (try std.num.parse_u64(f[0])).ok() ?? 0
+    let per = std.num.max((try std.num.parse_u64(f[1])).ok() ?? 1,1)
+    let how = f[2].clone()
+    let chan = how.starts_with("c")
+    if chan { how = how[1..how.len()].clone() }
+    let envs = xo_envelopes(name,n,per)
+    let k = if how.len() > 1 { (try std.num.parse_u64(how[1..how.len()])).ok() ?? 0 } else { 0 }
+    if how.starts_with("e") && k < envs.len() { envs[k] = dns.Envelope { rr: [], error: .Some(.Transfer(.Soa)) } }
+    let t = if how.starts_with("m") { dns.Transfer { max_messages: k } }
+        else if how.starts_with("r") { dns.Transfer { max_records: k } }
+        else if how.starts_with("t") { dns.Transfer { timeout_ms: 500 } }
+        else { dns.Transfer {} }
+    let stall = how.starts_with("t")
+    if !chan { t.out_all(mut w,r,envs.view_of())?; return }
+    let ch: std.sync.Channel<dns.Envelope> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move ch)
+    scope {
+        let p = fork {
+            defer ch.close()
+            for e in envs[0..(if stall { std.num.min(k,envs.len()) } else { envs.len() })] {
+                if ch.send(e.clone()).is_err() { break }
+            }
+            // Stalled: until out gives up and closes the channel.
+            while stall && !ch.is_closed() { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+        // On failure out closes ch, so the producer stops.
+        defer p.join_ok()
+        t.out(mut w,r,ch)?
+    }
+}
+
 // serve-tsig's handler, as servetsig_test.go's miekg one: an `axfr<n>.`
 // name gets n messages of one A record each (the SOA first and last),
 // signed under the request's key if its tsig_status is none (each later
@@ -248,12 +306,13 @@ priv fn tsig_serve_soa(name: str) -> dns.RR {
 // reply whose TXT is the status ("nil" or its error), signed if it
 // verified, NOTAUTH with TSIG error BADTIME (signed) or BADKEY or BADSIG
 // (no MAC, RFC 8945 section 5.3.2) if not; forge.* signed regardless.
-priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool fails { dns.Error, dns.WriterError, dns.ConnError } {
+priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, dns.WriterError, dns.ConnError, dns.TsigError, dns.TransferError, std.tasks.Cancelled } {
     if r.question.len() != 1 { return true }
     let name = r.question[0].name
     let status = w.tsig_status()
     let key = r.tsig()
     let algorithm = match key { .Some(rr) => match rr.data { .Tsig(t) => t.algorithm.clone(), _ => "" }, .None => "" }
+    if name.starts_with("xo") { xo_serve(mut w,r,name)?; return true }
     if name.starts_with("axfr") {
         let n = (try std.num.parse_u64(name[4..name.find(".") ?? 4])).ok() ?? 0
         for i in 0..n {
@@ -293,12 +352,36 @@ priv fn tsig_serve_ok(mut w: dns.ResponseWriter, r: dns.Msg) -> bool fails { dns
     true
 }
 
-priv fn tsig_serve_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> {
-    if tsig_serve_ok(mut w,q) ?? false { return .Ok(()) }
-    .Err("tsig_serve_ok failed")
+// tsig_serve_ok's outcome: "" if it answered, else the transfer error
+// or connection close that ended it, or "tsig_serve_ok failed".
+priv fn tsig_serve_why(mut w: dns.ResponseWriter, q: dns.Msg) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, dns.Error, dns.WriterError, dns.ConnError, dns.TsigError } {
+    let ok = tsig_serve_ok(mut w,q) catch {
+        dns.TransferError.TooManyMessages => return "TransferError.TooManyMessages"
+        dns.TransferError.Soa => return "TransferError.Soa"
+        dns.TransferError.TooManyRecords => return "TransferError.TooManyRecords"
+        dns.TransferError.UnsupportedType => return "TransferError.UnsupportedType"
+        dns.TransferError.NoIxfrSoa => return "TransferError.NoIxfrSoa"
+        dns.TransferError.Rcode { rcode } => return "TransferError.Rcode $rcode"
+        dns.TransferError.UdpRefused => return "TransferError.UdpRefused"
+        std.tasks.Cancelled { .. } => return "Cancelled"
+        dns.ConnError.Closed => return "ConnError.Closed"
+        dns.ConnError.Timeout => return "ConnError.Timeout"
+        e => fail e
+    }
+    if ok { "" } else { "tsig_serve_ok failed" }
 }
 
-priv fn tsig_serve_run(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, dns.TsigProvider } fails { std.sys.IoError, dns.ServerError } {
+priv fn tsig_serve_result(mut w: dns.ResponseWriter, q: dns.Msg) -> Result<(), str> needs { std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let why = tsig_serve_why(mut w,q) ?? "tsig_serve_ok failed"
+    if why == "" { return .Ok(()) }
+    // An xo zone's failure, for TestTransferOut (stderr, as the logs).
+    if q.question.len() == 1 && q.question[0].name.starts_with("xo") {
+        std.sys.Stdio.eprintln("xo-fail ${q.question[0].name} $why")
+    }
+    .Err(why)
+}
+
+priv fn tsig_serve_run(s: dns.Server, move fd: std.os.Fd, ctl: dns.ServerControl) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, dns.TsigProvider, std.sys.Stdio } fails { std.sys.IoError, dns.ServerError } {
     s.serve(move fd,ctl,{ w, q => tsig_serve_result(mut w,q) },.Some(std.sys.SocketAddr.localhost(0)))?
     "ok"
 }

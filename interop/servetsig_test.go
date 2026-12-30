@@ -38,6 +38,10 @@ func tsigServeHandler(w dns.ResponseWriter, r *dns.Msg) {
 	name := r.Question[0].Name
 	status := w.TsigStatus()
 	t := r.IsTsig()
+	if strings.HasPrefix(name, "xo") {
+		xoServe(w, r, name)
+		return
+	}
 	if strings.HasPrefix(name, "axfr") {
 		n, _ := strconv.Atoi(name[4:strings.Index(name, ".")])
 		for i := 0; i < n; i++ {

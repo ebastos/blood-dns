@@ -1,0 +1,289 @@
+namespace dns
+
+// Transfer.out and out_all behind respond_tcp_once on loopback, read
+// by Transfer.in_conn: the envelopes the client gets, and how the
+// handler ended.
+
+// An envelope from a spec: tokens as xt_rr's ("S5 a"), "!" one whose
+// error is `.Transfer(.Soa)`, "big" 3000 A records (over 65535 octets),
+// "huge" 6000 (more than any message holds).
+priv fn xo_env(spec: str) -> Envelope fails { ParseError, std.Malformed } {
+    if spec == "!" { return Envelope { rr: [], error: .Some(.Transfer(.Soa)) } }
+    let rr: Vec<RR> = []
+    if spec == "big" || spec == "huge" {
+        let n: u64 = if spec == "big" { 3000 } else { 6000 }
+        for _ in 0..n { rr.push(xt_rr("a")?) }
+        return Envelope { rr, error: .None }
+    }
+    for t in spec.split(" ") { rr.push(xt_rr(t)?) }
+    Envelope { rr, error: .None }
+}
+
+// How the handler sends: 0 out_all, 1 out from a closed channel, 2 out
+// from a channel left open (its producer never done).
+priv fn xo_handle(mut w: ResponseWriter, r: Msg, t: Transfer, envs: [Envelope], how: u64)
+    needs { std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError, std.tasks.Cancelled } {
+    if how == 0 { t.out_all(mut w,r,envs)?; return }
+    let ch: std.sync.Channel<Envelope> = std.sync.Channel.new(envs.len()+1)
+    defer std.sync.Channel.release(move ch)
+    for e in envs { let _ = ch.send(e.clone()) }
+    if how == 1 { ch.close() }
+    t.out(mut w,r,ch)?
+}
+
+// The client's envelopes, " / ", and the handler's outcome.
+priv fn xo_run(t: Transfer, q: Msg, specs: [str], how: u64 = 0) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError, ParseError, std.Malformed, std.tasks.Cancelled } {
+    let envs: Vec<Envelope> = []
+    for s in specs { envs.push(xo_env(s)?) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let c = dial(.Tcp,at)?
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(listener)?) } catch { e => .Err(e) }
+    let peer = match accepted {
+        .Ok(p) => p
+        .Err(e) => { c.close_quiet(); fail e }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    let x = Transfer { read_timeout_ms: 2000 }.in_conn(c,q)?
+    defer x.close_quiet()
+    let ended: str = "ok"
+    let _ = respond_tcp_once(peer,2000,at,.None,{ w, r => xo_handle(mut w,r,t,envs.view_of(),how)? }) catch {
+        TransferError.Soa => { ended = TransferError.Soa.to_string(); Served { action: .Accept, closed: false, hijacked: false } }
+        TransferError.TooManyMessages => { ended = TransferError.TooManyMessages.to_string(); Served { action: .Accept, closed: false, hijacked: false } }
+        TransferError.TooManyRecords => { ended = TransferError.TooManyRecords.to_string(); Served { action: .Accept, closed: false, hijacked: false } }
+        ConnError.Timeout => { ended = ConnError.Timeout.to_string(); Served { action: .Accept, closed: false, hijacked: false } }
+        // Packing a message over 65535 octets.
+        Error.TooLarge => { ended = "TooLarge"; Served { action: .Accept, closed: false, hijacked: false } }
+        e => fail e
+    }
+    std.sys.Net.shutdown_write(peer) ?? ()
+    let out: Vec<str> = []
+    loop {
+        match x.next() {
+            .Some(e) => out.push(xt_text(e))
+            .None => break
+        }
+    }
+    "${std.text.join(out,"|")} / $ended"
+}
+
+test "out and out_all send a message per envelope, miekg's Out" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, dns.TsigProvider.Keyring(ring) } {
+        let t = Transfer {}
+        let three = ["S5 a","a","a S5"]
+        let v: Vec<str> = [
+            xo_run(t,xt_axfr(),three)?,
+            xo_run(t,xt_axfr(),three,1)?,
+            // Signed: each message under the query's key, chained.
+            xo_run(t,xt_signed_axfr(),three)?,
+            xo_run(t,xt_signed_axfr(),three,1)?,
+            // An IXFR is sent as given.
+            xo_run(t,xt_ixfr(3),["S5 S3 a S5 a","S5"])?,
+            // No envelopes: nothing sent.
+            xo_run(t,xt_axfr(),[],1)?,
+        ]
+        v
+    }
+    assert out == [
+        "S5 a|a|a S5 / ok",
+        "S5 a|a|a S5 / ok",
+        "S5 a|a|a S5 / ok",
+        "S5 a|a|a S5 / ok",
+        "S5 S3 a S5 a|S5 / ok",
+        "!EOF / ok",
+    ]
+}
+
+test "out ends at an envelope error, a bound, a timeout or a message too large" {
+    let ring = st_ring()?
+    defer ring.wipe()
+    let out = provide { std.sys.Host, dns.TsigProvider.Keyring(ring) } {
+        let t = Transfer {}
+        let v: Vec<str> = [
+            // Stricter than miekg: an envelope error ends it, unsent.
+            xo_run(t,xt_axfr(),["S5 a","!","a S5"])?,
+            xo_run(t,xt_axfr(),["S5 a","!","a S5"],1)?,
+            xo_run(Transfer { max_messages: 2 },xt_axfr(),["S5 a","a","a S5"])?,
+            xo_run(Transfer { max_messages: 3 },xt_axfr(),["S5 a","a","a S5"],1)?,
+            xo_run(Transfer { max_records: 3 },xt_signed_axfr(),["S5 a","a","a S5"])?,
+            xo_run(Transfer { max_records: 5 },xt_signed_axfr(),["S5 a","a","a S5"],1)?,
+            // The producer never closes the channel: the transfer's
+            // timeout, after what it sent.
+            xo_run(Transfer { timeout_ms: 50 },xt_axfr(),["S5 a","a S5"],2)?,
+            // miekg's "assume it fits": a message over 65535 octets
+            // fails to pack.
+            xo_run(t,xt_axfr(),["S5 a","big","a S5"])?,
+            // More records than any message holds: refused before the
+            // bounds and the copy.
+            xo_run(Transfer { max_records: 10 },xt_axfr(),["S5 a","huge"],1)?,
+            // A huge timeout saturates.
+            xo_run(Transfer { timeout_ms: std.u64.MAX },xt_axfr(),["S5 a S5"],1)?,
+        ]
+        v
+    }
+    assert out == [
+        "S5 a|!EOF / dns: no SOA",
+        "S5 a|!EOF / dns: no SOA",
+        "S5 a|a|!EOF / dns: too many messages in transfer",
+        "S5 a|a|a S5 / ok",
+        "S5 a|a|!EOF / dns: too many records in transfer",
+        "S5 a|a|a S5 / ok",
+        "S5 a|a S5 / i/o timeout",
+        "S5 a|!EOF / TooLarge",
+        "S5 a|!EOF / TooLarge",
+        "S5 a S5 / ok",
+    ]
+}
+
+// out on a writer of its own: the messages are miekg's (the query's ID,
+// opcode, RD and CD and question, QR and AA, NOERROR), and a failure
+// closes the channel so the producer's sends fail.
+test "out builds miekg's reply and closes the channel on failure" {
+    let out = provide { std.sys.Host, dns.TsigProvider.None } {
+        let w = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None)
+        defer drop_writer(move w)
+        let q = xt_axfr()
+        q.flags = RD | CD
+        q.question.push(Question { name: "other.", qtype: A })
+        let ch: std.sync.Channel<Envelope> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.send(xo_env("S5 a")?)
+        let _ = ch.send(xo_env("!")?)
+        let failed = false
+        Transfer {}.out(mut w,q,ch) catch {
+            TransferError.Soa => { failed = true }
+            e => fail e
+        }
+        let m = match w.out[0] {
+            Outbound.Wire { data } => unpack(data.view_of())?
+            Outbound.Signed { .. } => Msg { id: 0 }
+        }
+        "${w.out.len()} ${m.id} ${m.flags == QR | AA | RD | CD} ${m.question.len()} ${m.question[0].name} ${m.answer.len()} $failed ${ch.is_closed()} ${ch.send(xo_env("a")?).is_err()}"
+    }
+    assert out == "1 7 true 1 example. 2 true true true"
+}
+
+// The signing of out: under the query's key, algorithm and fudge if it
+// verified, none if not (the writer's tsig_status), as miekg's.
+priv fn xo_signed(status: Option<TsigError>) -> str needs { std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError, ParseError, std.Malformed } {
+    let w = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None)
+    defer drop_writer(move w)
+    w.tsig.status = status
+    let q = xt_axfr()
+    q.set_tsig("key.",HMAC_SHA256,77,0)
+    Transfer {}.out_all(mut w,q,[xo_env("S5 a")?,xo_env("a S5")?])?
+    let out: Vec<str> = []
+    for o in w.out {
+        out.push(match o {
+            Outbound.Signed { rr, .. } => match tsig_of(rr) { .Some(t) => "${rr.name}/${t.algorithm}/${t.fudge}", .None => "?" }
+            Outbound.Wire { .. } => "unsigned"
+        })
+    }
+    std.text.join(out," ")
+}
+
+test "out signs under the query's key and fudge only if it verified" {
+    let out = provide { std.sys.Host } { "${xo_signed(.None)?} ${xo_signed(.Some(.Sig))?}" }
+    assert out == "key./hmac-sha256./77 key./hmac-sha256./77 unsigned unsigned"
+}
+
+// out or out_all on a UDP writer: refused (RFC 5936 section 4.2), the
+// channel closed, nothing sent.
+test "out refuses a UDP writer" {
+    let out = provide { std.sys.Host } {
+        let w = new_writer(.Udp,std.sys.SocketAddr.localhost(53),.None)
+        defer drop_writer(move w)
+        let ch: std.sync.Channel<Envelope> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.send(xo_env("S5 a S5")?)
+        let v: Vec<str> = []
+        Transfer {}.out(mut w,xt_axfr(),ch) catch {
+            TransferError.UdpRefused => v.push(TransferError.UdpRefused.to_string())
+            e => fail e
+        }
+        Transfer {}.out_all(mut w,xt_axfr(),[xo_env("S5 a S5")?]) catch {
+            TransferError.UdpRefused => v.push("all")
+            e => fail e
+        }
+        v.push("${w.out.len()} ${ch.is_closed()}")
+        std.text.join(v," ")
+    }
+    assert out == "dns: zone transfer over UDP all 0 true"
+}
+
+// out cancelled while it waits (recv_timeout ends Closed, the channel
+// still open): it fails and closes the channel rather than returning
+// as if the producer were done.
+// The task is cancelled once out has had 50 ms to start waiting.
+priv fn xo_cancel() -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let ch: std.sync.Channel<Envelope> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ch)
+    let start = std.sys.Clock.now()
+    scope {
+        let t = fork {
+            let w = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None)
+            defer drop_writer(move w)
+            Transfer { timeout_ms: 5000 }.out(mut w,xt_axfr(),ch) ?? ()
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        t.cancel()
+    }
+    "${ch.is_closed()} ${std.sys.Clock.now()-start < 3000000000}"
+}
+
+test "out fails and closes the channel when cancelled" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } { xo_cancel() }
+    assert out == "true true"
+}
+
+// From Server.serve (answer_ms set) with timeout_ms 0: the wait for the
+// first envelope is the answer timeout, and again from the first
+// message; timeout_ms, if set, instead. Then whether ch is closed.
+priv fn xo_wait(answer_ms: u64, timeout_ms: u64, first_ms: u64) -> str needs { std.sys.Clock, std.tasks.Tasks }
+    fails { ParseError, std.Malformed, std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError, std.tasks.Cancelled } {
+    let ch: std.sync.Channel<Envelope> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move ch)
+    let start = std.sys.Clock.now()
+    let ended = "ok"
+    let sent: u64 = 0
+    let env = xo_env("S5 a")?
+    scope {
+        let p = fork {
+            if first_ms > 0 {
+                std.sys.Clock.sleep(std.time.millis(first_ms.to_i64()))
+                let _ = ch.send(env.clone())
+            }
+        }
+        defer p.join_ok()
+        let w = new_writer(.Tcp,std.sys.SocketAddr.localhost(53),.None)
+        defer drop_writer(move w)
+        w.answer_ms = answer_ms
+        Transfer { timeout_ms }.out(mut w,xt_axfr(),ch) catch {
+            ConnError.Timeout => { ended = "timeout" }
+            e => fail e
+        }
+        sent = w.out.len()
+    }
+    "$ended $sent ${(std.sys.Clock.now()-start)/100000000} ${ch.is_closed()}"
+}
+
+test "out waits the server's answer timeout when timeout_ms is 0" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } {
+        let v: Vec<str> = [
+            // No envelope: the answer timeout, 0.2 s.
+            xo_wait(200,0,0)?,
+            // timeout_ms wins: 0.5 s.
+            xo_wait(200,500,0)?,
+            // The first at 0.2 s of 0.4: the deadline again from it,
+            // 0.6 s.
+            xo_wait(400,0,200)?,
+        ]
+        v
+    }
+    // The channel closed at the timeout, the producer's sends failing.
+    assert out == ["timeout 0 2 true","timeout 0 5 true","timeout 1 6 true"]
+}

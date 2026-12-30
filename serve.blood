@@ -81,7 +81,10 @@ pub const ANSWER_TIMEOUT_MS: u32 = 60000
 /// holds up only its own connection or datagram while a worker is free;
 /// `workers` slow handlers, or clients reading a long answer slowly,
 /// hold every worker (each client for `answer_timeout_ms` at most),
-/// and new requests wait for one.
+/// and new requests wait for one. A `Transfer.out` waiting on its
+/// producer is a slow handler: with its `timeout_ms` 0 it waits
+/// `answer_timeout_ms` at most for the first envelope, and again from
+/// its first message.
 ///
 /// Over TCP the handler's writes stream to the loop as they are made, a
 /// large AXFR past `max_queued` included: a write waits while
@@ -419,6 +422,8 @@ pub const UDP_BACKLOG: u64 = 256
 priv struct WorkCfg {
     local: std.sys.SocketAddr,
     max_queued: u64,
+    // The answer timeout (TCP; 0 over UDP), for `Transfer.out`.
+    answer_ms: u64,
 }
 
 // A request for a worker, screened by the loop (the accept function
@@ -477,7 +482,7 @@ priv fn worker<F: std.Show>(jobs: std.sync.Channel<Job>, kits: std.sync.Channel<
         }
         match move job {
             .Tcp { request, tsig, sink } => {
-                let w = stream_writer(cfg.local,cfg.max_queued,Stream { sink, waker: kit.waker.share() })
+                let w = stream_writer(cfg.local,cfg.max_queued,cfg.answer_ms,Stream { sink, waker: kit.waker.share() })
                 w.tsig = tsig
                 let failed = handler_failed(ctl,handler(mut w,request))
                 // False once the loop let the connection go: nothing to do.
@@ -543,7 +548,7 @@ priv fn loop_end(move end: LoopEnd) -> Option<bool> fails { std.sys.IoError, Ser
 priv fn serve_udp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut poller: std.sys.Poller, waker: std.sys.Waker, ctl: ServerControl, local: std.sys.SocketAddr, handler: (mut ResponseWriter, Msg) -> Result<(), F>) -> Option<bool>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
     let n = worker_count(s)
-    let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued } }
+    let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued }, answer_ms: 0 }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(UDP_BACKLOG)
     defer jobs.close_drain({ move j => drop_job(move j) })
     let replies: std.sync.Channel<UdpReply> = std.sync.Channel.new(n)
@@ -790,7 +795,7 @@ priv fn serve_tcp<F: std.Show>(s: Server, mut listeners: Vec<std.os.Fd>, mut pol
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider, std.tasks.Tasks } fails { std.sys.IoError, ServerError } {
     let lim = tcp_limits(s,local)
     let n = worker_count(s)
-    let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued } }
+    let cfg = WorkCfg { local, max_queued: if s.max_queued == 0 { MAX_QUEUED } else { s.max_queued }, answer_ms: lim.answer_ns/1000000 }
     // A connection has one request at a worker at most.
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(lim.max_conns)
     defer jobs.close_drain({ move j => drop_job(move j) })

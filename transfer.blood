@@ -1,7 +1,7 @@
 namespace dns
 
-// Zone transfers, miekg's xfr.go: the AXFR and IXFR client (`In`), and
-// the `SetAxfr` and `SetIxfr` builders.
+// Zone transfers, miekg's xfr.go: the AXFR and IXFR client (`In`), the
+// server side (`Out`), and the `SetAxfr` and `SetIxfr` builders.
 
 /// The most messages a `TransferIn` reads when `max_messages` is 0.
 pub const TRANSFER_MAX_MESSAGES: u64 = 1048576
@@ -33,6 +33,10 @@ pub enum TransferError {
     TooManyMessages,
     /// Blood extra: more answer records than `max_records`.
     TooManyRecords,
+    /// Blood extra (miekg sends it): `Transfer.out` on a UDP writer.
+    /// RFC 5936 section 4.2 has AXFR over TCP only; a transfer out over
+    /// UDP would amplify a spoofed query.
+    UdpRefused,
 }
 
 pub fn TransferError.to_string(e: TransferError) -> str {
@@ -43,6 +47,7 @@ pub fn TransferError.to_string(e: TransferError) -> str {
         .Soa => "dns: no SOA",
         .TooManyMessages => "dns: too many messages in transfer",
         .TooManyRecords => "dns: too many records in transfer",
+        .UdpRefused => "dns: zone transfer over UDP",
     }
 }
 
@@ -360,4 +365,159 @@ pub fn TransferIn.close(move x: TransferIn) needs { std.sys.Net, std.sys.Poll } 
 pub fn TransferIn.close_quiet(move x: TransferIn) needs { std.sys.Net, std.sys.Poll } {
     let TransferIn { conn, .. } = x
     conn.close_quiet()
+}
+
+// The most records a message can hold: 11 octets each at the least
+// (a root owner, no RDATA) after the 12-octet header.
+priv const OUT_MAX_RECORDS: u64 = (65535-12)/11
+
+// The bounds and signing of an outgoing transfer, and its count so far.
+priv struct OutState {
+    deadline: u64,
+    // The server's answer timeout when `timeout_ms` is 0 (else 0): the
+    // deadline is set again from it at the first message.
+    rearm_ms: u64,
+    max_messages: u64,
+    max_records: u64,
+    messages: u64,
+    records: u64,
+    // The query's TSIG key name, algorithm and fudge, if it was signed.
+    key: Option<(str, str, u16)>,
+}
+
+priv fn out_state(t: Transfer, w: ResponseWriter, q: Msg) -> OutState needs { std.sys.Clock } fails { TransferError } {
+    if w.transport is .Udp { fail TransferError.UdpRefused }
+    let rearm_ms = if t.timeout_ms == 0 { w.answer_ms } else { 0 }
+    let key: Option<(str, str, u16)> = match q.tsig() {
+        .Some(rr) => match tsig_of(rr) { .Some(ts) => .Some((rr.name.clone(), ts.algorithm.clone(), ts.fudge)), .None => .None }
+        .None => .None
+    }
+    OutState {
+        deadline: after_ms(if rearm_ms != 0 { rearm_ms } else { or_else(t.timeout_ms,TRANSFER_TIMEOUT_MS) }),
+        rearm_ms,
+        max_messages: or_else(t.max_messages,TRANSFER_MAX_MESSAGES),
+        max_records: or_else(t.max_records,TRANSFER_MAX_RECORDS),
+        messages: 0, records: 0, key,
+    }
+}
+
+// Raises `f`.
+priv fn raise(move f: TransferFailure) fails { std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    match f {
+        .Io(e) => fail e
+        .Conn(e) => fail e
+        .Dns(e) => fail e
+        .Tsig(e) => fail e
+        .Transfer(e) => fail e
+    }
+}
+
+// Writes the message of one envelope (miekg's `Out` loop body).
+priv fn OutState.send(mut o: OutState, mut w: ResponseWriter, q: Msg, env: Envelope)
+    needs { std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError } {
+    if env.error is .Some(f) { raise(f.clone())? }
+    if o.messages >= o.max_messages { fail TransferError.TooManyMessages }
+    // Cannot pack, whatever the records: refused before the copy.
+    if env.rr.len() > OUT_MAX_RECORDS { fail Error.TooLarge }
+    o.records = std.u64.saturating_add(o.records,env.rr.len())
+    if o.records > o.max_records { fail TransferError.TooManyRecords }
+    let rr = env.rr.clone()
+    let m = Msg { id: q.id }
+    m.set_reply(q)
+    m.flags = m.flags | AA
+    m.answer = rr
+    // Signed only if the query verified, as miekg's; write_msg chains
+    // the MACs, timers-only after the first message over TCP.
+    if o.key is .Some((name, alg, fudge)) {
+        if w.tsig_status().is_none() { m.set_tsig(name,alg,fudge,0) }
+    }
+    w.write_msg(m)?
+    o.messages += 1
+    // From Server.serve, the whole answer has its answer timeout from
+    // the first frame: no point waiting past it.
+    if o.messages == 1 && o.rearm_ms != 0 { o.deadline = after_ms(o.rearm_ms) }
+}
+
+/// miekg `Transfer.Out`: answers the AXFR or IXFR query `q` on `w` with
+/// a message per envelope taken from `ch`, until `ch` is closed and
+/// empty (the producer closes it, as miekg's closes its channel). Each
+/// message is miekg's: a reply to `q` (`set_reply`) with AA set and the
+/// envelope's records as its answer, uncompressed, which the handler
+/// must make fit (miekg's "assume it fits"; over 65535 octets fails to
+/// pack, `Error.TooLarge`, or with its MAC `ConnError.MessageTooLarge`;
+/// an envelope of more records than any message holds, 5957 or more,
+/// fails `Error.TooLarge` before it is copied). If `q` was signed and
+/// verified (`w.tsig_status()` `.None`), each message is signed under
+/// its key, algorithm and fudge, chained from its MAC and timers-only
+/// after the first (`ResponseWriter.write_msg`); otherwise none is, as
+/// miekg's. The server sends the records in the order given: it is the
+/// handler's job to start and end with the zone's SOA. Over TCP from
+/// `Server.serve` the messages stream as they are written (7e), so a
+/// zone of any size goes out a few messages ahead of the client, but
+/// the whole transfer must go out within `Server.answer_timeout_ms`
+/// (`ANSWER_TIMEOUT_MS`, 60 s) of its first frame, as any answer: past
+/// it the server closes the connection and the next write fails
+/// `ConnError.Closed`. A server for large zones or slow clients raises
+/// it.
+///
+/// A producer forked in the handler's scope, which closes `ch` however
+/// it ends:
+///
+///     let ch: std.sync.Channel<dns.Envelope> = std.sync.Channel.new(4)
+///     defer std.sync.Channel.release(move ch)
+///     scope {
+///         let p = fork {
+///             defer ch.close()
+///             for e in envelopes { if ch.send(e.clone()).is_err() { break } }
+///         }
+///         defer p.join_ok()
+///         dns.Transfer {}.out(mut w,q,ch)?
+///     }
+///
+/// Stricter than miekg: over UDP it fails `TransferError.UdpRefused`,
+/// nothing sent (RFC 5936 section 4.2: a transfer over UDP would
+/// amplify a spoofed query; miekg sends it). An envelope with an error
+/// ends the transfer with that error, nothing of it sent (miekg sends
+/// its records and ignores the error); the transfer fails
+/// `.TooManyMessages` or `.TooManyRecords` past `max_messages` or
+/// `max_records`, and `ConnError.Timeout` if `ch` gives no envelope
+/// before `timeout_ms` from the start. `timeout_ms` bounds the waits
+/// for envelopes only (the writes have the server's timeouts); if 0,
+/// on a writer from `Server.serve` the wait is its answer timeout, for
+/// the first envelope and again from the first message (past which the
+/// server would close the connection), and `TRANSFER_TIMEOUT_MS` on any
+/// other. If the wait is cancelled (the handler's task, `ch` still
+/// open) it fails `std.tasks.Cancelled`. On any failure `ch` is closed,
+/// so the producer's sends fail rather than block (miekg's leaves the
+/// producer blocked on its channel); with `Server.stop_on_handler_failure`
+/// a failure, a producer's envelope error included, stops the server.
+pub fn Transfer.out(t: Transfer, mut w: ResponseWriter, q: Msg, ch: std.sync.Channel<Envelope>)
+    needs { std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError, std.tasks.Cancelled } {
+    let o = out_state(t,w,q) catch { e => { ch.close(); fail e } }
+    loop {
+        let left = std.u64.saturating_sub(o.deadline,std.sys.Clock.now())
+        if left == 0 { ch.close(); fail ConnError.Timeout }
+        let got = ch.recv_timeout(left)
+        let env = match move got {
+            .Ok(e) => e
+            // Closed by the producer, or the wait cancelled (the
+            // channel still open): the producer must not block.
+            .Err(.Closed) => {
+                if ch.is_closed() { return }
+                ch.close()
+                fail std.tasks.Cancelled {}
+            }
+            .Err(.Timeout) => { ch.close(); fail ConnError.Timeout }
+        }
+        try { o.send(mut w,q,env)? } catch { e => { ch.close(); fail e } }
+    }
+}
+
+/// `out` for envelopes already at hand, without a channel: a message
+/// per envelope of `envs`, in order, with the same checks (UDP refused,
+/// no timeout: nothing is waited for but the writes).
+pub fn Transfer.out_all(t: Transfer, mut w: ResponseWriter, q: Msg, envs: [Envelope])
+    needs { std.sys.Clock } fails { std.sys.IoError, ConnError, Error, TsigError, TransferError, WriterError } {
+    let o = out_state(t,w,q)?
+    for e in envs { o.send(mut w,q,e)? }
 }

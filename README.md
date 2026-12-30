@@ -753,6 +753,41 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
   rcodes, exactly `max_records`). `TestTransferInBloodServer` reads signed
   and unsigned AXFRs of 1 to 40 messages from Blood's server and from miekg's
   running the same handler, with both clients.
+- Zone transfers out (miekg's `Transfer.Out`): in a handler,
+  `t.out(mut w, q, ch)` answers the query `q` with a message per
+  `dns.Envelope` taken from a `std.sync.Channel` until it is closed and empty
+  (a producer forked in the handler's scope fills it, with `defer ch.close()`
+  so it is closed however it ends, as miekg's goroutine closes its channel),
+  and `t.out_all(mut w, q, envs)` with envelopes at hand. Each message is
+  miekg's: a reply to `q` with AA set and the envelope's records,
+  uncompressed (the handler makes them fit: over 65535 octets fails, and an
+  envelope of more records than any message holds fails before it is copied).
+  If `q` was signed and verified (`w.tsig_status()` `.None`) each message is
+  signed under its key, algorithm and fudge, chained and timers-only after
+  the first; otherwise none is, as miekg's. Over TCP from `Server.serve` the
+  messages stream as they are written, so a zone of any size goes out a few
+  messages ahead of the client, but within `Server.answer_timeout_ms` (60 s
+  by default) of the first frame, as any answer: past it the server closes
+  the connection, so a server of large zones or slow clients raises it.
+  Stricter than miekg: over UDP `out` fails `TransferError.UdpRefused` (RFC
+  5936 section 4.2; a transfer over UDP would amplify a spoofed query); an
+  envelope with an error ends the transfer with that error, nothing of it
+  sent (miekg sends its records), and with `stop_on_handler_failure` stops
+  the server; `max_messages` and `max_records` bound it as they do `in_*`,
+  and `timeout_ms` bounds the waits between envelopes (from the start, as
+  `in_*` does its reads; the writes have the server's timeouts), the answer
+  timeout if 0 on a writer from `Server.serve`; a cancelled wait fails
+  `std.tasks.Cancelled`; on any failure `ch` is closed, so the producer's
+  sends fail rather than block. `TestTransferOut` serves zones of 1 to 200000
+  records in 1 to 400 messages from Blood's server and from miekg's
+  (`Transfer.Out`), signed and not, reads them with both clients, and
+  compares the two servers' answers frame by frame (byte for byte unsigned;
+  TSIG MAC and time aside signed); a wrong secret gets unsigned answers,
+  which Blood's client refuses. Blood's only, as narrow buckets, through
+  `out_all` and a channel: envelope errors, `max_messages` (one with the
+  producer blocked on 46 KB envelopes), `max_records` and a producer that
+  stalls past `timeout_ms`, each failure's reason checked from the server's
+  log.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
   defaults are 1232 and false. DO requests records; it does not validate
   DNSSEC. `msg.rcode()` includes the extended RCODE.
@@ -1191,14 +1226,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed, dns.Error } {
     requests already read, as miekg. At the deadline the answers left
     are cut off, and it fails `DeadlineExceeded` (`context deadline
     exceeded`) then, while `serve` returns once the handlers do.
-  - Over TCP the first query must come within the read timeout and
-    each later one within the idle timeout of the last answer, one at a
-    time; a frame under 12 octets counts as a query, unanswered. A
-    connection closes after `max_tcp_queries`, a `close` or a `hijack`.
-    A slow handler holds up only its own request while a worker is
-    free; `workers` slow handlers, or slow readers of long answers,
-    hold them all. The `accept` check and its reject replies run in
-    the loop.
+  - Over TCP the first query must come within the read timeout and each later
+    one within the idle timeout of the last answer, one at a time; a frame
+    under 12 octets counts as a query, unanswered. A connection closes after
+    `max_tcp_queries`, a `close` or a `hijack`. A slow handler holds up only
+    its own request while a worker is free; `workers` slow handlers, or slow
+    readers of long answers, hold them all. A `Transfer.out` waiting on its
+    producer is one: with `timeout_ms` 0 it waits `answer_timeout_ms` at most
+    for the first envelope, and again from its first message. The `accept`
+    check and its reject replies run in the loop.
   - Over TCP the writes stream to the loop as they are made, so a large
     AXFR goes past `max_queued` (not applied): a write waits while
     `dns.STREAM_DEPTH` (4) frames wait for a slow client, and fails
@@ -1428,6 +1464,7 @@ PLAN item 8, miekg names and their Blood names, so far:
 | `Envelope`                     | `dns.Envelope`, from `next()`         |
 | `Envelope.Error`               | `dns.TransferFailure`                 |
 | `ErrSoa`, `errXFR`             | `TransferError.Soa`, `.Rcode`         |
+| `Transfer.Out(w, q, ch)`       | `t.out(mut w, q, ch)`, `out_all`      |
 
 ## Verification
 
@@ -1445,7 +1482,7 @@ over UDP and TCP, negative answers, mismatches, timeout and truncation.
 ## Scope
 
 This is not a full port of miekg/dns. It does not implement recursive
-resolution, caching, outgoing transfers, RSA or ECDSA signing,
+resolution, caching, RSA or ECDSA signing,
 chain validation, DoT or DoH.
 Use a trusted resolver; plain DNS is not authenticated. See
 [NOTICE](NOTICE) for upstream attribution.
