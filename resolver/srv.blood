@@ -1,0 +1,123 @@
+namespace dns
+
+// RFC 2782 SRV service discovery: the query name, the targets of a
+// reply, and the priority/weight ordering, with the weighted selection
+// a pure function of explicit draws so a test can pin the distribution
+// and a caller can seed it from any random source.
+
+/// One SRV record of an answer, as a service endpoint (a Blood extra).
+@derive(Eq, Show)
+pub struct SrvTarget {
+    /// Lower numbers are tried first (RFC 2782 section 2).
+    pub priority: u16,
+    /// The relative weight among targets of one priority.
+    pub weight: u16,
+    /// The service's port on `target`.
+    pub port: u16,
+    /// The target host's domain name.
+    pub target: str,
+}
+
+/// The SRV query name of `service` over `proto` at `domain`
+/// (`_<service>._<proto>.<domain>`, RFC 2782): `_sip._tcp.example.org.`
+/// from `("sip","tcp","example.org")` or from names that already carry
+/// their underscores. Fails as [[normalize_name]] does when the result
+/// is not a valid name.
+pub fn srv_query_name(service: str, proto: str, domain: str) -> str fails { Error } {
+    if service.is_empty() || proto.is_empty() { fail Error.InvalidName }
+    let svc = if service.starts_with("_") { service.clone() } else { "_$service" }
+    let pr = if proto.starts_with("_") { proto.clone() } else { "_$proto" }
+    normalize_name("$svc.$pr.$domain")?
+}
+
+/// The SRV targets of `msg`'s answer section, root targets (".")
+/// dropped: RFC 2782 has one mean the service is decidedly not
+/// available at this domain.
+pub fn extract_srv_targets(msg: Msg) -> Vec<SrvTarget> {
+    let out: Vec<SrvTarget> = []
+    for rr in msg.answer {
+        if rr.data is .Srv { priority, weight, port, target } {
+            if target != "." { out.push(SrvTarget { priority, weight, port, target: target.clone() }) }
+        }
+    }
+    out
+}
+
+/// `targets` ascending by priority, root targets dropped, the order
+/// within one priority kept (RFC 2782 lets a client arrange the equal
+/// ones any way it likes; the weighted selection below does the rest).
+pub fn sort_srv_by_priority(targets: [SrvTarget]) -> Vec<SrvTarget> {
+    let out: Vec<SrvTarget> = []
+    for t in targets {
+        if t.target != "." { out.push(t.clone()) }
+    }
+    out.sort_by { a, b => a.priority.cmp(b.priority) }
+    out
+}
+
+/// `targets` in the order to contact them (RFC 2782 section 2, a Blood
+/// extra): ascending priority; within one priority, targets drawn by
+/// weight, a weight of 0 meaning minimal chance. `draws` supplies the
+/// randomness, one `u64` per pick (uniformly used: `draw % (sum + 1)`
+/// of the weights still in the group, or `draw % pool.len()` when they
+/// are all zero); a missing draw is 0, so an empty `draws` picks the
+/// head of every group. The same `targets` and `draws` always give the
+/// same order.
+pub fn select_srv_order(targets: [SrvTarget], draws: [u64]) -> Vec<SrvTarget> {
+    let sorted = sort_srv_by_priority(targets)
+    let out: Vec<SrvTarget> = Vec.with_capacity<SrvTarget>(sorted.len())
+    let draw: u64 = 0
+    let group: u64 = 0
+    while group < sorted.len() {
+        let priority = sorted[group].priority
+        let end = group+1
+        while end < sorted.len() && sorted[end].priority == priority { end += 1 }
+        // The pool of the group, in sorted order, drawn from until empty.
+        let pool: Vec<SrvTarget> = Vec.with_capacity<SrvTarget>(end-group)
+        for i in group..end { pool.push(sorted[i].clone()) }
+        while !pool.is_empty() {
+            let total: u64 = 0
+            for i in 0..pool.len() { total += pool[i].weight.to_u64() }
+            let pick: u64 = if total == 0 {
+                (if draw < draws.len() { draws[draw] } else { 0 }) % pool.len()
+            } else {
+                // A uniform value in 0..=total; the first target whose
+                // running weight reaches it is chosen.
+                let want: u64 = (if draw < draws.len() { draws[draw] } else { 0 }) % (total+1)
+                let running: u64 = 0
+                let chosen: u64 = pool.len()-1
+                for i in 0..pool.len() {
+                    running += pool[i].weight.to_u64()
+                    if running >= want { chosen = i; break }
+                }
+                chosen
+            }
+            draw += 1
+            out.push(pool[pick].clone())
+            let _ = (try pool.remove(pick)).ok()
+        }
+        group = end
+    }
+    out
+}
+
+/// SRV service discovery over the active [[QueryTransport]] (a Blood extra):
+/// the targets of `_<service>._<proto>.<domain>`, in RFC 2782 contact
+/// order, the weighted selection drawn from the operating system's
+/// random source. A reply whose rcode is not NOERROR fails
+/// `TransportError.Response`; a service that is not available (all root
+/// targets, or none at all) gives an empty result.
+pub fn lookup_srv_with_transport(service: str, proto: str, domain: str, config: Config) -> Vec<SrvTarget>
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let qname = srv_query_name(service,proto,domain) catch { e => fail .Wire(e) }
+    let reply = resolve_with_transport(qname,SRV,config)?
+    if reply.rcode() != NOERROR { fail .Response { name: qname, rcode: reply.rcode() } }
+    let targets = extract_srv_targets(reply)
+    if targets.len() <= 1 { return targets }
+    let raw = std.sys.Random.bytes(targets.len()*8) catch { _ => fail .Random }
+    let draws: Vec<u64> = Vec.with_capacity<u64>(targets.len())
+    for i in 0..targets.len() {
+        draws.push(std.bytes.load_u64_be(raw.view_of(),i*8))
+    }
+    select_srv_order(targets.view_of(),draws.view_of())
+}

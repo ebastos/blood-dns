@@ -1,0 +1,220 @@
+namespace dns
+
+// The pure resolver core: the pluggable QueryTransport service, its error,
+// the upstream and configuration types every transport layer shares,
+// and the system-resolver glue of `ClientConfig` to `Config`. The
+// transports themselves live in the `dns.net`, `dns.dot` and `dns.doh`
+// packages; everything here is pure and carries no capabilities.
+
+/// The errors of a [[QueryTransport]] exchange and of the resolver helpers
+/// that run over one. The socket, TLS and HTTP failures of the system
+/// transports are carried whole; `Unsupported` is what a transport layer
+/// answers to an upstream of a protocol it does not implement (a
+/// [[SystemTransport]] given a `.Dot` or `.Doh` upstream, say).
+@derive(Eq, Show)
+pub enum TransportError {
+    /// Packing or unpacking failed, or a name was invalid.
+    Wire(Error),
+    /// A socket, poller or filesystem failure.
+    Io(std.sys.IoError),
+    /// The operating system's random source was unavailable (a query ID).
+    Random,
+    /// No reply within the deadline.
+    Timeout,
+    /// A reply that is not an answer to the query: another ID, question
+    /// or opcode (see [[response_matches]]).
+    Mismatch,
+    /// The configuration names no upstream server.
+    NoServers,
+    /// The transport does not implement the protocol of a configured
+    /// upstream; `protocol` names it ("dot", "doh").
+    Unsupported { protocol: str },
+    /// The TLS 1.3 handshake or record layer failed (DoT).
+    Tls { detail: str },
+    /// The HTTP exchange failed: its status code and why (DoH).
+    Http { status: u16, detail: str },
+    /// A configured TLS server name was invalid (DoT).
+    BadServerName { name: str },
+    /// A typed lookup ended on a reply whose rcode was not NOERROR (the
+    /// rcode as `dns.rcode_to_string` prints it is in the resolver's
+    /// `Resolution`; `resolve_with_transport` returns the message and
+    /// never fails this).
+    Response { name: str, rcode: u16 },
+    /// The CNAME chain cycled or passed `Config.max_cname_hops` hops.
+    CnameLoop { name: str, hops: u64 },
+    /// TXT data that is not valid UTF-8.
+    InvalidText { at: u64 },
+    /// The exchange was cut off by a cancelled `std.tasks` scope.
+    Canceled,
+}
+
+/// How every resolver helper talks to DNS: one query message in, its
+/// matching response out. The `dns.net`, `dns.dot` and `dns.doh`
+/// packages provide the layers ([[SystemTransport]], [[DotTransport]],
+/// [[DohTransport]]); tests provide scripted ones; a shareable service,
+/// so the helpers run inside `std.tasks.par_map` unchanged. A Blood
+/// extra: miekg's callers drive a `Client` directly.
+pub shareable service QueryTransport {
+    /// Sends `query` to an upstream and returns its reply, checked to
+    /// be one (the system transports check the ID, opcode and question
+    /// as `response_matches` does; a custom layer should too, or the
+    /// resolver helpers will reject the reply).
+    fn exchange(query: Msg) -> Msg fails { TransportError }
+}
+
+/// The method of an RFC 8484 exchange (a Blood extra).
+@derive(Copy, Eq, Show)
+pub enum DohMethod {
+    /// `POST` with a `application/dns-message` body.
+    Post,
+    /// `GET` with the wire message in a `?dns=` base64url parameter.
+    Get,
+}
+
+/// One upstream a resolver may ask (a Blood extra). `.Udp` and `.Tcp`
+/// are plain RFC 1035 DNS; `.Dot` is DNS over TLS (RFC 7858, port 853),
+/// verified against `server_name`; `.Doh` is DNS over HTTPS (RFC 8484)
+/// at `endpoint`, a full URL.
+@derive(Eq, Show)
+pub enum Upstream {
+    /// Plain DNS over UDP, with a TCP fallback on a truncated reply
+    /// when `Config.tcp_fallback`.
+    Udp { addr: std.sys.SocketAddr },
+    /// Plain DNS over TCP (RFC 1035 section 4.2.2).
+    Tcp { addr: std.sys.SocketAddr },
+    /// DNS over TLS 1.3 (RFC 7858); handled by the `dns.dot` package.
+    Dot { addr: std.sys.SocketAddr, server_name: str },
+    /// DNS over HTTPS (RFC 8484); handled by the `dns.doh` package.
+    Doh { endpoint: str, method: DohMethod },
+}
+
+/// Which protocol an upstream uses, lower-case ("udp", "tcp", "dot",
+/// "doh"): the name `TransportError.Unsupported` carries.
+pub fn Upstream.protocol(u: Upstream) -> str {
+    match u {
+        .Udp { .. } => "udp"
+        .Tcp { .. } => "tcp"
+        .Dot { .. } => "dot"
+        .Doh { .. } => "doh"
+    }
+}
+
+/// Resolver configuration shared by every transport layer (a Blood
+/// extra). `servers` is empty by default: a resolver wants no silent
+/// fallback servers, and one that follows the system discovers them
+/// with [[Config.from_client_config]] or (in `dns.net`)
+/// `Config.from_system`. Each exchange asks the upstreams in order,
+/// `attempts` rounds, next upstream on SERVFAIL, REFUSED or NOTIMP or
+/// an I/O failure, first other reply wins: the loop glibc's `res_send`
+/// runs, without its search list (that is `Client.resolve`, or the
+/// `search` and `ndots` here read by `resolve_with_transport`'s callers
+/// through `ClientConfig.name_list`).
+pub struct Config {
+    /// Upstream servers in the order a query tries them.
+    pub servers: Vec<Upstream> = [],
+    /// Per-try timeout in milliseconds (`Client.timeout_ms` of each
+    /// exchange; `DNS_TIMEOUT_MS` by default).
+    pub timeout_ms: u32 = 2000,
+    /// Rounds over all upstreams before a query fails (resolv.conf
+    /// `attempts`).
+    pub attempts: u8 = 2,
+    /// Retry a truncated UDP reply over TCP.
+    pub tcp_fallback: bool = true,
+    /// The EDNS UDP payload size to advertise, or `.None` to send no
+    /// OPT record (the DNS flag day 2020 value by default).
+    pub edns: Option<u16> = .Some(1232),
+    /// Set the DNSSEC OK (DO) bit of the outgoing OPT record.
+    pub dnssec_ok: bool = false,
+    /// Set the CD (checking disabled) header bit.
+    pub checking_disabled: bool = false,
+    /// CNAME hops `resolve_with_transport` follows before failing
+    /// `TransportError.CnameLoop`.
+    pub max_cname_hops: u8 = 8,
+    /// Search suffixes, as resolv.conf's `search`: names for
+    /// `resolve_with_transport`'s callers to build with
+    /// `ClientConfig.name_list`, kept here so one type carries a
+    /// resolver's whole configuration.
+    pub search: Vec<str> = [],
+    /// The dot threshold of `search` (resolv.conf `ndots`).
+    pub ndots: u64 = 1,
+}
+
+/// The default configuration: no servers (see [[Config]]), a 2 s
+/// timeout, two attempts, EDNS 1232 and CNAME chasing up to 8 hops.
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// A configuration with one UDP upstream.
+pub fn Config.with_udp(addr: std.sys.SocketAddr) -> Config {
+    Config { servers: [.Udp { addr }] }
+}
+
+/// A configuration with one TCP upstream.
+pub fn Config.with_tcp(addr: std.sys.SocketAddr) -> Config {
+    Config { servers: [.Tcp { addr }] }
+}
+
+/// A configuration with one DNS over TLS (RFC 7858) upstream.
+pub fn Config.with_dot(addr: std.sys.SocketAddr, server_name: str) -> Config {
+    Config { servers: [.Dot { addr, server_name: server_name.clone() }] }
+}
+
+/// A configuration with one DNS over HTTPS (RFC 8484) endpoint.
+pub fn Config.with_doh(endpoint: str, method: DohMethod) -> Config {
+    Config { servers: [.Doh { endpoint: endpoint.clone(), method }] }
+}
+
+/// The configuration a `ClientConfig` (resolv.conf) describes: its
+/// usable servers as UDP upstreams, its timeout, attempts, search list
+/// and `ndots`. Servers that are not addresses are dropped, as
+/// `ClientConfig.server_addrs` drops them; an empty result stays empty
+/// (a query then fails `TransportError.NoServers`).
+pub fn Config.from_client_config(c: ClientConfig) -> Config {
+    let servers: Vec<Upstream> = []
+    for addr in c.server_addrs() {
+        servers.push(.Udp { addr })
+    }
+    Config {
+        servers
+        timeout_ms: (std.num.min(c.timeout,4294967)*1000).to_u32()
+        attempts: std.num.min(c.attempts,255).to_u8()
+        search: c.search.clone()
+        ndots: c.ndots
+    }
+}
+
+/// The configuration the system's resolver setup describes (a Blood
+/// extra): `Config.from_client_config` of `/etc/resolv.conf` when it
+/// can be read and names a usable server, else one UDP upstream at
+/// `127.0.0.1:53` — the fallback glibc and Go's resolver use, never a
+/// silent third-party default. The caller provides the filesystem.
+pub fn Config.from_system() -> Config needs { std.sys.Fs } {
+    let conf: Option<ClientConfig> = try client_config_from_file("/etc/resolv.conf")
+    if conf is .Some(c) {
+        let cfg = Config.from_client_config(c)
+        if !cfg.servers.is_empty() { return cfg }
+    }
+    Config.with_udp(std.sys.SocketAddr.localhost(53))
+}
+
+/// The error as a message, like `ConnError.to_string`: Go-style for the
+/// transport failures, with the package's own wording for the rest.
+pub fn TransportError.to_string(e: TransportError) -> str {
+    match e {
+        .Wire(err) => "dns: $err"
+        .Io(err) => "dns: $err"
+        .Random => "dns: no random source"
+        .Timeout => "i/o timeout"
+        .Mismatch => "dns: reply does not match the query"
+        .NoServers => "no servers configured"
+        .Unsupported { protocol } => "dns: $protocol upstream needs its transport package"
+        .Tls { detail } => "dns: tls: $detail"
+        .Http { status, detail } => "dns: http $status: $detail"
+        .BadServerName { name } => "dns: bad server name $name"
+        .Response { name, rcode } => "dns: $name: ${rcode_to_string(rcode)}"
+        .CnameLoop { name, hops } => "dns: cname loop at $name after $hops hops"
+        .InvalidText { at } => "dns: text is not UTF-8 at $at"
+        .Canceled => "operation was canceled"
+    }
+}

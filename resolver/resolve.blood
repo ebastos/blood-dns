@@ -1,0 +1,248 @@
+namespace dns
+
+// The resolver helpers that run over the pluggable QueryTransport service:
+// one query with a random ID and EDNS from the Config, CNAME chasing
+// with cycle and hop limits, the typed lookups, the cached resolve and
+// the deduplicated concurrent batch. All pure: the caller provides the
+// QueryTransport (a system layer from dns.net, dns.dot or dns.doh, or a
+// test's scripted one), the random source and, for the cache and the
+// batch, a clock and tasks.
+
+/// Resolves `name` for `qtype` through the active [[QueryTransport]] (a
+/// Blood extra): asks with a random ID, EDNS from `config` and CD if
+/// `config` asks for it, and follows the CNAME chain of the answers
+/// (RFC 2304 section 3.1 runs a resolver this way) until a reply has an
+/// answer of `qtype` — `qtype` CNAME or ANY takes the first reply's
+/// answers as they are. Every hop's answers are merged, in order, into
+/// the final message; its ID, flags, rcode, question, authority and
+/// additional records are the last reply's. A chain that returns to a
+/// name it already followed, or passes `config.max_cname_hops` hops,
+/// fails `TransportError.CnameLoop`; a reply that does not answer the
+/// query fails `TransportError.Mismatch` (see [[response_matches]]).
+/// Unlike a full resolver, an rcode other than NOERROR is not an error:
+/// the message is returned with the answers collected until then, and
+/// the caller reads `rcode` (the typed `lookup_*` helpers are the ones
+/// that fail on it).
+pub fn resolve_with_transport(name: str, qtype: u16, config: Config) -> Msg
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let start = normalize_name(name) catch { e => fail .Wire(e) }
+    let current: str = start.clone()
+    // The names the chase has already been through, canonical (lower
+    // case, absolute), to stop a cycle wherever it re-enters.
+    let visited: Vec<str> = [canonical_name(start)]
+    // The answers of every hop before the last, merged in order.
+    let accumulated: Vec<RR> = []
+    let hops: u64 = 0
+    loop {
+        let q = build_query(current,qtype,config)?
+        let reply = QueryTransport.exchange(q)?
+        if !response_matches(q,reply) { fail .Mismatch }
+        // The reply as the caller sees it: every hop's answers in
+        // front of this one's. The reply itself stays whole below, for
+        // this hop's own answers.
+        let merged = merge_reply(reply,accumulated.view_of())
+        let rcode = merged.rcode()
+        if rcode != NOERROR { return merged }
+        if qtype == CNAME || qtype == ANY || has_type(merged.answer.view_of(),qtype) { return merged }
+        // No record of the type: follow the CNAME chain of this reply,
+        // as far as its answers carry one owner at a time.
+        let probe: str = current
+        let stepped: bool = false
+        loop {
+            match find_cname(merged.answer.view_of(),probe) {
+                .Some(target) => {
+                    let canonical = canonical_name(target)
+                    if visited.contains(canonical.clone()) {
+                        fail .CnameLoop { name: target, hops: hops+1 }
+                    }
+                    hops += 1
+                    if hops > config.max_cname_hops.to_u64() {
+                        fail .CnameLoop { name: target, hops }
+                    }
+                    visited.push(canonical)
+                    probe = target
+                    stepped = true
+                }
+                .None => break
+            }
+        }
+        if !stepped { return merged }
+        // Keep this hop's answers and ask the target.
+        for rr in reply.answer { accumulated.push(rr.clone()) }
+        current = probe
+    }
+}
+
+// The query for `name`: a random ID, RD, EDNS and CD from `config`.
+priv fn build_query(name: str, qtype: u16, config: Config) -> Msg
+    needs { std.sys.Random } fails { TransportError } {
+    let id = dns.id() catch { _ => fail .Random }
+    let q = Msg.query(id,name,qtype)
+    match config.edns {
+        .Some(size) => q.set_edns(size,config.dnssec_ok)
+        .None => ()
+    }
+    if config.checking_disabled { q.flags = q.flags | CD }
+    q
+}
+
+// `reply` with `accumulated` in front of its answers (the reply itself,
+// when nothing came before), leaving `reply` whole.
+priv fn merge_reply(reply: Msg, accumulated: [RR]) -> Msg {
+    if accumulated.is_empty() { return reply.clone() }
+    let answer: Vec<RR> = Vec.with_capacity<RR>(accumulated.len()+reply.answer.len())
+    for rr in accumulated { answer.push(rr.clone()) }
+    for rr in reply.answer { answer.push(rr.clone()) }
+    Msg { id: reply.id, flags: reply.flags, question: reply.question.clone(), answer, authority: reply.authority.clone(), additional: reply.additional.clone() }
+}
+
+// Whether `answers` holds a record of `qtype` (any record for ANY).
+priv fn has_type(answers: [RR], qtype: u16) -> bool {
+    for rr in answers {
+        if qtype == ANY || rr.rtype() == qtype { return true }
+    }
+    false
+}
+
+// The CNAME target of the record owned by `owner` (ASCII
+// case-insensitively, as names match), if `answers` has one.
+priv fn find_cname(answers: [RR], owner: str) -> Option<str> {
+    let wanted = canonical_name(owner)
+    for rr in answers {
+        if rr.data is .Cname { name } {
+            if canonical_name(rr.name) == wanted { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+/// `resolve_with_transport` with the [[Cache]] in front of it (a Blood
+/// extra): the answer to `(name, qtype)` is served from `cache` with
+/// its TTLs counted down until it expires, and stored back, keyed by
+/// the name, type, class and the DO and CD of the query, when the reply
+/// is cacheable ([[compute_cache_ttl]]). `cache` is taken by `mut`, so
+/// keep one per resolver, not per query.
+pub fn resolve_cached(mut cache: Cache, name: str, qtype: u16, config: Config) -> Msg
+    needs { QueryTransport, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let key = CacheKey.new(name,qtype) catch { e => fail .Wire(e) }
+    key.dnssec_ok = config.dnssec_ok
+    key.checking_disabled = config.checking_disabled
+    let now = std.sys.Clock.now()
+    if cache.get(key,now) is .Some(hit) { return hit }
+    let reply = resolve_with_transport(name,qtype,config)?
+    cache.put(key,reply.clone(),std.sys.Clock.now())
+    reply
+}
+
+/// The IPv4 addresses of `name`'s A records over the active
+/// [[QueryTransport]] (a Blood extra). A reply whose rcode is not NOERROR
+/// fails `TransportError.Response`; no answer (NODATA) gives an empty
+/// result.
+pub fn lookup_a_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv4Addr>
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let reply = resolve_with_transport(name,A,config)?
+    check_noerror(name,reply)?
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for rr in reply.answer {
+        if rr.data is .A(ip) { out.push(ip) }
+    }
+    out
+}
+
+/// The IPv6 addresses of `name`'s AAAA records over the active
+/// [[QueryTransport]] (a Blood extra; see [[lookup_a_with_transport]]).
+pub fn lookup_aaaa_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv6Addr>
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let reply = resolve_with_transport(name,AAAA,config)?
+    check_noerror(name,reply)?
+    let out: Vec<std.sys.Ipv6Addr> = []
+    for rr in reply.answer {
+        if rr.data is .Aaaa(ip) { out.push(ip) }
+    }
+    out
+}
+
+/// The TXT records of `name`, each record's character-strings joined
+/// into one UTF-8 string, over the active [[QueryTransport]] (a Blood
+/// extra). One that is not valid UTF-8 fails
+/// `TransportError.InvalidText`.
+pub fn lookup_txt_with_transport(name: str, config: Config) -> Vec<str>
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let reply = resolve_with_transport(name,TXT,config)?
+    check_noerror(name,reply)?
+    let out: Vec<str> = []
+    for rr in reply.answer {
+        if rr.data is .Txt { chunks } {
+            let joined = std.bytes.Bytes.new()
+            for chunk in chunks { joined.push_bytes(chunk.view_of()) }
+            out.push(joined.to_str() catch { std.Malformed { at } => fail .InvalidText { at } })
+        }
+    }
+    out
+}
+
+/// The MX records of `name` as `(preference, exchange)` pairs, sorted
+/// by preference (ties keep the reply's order), over the active
+/// [[QueryTransport]] (a Blood extra).
+pub fn lookup_mx_with_transport(name: str, config: Config) -> Vec<(u16, str)>
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let reply = resolve_with_transport(name,MX,config)?
+    check_noerror(name,reply)?
+    let out: Vec<(u16, str)> = []
+    for rr in reply.answer {
+        if rr.data is .Mx { preference, exchange } { out.push((preference,exchange.clone())) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+// Fails Response for a non-NOERROR reply.
+priv fn check_noerror(name: str, reply: Msg) fails { TransportError } {
+    if reply.rcode() != NOERROR { fail .Response { name: name.clone(), rcode: reply.rcode() } }
+}
+
+/// Resolves a batch of `(name, qtype)` queries concurrently through the
+/// active [[QueryTransport]] (a Blood extra): identical queries are asked
+/// once — the batch is deduplicated by canonical name and type — and
+/// `std.tasks.par_map` runs the rest, one result per input, in input
+/// order. A result is what `resolve_with_transport` gives: the reply
+/// (any rcode), or its failure.
+pub fn resolve_many_with_transport(queries: [(str, u16)], config: Config) -> Vec<Result<Msg, TransportError>>
+    needs { QueryTransport, std.sys.Random, std.tasks.Tasks } {
+    if queries.is_empty() { return [] }
+    // The unique queries and where each input's result comes from.
+    let unique: Vec<(str, u16)> = []
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for q in queries {
+        let key: str = match (try normalize_name(q.0)) {
+            .Ok(name) => "${q.1}|${canonical_name(name)}"
+            .Err(_) => "${q.1}|${q.0}"
+        }
+        if index.get_view(key) is .None {
+            index.insert(key,unique.len())
+            unique.push((q.0.clone(),q.1))
+        }
+    }
+    let resolved = std.tasks.par_map(unique.view_of(),{ item =>
+        try resolve_with_transport(item.0,item.1,config)
+    })
+    let out: Vec<Result<Msg, TransportError>> = Vec.with_capacity<Result<Msg, TransportError>>(queries.len())
+    for q in queries {
+        let key: str = match (try normalize_name(q.0)) {
+            .Ok(name) => "${q.1}|${canonical_name(name)}"
+            .Err(_) => "${q.1}|${q.0}"
+        }
+        // Every input's key was inserted above.
+        let i = index.get(key) ?? 0
+        out.push(clone_result(resolved[i]))
+    }
+    out
+}
+
+// A result with its message or error copied, for the batch's duplicates.
+priv fn clone_result(r: Result<Msg, TransportError>) -> Result<Msg, TransportError> {
+    match r {
+        .Ok(m) => .Ok(m.clone())
+        .Err(e) => .Err(e.clone())
+    }
+}

@@ -1,0 +1,91 @@
+namespace dns
+
+// The production QueryTransport of plain DNS: one exchange runs the
+// res_send loop over a Config's .Udp and .Tcp upstreams. DoT and DoH
+// upstreams are the dns.dot and dns.doh packages' layers; this one
+// fails Unsupported for them rather than silently skipping a server.
+
+/// One exchange of the [[QueryTransport]] service over plain DNS (a
+/// Blood extra): the `Config`'s upstreams in order, `attempts` rounds
+/// of them, the next upstream on SERVFAIL, REFUSED or NOTIMP or an I/O
+/// failure, the first other reply the result — the loop glibc's
+/// `res_send` runs, per query, without its search list (that is
+/// `Client.resolve`'s, or the resolver helpers' with `search`). A
+/// `.Dot` or `.Doh` upstream fails `TransportError.Unsupported` at
+/// once: provide [[DotTransport]] or [[DohTransport]] instead. Every
+/// try is a `Client.exchange` with `Config.timeout_ms`, so a truncated
+/// UDP reply falls back to TCP when `Config.tcp_fallback`, and a reply
+/// is checked to answer the query (`response_matches`). Out of rounds,
+/// the last reply is the result if one arrived (its rcode says what
+/// went wrong), else the last failure.
+pub layer SystemTransport(config: Config): QueryTransport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        exchange_system(config,query)?
+    }
+}
+
+/// The loop [[SystemTransport]] runs, as a function (a Blood extra):
+/// see the layer. Public so a caller can drive one exchange over a
+/// configuration without providing the service, and so the encrypted
+/// transports can document what the plain one does.
+pub fn exchange_system(config: Config, query: Msg) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    if config.servers.is_empty() { fail .NoServers }
+    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
+    let last_reply: Option<Msg> = .None
+    let last_error: Option<TransportError> = .None
+    for _ in 0..rounds {
+        for i in 0..config.servers.len() {
+            match config.servers[i] {
+                .Dot { .. } => fail .Unsupported { protocol: "dot" }
+                .Doh { .. } => fail .Unsupported { protocol: "doh" }
+                .Udp { addr } => {
+                    match (try sys_try(config,.Udp,addr,query)) {
+                        .Ok(m) => {
+                            let rcode = m.rcode()
+                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
+                                last_reply = .Some(m)
+                                continue
+                            }
+                            return m
+                        }
+                        .Err(e) => { last_error = .Some(e) }
+                    }
+                }
+                .Tcp { addr } => {
+                    match (try sys_try(config,.Tcp,addr,query)) {
+                        .Ok(m) => {
+                            let rcode = m.rcode()
+                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
+                                last_reply = .Some(m)
+                                continue
+                            }
+                            return m
+                        }
+                        .Err(e) => { last_error = .Some(e) }
+                    }
+                }
+            }
+        }
+    }
+    // Out of rounds: the last reply if one arrived, else the last
+    // failure, else a timeout (no server was asked successfully).
+    if last_reply is .Some(m) { return m }
+    if last_error is .Some(e) { fail e }
+    fail .Timeout
+}
+
+// One try over `transport` to `addr`: a Client.exchange with the
+// config's timeout and TCP fallback, its errors mapped.
+priv fn sys_try(config: Config, transport: Transport, addr: std.sys.SocketAddr, query: Msg) -> Msg
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let c = Client { transport, timeout_ms: config.timeout_ms, tcp_fallback: config.tcp_fallback }
+    let x = c.exchange(addr,query) catch {
+        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
+        Error.Timeout => fail .Timeout
+        Error.Mismatch => fail .Mismatch
+        e => fail .Wire(e)
+    }
+    x.message
+}

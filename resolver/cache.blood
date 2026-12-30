@@ -1,0 +1,234 @@
+namespace dns
+
+// The resolver's response cache: a bounded, HashDoS-safe TTL cache on
+// std.SecureMap (SipHash seeded by the operating system's random
+// source), keyed by name, type, class and the DNSSEC DO and CD bits of
+// the query. The official `cache` package is unseeded (its own docs
+// warn against untrusted keys), and DNS needs record-derived TTLs, so
+// the cache is its own small thing.
+
+/// Bounds of a [[Cache]] (a Blood extra).
+@derive(Copy, Eq, Show)
+pub struct CacheConfig {
+    /// The floor of a cached TTL. 0 keeps zero-TTL records out of the
+    /// cache (RFC 2181 section 8: a resolver may not cache one); a
+    /// higher value caches a record that long even if the zone says
+    /// not to.
+    pub min_ttl_secs: u32 = 0,
+    /// The ceiling of a cached TTL (resolv.conf(5) keeps this at a
+    /// day's worth of seconds, `max-cache-ttl` in BIND 9).
+    pub max_ttl_secs: u32 = 86400,
+    /// The most entries before the expired ones are dropped and then
+    /// the soonest-expiring one is evicted. 0 disables the cache.
+    pub max_entries: u64 = 1024,
+}
+
+/// The default bounds: no floor, one day, 1024 entries.
+pub fn CacheConfig.default() -> CacheConfig {
+    CacheConfig {}
+}
+
+/// What a cached message was asked (a Blood extra): the name in
+/// canonical form (absolute, ASCII lower case), with its type, class
+/// and the DNSSEC bits of the query. A DNSSEC reply is never served to
+/// a plain query: DO and CD are part of the key (RFC 4035 section 4.1
+/// says a validator's answers do not serve DO=0 clients).
+@derive(Eq, Show)
+pub struct CacheKey {
+    /// The canonical owner name, as [[canonical_name]] makes it.
+    pub name: str,
+    /// The queried type.
+    pub qtype: u16,
+    /// The queried class.
+    pub qclass: u16 = IN,
+    /// The DNSSEC OK bit of the query.
+    pub dnssec_ok: bool = false,
+    /// The CD bit of the query.
+    pub checking_disabled: bool = false,
+}
+
+/// The key of a query for `name` (any presentation form) and `qtype`:
+/// the name normalized and canonicalized. Fails as [[normalize_name]]
+/// does for a name that is not one.
+pub fn CacheKey.new(name: str, qtype: u16) -> CacheKey fails { Error } {
+    CacheKey { name: canonical_name(normalize_name(name)?), qtype }
+}
+
+// The key as the bytes the SecureMap hashes: name, NUL, qtype, qclass
+// and one flag byte, so no two (name, type, class, DO, CD) collide.
+priv fn key_bytes(k: CacheKey) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(k.name.len() + 7)
+    b.push_str(k.name)
+    b.push_byte(0)
+    b.push_u16_be(k.qtype)
+    b.push_u16_be(k.qclass)
+    let flags: u8 = if k.dnssec_ok { 1 } else { 0 } | if k.checking_disabled { 2 } else { 0 }
+    b.push_byte(flags)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// What the cache keeps: the message and when its TTLs run out.
+priv struct CacheEntry {
+    msg: Msg,
+    stored_at_ns: u64,
+    expires_at_ns: u64,
+}
+
+/// A TTL response cache (a Blood extra). Build one with [[Cache.new]]
+/// and let `resolve_cached` drive it, or use [[Cache.get]] and
+/// [[Cache.put]] directly. The one `std.sys.Random` need is the
+/// SecureMap's SipHash seed: keys come from the network, so an unseeded
+/// map would be a hash-flooding door.
+pub struct Cache {
+    priv config: CacheConfig
+    priv entries: std.SecureMap<Vec<u8>, CacheEntry>
+}
+
+/// An empty cache with `config` and a fresh random SipHash seed.
+pub fn Cache.new(config: CacheConfig) -> Cache needs { std.sys.Random } fails { Error } {
+    let entries = std.SecureMap.new<Vec<u8>, CacheEntry>() catch {
+        _ => fail Error.RandomUnavailable
+    }
+    Cache { config, entries }
+}
+
+/// The number of entries, expired ones included (until a `get`, `put`
+/// or `evict_expired` drops them).
+pub fn Cache.len(c: Cache) -> u64 {
+    c.entries.len()
+}
+
+/// Removes every entry.
+pub fn Cache.clear(mut c: Cache) {
+    c.entries.clear()
+}
+
+/// Drops the entry of `key`, if any: what a caller does after an
+/// upstream changed its mind, or a test does between rounds.
+pub fn Cache.invalidate(mut c: Cache, key: CacheKey) {
+    let _ = c.entries.remove(key_bytes(key))
+}
+
+/// The cached answer to `key` at `now_ns` (a `std.sys.Clock.now()`
+/// reading), with every record's TTL counted down by the seconds since
+/// it was stored; `.None` on a miss, and on a hit whose TTL has run out
+/// (which drops the entry). The TTLs of the answer and authority
+/// sections are adjusted; OPT carries no TTL.
+pub fn Cache.get(mut c: Cache, key: CacheKey, now_ns: u64) -> Option<Msg> {
+    let kb = key_bytes(key)
+    let expired: bool = false
+    let hit: Option<Msg> = match c.entries.get_view(kb) {
+        .None => .None
+        .Some(e) => {
+            if now_ns >= e.expires_at_ns {
+                expired = true
+                .None
+            } else {
+                let elapsed: u64 = if now_ns >= e.stored_at_ns {
+                    (now_ns-e.stored_at_ns)/1000000000
+                } else {
+                    0
+                }
+                let msg = e.msg.clone()
+                adjust_record_ttls(mut msg.answer,elapsed)
+                adjust_record_ttls(mut msg.authority,elapsed)
+                .Some(move msg)
+            }
+        }
+    }
+    if expired { let _ = c.entries.remove(kb) }
+    hit
+}
+
+/// Stores `msg` as the answer to `key` at `now_ns`, if it is cacheable
+/// ([[compute_cache_ttl]]): a truncated reply, one with an rcode other
+/// than NOERROR and NXDOMAIN, or a negative answer without a SOA is
+/// not. The entry lives as long as the message's smallest TTL says,
+/// clamped to the config's bounds; at `max_entries` the expired entries
+/// go first, then the one that expires soonest.
+pub fn Cache.put(mut c: Cache, key: CacheKey, move msg: Msg, now_ns: u64) {
+    if c.config.max_entries == 0 { return }
+    let .Some(ttl_secs) = compute_cache_ttl(msg,c.config) else { return }
+    let kb = key_bytes(key)
+    if !c.entries.contains(kb) && c.entries.len() >= c.config.max_entries {
+        let _ = c.evict_expired(now_ns)
+        if c.entries.len() >= c.config.max_entries {
+            evict_soonest_expiring(mut c.entries)
+        }
+    }
+    let ttl_ns: u64 = ttl_secs.to_u64()*1000000000
+    c.entries.insert(move kb, CacheEntry { msg, stored_at_ns: now_ns, expires_at_ns: std.u64.saturating_add(now_ns,ttl_ns) })
+}
+
+/// Drops every entry whose TTL has run out at `now_ns` and returns how
+/// many went.
+pub fn Cache.evict_expired(mut c: Cache, now_ns: u64) -> u64 {
+    let before = c.entries.len()
+    c.entries.retain { _, e => now_ns < e.expires_at_ns }
+    before-c.entries.len()
+}
+
+/// How long `msg` may be cached, or `.None` if it may not be (a Blood
+/// extra). TC replies are not cacheable (their records are cut); a
+/// NOERROR reply with answers is cacheable for its smallest answer TTL
+/// (RFC 2181 section 8); NXDOMAIN and empty NOERROR (NODATA) are
+/// negative answers, cacheable for the smaller of the SOA TTL and its
+/// minimum field, as RFC 2308 section 5 says, and not cacheable without
+/// a SOA (RFC 2308 section 5.2). The value is clamped to
+/// `[min_ttl_secs, max_ttl_secs]`, and 0 stays 0: the caller does not
+/// cache a zero result.
+pub fn compute_cache_ttl(msg: Msg, config: CacheConfig) -> Option<u32> {
+    if msg.truncated() { return .None }
+    let rcode = msg.rcode()
+    if rcode != NOERROR && rcode != NXDOMAIN { return .None }
+    let min_ttl: u32 = std.u32.MAX
+    let found: bool = false
+    if rcode == NOERROR && !msg.answer.is_empty() {
+        for rr in msg.answer {
+            if rr.rtype() == OPT { continue }
+            if !found || rr.ttl < min_ttl { min_ttl = rr.ttl }
+            found = true
+        }
+    } else {
+        // A negative answer: the SOA of its authority section.
+        for rr in msg.authority {
+            if rr.rtype() == SOA {
+                let negative: u32 = match rr.data {
+                    .Soa(soa) => std.num.min(soa.minimum,rr.ttl)
+                    _ => rr.ttl
+                }
+                if !found || negative < min_ttl { min_ttl = negative }
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+    let clamped: u32 = std.num.clamp(min_ttl,config.min_ttl_secs,config.max_ttl_secs)
+    .Some(clamped)
+}
+
+// Count `records`' TTLs down by `elapsed_secs`, to zero at most.
+priv fn adjust_record_ttls(mut records: Vec<RR>, elapsed_secs: u64) {
+    for i in 0..records.len() {
+        if records[i].rtype() != OPT {
+            let left: u64 = records[i].ttl.to_u64()
+            records[i].ttl = (if elapsed_secs >= left { 0 } else { left-elapsed_secs }).to_u32()
+        }
+    }
+}
+
+// Drops the entry that expires first (there is one: the caller only
+// asks past `max_entries`).
+priv fn evict_soonest_expiring(mut entries: std.SecureMap<Vec<u8>, CacheEntry>) {
+    let keys: [Vec<u8>] = entries.keys_view()
+    let vals: [CacheEntry] = entries.values_view()
+    let best: u64 = 0
+    let best_expires: u64 = vals[0].expires_at_ns
+    for i in 1..vals.len() {
+        if vals[i].expires_at_ns < best_expires {
+            best_expires = vals[i].expires_at_ns
+            best = i
+        }
+    }
+    let _ = entries.remove(keys[best].clone())
+}

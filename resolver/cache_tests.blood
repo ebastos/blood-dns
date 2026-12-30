@@ -1,0 +1,143 @@
+namespace dns
+
+// The TTL response cache: cacheability rules (RFC 2181 section 8 and
+// RFC 2308 section 5), TTL countdown, expiry, the DO/CD part of the
+// key, and the bounded eviction. Time is a virtual clock, so the tests
+// advance it by hand.
+
+priv fn cache_a_rr(name: str, ip: u32, ttl: u32 = 60) -> RR {
+    RR { name: name.clone(), ttl, data: .A(std.sys.Ipv4Addr.from_bits(ip)) }
+}
+
+priv fn socache_a_rr(name: str, ttl: u32, minimum: u32) -> RR {
+    let soa = Soa { ns: "ns.example.org.", mbox: "host.example.org.", serial: 1, refresh: 2, retry: 3, expire: 4, minimum }
+    RR { name: name.clone(), ttl, data: .Soa(soa) }
+}
+
+priv fn reply_for(name: str, qtype: u16, rcode: u16, answers: [RR], authority: [RR]) -> Msg {
+    let q = Msg.query(1,name,qtype)
+    let r = Msg.reply(q,rcode)
+    for rr in answers { r.answer.push(rr.clone()) }
+    for rr in authority { r.authority.push(rr.clone()) }
+    r
+}
+
+test "compute_cache_ttl follows RFC 2181 and RFC 2308" {
+    let cfg = CacheConfig.default()
+    // NOERROR with answers: the smallest answer TTL.
+    let positive = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,300),cache_a_rr("example.org.",0xc0000202,120)],[])
+    assert compute_cache_ttl(positive,cfg) == .Some(120)
+    // NXDOMAIN: min(SOA TTL, SOA minimum), from the authority section.
+    let negative = reply_for("missing.example.org.",A,NXDOMAIN,[],[socache_a_rr("example.org.",600,30)])
+    assert compute_cache_ttl(negative,cfg) == .Some(30)
+    // The SOA record's own TTL wins when smaller.
+    let short = reply_for("missing.example.org.",A,NXDOMAIN,[],[socache_a_rr("example.org.",20,30)])
+    assert compute_cache_ttl(short,cfg) == .Some(20)
+    // NODATA (NOERROR, no answers) caches like a negative answer.
+    let nodata = reply_for("empty.example.org.",A,NOERROR,[],[socache_a_rr("example.org.",600,30)])
+    assert compute_cache_ttl(nodata,cfg) == .Some(30)
+    // A negative answer without a SOA is not cacheable.
+    let bare = reply_for("missing.example.org.",A,NXDOMAIN,[],[])
+    assert compute_cache_ttl(bare,cfg) == .None
+    // Neither is a truncated reply, or another rcode.
+    let cut = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,300)],[])
+    cut.flags = cut.flags | TC
+    assert compute_cache_ttl(cut,cfg) == .None
+    let refused = reply_for("example.org.",A,REFUSED,[],[])
+    assert compute_cache_ttl(refused,cfg) == .None
+    // Bounds: a clamp to the ceiling, a floor when configured, and
+    // zero stays zero (the caller does not cache it).
+    assert compute_cache_ttl(positive,CacheConfig { max_ttl_secs: 60 }) == .Some(60)
+    assert compute_cache_ttl(positive,CacheConfig { min_ttl_secs: 300 }) == .Some(300)
+    let zero = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,0)],[])
+    assert compute_cache_ttl(zero,cfg) == .Some(0)
+    assert compute_cache_ttl(zero,CacheConfig { min_ttl_secs: 5 }) == .Some(5)
+}
+
+test "the cache serves a hit with counted-down TTLs and drops the expired" {
+    provide { std.sys.Random.Live } {
+        provide { std.sys.Clock.Test } {
+            let cache = Cache.new(CacheConfig.default())?
+            let key = CacheKey.new("example.org",A)?
+            let msg = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,100)],[])
+            cache.put(key,msg,std.sys.Clock.Test.reading())
+            assert Cache.len(cache) == 1
+            // Half a minute later: 30 seconds off the TTL.
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            if cache.get(key,std.sys.Clock.Test.reading()) is .Some(m) {
+                assert m.answer[0].ttl == 70
+            } else { assert false }
+            // Past 100 seconds the entry is gone.
+            std.sys.Clock.Test.advance(std.time.millis(71000))
+            assert cache.get(key,std.sys.Clock.Test.reading()) is .None
+            assert Cache.len(cache) == 0
+            // OPT keeps its EDNS bits through a countdown.
+            let with_opt = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,100)],[])
+            with_opt.set_edns(1232,true)
+            cache.put(key,with_opt,std.sys.Clock.Test.reading())
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            if cache.get(key,std.sys.Clock.Test.reading()) is .Some(m2) {
+                let i = m2.opt_index() ?? return assert false
+                assert m2.additional[i].ttl == DO && m2.additional[i].class == 1232
+            } else { assert false }
+        }
+    }
+}
+
+test "the key is the name's canonical form, type, class, DO and CD" {
+    provide { std.sys.Random.Live } {
+        let cache = Cache.new(CacheConfig.default())?
+        let msg = reply_for("example.org.",A,NOERROR,[cache_a_rr("example.org.",0xc0000201,60)],[])
+        let key = CacheKey.new("Example.ORG",A)?
+        assert key.name == "example.org."
+        cache.put(key,msg,0)
+        // Another spelling of the same name is a hit...
+        assert cache.get(CacheKey.new("example.org.",A)?,0).is_some()
+        // ...another type, class, DO or CD is not.
+        assert cache.get(CacheKey.new("example.org.",AAAA)?,0) is .None
+        assert cache.get(CacheKey.new("example.org.",CH)?,0) is .None
+        assert cache.get(CacheKey { name: "example.org.", qtype: A, dnssec_ok: true },0) is .None
+        assert cache.get(CacheKey { name: "example.org.", qtype: A, checking_disabled: true },0) is .None
+        // A name that is not one fails as normalize_name does.
+        assert (try CacheKey.new("a..b",A)).is_err()
+    }
+}
+
+test "max_entries evicts the expired first, then the soonest to expire" {
+    provide { std.sys.Random.Live } {
+        provide { std.sys.Clock.Test } {
+            let cache = Cache.new(CacheConfig { max_entries: 2 })?
+            let one = CacheKey.new("one.example.org",A)?
+            let two = CacheKey.new("two.example.org",A)?
+            let three = CacheKey.new("three.example.org",A)?
+            cache.put(one,reply_for("one.example.org.",A,NOERROR,[cache_a_rr("one.example.org.",0xc0000201,100)],[]),0)
+            cache.put(two,reply_for("two.example.org.",A,NOERROR,[cache_a_rr("two.example.org.",0xc0000201,10)],[]),0)
+            // A third entry at the cap: the expired go first, but none
+            // are; the soonest to expire (two, 10 s) is evicted.
+            cache.put(three,reply_for("three.example.org.",A,NOERROR,[cache_a_rr("three.example.org.",0xc0000201,50)],[]),0)
+            assert Cache.len(cache) == 2
+            assert cache.get(two,0) is .None
+            assert cache.get(one,0).is_some()
+            assert cache.get(three,0).is_some()
+            // Past two's TTL (had it stayed), an expired entry frees a
+            // slot without evicting anything live.
+            cache.put(two,reply_for("two.example.org.",A,NOERROR,[cache_a_rr("two.example.org.",0xc0000201,10)],[]),0)
+            std.sys.Clock.Test.advance(std.time.millis(11000))
+            let four = CacheKey.new("four.example.org",A)?
+            cache.put(four,reply_for("four.example.org.",A,NOERROR,[cache_a_rr("four.example.org.",0xc0000201,300)],[]),std.sys.Clock.Test.reading())
+            assert Cache.len(cache) == 2
+            // evict_expired reports the dropped, invalidate drops one,
+            // clear drops all; max_entries 0 stores nothing.
+            std.sys.Clock.Test.advance(std.time.millis(100000))
+            assert cache.evict_expired(std.sys.Clock.Test.reading()) == 1
+            cache.invalidate(four)
+            assert Cache.len(cache) == 0
+            cache.put(four,reply_for("four.example.org.",A,NOERROR,[cache_a_rr("four.example.org.",0xc0000201,300)],[]),std.sys.Clock.Test.reading())
+            assert Cache.len(cache) == 1
+            cache.clear()
+            let off = Cache.new(CacheConfig { max_entries: 0 })?
+            off.put(four,reply_for("four.example.org.",A,NOERROR,[cache_a_rr("four.example.org.",0xc0000201,60)],[]),0)
+            assert Cache.len(off) == 0
+        }
+    }
+}

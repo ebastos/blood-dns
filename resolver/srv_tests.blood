@@ -1,0 +1,93 @@
+namespace dns
+
+// RFC 2782 SRV discovery: the query name, the extraction of targets,
+// the priority sort, and the weighted selection as a pure function of
+// explicit draws (its distribution pinned here), then the lookup over
+// a scripted transport (whose helpers live in resolve_tests.blood).
+
+priv fn srv_rr(name: str, priority: u16, weight: u16, port: u16, target: str) -> RR {
+    RR { name: name.clone(), ttl: 60, data: .Srv { priority, weight, port, target: target.clone() } }
+}
+
+test "srv_query_name builds and normalizes the RFC 2782 name" {
+    assert srv_query_name("sip","tcp","example.org")? == "_sip._tcp.example.org."
+    // Underscores optional, the domain kept as given, upper case kept.
+    assert srv_query_name("_sip","_tcp","Example.ORG")? == "_sip._tcp.Example.ORG."
+    // A bad name fails as normalize_name does.
+    assert (try srv_query_name("","","example.org")).is_err()
+    assert (try srv_query_name("sip","tcp","a..b")).is_err()
+}
+
+test "extract_srv_targets keeps the answers in order and drops root targets" {
+    let m = Msg.reply(Msg.query(1,"_sip._tcp.example.org.",SRV),NOERROR)
+    m.answer.push(srv_rr("_sip._tcp.example.org.",10,60,5060,"sip1.example.org."))
+    m.answer.push(srv_rr("_sip._tcp.example.org.",10,20,5060,"sip2.example.org."))
+    // "." means the service is not available here.
+    m.answer.push(srv_rr("_sip._tcp.example.org.",10,0,5060,"."))
+    m.answer.push(RR { name: "_sip._tcp.example.org.", ttl: 60, data: .Txt([b"not srv".to_vec()]) })
+    let targets = extract_srv_targets(m)
+    assert targets.len() == 2
+    assert targets[0].target == "sip1.example.org." && targets[0].priority == 10
+    assert targets[1].target == "sip2.example.org." && targets[1].weight == 20
+}
+
+test "sort_srv_by_priority orders by priority and keeps ties in place" {
+    let targets: Vec<SrvTarget> = [
+        SrvTarget { priority: 20, weight: 0, port: 1, target: "b." },
+        SrvTarget { priority: 10, weight: 0, port: 2, target: "x." },
+        SrvTarget { priority: 10, weight: 0, port: 3, target: "y." },
+        SrvTarget { priority: 1, weight: 0, port: 4, target: "a." },
+    ]
+    let sorted = sort_srv_by_priority(targets.view_of())
+    assert sorted.map({ t => t.target.clone() }) == ["a.","x.","y.","b."]
+}
+
+test "select_srv_order draws by weight within a priority group" {
+    // Two groups: priority 0 (weights 0, 40, 20) then priority 10 alone.
+    let targets: Vec<SrvTarget> = [
+        SrvTarget { priority: 0, weight: 0, port: 1, target: "zero." },
+        SrvTarget { priority: 0, weight: 40, port: 2, target: "heavy." },
+        SrvTarget { priority: 0, weight: 20, port: 3, target: "mid." },
+        SrvTarget { priority: 10, weight: 0, port: 4, target: "last." },
+    ]
+    // The group's weights sum to 60; a draw of 0 picks the first entry
+    // whose running sum reaches it: zero (weight 0 still wins a draw of
+    // exactly 0, as RFC 2782 section 2 has it).
+    let first = select_srv_order(targets.view_of(),[0])
+    assert first.map({ t => t.target.clone() }) == ["zero.","heavy.","mid.","last."]
+    // A draw of 40 (one past heavy's 40) picks heavy; 41 picks mid.
+    assert select_srv_order(targets.view_of(),[40]).map({ t => t.target.clone() })[0] == "heavy."
+    assert select_srv_order(targets.view_of(),[41]).map({ t => t.target.clone() })[0] == "mid."
+    // All-zero weights: the draw picks by position.
+    let flat: Vec<SrvTarget> = [
+        SrvTarget { priority: 0, weight: 0, port: 1, target: "a." },
+        SrvTarget { priority: 0, weight: 0, port: 2, target: "b." },
+        SrvTarget { priority: 0, weight: 0, port: 3, target: "c." },
+    ]
+    assert select_srv_order(flat.view_of(),[1]).map({ t => t.target.clone() }) == ["b.","a.","c."]
+    assert select_srv_order(flat.view_of(),[2]).map({ t => t.target.clone() }) == ["c.","a.","b."]
+    // A missing draw is 0, so an empty draws list takes every group's
+    // head: the same order every time, and the same for equal draws.
+    assert select_srv_order(targets.view_of(),[]).map({ t => t.target.clone() }) == ["zero.","heavy.","mid.","last."]
+    assert select_srv_order(flat.view_of(),[]) == select_srv_order(flat.view_of(),[0,0,0])
+}
+
+test "lookup_srv asks the query name and fails Response on a bad rcode" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "_sip._tcp.example.org.", qtype: SRV, answers: [
+            srv_rr("_sip._tcp.example.org.",0,0,5060,"a.example.org."),
+            srv_rr("_sip._tcp.example.org.",0,0,5060,"b.example.org."),
+        ] },
+        ScriptEntry { qname: "_xmpp._tcp.example.org.", qtype: SRV, rcode: NXDOMAIN },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let out = lookup_srv_with_transport("sip","tcp","example.org",Config.default())?
+        assert out.len() == 2
+        // Both weight 0: the draws pick one order, priorities first.
+        assert out[0].priority == 0 && out[1].priority == 0
+        assert out.map({ t => t.port }) == [5060,5060]
+        if (try lookup_srv_with_transport("xmpp","tcp","example.org",Config.default())).err() is .Some(e) {
+            assert e is .Response { .. }
+        } else { assert false }
+    }
+}

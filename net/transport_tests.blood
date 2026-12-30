@@ -1,0 +1,197 @@
+namespace dns
+
+// SystemTransport over a real loopback network (as the server tests
+// run one): failover to the next upstream, rounds, the last reply out
+// of rounds, and the Unsupported answer for an encrypted upstream.
+// Each server task binds its own socket and reports the address on a
+// channel before it serves, so the configuration knows it in advance.
+
+// A loopback UDP nameserver: every query gets `rcode`, and for NOERROR
+// an A record for the name asked. Answers `count` queries.
+priv fn tp_serve_udp(move fd: std.os.Fd, rcode: u16, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    defer std.sys.Net.close_quiet(move fd)
+    let answered: u64 = 0
+    for _ in 0..count {
+        let b = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(fd,mut b,512) ?? break
+        if from.len < 12 { continue }
+        let q = unpack(b.view_of())?
+        let r = q.reply(rcode)
+        if rcode == NOERROR && q.question.len() == 1 {
+            r.answer.push(RR { name: q.question[0].name.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        }
+        let _ = std.sys.Net.send_to(fd,from.addr,r.pack(false)?.view_of()) ?? 0
+        answered += 1
+    }
+    answered
+}
+
+// The server of `serve_udp` as a forkable task: it binds its own
+// loopback socket, reports the address on `started`, then serves.
+// Failures fold into 999 so the task joins without one.
+priv fn server_task(started: std.sync.Channel<std.sys.SocketAddr>, rcode: u16, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    server_run(started,rcode,count) catch { _ => 999 }
+}
+
+// The server task's body: bind, report the address, serve.
+priv fn server_run(started: std.sync.Channel<std.sys.SocketAddr>, rcode: u16, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error, std.sync.ChannelClosed } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let port = try std.sys.Net.local_port(fd)
+    match port {
+        .Ok(p) => {
+            let _ = started.send(std.sys.SocketAddr.localhost(p)).is_ok()
+            tp_serve_udp(move fd,rcode,count)?
+        }
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+}
+
+// The rcode of exchanging `q` over `config`, or the failure's text.
+priv fn transport_outcome(config: Config, q: Msg) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { SystemTransport(config) } {
+        match (try QueryTransport.exchange(q)) {
+            .Ok(m) => rcode_to_string(m.rcode())
+            .Err(.Timeout) => "timeout"
+            .Err(.Unsupported { protocol }) => "unsupported $protocol"
+            .Err(e) => "err ${TransportError.to_string(e)}"
+        }
+    }
+}
+
+test "system transport fails over to the next upstream on SERVFAIL" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a_started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let b_started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let ta = fork { server_task(a_started,SERVFAIL,1) }
+            let tb = fork { server_task(b_started,NOERROR,1) }
+            let cfg = Config {
+                servers: [.Udp { addr: a_started.recv() ?? std.sys.SocketAddr.localhost(0) },.Udp { addr: b_started.recv() ?? std.sys.SocketAddr.localhost(0) }],
+                timeout_ms: 2000,
+            }
+            let outcome = transport_outcome(cfg,Msg.query(7,"example.org.",A))
+            // Each server saw its one query.
+            let (na,nb) = (ta.join_ok(),tb.join_ok())
+            result = "$outcome $na $nb"
+        }
+        a_started.close_drain({ move _x => () })
+        b_started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "NOERROR 1 1"
+}
+
+test "system transport returns the last reply out of rounds" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a_started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            // Two rounds of one SERVFAIL server: two queries, and the
+            // SERVFAIL reply is the result, not a failure.
+            let ta = fork { server_task(a_started,SERVFAIL,2) }
+            let cfg = Config {
+                servers: [.Udp { addr: a_started.recv() ?? std.sys.SocketAddr.localhost(0) }],
+                timeout_ms: 2000,
+                attempts: 2,
+            }
+            let outcome = transport_outcome(cfg,Msg.query(8,"example.org.",A))
+            result = "$outcome ${ta.join_ok()}"
+        }
+        a_started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "SERVFAIL 2"
+}
+
+test "system transport times out with no reply" {
+    let out = provide { std.sys.Host } {
+        // A socket nobody answers, one round: a timeout.
+        let silent = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move silent)
+        let cfg = Config {
+            servers: [.Udp { addr: std.sys.SocketAddr.localhost(std.sys.Net.local_port(silent)?) }],
+            timeout_ms: 100,
+            attempts: 1,
+        }
+        transport_outcome(cfg,Msg.query(9,"example.org.",A))
+    }
+    assert out == "timeout"
+}
+
+test "system transport refuses an encrypted upstream with Unsupported" {
+    provide { std.sys.Host } {
+        let dot = Config { servers: [.Dot { addr: std.sys.SocketAddr.localhost(853), server_name: "dns.example." }] }
+        let doh = Config { servers: [.Doh { endpoint: "https://dns.example/dns-query", method: .Post }] }
+        assert transport_outcome(dot,Msg.query(11,"example.org.",A)) == "unsupported dot"
+        assert transport_outcome(doh,Msg.query(12,"example.org.",A)) == "unsupported doh"
+        // And an empty configuration has no servers.
+        assert transport_outcome(Config.default(),Msg.query(13,"example.org.",A)) == "err no servers configured"
+    }
+}
+
+// A loopback UDP nameserver that chases one CNAME: www.example.org.
+// gets a CNAME to api.example.org. only, anything else an A record.
+// Answers two queries.
+priv fn chase_task(started: std.sync.Channel<std.sys.SocketAddr>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    chase_run(started) catch { _ => 999 }
+}
+
+// The chase server task's body: bind, report the address, serve two.
+priv fn chase_run(started: std.sync.Channel<std.sys.SocketAddr>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error, std.sync.ChannelClosed } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move fd)
+    let port = try std.sys.Net.local_port(fd)
+    let p = match port { .Ok(p) => p, .Err(_) => return 0 }
+    let _ = started.send(std.sys.SocketAddr.localhost(p)).is_ok()
+    let answered: u64 = 0
+        for _ in 0..2 {
+            let b = std.bytes.Bytes.new()
+            let from = std.sys.Net.recv_from(fd,mut b,512) ?? break
+            if from.len < 12 { continue }
+            let q = unpack(b.view_of())?
+            let r = q.reply(NOERROR)
+            if q.question.len() == 1 {
+                let name = q.question[0].name.clone()
+                if canonical_name(name) == "www.example.org." {
+                    r.answer.push(RR { name, ttl: 60, data: .Cname("api.example.org.") })
+                } else {
+                    r.answer.push(RR { name, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+                }
+            }
+            let _ = std.sys.Net.send_to(fd,from.addr,r.pack(false)?.view_of()) ?? 0
+            answered += 1
+        }
+        answered
+}
+
+test "resolve over the system transport chases a CNAME end to end" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let ta = fork { chase_task(started) }
+            let cfg = Config {
+                servers: [.Udp { addr: started.recv() ?? std.sys.SocketAddr.localhost(0) }],
+                timeout_ms: 2000,
+            }
+            let text: str = provide { SystemTransport(cfg), std.sys.Random.Live } {
+                match (try resolve_with_transport("www.example.org",A,cfg)) {
+                    .Ok(r) => "${r.answer.len()} ${std.text.join(r.addresses(),",")}"
+                    .Err(e) => "err ${TransportError.to_string(e)}"
+                }
+            }
+            let served = ta.join_ok()
+            result = "$text $served"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "2 192.0.2.1 2"
+}

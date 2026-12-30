@@ -1,0 +1,348 @@
+namespace dns
+
+// The resolver helpers over a scripted QueryTransport: CNAME chasing,
+// the typed lookups, the cached resolve on a virtual clock, and the
+// deduplicated concurrent batch. The scripted layer itself is shared
+// with the SRV tests below (a test file of one package sees another's
+// private helpers).
+
+// One scripted reply: the query it answers, its rcode, its answer
+// records, and optionally a forged ID or a question for another name.
+priv struct ScriptEntry {
+    qname: str,
+    qtype: u16,
+    rcode: u16 = NOERROR,
+    answers: Vec<RR> = [],
+    id: Option<u16> = .None,
+    wrong_question: bool = false,
+}
+
+// A whole zone of scripted replies.
+priv struct Script {
+    entries: Vec<ScriptEntry> = [],
+}
+
+// The reply `e` gives `q`: the question echoed, the rcode, the answers.
+priv fn script_reply(q: Msg, e: ScriptEntry) -> Msg {
+    let r = Msg.reply(q,e.rcode)
+    match e.id {
+        .Some(id) => r.id = id
+        .None => ()
+    }
+    if e.wrong_question {
+        let q = r.question[0].clone()
+        r.question = [Question { name: "elsewhere.example.org.", qtype: q.qtype, qclass: q.qclass }]
+    }
+    for rr in e.answers { r.answer.push(rr.clone()) }
+    r
+}
+
+// A QueryTransport that answers from `script` by canonical query name
+// and type, and fails NoServers for a query it does not know.
+priv layer Scripted(script: Script): QueryTransport fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        if query.question.len() != 1 { fail .Mismatch }
+        let qname = canonical_name(query.question[0].name)
+        let qtype = query.question[0].qtype
+        for e in script.entries {
+            if canonical_name(e.qname) == qname && e.qtype == qtype {
+                return script_reply(query,e)
+            }
+        }
+        fail .NoServers
+    }
+}
+
+// A QueryTransport that counts its exchanges into a Shared atomic
+// (created with std.sync.Shared.new_atomic; release_atomic it after).
+priv layer Counting(counter: std.sync.Shared<std.sync.Atomic<u64>>, script: Script): QueryTransport fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        let _ = counter.with({ a => a.fetch_add(1u64,.SeqCst) })
+        if query.question.len() != 1 { fail .Mismatch }
+        let qname = canonical_name(query.question[0].name)
+        let qtype = query.question[0].qtype
+        for e in script.entries {
+            if canonical_name(e.qname) == qname && e.qtype == qtype {
+                return script_reply(query,e)
+            }
+        }
+        fail .NoServers
+    }
+}
+
+priv fn a_rr(name: str, ip: u32, ttl: u32 = 60) -> RR {
+    RR { name: name.clone(), ttl, data: .A(std.sys.Ipv4Addr.from_bits(ip)) }
+}
+
+priv fn cname_rr(name: str, target: str, ttl: u32 = 60) -> RR {
+    RR { name: name.clone(), ttl, data: .Cname { name: target.clone() } }
+}
+
+test "resolve returns the answer and stops at the first reply with the type" {
+    let script = Script { entries: [ScriptEntry { qname: "example.org.", qtype: A, answers: [a_rr("example.org.",0xc0000201),a_rr("example.org.",0xc0000202)] }] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let r = resolve_with_transport("example.org",A,Config.default())?
+        assert r.rcode() == NOERROR && r.answer.len() == 2
+        assert r.addresses() == ["192.0.2.1","192.0.2.2"]
+        // The reply's question is the query's, its ID the query's.
+        assert r.question.len() == 1 && r.question[0].name == "example.org."
+    }
+}
+
+test "resolve follows a CNAME chain and merges every hop's answers" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "www.example.org.", qtype: A, answers: [cname_rr("www.example.org.","web.example.org.")] },
+        ScriptEntry { qname: "web.example.org.", qtype: A, answers: [cname_rr("web.example.org.","api.example.org.")] },
+        ScriptEntry { qname: "api.example.org.", qtype: A, answers: [a_rr("api.example.org.",0xc0000209,30)] },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let r = resolve_with_transport("www.example.org",A,Config.default())?
+        assert r.rcode() == NOERROR
+        // Both CNAME hops and the final A, in order.
+        assert r.answer.len() == 3
+        if r.answer[0].data is .Cname { name } { assert name == "web.example.org." } else { assert false }
+        if r.answer[1].data is .Cname { name } { assert name == "api.example.org." } else { assert false }
+        assert r.addresses() == ["192.0.2.9"]
+        // A chain that starts one hop in gives that hop's answers too.
+        let r2 = resolve_with_transport("web.example.org",A,Config.default())?
+        assert r2.answer.len() == 2 && r2.addresses() == ["192.0.2.9"]
+    }
+}
+
+test "resolve follows an inline CNAME chain in a single reply" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "www.example.org.", qtype: A, answers: [
+            cname_rr("www.example.org.","one.example.org."),
+            cname_rr("one.example.org.","two.example.org."),
+        ] },
+        ScriptEntry { qname: "two.example.org.", qtype: A, answers: [a_rr("two.example.org.",0xc0000212)] },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let r = resolve_with_transport("www.example.org",A,Config.default())?
+        assert r.answer.len() == 3 && r.addresses() == ["192.0.2.18"]
+    }
+}
+
+test "a CNAME cycle fails CnameLoop" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "a.example.org.", qtype: A, answers: [cname_rr("a.example.org.","b.example.org.")] },
+        ScriptEntry { qname: "b.example.org.", qtype: A, answers: [cname_rr("b.example.org.","a.example.org.")] },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        if (try resolve_with_transport("a.example.org",A,Config.default())).err() is .Some(e) {
+            if e is .CnameLoop { name, hops } { assert name == "a.example.org." && hops == 2 } else { assert false }
+        } else { assert false }
+    }
+}
+
+test "a chain past max_cname_hops fails CnameLoop with the hop count" {
+    let entries: Vec<ScriptEntry> = []
+    for i in 0..12u64 {
+        let from = "c$i.example.org."
+        let to = "c${i+1}.example.org."
+        entries.push(ScriptEntry { qname: from, qtype: A, answers: [cname_rr(from,to)] })
+    }
+    let script = Script { entries }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let tight = Config { max_cname_hops: 3 }
+        if (try resolve_with_transport("c0.example.org",A,tight)).err() is .Some(e) {
+            if e is .CnameLoop { name, hops } { assert name == "c4.example.org." && hops == 4 } else { assert false }
+        } else { assert false }
+        // A wide limit lets all 12 hops through to the last name.
+        let wide = Config { max_cname_hops: 20 }
+        assert (try resolve_with_transport("c0.example.org",A,wide)).err() is .Some(.NoServers)
+    }
+}
+
+test "a non-NOERROR rcode is returned, not failed" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "missing.example.org.", qtype: A, rcode: NXDOMAIN },
+        ScriptEntry { qname: "trouble.example.org.", qtype: A, rcode: SERVFAIL },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let r = resolve_with_transport("missing.example.org",A,Config.default())?
+        assert r.rcode() == NXDOMAIN
+        assert resolve_with_transport("trouble.example.org",A,Config.default())?.rcode() == SERVFAIL
+        // The typed lookups are the ones that fail on it.
+        if (try lookup_a_with_transport("missing.example.org",Config.default())).err() is .Some(e) {
+            if e is .Response { name, rcode } { assert name == "missing.example.org" && rcode == NXDOMAIN } else { assert false }
+        } else { assert false }
+        // A NXDOMAIN after a CNAME hop keeps the chain's answers.
+        let chain = Script { entries: [
+            ScriptEntry { qname: "www.example.org.", qtype: A, answers: [cname_rr("www.example.org.","gone.example.org.")] },
+            ScriptEntry { qname: "gone.example.org.", qtype: A, rcode: NXDOMAIN },
+        ] }
+        provide { Scripted(chain) } {
+            let r2 = resolve_with_transport("www.example.org",A,Config.default())?
+            assert r2.rcode() == NXDOMAIN && r2.answer.len() == 1
+            if r2.answer[0].data is .Cname { name } { assert name == "gone.example.org." } else { assert false }
+        }
+    }
+}
+
+test "a reply that does not answer the query fails Mismatch" {
+    // A forged ID, a reply for another name, and no script entry at all.
+    let script = Script { entries: [
+        ScriptEntry { qname: "example.org.", qtype: A, answers: [a_rr("example.org.",0xc0000201)], id: .Some(4242) },
+        ScriptEntry { qname: "forged.example.org.", qtype: A, answers: [a_rr("forged.example.org.",0xc0000201)], wrong_question: true },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        assert (try resolve_with_transport("example.org",A,Config.default())).err() is .Some(.Mismatch)
+        assert (try resolve_with_transport("forged.example.org",A,Config.default())).err() is .Some(.Mismatch)
+        assert (try resolve_with_transport("other.example.org",A,Config.default())).err() is .Some(.NoServers)
+    }
+}
+
+// A layer that answers from `script` but first checks the query's
+// shape: the EDNS size it advertises (and `.None` for no OPT), the DO
+// bit and the CD bit.
+priv layer ShapeChecking(script: Script, want_edns: Option<u16>, want_do: bool, want_cd: bool): QueryTransport fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        match want_edns {
+            .Some(size) => {
+                let i = query.opt_index() ?? fail .Mismatch
+                if query.additional[i].class != size { fail .Mismatch }
+                if ((query.additional[i].ttl & DO) != 0) != want_do { fail .Mismatch }
+            }
+            .None => if query.opt_index().is_some() { fail .Mismatch }
+        }
+        if ((query.flags & CD) != 0) != want_cd { fail .Mismatch }
+        if query.question.len() != 1 { fail .Mismatch }
+        let qname = canonical_name(query.question[0].name)
+        let qtype = query.question[0].qtype
+        for e in script.entries {
+            if canonical_name(e.qname) == qname && e.qtype == qtype {
+                return script_reply(query,e)
+            }
+        }
+        fail .NoServers
+    }
+}
+
+test "EDNS and CD come from the config" {
+    let script = Script { entries: [ScriptEntry { qname: "example.org.", qtype: A, answers: [a_rr("example.org.",0xc0000201)] }] }
+    provide { std.sys.Random.Live } {
+        // Defaults: EDNS 1232, no DO, no CD.
+        provide { ShapeChecking(script,.Some(1232),false,false) } {
+            let _ = resolve_with_transport("example.org",A,Config.default())?
+        }
+        // DO and CD set, a custom size, and no OPT at all.
+        let dnssec = Config { dnssec_ok: true, checking_disabled: true, edns: .Some(4096) }
+        provide { ShapeChecking(script,.Some(4096),true,true) } {
+            let _ = resolve_with_transport("example.org",A,dnssec)?
+        }
+        provide { ShapeChecking(script,.None,false,false) } {
+            let _ = resolve_with_transport("example.org",A,Config { edns: .None })?
+        }
+    }
+}
+
+test "the typed lookups read the answers of the chase" {
+    let v6 = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    let script = Script { entries: [
+        ScriptEntry { qname: "www.example.org.", qtype: AAAA, answers: [cname_rr("www.example.org.","v6.example.org.")] },
+        ScriptEntry { qname: "v6.example.org.", qtype: AAAA, answers: [RR { name: "v6.example.org.", ttl: 60, data: .Aaaa(v6) }] },
+        ScriptEntry { qname: "txt.example.org.", qtype: TXT, answers: [
+            RR { name: "txt.example.org.", ttl: 60, data: .Txt([b"hello ".to_vec(),b"world".to_vec()]) },
+        ] },
+        ScriptEntry { qname: "mx.example.org.", qtype: MX, answers: [
+            RR { name: "mx.example.org.", ttl: 60, data: .Mx { preference: 20, exchange: "mx2.example.org." } },
+            RR { name: "mx.example.org.", ttl: 60, data: .Mx { preference: 10, exchange: "mx1.example.org." } },
+        ] },
+    ] }
+    provide { Scripted(script), std.sys.Random.Live } {
+        let addrs = lookup_aaaa_with_transport("www.example.org",Config.default())?
+        assert addrs.len() == 1
+        assert lookup_txt_with_transport("txt.example.org",Config.default())? == ["hello world"]
+        let mx = lookup_mx_with_transport("mx.example.org",Config.default())?
+        assert mx == [(10,"mx1.example.org."),(20,"mx2.example.org.")]
+        // NODATA: no answer records gives an empty result.
+        let none = Script { entries: [ScriptEntry { qname: "empty.example.org.", qtype: TXT }] }
+        provide { Scripted(none) } {
+            assert lookup_txt_with_transport("empty.example.org",Config.default())?.is_empty()
+        }
+    }
+}
+
+test "resolve_many preserves input order and asks each distinct query once" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "one.example.org.", qtype: A, answers: [a_rr("one.example.org.",0xc0000201)] },
+        ScriptEntry { qname: "two.example.org.", qtype: A, answers: [a_rr("two.example.org.",0xc0000202)] },
+    ] }
+    let counter = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move counter)
+    provide { std.tasks.PoolTasks, Counting(counter,script), std.sys.Random.Live } {
+        let queries: [(str, u16)] = [
+            ("one.example.org",A),
+            ("two.example.org",A),
+            ("one.example.org.",A),
+            ("ONE.example.org",A),
+            ("two.example.org",AAAA),
+        ]
+        let out = resolve_many_with_transport(queries,Config.default())
+        assert out.len() == 5
+        // The three spellings of one.example.org A share one exchange,
+        // and the AAAA question is a fourth.
+        assert counter.with({ a => a.load(.SeqCst) }) == 3
+        assert out[0].is_ok() && out[2].is_ok() && out[3].is_ok()
+        let r0 = clone_result(out[0])
+        if r0.ok() is .Some(m) {
+            if m.answer[0].data is .A(ip) { assert ip == std.sys.Ipv4Addr.from_bits(0xc0000201) } else { assert false }
+        } else { assert false }
+        // A different type is its own query, which the script refuses.
+        let r4 = clone_result(out[4])
+        assert r4.err() is .Some(.NoServers)
+    }
+}
+
+test "resolve_cached serves a hit with counted-down TTLs until expiry" {
+    let script = Script { entries: [
+        ScriptEntry { qname: "example.org.", qtype: A, answers: [a_rr("example.org.",0xc0000201,120),a_rr("example.org.",0xc0000202,10)] },
+    ] }
+    let counter = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move counter)
+    provide { std.sys.Random.Live } {
+        provide { std.sys.Clock.Test, Counting(counter,script) } {
+            let cache = Cache.new(CacheConfig.default())?
+            let cfg = Config.default()
+            let first = resolve_cached(mut cache,"example.org",A,cfg)?
+            assert first.answer[0].ttl == 120 && first.answer[1].ttl == 10
+            // A second resolve within the same second is a hit.
+            std.sys.Clock.Test.advance(std.time.millis(5000))
+            let second = resolve_cached(mut cache,"example.org",A,cfg)?
+            assert counter.with({ a => a.load(.SeqCst) }) == 1
+            assert second.answer[0].ttl == 115 && second.answer[1].ttl == 5
+            // The smallest TTL (10 s) expires the entry as a whole.
+            std.sys.Clock.Test.advance(std.time.millis(6000))
+            let third = resolve_cached(mut cache,"example.org",A,cfg)?
+            assert counter.with({ a => a.load(.SeqCst) }) == 2
+            assert third.answer[1].ttl == 10
+        }
+    }
+}
+
+test "Config.from_client_config maps resolv.conf to upstreams and bounds" {
+    let c = ClientConfig {
+        servers: ["192.0.2.1","ns.example","2001:db8::53"],
+        search: ["example.org","example.net"],
+        ndots: 2,
+        timeout: 3,
+        attempts: 4,
+    }
+    let cfg = Config.from_client_config(c)
+    // server_addrs drops the host name; attempts, timeout, ndots and
+    // search come across.
+    assert cfg.servers.len() == 2
+    if cfg.servers[0] is .Udp { addr } { assert addr.is_v4() } else { assert false }
+    if cfg.servers[1] is .Udp { addr } { assert addr.is_v6() } else { assert false }
+    assert cfg.attempts == 4 && cfg.timeout_ms == 3000 && cfg.ndots == 2
+    assert cfg.search == ["example.org","example.net"]
+    // No usable server: empty, so a query fails NoServers, not a
+    // silent fallback.
+    let empty = Config.from_client_config(ClientConfig { servers: ["ns.example"] })
+    assert empty.servers.is_empty()
+    assert Upstream.protocol(.Dot { addr: std.sys.SocketAddr.localhost(853), server_name: "dns.example." }) == "dot"
+    assert Upstream.protocol(.Doh { endpoint: "https://dns.example/dns-query", method: .Post }) == "doh"
+    assert Upstream.protocol(.Udp { addr: std.sys.SocketAddr.localhost(53) }) == "udp"
+    assert Upstream.protocol(.Tcp { addr: std.sys.SocketAddr.localhost(53) }) == "tcp"
+}

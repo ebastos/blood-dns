@@ -2,5 +2,5 @@ Package {
     name: "dns"
     version: "0.4.0"
     caps: []
-    test_caps: [.Fs, .Random]
+    test_caps: [.Fs, .Random, .Scheduler]
 }
