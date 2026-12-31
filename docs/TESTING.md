@@ -15,6 +15,7 @@ make integration # live resolver checks (tools/dig/checks.txt, network)
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
 make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs
+make bench-pipeline # Simulated TCP pipeline windows, not a performance gate
 ```
 
 The Go harness needs Go 1.23+ and fetches its pinned dependencies on first
@@ -174,6 +175,33 @@ live half. The CLI and check mode are described in `README.md`.
 
 ## Benchmarks
 
+### TCP pipeline
+
+`make bench-pipeline` runs `blood bench bench-pipeline --warmup-ms 1500 --samples 60`.
+Each iteration opens a fresh simulated TCP connection and runs one window
+through the real `dns.Pipeline`. The median includes connection setup and
+teardown, client packing, simulated I/O, peer reads and writes, and outcome
+checks. The listener, queries and prepacked NOERROR replies are prepared
+outside the timed loop. The rate is window size × 1,000,000,000 / median ns.
+These are host CPU workloads, not live network capacity or latency.
+
+- `single_1/8/32/128/1024`: send the full window, then deliver and collect
+  one reply at a time in send order.
+- `spread_1024`: like `single_1024`, but distribute IDs over all 256 high
+  bytes to include the cost of allocating the entire wire-ID index.
+- `reverse_128`: same as `single_128`, but deliver in reverse ticket order.
+- `batch_128`: queue all replies before collecting the first event.
+- `expire_128`: advance virtual time to a shared deadline with no replies.
+  Here the rate counts timeouts, not successful answers.
+- `pressure_128`: force each write after the first to block once, read
+  the preceding reply and retry. Includes strict simulation tape checks.
+
+For comparisons alternate three runs per revision on the same machine
+with identical benchmark sources. Compare the median of each workload's
+three window times. This suite is separate from the pure-library benchmarks.
+
+### Pure library
+
 `make bench` runs bench/bench.blood (`blood bench bench`), then miekg
 v1.1.57 on the same inputs (interop/bench_test.go reads them from the
 Blood source; bench_tests.blood and `TestBenchInputs`, both run by
@@ -202,4 +230,3 @@ onto an efficiency core:
 | verify, ECDSA P-256   |      26000 |                    38600 | 33% faster  |
 | verify, ECDSA P-384   |      91400 |                   341600 | 73% faster  |
 | verify, RSA 2048      |      15000 |                    24400 | 39% faster  |
-

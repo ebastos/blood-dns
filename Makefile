@@ -1,4 +1,4 @@
-.PHONY: test interop check integration fuzz property-fuzz bench bench-ecdsa
+.PHONY: test interop check integration fuzz property-fuzz bench bench-ecdsa bench-pipeline
 
 test:
 	blood test
@@ -40,6 +40,13 @@ property-fuzz:
 bench:
 	blood bench bench
 	cd interop && go test -count=1 -run '^$$' -bench . -benchmem .
+
+# Simulated TCP, one window per iteration. Keep the benchmark's exit status.
+bench-pipeline:
+	@results=$$(blood bench bench-pipeline --warmup-ms 1500 --samples 60) || exit $$?; \
+	printf '%s\n' "$$results" | awk 'BEGIN { printf "%-20s %14s %14s\n", "workload", "ns/window", "queries/s" } \
+	/^pipeline_bench\.bench_/ { sub(/^pipeline_bench\.bench_/, "", $$1); n = split($$1, a, "_"); \
+	printf "%-20s %14.1f %14.0f\n", $$1, $$2, a[n]*1e9/$$2; rows++ } END { if (!rows) exit 1 }'
 
 # The gated benchmarks: ECDSA P-256 and P-384 verify must each take at
 # most 0.90 of miekg's time on the same input (ECDSA_GATE_RATIO), medians

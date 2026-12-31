@@ -278,6 +278,28 @@ func TestPipeline(t *testing.T) { testPipeline(t, 71) }
 func testPipeline(t *testing.T, seed int64) {
 	s := startPipeServer(t)
 	cases := pipeCorpus(rand.New(rand.NewSource(seed)), 12)
+	// Refill a two-slot pipeline as soon as either reply arrives. Both
+	// replies may share a read; the Blood sim pins that exact ordering.
+	cases = append(cases, &pipeCase{kind: "refill", max: 2, queries: []*pipeQuery{
+		{name: "a.refill.example.", id: 1, action: "reply", deadline: 500},
+		{name: "b.refill.example.", id: 2, action: "reply", deadline: 500},
+		{name: "c.refill.example.", id: 3, action: "reply", deadline: 1500},
+	}})
+	// A expires, its late reply arrives, then B succeeds on the same stream.
+	cases = append(cases, &pipeCase{kind: "independent-deadlines", max: 2, queries: []*pipeQuery{
+		{name: "a.deadline.example.", id: 1, action: "reply", delay: 200, deadline: 100},
+		{name: "b.deadline.example.", id: 2, action: "reply", delay: 400, deadline: 1500},
+	}})
+	// Exceed the small-window limit, then refill after out-of-order
+	// completions. Repeated caller IDs must still match the right tickets.
+	indexed := &pipeCase{kind: "indexed-refill", max: 24}
+	for i := 0; i < 48; i++ {
+		indexed.queries = append(indexed.queries, &pipeQuery{
+			name: fmt.Sprintf("q%d.indexed.example.", i), id: uint16(i%12)*256 + 255,
+			action: "reply", delay: (i % 3) * 20, deadline: 3000,
+		})
+	}
+	cases = append(cases, indexed)
 	var in bytes.Buffer
 	for _, c := range cases {
 		fmt.Fprintf(&in, "%s\t%d\t%s", s.addr, c.max, connSecret)

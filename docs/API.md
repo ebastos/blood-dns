@@ -1104,7 +1104,12 @@ declare, or a not-ported row without a reason fails the suite. See
     dropped too, and the query waits for another. If none comes by its
     deadline, it fails with that error rather than `Timeout`, as the
     signed UDP exchange does.
-  - Deadlines are per query: one past its deadline gets `Timeout` and
+  - The read that completes a reply determines its arrival time. All
+    complete frames in one read share that timestamp. Replies completed
+    before their deadlines are queued immediately, even during a blocked
+    write. Later cancellation, shutdown or close preserves queued results.
+    A frame completed at or after its deadline is too late.
+    Deadlines are per query: one past its deadline gets `Timeout` and
     the others go on. Its ID is then retired (up to 1024, the oldest
     forgotten first), so a late reply is not taken for a later query's.
     A late reply that matches un-retires the ID.
@@ -1120,7 +1125,9 @@ declare, or a not-ported row without a reason fails the suite. See
     beyond that, `send` fails `Busy`
     (`dns: too many outstanding queries`).
   - While a write waits for the socket, `send` reads the replies that
-    have come. A server that answers one query at a time may not read
+    have come. An earlier query's deadline wakes the writer to expire
+    that query without failing the write. A server that answers one
+    query at a time may not read
     more until its replies are read, and without this both sides could
     wait on each other. Whole frames are taken as they are read, so the
     buffer holds at most one partial frame.
@@ -1136,7 +1143,13 @@ declare, or a not-ported row without a reason fails the suite. See
     that owns the socket. It keeps a buffer for partial frames and
     waits for readable data until the earlier of `until` and the first
     deadline. That keeps it deterministic, so it runs in the sim.
-  - Interop: `TestPipeline` runs 12 connections against a miekg TCP
+  - Pending queries occupy a dense vector. Above 16 pending queries the
+    pipeline builds a wire-ID index, allocating 512-byte pages on demand
+    (at most 256 pages per connection). Removal moves the last query
+    into the vacated slot. Ticket order, not slot order, determines the
+    order of simultaneous timeouts and connection failures. A cached
+    deadline can wake the loop early after a reply, but never late.
+  - Interop: `TestPipeline` runs 15 connections against a miekg TCP
     server. Its handler returns at once and answers from a goroutine
     after a scripted delay, because v1.1.57's `serveTCPConn` runs one
     handler at a time per connection. Replies come in any order and
@@ -2074,4 +2087,3 @@ unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
 | `Fuzz`, `FuzzNewRR`            | not applicable: go-fuzz entry points; |
 |                                | see fuzz_tests.blood and              |
 |                                | `TestWireFuzz`                        |
-

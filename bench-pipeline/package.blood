@@ -1,0 +1,8 @@
+Package {
+    name: "pipeline_bench"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
+}

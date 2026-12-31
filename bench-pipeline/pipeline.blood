@@ -1,0 +1,86 @@
+namespace pipeline_bench
+
+// One iteration is one window of n queries. Prepack the peer's responses
+// outside the timed loop. SimNet and both endpoints are part of the cost.
+@derive(Copy)
+priv enum Mode { Single, Spread, Reverse, Batch, Expire, Pressure }
+
+priv fn window(l: std.os.Fd, queries: [dns.Msg], replies: [Vec<u8>], mode: Mode) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider, std.sim.NetCtrl, std.sim.TapeCtrl }
+    fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError } {
+    let n = queries.len()
+    let p = dns.Pipeline.new(dns.dial(.Tcp,std.sys.SocketAddr.localhost(5341))?,n)?
+    defer { let _ = p.close() }
+    let s = dns.Conn.new(std.sys.Net.accept(l)?,.Tcp)?
+    defer s.close_quiet()
+    let deadline = std.sys.Clock.now()+1000000000
+    for i in 0..n {
+        // Block each write after the first, read the previous reply,
+        // then retry successfully. Never inject faults on the peer.
+        if mode is .Pressure && i > 0 {
+            std.sim.TapeCtrl.load_strict([1u64, 0, 0])
+            std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        }
+        let ticket = p.send(queries[i],.Some(deadline))?
+        assert ticket == i
+        if mode is .Pressure && i > 0 {
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            assert (std.sim.TapeCtrl.check_exact() ?? "") == ""
+        }
+        let _ = s.read_packet()?
+        if mode is .Pressure { let _ = s.write(replies[i].view_of())? }
+    }
+    if mode is .Batch {
+        for r in replies { let _ = s.write(r.view_of())? }
+    }
+    if mode is .Expire { std.sys.Clock.sleep(std.time.millis(1000)) }
+    let done: u64 = 0
+    for i in 0..n {
+        let j = if mode is .Reverse { n-1-i } else { i }
+        if mode is .Single || mode is .Spread || mode is .Reverse { let _ = s.write(replies[j].view_of())? }
+        let .Some(e) = p.next(.None) else { fail dns.ConnError.Closed }
+        assert e.ticket == j
+        if mode is .Expire {
+            assert e.outcome is .Conn(.Timeout)
+        } else {
+            let .Reply(r) = e.outcome else { fail dns.ConnError.Closed }
+            assert r.message.id == queries[j].id
+        }
+        done += 1
+    }
+    assert p.outstanding() == 0
+    done
+}
+
+priv fn run(mut b: std.perf.Bencher, n: u64, mode: Mode) -> u64 {
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(5341),std.sys.ListenOptions {}) ?? { assert false; return 0 }
+        defer std.sys.Net.close_quiet(move l)
+        let queries: Vec<dns.Msg> = []
+        let replies: Vec<Vec<u8>> = []
+        for i in 0..n {
+            // Visit all high bytes before reusing one, without collisions.
+            let id = if mode is .Spread { ((i%256)*256+i/256).to_u16() } else { i.to_u16() }
+            let q = dns.Msg.query(id,"bench.example.",dns.A)
+            replies.push(dns.Msg.reply(q,dns.NOERROR).pack() ?? { assert false; return 0 })
+            queries.push(q)
+        }
+        let acc: u64 = 0
+        while b.step() {
+            let count = window(l,queries[..],replies[..],mode) ?? { assert false; return 0 }
+            acc = acc.wrapping_add(count)
+        }
+        acc
+    }
+}
+
+pub fn bench_single_1(mut b: std.perf.Bencher) -> u64 { run(mut b,1,.Single) }
+pub fn bench_single_8(mut b: std.perf.Bencher) -> u64 { run(mut b,8,.Single) }
+pub fn bench_single_32(mut b: std.perf.Bencher) -> u64 { run(mut b,32,.Single) }
+pub fn bench_single_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Single) }
+pub fn bench_single_1024(mut b: std.perf.Bencher) -> u64 { run(mut b,1024,.Single) }
+pub fn bench_spread_1024(mut b: std.perf.Bencher) -> u64 { run(mut b,1024,.Spread) }
+pub fn bench_reverse_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Reverse) }
+pub fn bench_batch_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Batch) }
+pub fn bench_expire_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Expire) }
+pub fn bench_pressure_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Pressure) }

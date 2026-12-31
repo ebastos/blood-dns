@@ -241,6 +241,7 @@ make integration # live checks against 1.1.1.1 and 8.8.8.8 over UDP,
                  # TCP, DNS over TLS and DNS over HTTPS (network)
 make fuzz        # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
 make bench       # Blood benchmarks, then miekg's on the same inputs
+make bench-pipeline # TCP pipeline workloads on a simulated network
 ```
 
 `make check` is the gate: Blood unit tests, the Go interop suite against

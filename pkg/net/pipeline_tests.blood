@@ -104,6 +104,74 @@ test "pipeline matches replies sent in another order by ID" {
     assert std.text.join(out,",") == "0,1,2,3,2: 3 c. 0,0: 1 a. 0,1: 2 b. 0,0,none,"
 }
 
+// A complete reply read before its deadline must survive a later send,
+// even when the caller collects that reply after the deadline.
+test "pipeline preserves an on-time buffered reply across a later send" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let v: Vec<str> = []
+        for refill in [false, true] {
+            let (p, s) = pl_open(l,2)?
+            defer s.close_quiet()
+            defer { let _ = p.close() }
+            let start = std.sys.Clock.now()
+            let _ = p.send(Msg.query(1,"a.",A),pl_in(100))?
+            let _ = p.send(Msg.query(2,"b.",A),pl_in(1000))?
+            let q = pl_queries(mut s,2)?
+            // Queue both frames before the first read. Only B is collected.
+            pl_reply(mut s,q[..],[1u64, 0][..])?
+            assert pl_next(mut p,.None) == "1: 2 b. 0"
+            assert pl_ms(start) < 100
+            std.sys.Clock.sleep(std.time.millis(150))
+            assert pl_ms(start) >= 150
+            if refill { let _ = p.send(Msg.query(3,"c.",A),pl_in(1000))? }
+            // A past poll limit permits buffered data but no further read.
+            v.push(pl_next(mut p,.Some(0)))
+        }
+        v
+    }
+    assert out[0] == "0: 1 a. 0"
+    assert out[1] == "0: 1 a. 0"
+}
+
+test "pipeline reuses answered IDs and preserves ticket order after scattered replies" {
+    provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,40)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        // Share the low byte across pages. Complete the earliest deadline
+        // first, then collect a few other replies out of order.
+        for i in 0..40u64 {
+            let ms: u64 = if i == 0 { 10 } else if i%2 == 0 { 30 } else { 50 }
+            let _ = p.send(Msg.query((i*256+255).to_u16(),"q.",A),pl_in(ms))?
+        }
+        let q = pl_queries(mut s,40)?
+        let order = [0u64, 13, 39, 2]
+        pl_reply(mut s,q[..],order[..])?
+        for i in order {
+            assert pl_next(mut p,.None) == "${i}: ${i*256+255} q. 0"
+        }
+        // Reuse a freed ID, then collide with a still-pending one.
+        let _ = p.send(Msg.query(255,"new.",A),.None)?
+        let _ = p.send(Msg.query(511,"other.",A),.None)?
+        let refill = pl_queries(mut s,2)?
+        assert unpack(refill[0].view_of())?.id == 255
+        assert unpack(refill[1].view_of())?.id == 65534
+        assert pl_next(mut p,pl_in(20)) == "none"
+        for i in 2..20u64 { assert pl_next(mut p,.None) == "${i*2}: i/o timeout" }
+        pl_reply(mut s,refill[..],[1u64, 0][..])?
+        assert pl_next(mut p,.None) == "41: 511 other. 0"
+        assert pl_next(mut p,.None) == "40: 255 new. 0"
+        let rest = p.shutdown()
+        let tickets: Vec<u64> = []
+        for e in rest { tickets.push(e.ticket) }
+        assert tickets == [1u64,3,5,7,9,11,15,17,19,21,23,25,27,29,31,33,35,37]
+    }
+}
+
 test "pipeline picks a free ID and returns the reply with the query's" {
     let out = provide { std.sim.SimTapeStore(), dns.PlRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
@@ -261,6 +329,97 @@ test "pipeline bounds the queries in flight and shuts down every waiter" {
     assert std.text.join(out,",") == "2,0,1,dns: too many outstanding queries,1: 1 b. 0,dns: TSIG not last RR in additional,i/o timeout,0: i/o timeout,2 false,2: use of closed network connection|3: use of closed network connection,0 true,use of closed network connection,,2,EOF,1 1024,dns: pipelining needs tcp"
 }
 
+test "pipeline rejects a late reply read during a blocked write" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,2)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(Msg.query(1,"a.",A),pl_in(90))?
+        let q = pl_queries(mut s,1)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 100000000 })
+        pl_reply(mut s,q[..],[0u64][..])?
+        // Block B's first write, then allow the read and the retry.
+        // Advance virtual time through the wait so A arrives after 90 ms.
+        std.sim.TapeCtrl.load_strict([1u64, 0, 0])
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        let deadline = pl_in(1000)
+        std.sim.ClockCtrl.set_step(25000000)
+        let _ = p.send(Msg.query(2,"b.",A),deadline)?
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        assert (std.sim.TapeCtrl.check_exact() ?? "") == ""
+        // No next() to expire A after the write: its outcome must be due.
+        pl_events(p.shutdown()[..])
+    }
+    assert out == "0: i/o timeout|1: use of closed network connection"
+}
+
+test "pipeline wakes a blocked write for an earlier timeout and keeps writing" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,2)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(Msg.query(1,"a.",A),pl_in(90))?
+        // The first write blocks. At the poll A is due, so retry B
+        // without a read or a connection failure.
+        let deadline = pl_in(1000)
+        std.sim.TapeCtrl.load_strict([1u64, 0])
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        std.sim.ClockCtrl.set_step(30000000)
+        let _ = p.send(Msg.query(2,"b.",A),deadline)?
+        std.sim.ClockCtrl.set_step(0)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        assert (std.sim.TapeCtrl.check_exact() ?? "") == ""
+        let q = pl_queries(mut s,2)?
+        pl_reply(mut s,q[..],[1u64][..])?
+        let a = pl_next(mut p,.None)
+        let b = pl_next(mut p,.None)
+        "$a|$b"
+    }
+    assert out == "0: i/o timeout|1: 2 b. 0"
+}
+
+test "pipeline shutdown preserves replies from the same read" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,3)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        for (id, name) in [(1u16, "a."), (2, "b."), (3, "c.")] { let _ = p.send(Msg.query(id,name,A),.None)? }
+        let q = pl_queries(mut s,3)?
+        pl_reply(mut s,q[..],[1u64, 0][..])?
+        assert pl_next(mut p,.None) == "1: 2 b. 0"
+        pl_events(p.shutdown()[..])
+    }
+    assert out == "0: 1 a. 0|2: use of closed network connection"
+}
+
+test "pipeline cancellation preserves replies from the same read" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None, std.tasks.Tasks.Deterministic } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,3)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        for (id, name) in [(1u16, "a."), (2, "b."), (3, "c.")] { let _ = p.send(Msg.query(id,name,A),.None)? }
+        let q = pl_queries(mut s,3)?
+        pl_reply(mut s,q[..],[1u64, 0][..])?
+        assert pl_next(mut p,.None) == "1: 2 b. 0"
+        let v: Vec<str> = []
+        scope {
+            std.tasks.scope_token().cancel()
+            for _ in 0..3u64 { v.push(pl_next(mut p,.None)) }
+        }
+        std.text.join(v,"|")
+    }
+    assert out == "0: 1 a. 0|2: operation was canceled|none"
+}
+
 test "pipeline fails every waiter in a cancelled scope" {
     let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None, std.tasks.Tasks.Deterministic } {
         let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
@@ -348,6 +507,27 @@ test "pipeline signs each query alone and verifies each reply against its own MA
     assert std.text.join(out,",") == "65534 65534,true,1: 11 b. 0,2: 12 c. 0,5: 10 f. 0,0: 10 a. 0,0,3: dns: no signature found,4: dns: bad signature,1000"
 }
 
+test "pipeline exchange_all skips earlier tickets and leaves rejected inputs in place" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let (p, s) = pl_open(l,3)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let old = Msg.query(1,"old.",A)
+        let _ = p.send(old,pl_in(1000))?
+        let queries = [Msg.query(2,"a.",A), Msg.query(3,"skip.",A), Msg.query(4,"b.",A)]
+        for q in [queries[2].clone(),old,queries[0].clone()] {
+            let _ = s.write(pl_answer(q.pack()?.view_of())?.pack()?.view_of())?
+        }
+        let got = p.exchange_all(queries[..],[pl_in(1000), pl_in(0), pl_in(1000)][..])
+        let v: Vec<str> = []
+        for o in got { v.push(pl_text(o)) }
+        std.text.join(v,"|")
+    }
+    assert out == "2 a. 0|i/o timeout|4 b. 0"
+}
+
 test "pipeline exchange_all keeps the bound and returns outcomes in query order" {
     let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
         let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
@@ -356,9 +536,12 @@ test "pipeline exchange_all keeps the bound and returns outcomes in query order"
         defer s.close_quiet()
         defer { let _ = p.close() }
         let queries: Vec<Msg> = [Msg.query(1,"a.",A), Msg.query(2,"b.",A), Msg.query(3,"c.",A), Msg.query(4,"lost.",A)]
-        // The replies come before the queries go: to 2, then 1, then 3.
-        // 3 is read only once 2's reply has freed a slot and it is sent.
-        for i in [1u64, 0, 2] { let _ = s.write(pl_answer(queries[i].pack()?.view_of())?.pack()?.view_of())? }
+        // Deliver 2 and 1 together. Delay 3 until a slot has opened and
+        // exchange_all has sent it, not in the read for the first pair.
+        for i in [1u64, 0] { let _ = s.write(pl_answer(queries[i].pack()?.view_of())?.pack()?.view_of())? }
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000000 })
+        let _ = s.write(pl_answer(queries[2].pack()?.view_of())?.pack()?.view_of())?
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
         let start = std.sys.Clock.now()
         let got = p.exchange_all(queries[..],[pl_in(1000), pl_in(1000), pl_in(1000), pl_in(100)][..])
         let v: Vec<str> = []

@@ -66,6 +66,8 @@ priv struct Retired {
 ///   header, is dropped. A matching reply that fails to unpack or its
 ///   TSIG checks is dropped too, and the query waits on; at its
 ///   deadline it fails with that error rather than `.Timeout`.
+/// - Each complete reply is matched when read, even if another reply
+///   is collected first. Shutdown and cancellation preserve these outcomes.
 /// - Each query has its own deadline: past it, `next` gives it
 ///   `.Timeout` and the others go on. Its ID is retired, so a late reply
 ///   is not taken for a later query's.
@@ -88,7 +90,13 @@ priv struct Retired {
 pub linear struct Pipeline {
     conn: Conn,
     max: u64,
+    // Dense, unordered. IDs map to slot + 1 (zero means absent). Allocate
+    // a page of 256 slots only for high bytes actually sent.
     pending: Vec<Pending>,
+    slots: Vec<Vec<u16>>,
+    // Lower bound on the next deadline. A reply can leave an early
+    // wake, but never a late one; refresh when that time is reached.
+    wake: Option<u64>,
     // Queries timed out, oldest first.
     retired: Vec<Retired>,
     // Octets read and not yet a whole frame.
@@ -97,8 +105,6 @@ pub linear struct Pipeline {
     due: std.VecDeque<PipelineEvent>,
     closed: bool,
     tickets: u64,
-    // When the socket was last read from.
-    read_at: u64,
 }
 
 /// A pipeline over the TCP connection `conn`, which it owns, with up to
@@ -107,7 +113,7 @@ pub linear struct Pipeline {
 pub fn Pipeline.new(move conn: Conn, max_outstanding: u64) -> Pipeline needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
     if conn.transport != .Tcp { conn.close_quiet(); fail ConnError.NotTcp }
     let max = std.num.min(std.num.max(max_outstanding,1),PIPELINE_MAX)
-    Pipeline { conn, max, pending: [], retired: [], buf: std.bytes.Bytes.new(), due: std.VecDeque.new(), closed: false, tickets: 0, read_at: 0 }
+    Pipeline { conn, max, pending: [], slots: [], wake: .None, retired: [], buf: std.bytes.Bytes.new(), due: std.VecDeque.new(), closed: false, tickets: 0 }
 }
 
 /// The queries sent and not yet given an outcome by `next`.
@@ -150,7 +156,7 @@ priv fn send_outcome(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> Result<u
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } {
     if p.closed { return .Err(.Conn(.Closed)) }
     if std.tasks.scope_cancelled() { return .Err(.Conn(.Canceled)) }
-    p.expire()
+    p.expire_at(std.sys.Clock.now())
     if p.outstanding() >= p.max { return .Err(.Conn(.Busy)) }
     if (try check_deadline(deadline)) is .Err(e) { return .Err(.Conn(e)) }
     let q = m.clone()
@@ -176,7 +182,7 @@ priv fn send_outcome(mut p: Pipeline, m: Msg, deadline: Option<u64>) -> Result<u
     }
     let ticket = p.tickets
     p.tickets += 1
-    p.pending.push(Pending { ticket, id: q.id, query_id: m.id, deadline, sent, question, opcode: m.flags & OPCODE_BITS, mac, pin, last: .None })
+    p.track(Pending { ticket, id: q.id, query_id: m.id, deadline, sent, question, opcode: m.flags & OPCODE_BITS, mac, pin, last: .None })
     .Ok(ticket)
 }
 
@@ -247,13 +253,21 @@ priv fn Pipeline.write_frame(mut p: Pipeline, packet: [u8], deadline: Option<u64
     while pos < b.len() {
         let sent = std.sys.Net.send_from(p.conn.fd,b,pos) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
-                try { conn_wait_rw(mut p.conn,deadline)? } catch {
+                // A pending query's deadline wakes the writer but does
+                // not end this write or close the connection.
+                let wake = earliest_of(deadline,p.wake)
+                try { conn_wait_rw(mut p.conn,wake)? } catch {
                     std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
+                    ConnError.Timeout => {
+                        let now = std.sys.Clock.now()
+                        p.expire_at(now)
+                        if deadline is .Some(d) { if now >= d { return .Some(.Conn(.Timeout)) } }
+                        continue
+                    }
                     e => return .Some(.Conn(e))
                 }
                 // A wake already past: a read that does not wait.
                 if p.read(.Some(0)) is .Some(e) { return .Some(e) }
-                while p.take_frame() {}
                 continue
             }
             std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
@@ -274,11 +288,10 @@ pub fn Pipeline.next(mut p: Pipeline, until: Option<u64>) -> Option<PipelineEven
         if p.due.pop_front() is .Some(e) { return .Some(e) }
         if p.pending.len() == 0 { return .None }
         if std.tasks.scope_cancelled() { p.fail_all(.Conn(.Canceled)); continue }
-        if p.take_frame() { continue }
-        p.expire()
+        p.expire_at(std.sys.Clock.now())
         if p.due.len() > 0 { continue }
         if until is .Some(u) { if std.sys.Clock.now() >= u { return .None } }
-        if p.read(earliest_of(until,p.first_deadline())) is .Some(e) { p.fail_all(e) }
+        if p.read(earliest_of(until,p.wake)) is .Some(e) { p.fail_all(e) }
     }
 }
 
@@ -315,21 +328,22 @@ pub fn Pipeline.exchange_all(mut p: Pipeline, queries: [Msg], deadlines: [Option
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } {
     let got: Vec<Option<PipelineOutcome>> = []
     for _ in 0..queries.len() { got.push(.None) }
-    // The ticket of each query sent, and its index in `queries`.
-    let tickets: Vec<u64> = []
+    // Accepted sends get consecutive tickets; refusals consume none.
+    // Earlier sends have tickets below first and are drained but ignored.
+    let first = p.tickets
     let index: Vec<u64> = []
     let i: u64 = 0
     loop {
         while i < queries.len() && p.outstanding() < p.max {
             let deadline: Option<u64> = if i < deadlines.len() { deadlines[i] } else { .None }
             match send_outcome(mut p,queries[i],deadline) {
-                .Ok(t) => { tickets.push(t); index.push(i) }
+                .Ok(_) => index.push(i)
                 .Err(e) => got.set(i,.Some(e)) ?? ()
             }
             i += 1
         }
         let .Some(e) = p.next(.None) else { if i < queries.len() { continue }; break }
-        if tickets.find_index({ t => t == e.ticket }) is .Some(k) { got.set(index[k],.Some(e.outcome)) ?? () }
+        if e.ticket >= first { got.set(index[e.ticket-first],.Some(e.outcome)) ?? () }
     }
     got.map({ o => o.clone() ?? .Conn(.Closed) })
 }
@@ -344,9 +358,54 @@ priv fn Pipeline.free_id(p: Pipeline, want: u16) -> u16 needs { std.sys.Random }
     id
 }
 
+// Small windows are cheaper to scan than to allocate an index for.
+// Once built, keep the index across refills. The entire u16 space
+// needs at most 256 pages, regardless of how long the connection lives.
+priv fn Pipeline.track(mut p: Pipeline, move q: Pending) {
+    p.wake = earliest_of(p.wake,q.deadline)
+    if p.slots.len() == 0 && p.pending.len() == 16 {
+        let empty: Vec<u16> = []
+        p.slots = Vec.filled(256,empty)
+        for i in 0..p.pending.len() {
+            let id = p.pending[i].id
+            p.index_id(id,i)
+        }
+    }
+    if p.slots.len() > 0 { p.index_id(q.id,p.pending.len()) }
+    p.pending.push(move q)
+}
+
+priv fn Pipeline.index_id(mut p: Pipeline, id: u16, slot: u64) {
+    let page = id.to_u64() >> 8
+    if p.slots[page].len() == 0 { p.slots[page] = Vec.filled(256,0u16) }
+    p.slots[page][id.to_u64() & 255] = (slot+1).to_u16()
+}
+
+priv fn Pipeline.pending_slot(p: Pipeline, id: u16) -> Option<u64> {
+    if p.slots.len() == 0 { return p.pending.find_index({ q => q.id == id }) }
+    let page = id.to_u64() >> 8
+    if p.slots[page].len() == 0 { return .None }
+    let slot = p.slots[page][id.to_u64() & 255]
+    if slot == 0 { .None } else { .Some(slot.to_u64()-1) }
+}
+
+priv fn Pipeline.untrack(mut p: Pipeline, i: u64) -> Option<Pending> {
+    let q = p.pending.swap_remove(i) ?? return .None
+    if p.slots.len() > 0 {
+        p.slots[q.id.to_u64() >> 8][q.id.to_u64() & 255] = 0
+        if i < p.pending.len() {
+            let id = p.pending[i].id
+            p.index_id(id,i)
+        }
+    }
+    if p.pending.len() == 0 { p.wake = .None }
+    .Some(q)
+}
+
 // Whether `id` is outstanding or retired.
 priv fn Pipeline.taken(p: Pipeline, id: u16) -> bool {
-    p.pending.any({ q => q.id == id }) || p.retired.any({ r => r.id == id })
+    if p.pending_slot(id) is .Some(_) { return true }
+    p.retired.any({ r => r.id == id })
 }
 
 // Whether the response `r` (QR set) answers a query with `question` and
@@ -364,13 +423,6 @@ priv fn answers(r: Msg, question: [Question], opcode: u16) -> bool {
     true
 }
 
-// The earliest deadline of a query outstanding.
-priv fn Pipeline.first_deadline(p: Pipeline) -> Option<u64> {
-    let first: Option<u64> = .None
-    for q in p.pending { first = earliest_of(first,q.deadline) }
-    first
-}
-
 // The earlier of `a` and `b`, where `.None` is never.
 priv fn earliest_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
@@ -382,13 +434,22 @@ priv fn earliest_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 // Gives `.Timeout` to the queries past their deadline, in the order
 // sent, and retires their IDs.
-priv fn Pipeline.expire(mut p: Pipeline) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    let i: u64 = 0
-    while i < p.pending.len() {
-        let past = if p.pending[i].deadline is .Some(d) { now >= d } else { false }
-        if !past { i += 1; continue }
-        let .Some(q) = p.pending.try_remove(i) else { break }
+priv fn Pipeline.expire_at(mut p: Pipeline, now: u64) {
+    let .Some(wake) = p.wake else { return }
+    if now < wake { return }
+    p.wake = .None
+    // Slots move on removal. Sort just the expired tickets, not the
+    // Pending records, and resolve each ID at the point of removal.
+    let expired: Vec<(u64,u16)> = []
+    for q in p.pending {
+        let .Some(d) = q.deadline else { continue }
+        if d <= now { expired.push((q.ticket,q.id)) }
+        else { p.wake = earliest_of(p.wake,q.deadline) }
+    }
+    expired.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, id) in expired {
+        let .Some(i) = p.pending_slot(id) else { continue }
+        let .Some(q) = p.untrack(i) else { continue }
         p.retired.push(Retired { id: q.id, question: q.question.clone(), opcode: q.opcode })
         if p.retired.len() > RETIRED_MAX { p.retired.drop_front(1) }
         p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: q.last.clone() ?? .Conn(.Timeout) })
@@ -400,7 +461,7 @@ priv fn Pipeline.expire(mut p: Pipeline) needs { std.sys.Clock } {
 // passes its checks is its outcome; one that fails them is dropped and
 // kept as the query's `last`. A matching reply to a retired query
 // un-retires its ID. Others are dropped.
-priv fn Pipeline.take_frame(mut p: Pipeline) -> bool needs { std.sys.Clock, dns.TsigProvider } {
+priv fn Pipeline.take_frame(mut p: Pipeline, read_at: u64) -> bool needs { std.sys.Clock, dns.TsigProvider } {
     if p.buf.len() < 2 { return false }
     let n = std.bytes.load_u16_be(p.buf.view_of(),0).to_u64()
     if p.buf.len() < 2+n { return false }
@@ -409,7 +470,7 @@ priv fn Pipeline.take_frame(mut p: Pipeline) -> bool needs { std.sys.Clock, dns.
     if n < 12 || (packet[2] & 0x80) == 0 { return true }
     let id = std.bytes.load_u16_be(packet.view_of(),0)
     let decoded: Option<Msg> = try unpack(packet.view_of())
-    let .Some(i) = p.pending.find_index({ q => q.id == id }) else {
+    let .Some(i) = p.pending_slot(id) else {
         let .Some(m) = decoded else { return true }
         if p.retired.find_index({ r => r.id == id && answers(m,r.question[..],r.opcode) }) is .Some(k) { let _ = p.retired.try_remove(k) }
         return true
@@ -419,9 +480,9 @@ priv fn Pipeline.take_frame(mut p: Pipeline) -> bool needs { std.sys.Clock, dns.
     }
     match check_reply(packet.view_of(),p.pending[i].mac.view_of(),p.pending[i].pin) {
         .Ok(r) => {
-            let .Some(q) = p.pending.try_remove(i) else { return true }
+            let .Some(q) = p.untrack(i) else { return true }
             r.id = q.query_id
-            let elapsed = if p.read_at > q.sent { p.read_at-q.sent } else { 0 }
+            let elapsed = if read_at > q.sent { read_at-q.sent } else { 0 }
             p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: .Reply(Exchange { message: r, elapsed_ns: elapsed, transport: .Tcp }) })
         }
         .Err(e) => p.pending[i].last = .Some(e)
@@ -432,7 +493,7 @@ priv fn Pipeline.take_frame(mut p: Pipeline) -> bool needs { std.sys.Clock, dns.
 // Reads what the socket holds, waiting for it until `wake`; the
 // connection's failure, if any. The end of the stream is `.Eof`, or
 // `.UnexpectedEof` inside a frame, as Go's io.ReadFull ends.
-priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } {
     let count = std.sys.Net.recv_upto(p.conn.fd,mut p.buf,65537) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => {
             try { conn_wait(mut p.conn,.Readable,wake)? } catch {
@@ -445,7 +506,14 @@ priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutc
         }
         std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
     }
-    if count > 0 { p.read_at = std.sys.Clock.now(); return .None }
+    if count > 0 {
+        // The read that completes a frame determines its arrival time.
+        // Queue the whole batch before control can return to the caller.
+        let read_at = std.sys.Clock.now()
+        p.expire_at(read_at)
+        while p.take_frame(read_at) {}
+        return .None
+    }
     .Some(.Conn(if p.buf.len() == 0 { .Eof } else { .UnexpectedEof }))
 }
 
@@ -454,6 +522,9 @@ priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutc
 priv fn Pipeline.fail_all(mut p: Pipeline, e: PipelineOutcome) {
     p.closed = true
     p.buf.clear()
+    p.slots.clear()
+    p.wake = .None
+    p.pending.sort_by { a, b => a.ticket.cmp(b.ticket) }
     for q in p.pending { p.due.push_back(PipelineEvent { ticket: q.ticket, outcome: e.clone() }) }
     p.pending.clear()
 }
