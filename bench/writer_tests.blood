@@ -1,0 +1,20 @@
+namespace dns_bench
+
+// The writer benchmark fixture is deterministic, stays below 64 KiB and
+// matches miekg PackRR bytes (interop/bench_writer_test.go pins the same
+// length and SHA-256).
+
+priv fn check_writer_fixture(n: u64, want_len: u64, want_sha: str) fails { dns.Error } {
+    let rrs = writer_records(n)
+    assert rrs.len() == n
+    let out = writer_wire(rrs)?
+    assert out.len() == want_len && want_len < 65535
+    assert std.enc.hex_32(std.crypto.sha256(out.view_of())) == want_sha
+}
+
+test "wire writer fixture matches the pinned length and hash" {
+    check_writer_fixture(1, 30, "4ec8d0025c8238f68d24f836e2bcf5d3cf88e6a2886e14265d11330f24d630bf")?
+    check_writer_fixture(10, 238, "e49daf35b2ccc19c4d98eca5cac7eaea52b71ec3ac783372d1b687872bb09dee")?
+    check_writer_fixture(100, 2197, "ed6128c925231e08e2aeb72d04d5ffe0b2eacc11c7e26ed0ea8ec3c3a3d29399")?
+    check_writer_fixture(1000, 22852, "cd6ce5380de91873144e5ae425f5970e78ae7d07de4bab5e9918eacbc94f40c1")?
+}

@@ -1,0 +1,59 @@
+namespace dns_bench
+
+// Paired with interop/bench_writer_test.go: Pack records with a shared
+// compression map using PacketWriter (Blood) and PackRR (miekg). Each
+// batch allocates its own output and starts a fresh compression map;
+// the deterministic records are built before the timed loop.
+
+// The fixture mixes shared owners, repeated suffixes and compressed MX
+// targets. Records 0..n-1 are independent of n, and 1000 records stay
+// comfortably below the 65535-octet DNS message limit.
+priv fn writer_text(i: u64) -> str {
+    let group = i / 4
+    if i % 4 == 0 { return "h$group.example.org. 60 IN A 192.0.2.${(i % 250) + 1}" }
+    if i % 4 == 1 { return "h$group.example.org. 60 IN AAAA 2001:db8::${(i % 250) + 1}" }
+    if i % 4 == 2 { return "h$group.example.org. 60 IN TXT \"record $i\"" }
+    "h$group.example.org. 60 IN MX ${10 + (group % 20)} mail${group % 8}.example.org."
+}
+
+priv fn writer_records(n: u64) -> Vec<dns.RR> {
+    let rrs: Vec<dns.RR> = []
+    for i in 0..n {
+        match try dns.new_rr(writer_text(i)) {
+            .Ok(.Some(rr)) => rrs.push(rr),
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+    }
+    rrs
+}
+
+priv fn writer_wire(rrs: Vec<dns.RR>) -> Vec<u8> fails { dns.Error } {
+    let w = dns.PacketWriter.new([],true)?
+    for rr in rrs {
+        let _ = w.pack_rr(rr)?
+    }
+    w.into_vec()
+}
+
+priv fn writer_bench(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let rrs = writer_records(n)
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = writer_wire(rrs) ?? { assert false; return 0u64 }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+/// 1 record through `PacketWriter` with fresh output and compression.
+pub fn bench_wire_writer_1(mut b: std.perf.Bencher) -> u64 { writer_bench(mut b,1) }
+
+/// 10 records through `PacketWriter` with fresh output and compression.
+pub fn bench_wire_writer_10(mut b: std.perf.Bencher) -> u64 { writer_bench(mut b,10) }
+
+/// 100 records through `PacketWriter` with fresh output and compression.
+pub fn bench_wire_writer_100(mut b: std.perf.Bencher) -> u64 { writer_bench(mut b,100) }
+
+/// 1000 records through `PacketWriter` with fresh output and compression.
+pub fn bench_wire_writer_1000(mut b: std.perf.Bencher) -> u64 { writer_bench(mut b,1000) }
