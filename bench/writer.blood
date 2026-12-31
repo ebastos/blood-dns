@@ -8,12 +8,33 @@ namespace dns_bench
 // The fixture mixes shared owners, repeated suffixes and compressed MX
 // targets. Records 0..n-1 are independent of n, and 1000 records stay
 // comfortably below the 65535-octet DNS message limit.
+priv fn writer_owner(group: u64) -> str {
+    "h$group.example.org. 60 IN"
+}
+
+priv fn writer_a(i: u64) -> str {
+    "A 192.0.2.${(i % 250) + 1}"
+}
+
+priv fn writer_aaaa(i: u64) -> str {
+    "AAAA 2001:db8::${(i % 250) + 1}"
+}
+
+priv fn writer_txt(i: u64) -> str {
+    "TXT \"record $i\""
+}
+
+priv fn writer_mx(group: u64) -> str {
+    "MX ${10 + (group % 20)} mail${group % 8}.example.org."
+}
+
 priv fn writer_text(i: u64) -> str {
     let group = i / 4
-    if i % 4 == 0 { return "h$group.example.org. 60 IN A 192.0.2.${(i % 250) + 1}" }
-    if i % 4 == 1 { return "h$group.example.org. 60 IN AAAA 2001:db8::${(i % 250) + 1}" }
-    if i % 4 == 2 { return "h$group.example.org. 60 IN TXT \"record $i\"" }
-    "h$group.example.org. 60 IN MX ${10 + (group % 20)} mail${group % 8}.example.org."
+    let owner = writer_owner(group)
+    if i % 4 == 0 { return "$owner ${writer_a(i)}" }
+    if i % 4 == 1 { return "$owner ${writer_aaaa(i)}" }
+    if i % 4 == 2 { return "$owner ${writer_txt(i)}" }
+    "$owner ${writer_mx(group)}"
 }
 
 priv fn writer_records(n: u64) -> Vec<dns.RR> {
