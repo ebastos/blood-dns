@@ -112,7 +112,7 @@ priv fn dot_out_attempt(
     timeout_ms: u32,
     t: dns.Transfer,
     mode: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { dns.Error, dns.TsigError } {
+) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { dns.Error, dns.TsigError } {
     let ring = dot_out_ring() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
     defer ring.wipe()
     let served = provide { dns.TsigProvider.Keyring(ring) } {
@@ -124,7 +124,7 @@ priv fn dot_out_attempt(
             dns.TransferError.TooManyRecords => return "err TooManyRecords",
             dns.Error.TooLarge => return "err TooLarge",
             dns.TsigError.Sig | dns.TsigError.Time | dns.TsigError.KeyAlg | dns.TsigError.NoSig | dns.TsigError.Auth | dns.TsigError.NotLast | dns.TsigError.Secret | dns.TsigError.BadKey => return "err tsig",
-            e => { dbg(e); return "err other" },
+            _ => { std.sys.Stdio.eprintln("dot-out: unhandled server failure"); return "err other" },
         }
     }
     "ok $served"
