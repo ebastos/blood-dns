@@ -1,0 +1,34 @@
+namespace dns_bench
+
+priv fn name_mix_test_hash(names: Vec<str>, want: str) {
+    let joined = std.text.join(names,"\n")
+    assert std.enc.hex_32(std.crypto.sha256(joined)) == want
+}
+
+test "name mix benchmark fixture rotates heterogeneous hits folds and misses" {
+    let reg = mix_registry()
+    assert reg.len() == 255
+    let names = mix_corpus(0)
+    let folded = mix_corpus(1)
+    let misses = mix_corpus(2)
+    assert names.len() == 255 && folded.len() == 255 && misses.len() == 255
+    name_mix_test_hash(names, "0a0aa662ad2d049abbdc523fd7547ac49d9de2c4df3eb32e77e78bf7a4e7c716")
+    name_mix_test_hash(folded, "2c6949b713a33a128cf56852f641d54751cec8b0152b6fbd2dfad9046e94a512")
+    name_mix_test_hash(misses, "e6688c4e467a36fcab91838ddbe221afa4b416bdd0620a1e074d7c52387e4aed")
+    let short: u64 = 0
+    let long: u64 = 0
+    let hyphen = false
+    for i in 0..255 {
+        let name = names[i]
+        let code = (PRIVATE_BENCH_CODE.to_u64() + i).to_u16()
+        assert name.len() <= 63
+        if name.len() <= 5 { short = short + 1 }
+        if name.len() >= 12 { long = long + 1 }
+        if name.contains("-") { hyphen = true }
+        assert std.text.ascii_upper_str(folded[i]) == name
+        assert reg.code_for_name(name) == .Some(code)
+        assert reg.code_for_name(folded[i]) == .Some(code)
+        assert reg.code_for_name(misses[i]).is_none()
+    }
+    assert short > 0 && long > 0 && hyphen
+}

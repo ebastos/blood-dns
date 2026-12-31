@@ -1,0 +1,85 @@
+namespace dns_bench
+
+// Secondary lookup-name validation paired with
+// interop/bench_name_mix_test.go. The 255 registered names are
+// heterogeneous (3 to 21 octets, with hyphens), and every timed lookup
+// rotates to the next name instead of repeating a fixed target. The
+// registry and corpora are built once before the timed loop.
+
+priv fn mix_name(i: u64) -> str {
+    if i % 3 == 0 { return "N${i}A" }
+    if i % 3 == 1 { return "MIX-${i}-A" }
+    "PRIVATE-NAME-${i}-LONG"
+}
+
+priv fn mix_folded_name(i: u64) -> str {
+    if i % 3 == 0 { return "n${i}A" }
+    if i % 3 == 1 { return "MiX-${i}-a" }
+    "PrIvAtE-NaMe-${i}-LoNg"
+}
+
+priv fn mix_miss_name(i: u64) -> str {
+    if i % 2 == 0 { return "MISS-${i}" }
+    "ABSENT-NAME-${i}-LONG"
+}
+
+priv fn mix_text(kind: u64, i: u64) -> str {
+    if kind == 0 { return mix_name(i) }
+    if kind == 1 { return mix_folded_name(i) }
+    mix_miss_name(i)
+}
+
+priv fn mix_corpus(kind: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < 255 {
+        out.push(mix_text(kind,i))
+        i = i + 1
+    }
+    out
+}
+
+priv fn mix_registry() -> dns.PrivateRegistry {
+    let reg = dns.PrivateRegistry.new()
+    let i: u64 = 0
+    while i < 255 {
+        let code = (PRIVATE_BENCH_CODE.to_u64() + i).to_u16()
+        let _ = reg.add(code, pvbench_named_codec(mix_name(i))) ?? false
+        i = i + 1
+    }
+    reg
+}
+
+priv fn mix_lookup(mut b: std.perf.Bencher, reg: dns.PrivateRegistry, names: Vec<str>) -> u64 {
+    let acc: u64 = 0u64
+    let idx: u64 = 0u64
+    while b.step() {
+        match reg.code_for_name(names[idx]) {
+            .Some(code) => acc = acc.wrapping_add(code.to_u64()),
+            .None => {}
+        }
+        idx = (idx + 1) % names.len()
+    }
+    acc
+}
+
+/// `PrivateRegistry.code_for_name` over 255 rotating uppercase hits.
+pub fn bench_private_mix_hit(mut b: std.perf.Bencher) -> u64 {
+    let reg = mix_registry()
+    let names = mix_corpus(0)
+    mix_lookup(mut b,reg,names)
+}
+
+/// `PrivateRegistry.code_for_name` over 255 rotating mixed-case hits.
+pub fn bench_private_mix_fold(mut b: std.perf.Bencher) -> u64 {
+    let reg = mix_registry()
+    let names = mix_corpus(1)
+    mix_lookup(mut b,reg,names)
+}
+
+/// `PrivateRegistry.code_for_name` over 255 rotating misses.
+pub fn bench_private_mix_miss(mut b: std.perf.Bencher) -> u64 {
+    let reg = mix_registry()
+    let names = mix_corpus(2)
+    mix_lookup(mut b,reg,names)
+}
