@@ -97,6 +97,26 @@ declare, or a not-ported row without a reason fails the suite. See
   (`CLASS<n>` and `TYPE<n>` for unnamed values), and a leading `;` for
   OPT. It does not print the RDATA; `rr.to_string()` prints the whole
   record.
+- `rr.to_rfc3597()` ports miekg `RFC3597.ToRFC3597`: it returns the record
+  with the same owner, class, TTL and type code and its RDATA replaced by
+  the generic octets of uncompressed `rr.pack(false)` (`.Unknown { code,
+  bytes }`, whose `to_string()` is the RFC 3597 `\# len hex` text with
+  numeric `CLASS<n>` and `TYPE<n>`). Names in the RDATA are uncompressed,
+  a record with no RDATA gives empty bytes, and packing errors propagate
+  as `dns.Error` (an invalid owner or RDATA name is `InvalidName`, RDATA
+  over 65535 octets `TooLarge`). An existing `.Unknown` record is returned
+  with its code and octets unchanged after its owner name and RDATA length
+  are checked, so conversion is idempotent; unknown RDATA is opaque. Known
+  divergences: CAA values and URI targets keep backslash octets as received
+  in the generic bytes, where miekg's repack can reinterpret them (see the
+  record notes below); and for an empty TXT, SPF, AVC or NINFO record (no
+  character strings), miekg's `ToRFC3597` fails with `dns: buffer size too
+  small` (its pack writes a zero byte outside the counted length), while
+  Blood returns empty generic octets. The result for a typed record is only
+  its generic representation: `pack` still refuses `.Unknown` with a typed
+  code (keep the original typed record, or with `g = rr.to_rfc3597()?` use
+  `dns.new_rr(g.to_string())` to decode the generic text back to a typed
+  record).
 - `dns.new_rr(text)` ports miekg `NewRR` for one record: owner, TTL and
   class in either order (`TYPEnnn`, `CLASSnnn`, TTL units such as `1h30m`),
   comments, parentheses and quoted strings, with origin `.` and a default
@@ -1730,8 +1750,7 @@ Record types and their codes. A record is `dns.RR` with its RDATA in
 | `ANY`                          | `dns.Data.Empty`,                     |
 |                                | `dns.empty_data(dns.ANY)`             |
 | `RFC3597`, `RFC3597.*`         | `dns.Data.Unknown` (code and octets)  |
-| `RFC3597.ToRFC3597`            | not ported: a record's octets are     |
-|                                | `rr.data` packed                      |
+| `RFC3597.ToRFC3597`            | `rr.to_rfc3597()`                     |
 | `PrivateRR.*`,                 | not ported: no type registry, no      |
 | `PrivateRdata.*`,              | mutable package state; private types  |
 | `PrivateHandle`,               | come back as `dns.Data.Unknown`       |

@@ -556,6 +556,40 @@ pub fn RR.pack(rr: RR, compress: bool = false) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move e.buf)
 }
 
+/// miekg `RFC3597.ToRFC3597`: return `rr` as its RFC 3597 form, keeping
+/// its owner, class, TTL and type code and replacing its RDATA with the
+/// generic octets of uncompressed `rr.pack(false)`. An `Unknown` record
+/// is returned as it is (after validating its owner name and RDATA
+/// length), so conversion is idempotent. The result of a typed record is
+/// only a representation: `pack` still refuses `Unknown` values whose
+/// code has a typed variant (print the result, or parse its `to_string()`
+/// with `dns.new_rr`, to get a packable typed record back).
+pub fn RR.to_rfc3597(rr: RR) -> RR fails { Error } {
+    match rr.data {
+        .Unknown { code, bytes } => {
+            normalize_name(rr.name)?
+            checked16(bytes.len())?
+            return RR {
+                name: rr.name.clone(),
+                class: rr.class,
+                ttl: rr.ttl,
+                data: .Unknown { code, bytes: bytes.clone() },
+            }
+        }
+        _ => {}
+    }
+    let wire = rr.pack(false)?
+    let (_, header_end) = unpack_domain_name(wire.view_of(),0)?
+    if header_end > wire.len() || wire.len() - header_end < 10 { fail .ShortPacket }
+    let bytes = wire[header_end+10..].to_vec()
+    RR {
+        name: rr.name.clone(),
+        class: rr.class,
+        ttl: rr.ttl,
+        data: .Unknown { code: rr.rtype(), bytes },
+    }
+}
+
 /// Exact length of `m.pack(compress)`, like miekg `Msg.Len`. It fails where
 /// packing fails on the contents, including a single RDATA over 65535
 /// octets; only the total message size is not capped at 64 KiB.

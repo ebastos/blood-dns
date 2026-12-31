@@ -19,6 +19,26 @@ priv fn helper_u32(s: str) -> u32 fails { std.Malformed, std.Overflow } {
     n.to_u32()
 }
 
+priv fn push_rfc3597_row(mut out: std.bytes.Bytes, rr: dns.RR) fails { std.Malformed } {
+    match try rr.to_rfc3597() {
+        .Ok(g) => {
+            out.push_str("ok ")
+            push_text_hex(mut out,g.to_string())
+            out.push_byte(' ')
+            match g.data {
+                .Unknown { bytes, .. } => {
+                    for b in bytes { out.push_hex(b.to_u64(),2,.Lower) }
+                }
+                _ => fail std.Malformed { at: 0 }
+            }
+        }
+        .Err(e) => {
+            out.push_str("err ")
+            out.push_str(error_kind(e))
+        }
+    }
+}
+
 priv fn helper_is_msg(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed } {
     if f.len() != 2 { fail std.Malformed { at: 0 } }
     let w = unhex(f[1])?
@@ -36,12 +56,56 @@ priv fn helper_header(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malform
     push_text_hex(mut out,rr.header_string())
 }
 
+priv fn helper_rfc3597_text(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+    if f.len() != 2 { fail std.Malformed { at: 0 } }
+    match try dns.new_rr(hex_text(f[1])?) {
+        .Ok(.None) => out.push_str("none"),
+        .Ok(.Some(rr)) => push_rfc3597_row(mut out,rr)?,
+        .Err(e) => {
+            out.push_str("parse-err ")
+            push_text_hex(mut out,e.to_string())
+        }
+    }
+}
+
+priv fn msg_records(m: dns.Msg) -> Vec<dns.RR> {
+    let rrs: Vec<dns.RR> = []
+    for rr in m.answer { rrs.push(rr.clone()) }
+    for rr in m.authority { rrs.push(rr.clone()) }
+    for rr in m.additional { rrs.push(rr.clone()) }
+    rrs
+}
+
+priv fn push_msg_rfc3597(mut out: std.bytes.Bytes, rrs: Vec<dns.RR>) fails { std.Malformed } {
+    if rrs.is_empty() { out.push_str("none"); return }
+    for i in 0..rrs.len() {
+        if i > 0 { out.push_byte('\t') }
+        push_rfc3597_row(mut out,rrs[i].clone())?
+    }
+}
+
+priv fn helper_rfc3597_msg(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+    if f.len() != 2 { fail std.Malformed { at: 0 } }
+    let w = unhex(f[1])?
+    match try dns.unpack(w.view_of()) {
+        .Ok(m) => push_msg_rfc3597(mut out,msg_records(m))?,
+        .Err(e) => {
+            out.push_str("unpack-err ")
+            out.push_str(error_kind(e))
+        }
+    }
+}
+
 priv fn helper_op(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
     let op = f[0].clone()
     if op == "is-msg" {
         helper_is_msg(f,mut out)?
     } else if op == "header" {
         helper_header(f,mut out)?
+    } else if op == "to-rfc3597-text" {
+        helper_rfc3597_text(f,mut out)?
+    } else if op == "to-rfc3597-msg" {
+        helper_rfc3597_msg(f,mut out)?
     } else {
         fail std.Malformed { at: 0 }
     }

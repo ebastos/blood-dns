@@ -855,6 +855,63 @@ test "unknown types use RFC 3597 form, with a trailing space when empty" {
     assert h.to_string() == "u.\t1\tCLASS77\tTYPE65281\t\\# 2 ab01"
 }
 
+test "to_rfc3597 packs RDATA uncompressed and keeps the header" {
+    let a = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) }
+    let ga = a.to_rfc3597()?
+    assert ga.name == "example.org." && ga.class == IN && ga.ttl == 60
+    assert ga.data == .Unknown { code: A, bytes: [0xc0u8, 0u8, 2u8, 1u8] }
+    assert ga.to_string() == "example.org.\t60\tCLASS1\tTYPE1\t\\# 4 c0000201"
+    // Converting an Unknown result again returns it unchanged.
+    assert ga.to_rfc3597()? == ga
+
+    let mx = RR { name: "mx.example.", class: CH, ttl: 7, data: .Mx { preference: 10, exchange: "mail.example.org." } }
+    assert mx.to_rfc3597()?.to_string() == "mx.example.\t7\tCLASS3\tTYPE15\t\\# 20 000a046d61696c076578616d706c65036f726700"
+    let ns = RR { name: "n.", data: .Ns("ns.example.org.") }
+    assert ns.to_rfc3597()?.to_string() == "n.\t0\tCLASS1\tTYPE2\t\\# 16 026e73076578616d706c65036f726700"
+
+    // A typed record with no RDATA gives generic bytes with no RDATA.
+    let empty = RR { name: "e.", class: CH, ttl: 0, data: .Empty { code: MX } }
+    let ge = empty.to_rfc3597()?
+    assert ge.data == .Unknown { code: MX, bytes: [] }
+    assert ge.to_string() == "e.\t0\tCLASS3\tTYPE15\t\\# 0 "
+    assert ge.to_rfc3597()? == ge
+    let any = RR { name: ".", class: ANY, data: .Empty { code: ANY } }
+    assert any.to_rfc3597()?.to_string() == ".\t0\tCLASS255\tTYPE255\t\\# 0 "
+
+    let opt = RR { name: ".", class: 1232, ttl: 0x8010, data: .Opt([
+        .Nsid([1u8, 2u8]),
+        .Local { code: 65001, data: [0xabu8] },
+    ]) }
+    assert opt.to_rfc3597()?.to_string() == ".\t32784\tCLASS1232\tTYPE41\t\\# 11 000300020102fde90001ab"
+
+    // Blood packs a CAA value's backslash octet as received.
+    let caa = RR { name: "c.", data: .Caa { flags: 0, tag: "issue", value: [0x5cu8, '0', '6', '5'] } }
+    assert caa.to_rfc3597()?.to_string() == "c.\t0\tCLASS1\tTYPE257\t\\# 11 000569737375655c303635"
+
+    // An Unknown record, including one with a typed code, is unchanged.
+    let u = RR { name: "u.", class: 77, ttl: 1, data: .Unknown { code: 65281, bytes: [0xabu8, 1u8] } }
+    assert u.to_rfc3597()? == u
+    let typed = RR { name: "t.", class: CH, ttl: 2, data: .Unknown { code: A, bytes: [1u8, 2u8, 3u8, 4u8] } }
+    let gt = typed.to_rfc3597()?
+    assert gt == typed && gt.to_string() == "t.\t2\tCLASS3\tTYPE1\t\\# 4 01020304"
+}
+
+test "to_rfc3597 fails on packing errors and bad Unknown headers" {
+    let bad = RR { name: "bad..example.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    assert (match try bad.to_rfc3597() { .Err(.InvalidName) => true, _ => false })
+    let bad_mx = RR { name: "x.", data: .Mx { preference: 1, exchange: "bad..example." } }
+    assert (match try bad_mx.to_rfc3597() { .Err(.InvalidName) => true, _ => false })
+    let bad_unknown = RR { name: "bad..example.", data: .Unknown { code: 65281, bytes: [] } }
+    assert (match try bad_unknown.to_rfc3597() { .Err(.InvalidName) => true, _ => false })
+    let chunk = Vec.filled(255,0x61u8)
+    let chunks: Vec<Vec<u8>> = []
+    for i in 0..257 { chunks.push(chunk.clone()) }
+    let big = RR { name: "big.", data: .Txt(chunks) }
+    assert (match try big.to_rfc3597() { .Err(.TooLarge) => true, _ => false })
+    let huge = RR { name: "big.", data: .Unknown { code: 65281, bytes: Vec.filled(65536,0u8) } }
+    assert (match try huge.to_rfc3597() { .Err(.TooLarge) => true, _ => false })
+}
+
 priv fn edns_query() -> Msg {
     let m = Msg.query(7,"example.org.",MX)
     m.answer.push(RR { name: "example.org.", ttl: 60, data: .Mx { preference: 10, exchange: "mx.example.org." } })
