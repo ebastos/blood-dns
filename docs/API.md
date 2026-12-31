@@ -1869,8 +1869,9 @@ docs/PLAN.md item 6, miekg client names and their Blood names:
 | (none)                         | `dns.Pipeline` (TCP pipelining)       |
 | (none)                         | `client.resolve`, `lookup_host`       |
 
-DNS over TLS waits on a TLS handshake with X.509 verification, SNI and
-ALPN, which Blood 0.0.26's std does not have (see docs/PLAN.md item 6).
+For DNS over TLS queries, use the `dns.dot` tier's `dns.DotTransport`
+or `dns.exchange_dot` with a caller-provided trust store. These are
+client APIs, not a TLS listener or a TLS mode for `dns.Conn`.
 
 ### Resolver and transports API map
 
