@@ -1,0 +1,60 @@
+namespace dns
+
+// Expected owner names come from miekg v1.1.57 and Go's net.LookupPort
+// numeric path; the interop suite compares the same cases directly.
+
+priv fn tlsa_ok(name: str, service: str, network: str) -> str {
+    match try tlsa_name(name,service,network) {
+        .Ok(s) => s
+        .Err(e) => "!${e.to_string()}"
+    }
+}
+
+test "tlsa_name builds _port._network.name and keeps case" {
+    assert tlsa_ok("example.org.","443","tcp") == "_443._tcp.example.org."
+    assert tlsa_ok("Example.ORG.","993","TCP") == "_993._TCP.Example.ORG."
+    assert tlsa_ok(".","443","tcp") == "_443._tcp.."
+    // Numeric services do not check the network, as Go's parsePort path.
+    assert tlsa_ok("example.org.","443","sctp") == "_443._sctp.example.org."
+    assert tlsa_ok("example.org.","443","") == "_443._.example.org."
+    assert tlsa_ok("a\\.b.example.","443","tcp") == "_443._tcp.a\\.b.example."
+}
+
+test "tlsa_name parses ports as Go's numeric net.parsePort" {
+    assert tlsa_ok("example.org.","0","tcp") == "_0._tcp.example.org."
+    assert tlsa_ok("example.org.","65535","tcp") == "_65535._tcp.example.org."
+    assert tlsa_ok("example.org.","+443","tcp") == "_443._tcp.example.org."
+    assert tlsa_ok("example.org.","0443","tcp") == "_443._tcp.example.org."
+    assert tlsa_ok("example.org.","+0","tcp") == "_0._tcp.example.org."
+    // Go's parsePort accepts a sign alone and negative zero as 0.
+    assert tlsa_ok("example.org.","+","tcp") == "_0._tcp.example.org."
+    assert tlsa_ok("example.org.","-","tcp") == "_0._tcp.example.org."
+    assert tlsa_ok("example.org.","-0","tcp") == "_0._tcp.example.org."
+    assert tlsa_ok("example.org.","","tcp") == "_0._tcp.example.org."
+    // Out of range and negative ports fail.
+    for s in ["65536", "999999999999999999999999999999", "-1", "-65535"] {
+        assert tlsa_ok("example.org.",s,"tcp") == "!dns: bad DANE service port"
+    }
+    // Non-decimal text is a named service (or malformed), not numeric.
+    for s in [" 443", "443 ", "0x1bb", "https", "+https", "--1", "4a"] {
+        assert tlsa_ok("example.org.",s,"tcp") == "!dns: bad DANE service port"
+    }
+}
+
+test "tlsa_name requires an FQDN before looking at the service" {
+    for n in ["example.org", "example.org. ", "", "www.example"] {
+        assert tlsa_ok(n,"443","tcp") == "!dns: domain must be fully qualified"
+    }
+    // FQDN wins even with a bad port, as in miekg TLSAName.
+    assert tlsa_ok("example.org","https","tcp") == "!dns: domain must be fully qualified"
+    assert tlsa_ok("example.org","443","tcp") == "!dns: domain must be fully qualified"
+}
+
+test "smimea_name hashes the email and keeps the domain verbatim" {
+    assert smimea_name("test@example.com","example.com") == "973dfe463ec85785f5f95af5ba3906eedb2d931c24e69824a89ea65d._smimecert.example.com"
+    assert smimea_name("Test@Example.COM","Example.COM") == "29d0ad21d90c41ac5541ac60781b726aceb65ea9d2d317129be6c20f._smimecert.Example.COM"
+    assert smimea_name("",".") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b._smimecert.."
+    // Relative and trailing-dot domains are neither changed nor rejected.
+    assert smimea_name("a@b","mail.example.com.") == "7508d8b5018ea640b85269861a101203f0c26900555268e930025dac._smimecert.mail.example.com."
+    assert smimea_name("a@b","") == "7508d8b5018ea640b85269861a101203f0c26900555268e930025dac._smimecert."
+}

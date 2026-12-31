@@ -560,6 +560,19 @@ declare, or a not-ported row without a reason fails the suite. See
   other keys, owners and algorithms, zero key tags, truncated keys,
   DNSKEY keys, unsigned fields, the validity period's ends, 257 or more
   records).
+- DANE (RFC 6698, RFC 8162): `dns.tlsa_name(name, service, network)` and
+  `dns.smimea_name(email, domain)` (miekg `TLSAName`, `SMIMEAName`).
+  `tlsa_name` requires a fully qualified `name` (`.Fqdn`) and a decimal
+  port `0`..`65535` (`.Port`), preserving the case of `name` and the
+  `network` string verbatim in `_<port>._<network>.<name>`. Leading
+  `+`, leading zeros, a sign alone and an empty service follow Go's
+  `net.LookupPort` numeric parser. Named services are not looked up and
+  fail `.Port`, where Go reads the system service database; `network` is
+  not validated on the numeric path, as in Go. `smimea_name` is the first
+  28 octets of SHA-256 of `email` in lower-case hex, then
+  `._smimecert.<domain>`, with `domain` kept verbatim and no FQDN check.
+  `dns.DaneError` prints miekg's wording, including `ErrFqdn` and
+  `ErrSig`.
 - `dns.normalize_name(name)` validates a presentation name and returns its
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
@@ -1724,8 +1737,8 @@ miekg's `Err*` variables and their Blood error variants:
 |                                | has a socket                          |
 | `ErrExtendedRcode`, `ErrRcode` | the `set_rcode` contract (rcode at    |
 |                                | most 0xfff)                           |
-| `ErrFqdn`                      | not applicable: relative names pack   |
-|                                | as absolute                           |
+| `ErrFqdn`                      | `dns.DaneError.Fqdn` (`tlsa_name`     |
+|                                | requires an FQDN)                     |
 | `ErrId`                        | `dns.ConnError.Id`,                   |
 |                                | `dns.Error.Mismatch`                  |
 | `ErrKey`                       | `dns.DnssecError.Key`                 |
@@ -1741,7 +1754,8 @@ miekg's `Err*` variables and their Blood error variants:
 | `ErrSecret`                    | `dns.TsigError.Secret`                |
 | `ErrShortRead`                 | `dns.ConnError.ShortRead`             |
 | `ErrSig`                       | `dns.DnssecError.Sig`,                |
-|                                | `dns.TsigError.Sig`                   |
+|                                | `dns.TsigError.Sig`,                  |
+|                                | `dns.DaneError.Sig`                   |
 | `ErrTime`                      | `dns.TsigError.Time`,                 |
 |                                | `dns.DnssecError.Time`                |
 
@@ -1858,11 +1872,19 @@ Keys, signatures and denial of existence:
 | `HashToString`, `StringToHash` |                                       |
 | `AlgorithmToHash`              | not ported: it gives a Go             |
 |                                | `crypto.Hash`                         |
-| `TLSA.Sign`, `Verify`,         | blocked: no X.509 in std              |
+
+### DANE API map
+
+Certificate associations (RFC 6698, RFC 8162), in the `dns` (names) and
+`dns.dot` (certificates) tiers:
+
+| miekg                          | Blood                                 |
+| ------------------------------ | ------------------------------------- |
+| `TLSA.Sign`, `Verify`,         | blocked: no X.509 access yet          |
 | `SMIMEA.Sign`, `Verify`,       |                                       |
 | `CertificateToDANE`            |                                       |
-| `TLSAName`, `SMIMEAName`       | not ported: they go with the blocked  |
-|                                | DANE helpers                          |
+| `TLSAName`                     | `dns.tlsa_name(name, service, network)` |
+| `SMIMEAName`                   | `dns.smimea_name(email, domain)`      |
 
 ### TSIG and SIG(0) API map
 

@@ -1,0 +1,49 @@
+namespace oracle
+
+// DANE API oracle: one tab-separated case per stdin line, one result per
+// line. Inputs and ok outputs are hex so any UTF-8 text is safe.
+//
+//   tlsa\t<hex name>\t<hex service>\t<hex network>
+//   smimea\t<hex email>\t<hex domain>
+//
+// Out: "ok\t<hex result>" or "err\t<DaneError text>".
+
+priv fn dane_err_text(e: dns.DaneError) -> str { e.to_string() }
+
+priv fn dane_out_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_text_hex(mut out,s)
+    out.to_str() ?? ""
+}
+
+priv fn dane_case(f: Vec<str>) -> str fails { dns.DaneError, std.Malformed } {
+    let cmd = f[0].clone()
+    if cmd == "tlsa" {
+        if f.len() < 4 { fail std.Malformed { at: 0 } }
+        let r = dns.tlsa_name(hex_text(f[1])?,hex_text(f[2])?,hex_text(f[3])?)?
+        "ok\t${dane_out_text(r)}"
+    } else if cmd == "smimea" {
+        if f.len() < 3 { fail std.Malformed { at: 0 } }
+        let r = dns.smimea_name(hex_text(f[1])?,hex_text(f[2])?)
+        "ok\t${dane_out_text(r)}"
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn dane_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(4194304)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let row = try { dane_case(line.split("\t"))? } catch {
+            dns.DaneError.Fqdn => "err\t${dane_err_text(.Fqdn)}",
+            dns.DaneError.Port => "err\t${dane_err_text(.Port)}",
+            dns.DaneError.Selector => "err\t${dane_err_text(.Selector)}",
+            dns.DaneError.Sig => "err\t${dane_err_text(.Sig)}",
+            e => fail e,
+        }
+        out.push_str(row)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
