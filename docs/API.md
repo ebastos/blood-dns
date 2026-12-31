@@ -216,14 +216,24 @@ declare, or a not-ported row without a reason fails the suite. See
   (the owner and the RDATA names on miekg's list lowercased) and
   `dns.canonical_rrset(rrset,orig_ttl,labels)`, the signed RRset wire of
   miekg's `rawSignatureData`: wildcard owner, original TTL, sorted by
-  RDATA, duplicates dropped. Interop (`TestDNSSECHashing`) compares tags,
-  DS records and RRset wire with miekg's `KeyTag`, `ToDS` and a copy of
-  `rawSignatureData` over random records and keys.
+  RDATA, duplicates dropped. `dns.algorithm_to_string` and
+  `dns.string_to_algorithm` port miekg's `AlgorithmToString` and
+  `StringToAlgorithm`; `dns.hash_to_string` and `dns.string_to_hash` port
+  `HashToString` and `StringToHash`. Names match case-sensitively and
+  unknown codes or names give `.None`, where miekg's map lookups give
+  `""` or 0. Interop compares tags, DS records and RRset wire
+  (`TestDNSSECHashing`) with miekg's `KeyTag`, `ToDS` and a copy of
+  `rawSignatureData` over random records and keys, and the lookup tables
+  (`TestTableApiAlgorithmAndHash`) with `AlgorithmToString`,
+  `StringToAlgorithm`, `HashToString` and `StringToHash` across all byte
+  codes.
   Deliberate divergence: digest type 5 is GOST R 34.11-2012 in the IANA
   registry ([RFC 9558](https://www.rfc-editor.org/rfc/rfc9558)), but
   miekg names it `SHA512` and `ToDS` digests it with SHA-512. Blood has
   no `SHA512` and `to_ds(5)` gives `.None`, so no DS that claims GOST but
-  carries SHA-512 is published.
+  carries SHA-512 is published. For the same reason `dns.hash_to_string(5)`
+  and `dns.string_to_hash("SHA512")` give `.None`; DHU and N3U
+  presentation still prints miekg's `SHA512` for hash code 5.
   Known divergences:
   - A 2-octet RSAMD5 key has tag 0 (and DS records with tag 0), where
     miekg panics.
@@ -1876,9 +1886,10 @@ Keys, signatures and denial of existence:
 | `IsRRset`                      | `dns.is_rrset`                        |
 | `NSEC3.Cover`, `Match`         | `rr.nsec3_cover`, `nsec3_match`       |
 | `HashName`                     | `dns.hash_name`                       |
-| `AlgorithmToString`,           | not ported: records print algorithm   |
-| `StringToAlgorithm`,           | numbers, as miekg's text does         |
-| `HashToString`, `StringToHash` |                                       |
+| `AlgorithmToString`            | `dns.algorithm_to_string`             |
+| `StringToAlgorithm`            | `dns.string_to_algorithm`             |
+| `HashToString`                 | `dns.hash_to_string`                  |
+| `StringToHash`                 | `dns.string_to_hash`                  |
 | `AlgorithmToHash`              | not ported: it gives a Go             |
 |                                | `crypto.Hash`                         |
 

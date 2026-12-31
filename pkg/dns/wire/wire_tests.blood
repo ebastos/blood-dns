@@ -360,6 +360,39 @@ test "CERT constants and certificate lookups follow miekg" {
     assert string_to_cert_type("pkix").is_none() && string_to_cert_type("OID ").is_none()
 }
 
+test "algorithm lookups follow miekg names and case" {
+    let expected: [(u8, str); 16] = [
+        (1, "RSAMD5"), (2, "DH"), (3, "DSA"), (5, "RSASHA1"),
+        (6, "DSA-NSEC3-SHA1"), (7, "RSASHA1-NSEC3-SHA1"), (8, "RSASHA256"),
+        (10, "RSASHA512"), (12, "ECC-GOST"), (13, "ECDSAP256SHA256"),
+        (14, "ECDSAP384SHA384"), (15, "ED25519"), (16, "ED448"),
+        (252, "INDIRECT"), (253, "PRIVATEDNS"), (254, "PRIVATEOID"),
+    ]
+    for e in expected {
+        assert algorithm_to_string(e.0) == .Some(e.1.clone())
+        assert string_to_algorithm(e.1) == .Some(e.0)
+    }
+    for code in [0u8, 4, 9, 11, 17, 251, 255] { assert algorithm_to_string(code).is_none() }
+    assert string_to_algorithm("rsasha1").is_none()
+    assert string_to_algorithm("RSASHA256 ").is_none()
+    assert string_to_algorithm("ECC_GOST").is_none()
+}
+
+test "hash lookups follow miekg except digest type 5" {
+    let expected: [(u8, str); 4] = [
+        (1, "SHA1"), (2, "SHA256"), (3, "GOST94"), (4, "SHA384"),
+    ]
+    for e in expected {
+        assert hash_to_string(e.0) == .Some(e.1.clone())
+        assert string_to_hash(e.1) == .Some(e.0)
+    }
+    // Digest type 5 is GOST R 34.11-2012 (RFC 9558), not miekg's SHA512.
+    assert hash_to_string(5).is_none() && string_to_hash("SHA512").is_none()
+    for code in [0u8, 6, 255] { assert hash_to_string(code).is_none() }
+    assert string_to_hash("sha1").is_none() && string_to_hash("SHA256 ").is_none()
+    assert string_to_hash("SHA512 ").is_none() && string_to_hash("sha512").is_none()
+}
+
 test "type names use miekg spellings and unnamed codes print generically" {
     assert type_to_string(A) == "A" && type_to_string(NSAPPTR) == "NSAP-PTR"
     assert type_to_string(0) == "None" && type_to_string(65535) == "Reserved"

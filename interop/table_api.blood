@@ -1,32 +1,53 @@
 namespace oracle
 
 // table_api: one tab-separated case per line, one result line each.
-// - "c <family> <code>": code_to_string / certificate lookup.
-// - "s <family> <name hex>": string_to_code / certificate lookup.
+// - "c <family> <code>": code_to_string lookup, for cert, alg or hash.
+// - "s <family> <name hex>": string_to_code lookup, for cert, alg or hash.
 priv fn table_api_u16(s: str) -> u16 fails { std.Malformed, std.Overflow } {
     let n = num(s)?
     if n <= 0xffff { return n.to_u16() }
     fail std.Overflow {}
 }
 
-priv fn table_api_code(family: str, code: u16) -> str fails { std.Malformed } {
-    if family == "cert" {
-        return match dns.cert_type_to_string(code) {
-            .Some(s) => s,
-            .None => "-",
-        }
+priv fn table_api_option_name(name: Option<str>) -> str {
+    match name {
+        .Some(s) => s.clone(),
+        .None => "-",
     }
+}
+
+priv fn table_api_option_code16(code: Option<u16>) -> str {
+    match code {
+        .Some(c) => "$c",
+        .None => "-",
+    }
+}
+
+priv fn table_api_option_code8(code: Option<u8>) -> str {
+    if code is .Some(c) { "$c" } else { "-" }
+}
+
+priv fn table_api_byte(code: u16) -> u8 fails { std.Malformed } {
+    if code <= 255 { return code.to_u8() }
     fail std.Malformed { at: 0 }
 }
 
-priv fn table_api_name(family: str, name: str) -> str fails { std.Malformed } {
-    if family == "cert" {
-        return match dns.string_to_cert_type(name) {
-            .Some(c) => "$c",
-            .None => "-",
-        }
+priv fn table_api_code(family: str, code: u16) -> str fails { std.Malformed } {
+    match family {
+        "cert" => table_api_option_name(dns.cert_type_to_string(code)),
+        "alg" => table_api_option_name(dns.algorithm_to_string(table_api_byte(code)?)),
+        "hash" => table_api_option_name(dns.hash_to_string(table_api_byte(code)?)),
+        _ => fail std.Malformed { at: 0 },
     }
-    fail std.Malformed { at: 0 }
+}
+
+priv fn table_api_name(family: str, name: str) -> str fails { std.Malformed } {
+    match family {
+        "cert" => table_api_option_code16(dns.string_to_cert_type(name)),
+        "alg" => table_api_option_code8(dns.string_to_algorithm(name)),
+        "hash" => table_api_option_code8(dns.string_to_hash(name)),
+        _ => fail std.Malformed { at: 0 },
+    }
 }
 
 priv fn table_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {

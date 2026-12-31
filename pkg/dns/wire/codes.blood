@@ -338,3 +338,34 @@ pub fn cert_type_to_string(cert_type: u16) -> Option<str> { name_of(CERT_TYPE_NA
 
 /// miekg `StringToCertType`. Names match case-sensitively, as miekg's map.
 pub fn string_to_cert_type(name: str) -> Option<u16> { code_of(CERT_TYPE_NAMES,name) }
+
+/// miekg `AlgorithmToString`. Unknown codes give `.None`, where miekg's
+/// map lookup gives the empty string.
+pub fn algorithm_to_string(algorithm: u8) -> Option<str> { name_of(ALGORITHM_NAMES,algorithm.to_u16()) }
+
+/// miekg `StringToAlgorithm`. Names match case-sensitively, as miekg's map.
+pub fn string_to_algorithm(name: str) -> Option<u8> {
+    match code_of(ALGORITHM_NAMES,name) {
+        .Some(code) => .Some(code.to_u8()),
+        .None => .None,
+    }
+}
+
+/// miekg `HashToString`, omitting digest type 5: IANA registers it as GOST
+/// R 34.11-2012 (RFC 9558), not miekg's `SHA512`, which this package does
+/// not assign to DS digest type 5. Unknown codes give `.None`, where
+/// miekg's map lookup gives the empty string.
+pub fn hash_to_string(hash: u8) -> Option<str> {
+    if hash == 5 { return .None }
+    name_of(HASH_NAMES,hash.to_u16())
+}
+
+/// miekg `StringToHash`, omitting `SHA512` for digest type 5 as
+/// `hash_to_string` does. Names match case-sensitively, as miekg's map.
+pub fn string_to_hash(name: str) -> Option<u8> {
+    if name == "SHA512" { return .None }
+    match code_of(HASH_NAMES,name) {
+        .Some(code) => .Some(code.to_u8()),
+        .None => .None,
+    }
+}
