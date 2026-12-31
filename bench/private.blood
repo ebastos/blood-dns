@@ -73,9 +73,8 @@ priv fn pvbench_bytes(n: u64) -> Vec<u8> {
     b.to_vec()
 }
 
-// One single-answer message: ID 7, root owner, IN, TTL 0, TYPE65280, and
-// `n` 'a' octets of RDATA.
-priv fn pvbench_wire(n: u64) -> Vec<u8> {
+// The fixed single-answer header: ID 7, root owner, counts (1 answer).
+priv fn pvbench_wire_prefix() -> Vec<u8> {
     let w: Vec<u8> = []
     w.push(0); w.push(7)
     w.push(0); w.push(0)
@@ -84,6 +83,13 @@ priv fn pvbench_wire(n: u64) -> Vec<u8> {
     w.push(0); w.push(0)
     w.push(0); w.push(0)
     w.push(0)
+    w
+}
+
+// One single-answer message: ID 7, root owner, IN, TTL 0, TYPE65280, and
+// `n` 'a' octets of RDATA.
+priv fn pvbench_wire(n: u64) -> Vec<u8> {
+    let w = pvbench_wire_prefix()
     let code = PRIVATE_BENCH_CODE
     w.push((code >> 8).to_u8())
     w.push((code & 0xff).to_u8())
@@ -166,22 +172,31 @@ pub fn bench_private_pack_256(mut b: std.perf.Bencher) -> u64 { pvbench_pack(mut
 /// `Msg.pack` of an unpacked private record with 4096 RDATA octets.
 pub fn bench_private_pack_4096(mut b: std.perf.Bencher) -> u64 { pvbench_pack(mut b,PRIVATE_BENCH_SIZE_4096) }
 
-priv fn pvbench_zone_parse(mut b: std.perf.Bencher, n: u64) -> u64 {
-    let text = pvbench_zone_text(n)
-    let reg = pvbench_registry()
+priv fn pvbench_zone_ttl_sum(text: str, reg: dns.PrivateRegistry) -> u64 {
+    let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
     let acc: u64 = 0u64
-    while b.step() {
-        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
-        let more = true
-        while more {
-            match try zp.next() {
-                .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
-                .Ok(.None) => more = false,
-                .Err(_) => more = false,
-            }
+    let more = true
+    while more {
+        match try zp.next() {
+            .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
+            .Ok(.None) => more = false,
+            .Err(_) => more = false,
         }
     }
     acc
+}
+
+priv fn pvbench_zone_loop(mut b: std.perf.Bencher, text: str) -> u64 {
+    let reg = pvbench_registry()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(pvbench_zone_ttl_sum(text,reg))
+    }
+    acc
+}
+
+priv fn pvbench_zone_parse(mut b: std.perf.Bencher, n: u64) -> u64 {
+    pvbench_zone_loop(mut b,pvbench_zone_text(n))
 }
 
 /// Parse a private zone record with a 16-octet text RDATA.
@@ -194,21 +209,7 @@ pub fn bench_private_zone_parse_256(mut b: std.perf.Bencher) -> u64 { pvbench_zo
 pub fn bench_private_zone_parse_4096(mut b: std.perf.Bencher) -> u64 { pvbench_zone_parse(mut b,PRIVATE_BENCH_SIZE_4096) }
 
 priv fn pvbench_zone_scale(mut b: std.perf.Bencher, count: u64) -> u64 {
-    let text = pvbench_zone_records_text(count)
-    let reg = pvbench_registry()
-    let acc: u64 = 0u64
-    while b.step() {
-        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
-        let more = true
-        while more {
-            match try zp.next() {
-                .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
-                .Ok(.None) => more = false,
-                .Err(_) => more = false,
-            }
-        }
-    }
-    acc
+    pvbench_zone_loop(mut b,pvbench_zone_records_text(count))
 }
 
 /// Parse a 100-record private zone.
