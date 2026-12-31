@@ -126,7 +126,7 @@ priv fn dot_srv_serve(
 // outcome line per connection, "ok <replies>" or "err <TransportError
 // label>". A setup failure prints "!setup ...".
 pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
-    fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, tls.Error } {
+    fails { std.sys.IoError } {
     let (count, timeout_ms, max_queries) = dot_srv_args()
     let server_tls = match dot_srv_tls_context() {
         .Ok(s) => s

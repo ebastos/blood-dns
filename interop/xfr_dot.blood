@@ -59,7 +59,7 @@ priv fn xfr_dot_open(addr: std.sys.SocketAddr, name: str, move roots: tls.TrustS
 
 priv fn xfr_dot_case(f: Vec<str>, addr: std.sys.SocketAddr, name: str, move roots: tls.TrustStore) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    fails { dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
     let input = xfr_dot_parse(f)?
     let ring = dns.TsigKeyring.new()
     defer ring.wipe()
@@ -84,7 +84,7 @@ priv fn xfr_dot_case(f: Vec<str>, addr: std.sys.SocketAddr, name: str, move root
 
 priv fn xfr_dot_lines(input: str, addr: std.sys.SocketAddr, name: str, roots: tls.TrustStore) -> std.bytes.Bytes
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    fails { dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
         if line.is_empty() { continue }

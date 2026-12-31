@@ -112,8 +112,8 @@ priv fn dot_out_attempt(
     timeout_ms: u32,
     t: dns.Transfer,
     mode: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    let ring = dot_out_ring() catch { _ => { std.sys.Net.close_quiet(move fd); return "err ring" } }
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, dns.TransferError } {
+    let ring = dot_out_ring() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
     defer ring.wipe()
     let served = provide { dns.TsigProvider.Keyring(ring) } {
         dns.serve_dot_xfr_connection(server_tls,move fd,timeout_ms,t,{ q, i => dot_out_envelope(q,i,mode.clone()) }) catch {
@@ -124,7 +124,19 @@ priv fn dot_out_attempt(
             dns.TransferError.TooManyRecords => return "err TooManyRecords",
             dns.Error.TooLarge => return "err TooLarge",
             dns.TsigError.Sig | dns.TsigError.Time | dns.TsigError.KeyAlg | dns.TsigError.NoSig | dns.TsigError.Auth | dns.TsigError.NotLast | dns.TsigError.Secret | dns.TsigError.BadKey => return "err tsig",
-            _ => return "err other",
+            dns.TransportError.Wire { .. } => return "err wire",
+            dns.TransportError.Io { .. } => return "err io",
+            dns.TransportError.Random => return "err random",
+            dns.TransportError.Mismatch => return "err mismatch",
+            dns.TransportError.NoServers => return "err noservers",
+            dns.TransportError.Unsupported { .. } => return "err unsupported",
+            dns.TransportError.Http { .. } => return "err http",
+            dns.TransportError.BadServerName { .. } => return "err bad name",
+            dns.TransportError.Response { .. } => return "err response",
+            dns.TransportError.CnameLoop { .. } => return "err cname loop",
+            dns.TransportError.InvalidText { .. } => return "err invalid text",
+            dns.TransportError.Canceled => return "err canceled",
+            e => fail e,
         }
     }
     "ok $served"
@@ -138,10 +150,10 @@ priv fn dot_out_serve(
     t: dns.Transfer,
     mode: str,
 ) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError } {
+    fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, dns.TransferError } {
     for _ in 0..count {
         let fd = std.sys.Net.accept(listener)?
-        let outcome = dot_out_attempt(server_tls,move fd,timeout_ms,t,mode.clone())
+        let outcome = dot_out_attempt(server_tls,move fd,timeout_ms,t,mode)?
         std.sys.Stdio.write_out("$outcome\n")?
     }
 }
@@ -183,7 +195,7 @@ priv fn dot_out_args() -> DotOutArgs needs { std.sys.Env } {
 }
 
 pub fn dot_out_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
-    fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, dns.TsigError, tls.Error } {
+    fails { std.sys.IoError, dns.ConnError, dns.Error, dns.TsigError, dns.TransferError } {
     let a = dot_out_args()
     let server_tls = match dot_srv_open_tls(a.cert_path,a.key_path,a.server_name) {
         .Ok(s) => s
