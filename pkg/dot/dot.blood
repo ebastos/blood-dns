@@ -447,6 +447,134 @@ priv fn dot_server_close(move stream: tls.io.Stream, mut poller: std.sys.Poller,
     dot_shutdown(move stream,mut poller,dot_idle_deadline(idle_ms))
 }
 
+// Close an XFR stream gracefully within both the idle close window and
+// the whole-transfer deadline, whichever ends first.
+priv fn dot_xfr_close(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    idle_ms: u64,
+    transfer_deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let idle_deadline = dot_idle_deadline(idle_ms)
+    let close_deadline = if idle_deadline < transfer_deadline { idle_deadline } else { transfer_deadline }
+    dot_shutdown(move stream,mut poller,close_deadline)
+}
+
+// The TSIG state of a verified transfer request: the response key,
+// pinned key, running MAC and whether replies are timers-only.
+priv struct DotXfrOut {
+    sign: Option<(str, str, u16)>,
+    pin: Option<TsigPin>,
+    mac: Vec<u8>,
+    timers_only: bool,
+}
+
+// The most records one uncompressed reply message can hold.
+priv const DOT_XFR_MAX_RECORDS: u64 = (65535-12)/11
+
+// Raise a transfer failure as the same typed error.
+priv fn dot_xfr_raise(move f: TransferFailure) fails { std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    match f {
+        .Io(e) => fail e
+        .Conn(e) => fail e
+        .Dns(e) => fail e
+        .Tsig(e) => fail e
+        .Transfer(e) => fail e
+    }
+}
+
+// Verify the original request wire's TSIG before any handler runs. A
+// signed request must verify with a zero TSIG error and valid time, and
+// the verified record supplies the response pin, key tuple and MAC; an
+// unsigned request returns `.None` so the caller can refuse it, and a
+// TSIG that is not last fails `NotLast`. On any failure the stream is
+// closed and the TSIG or unpack error is returned.
+priv fn dot_xfr_verify(
+    move stream: tls.io.Stream,
+    wire: [u8],
+    q: Msg,
+) -> (tls.io.Stream, Option<DotXfrOut>) needs { std.sys.Net, tls.Tls, dns.TsigProvider, std.sys.Clock }
+    fails { TransportError, Error, TsigError } {
+    let any_tsig = false
+    for i in 0..q.additional.len() {
+        if q.additional[i].rtype() == TSIG { any_tsig = true }
+    }
+    match q.tsig() {
+        .Some(_rr) => {
+            let verified_rr = tsig_verify_with(wire,[],false,now_seconds()) catch {
+                e => { stream.close(); fail e }
+            }
+            let t = RR.tsig(verified_rr) ?? { stream.close(); fail TsigError.NotLast }
+            // RFC 8945: tsig_verify_with checks the MAC and time but not
+            // the TSIG error field. A request carrying a nonzero error
+            // (BADTIME, BADKEY, ...) is not authenticated for transfer.
+            if t.error != 0 { stream.close(); fail TsigError.Auth }
+            let pin = TsigPin.of(verified_rr)
+            let sign: Option<(str, str, u16)> = .Some((verified_rr.name.clone(),t.algorithm.clone(),t.fudge))
+            let out = DotXfrOut { sign, pin: .Some(pin), mac: t.mac.clone(), timers_only: false }
+            (stream,.Some(out))
+        }
+        .None => {
+            if any_tsig { stream.close(); fail TsigError.NotLast }
+            (stream,.None)
+        }
+    }
+}
+
+// Sign one reply message (or pack it unsigned when there was no TSIG;
+// an unsigned reply is only ever the REFUSED to an unsigned request) and
+// return its wire. On failure closes the stream.
+priv fn dot_xfr_sign(
+    move stream: tls.io.Stream,
+    move o: Option<DotXfrOut>,
+    mut m: Msg,
+) -> (tls.io.Stream, Option<DotXfrOut>, Vec<u8>) needs { std.sys.Net, tls.Tls, dns.TsigProvider, std.sys.Clock }
+    fails { TransportError, Error, TsigError } {
+    match move o {
+        .Some(found) => {
+            let out = move found
+            let parts = out.sign.clone() ?? { stream.close(); fail TsigError.Refused }
+            let (name, alg, fudge) = parts
+            let pin = out.pin.clone() ?? { stream.close(); fail TsigError.Refused }
+            m.set_tsig(name,alg,fudge,0)
+            let signed = provide { dns.TsigProvider.Pinned(pin) } {
+                m.tsig_generate_with(out.mac.view_of(),out.timers_only,now_seconds())?
+            } catch {
+                e => { stream.close(); fail e }
+            }
+            let (wire, next_mac) = signed
+            out.mac = next_mac
+            out.timers_only = true
+            (stream,.Some(out),wire)
+        }
+        .None => {
+            let wire = m.pack() catch {
+                e => { stream.close(); fail e }
+            }
+            (stream,.None,wire)
+        }
+    }
+}
+
+// Sign, frame and write one reply under `deadline_ns`.
+priv fn dot_xfr_write(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+    move o: Option<DotXfrOut>,
+    mut m: Msg,
+) -> (tls.io.Stream, Option<DotXfrOut>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    let (signed, next_out, wire) = dot_xfr_sign(stream,move o,mut m)?
+    if wire.len() > 65535 { signed.close(); fail Error.TooLarge }
+    let frame = std.bytes.Bytes.with_capacity(wire.len()+2)
+    frame.push_u16_be(wire.len().to_u16())
+    frame.push_bytes(wire.view_of())
+    let written = dot_write_all(signed,mut poller,deadline_ns,frame.view_of())?
+    let flushed = dot_flush_stream(written,mut poller,deadline_ns)?
+    (flushed,next_out)
+}
+
 // The shared server loop over one accepted TLS connection. The
 // handler receives the connection metadata alongside each query.
 priv fn dot_serve_meta(
@@ -531,6 +659,233 @@ pub fn serve_dot_connection_with_meta(
     max_queries: u64 = 0,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
     dot_serve_meta(server,move fd,timeout_ms,handler,max_queries)?
+}
+
+// Establish the TLS handshake and require exact ALPN "dot" before any
+// query is read or handler runs.
+priv fn dot_xfr_prepare(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+) -> (std.sys.Poller, tls.io.Stream, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let (poller, stream, idle_ms, _limit) = dot_server_begin(server,move fd,timeout_ms,1)?
+    let live = match stream.alpn() {
+        .Some(proto) => if proto == "dot" {
+            stream
+        } else {
+            stream.close()
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Protocol { detail: "DoT XFR requires ALPN \"dot\"" }
+        }
+        .None => {
+            stream.close()
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Protocol { detail: "DoT XFR requires ALPN \"dot\"" }
+        }
+    }
+    (poller,live,idle_ms)
+}
+
+// Resolve a transfer's defaulted limits and its whole-transfer deadline.
+priv fn dot_xfr_limits(t: Transfer) -> (u64, u64, u64) needs { std.sys.Clock } {
+    let max_messages = if t.max_messages == 0 { TRANSFER_MAX_MESSAGES } else { t.max_messages }
+    let max_records = if t.max_records == 0 { TRANSFER_MAX_RECORDS } else { t.max_records }
+    let transfer_ms = if t.timeout_ms == 0 { TRANSFER_TIMEOUT_MS } else { t.timeout_ms }
+    let transfer_deadline = std.u64.saturating_add(std.sys.Clock.now(),std.u64.saturating_mul(transfer_ms,1000000))
+    (max_messages,max_records,transfer_deadline)
+}
+
+// The deadline for one XFR operation: the idle window capped by the
+// whole-transfer deadline.
+priv fn dot_xfr_deadline(idle_ms: u64, transfer_deadline: u64) -> u64 needs { std.sys.Clock } {
+    let idle_deadline = dot_idle_deadline(idle_ms)
+    if idle_deadline < transfer_deadline { idle_deadline } else { transfer_deadline }
+}
+
+// Build one authoritative reply envelope message.
+priv fn dot_xfr_reply(query: Msg, rr: Vec<RR>) -> Msg {
+    let reply = Msg { id: query.id }
+    reply.set_reply(query)
+    reply.flags = reply.flags | AA
+    reply.answer = rr.clone()
+    reply
+}
+
+// Shared immutable transfer context plus the mutable envelope counters.
+priv struct DotXfrState {
+    idle_ms: u64,
+    transfer_deadline: u64,
+    max_messages: u64,
+    max_records: u64,
+    query: Msg,
+    sent: u64,
+    records: u64,
+}
+
+// Send a REFUSED and close gracefully within the transfer deadline.
+priv fn dot_xfr_refuse(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    st: DotXfrState,
+    move out: Option<DotXfrOut>,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    let refused = Msg.reply(st.query.clone(),REFUSED)
+    let write_deadline = dot_xfr_deadline(st.idle_ms,st.transfer_deadline)
+    let (answered, _) = dot_xfr_write(stream,mut poller,write_deadline,move out,mut refused)?
+    dot_xfr_close(move answered,mut poller,st.idle_ms,st.transfer_deadline)
+    1
+}
+
+// Validate one handler envelope, build its reply, write it and advance
+// the stream state.
+priv fn dot_xfr_one(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut st: DotXfrState,
+    env: Envelope,
+    move out: Option<DotXfrOut>,
+) -> (tls.io.Stream, Option<DotXfrOut>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    if st.sent >= st.max_messages { stream.close(); fail TransferError.TooManyMessages }
+    if env.rr.len() > DOT_XFR_MAX_RECORDS { stream.close(); fail Error.TooLarge }
+    let total = std.u64.saturating_add(st.records,env.rr.len())
+    if total > st.max_records { stream.close(); fail TransferError.TooManyRecords }
+    let reply = dot_xfr_reply(st.query.clone(),env.rr.clone())
+    let write_deadline = dot_xfr_deadline(st.idle_ms,st.transfer_deadline)
+    let (flushed, next_out) = dot_xfr_write(stream,mut poller,write_deadline,move out,mut reply)?
+    st.sent = st.sent + 1
+    st.records = total
+    (flushed,next_out)
+}
+
+// Run the bounded signed-envelope stream for a verified request.
+priv fn dot_xfr_loop(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut st: DotXfrState,
+    move out: Option<DotXfrOut>,
+    handler: (Msg, u64) -> Option<Envelope>,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    loop (cur: tls.io.Stream = stream) {
+        let step_deadline = dot_xfr_deadline(st.idle_ms,st.transfer_deadline)
+        let checking = dot_stream_live(cur,step_deadline)?
+        let env_opt = handler(st.query.clone(),st.sent)
+        let after = dot_stream_live(checking,step_deadline)?
+        let .Some(env) = env_opt else {
+            if st.sent == 0 {
+                return dot_xfr_refuse(after,mut poller,st,move out)?
+            }
+            dot_xfr_close(move after,mut poller,st.idle_ms,st.transfer_deadline)
+            return st.sent
+        }
+        if env.error is .Some(f) { after.close(); dot_xfr_raise(f.clone())?; return st.sent }
+        let (next, next_out) = dot_xfr_one(after,mut poller,mut st,env,move out)?
+        out = next_out
+        continue(next)
+    }
+    st.sent
+}
+
+// Dispatch a verified signed request, or refuse an unsigned request
+// with an unsigned REFUSED without running the handler.
+priv fn dot_xfr_stream(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut st: DotXfrState,
+    move out: Option<DotXfrOut>,
+    handler: (Msg, u64) -> Option<Envelope>,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    if out.is_none() {
+        return dot_xfr_refuse(stream,mut poller,st,.None)?
+    }
+    dot_xfr_loop(stream,mut poller,mut st,out,handler)?
+}
+
+/// Serve one already-accepted TCP connection as a single-request scoped
+/// XFR-over-TLS endpoint (AXFR or IXFR over DNS over TLS; a Blood extra).
+/// RFC 9103 section 7.5 (https://www.rfc-editor.org/rfc/rfc9103.html#section-7.5)
+/// permits mTLS or an IP ACL combined with TSIG or SIG(0). This profile
+/// does not use mTLS identity, so the caller must enforce an explicit
+/// peer-IP ACL on the accepted connection before this call, and this API
+/// requires TSIG for the request. `fd` arrives raw before the TLS
+/// handshake, the entrypoint exposes no peer address or peer-certificate
+/// identity, has no accept loop, never provides a default public
+/// transfer path, and must not be treated as an already-authenticated
+/// TLS socket. The caller's `tls.Server` and `dns.TsigProvider` must
+/// apply an explicit identity-bound key policy (for example a `Pinned`
+/// key or a keyring mapping authorized owners/algorithms, because a
+/// bare `Hmac` provider accepts any owner), and `handler` must authorize
+/// both the zone and the verified key. `server` is the caller's TLS
+/// server context (built with `tls.Tls.open_server`; no certificate
+/// files are loaded here); the caller should offer ALPN `dot`, and the
+/// negotiated ALPN is required to be exactly `dot` before any query is
+/// read or handler runs (missing or other ALPN closes the connection and
+/// fails `Protocol`). After the TLS 1.3 handshake one RFC 7858 framed
+/// AXFR or IXFR request is read; `TransferState.check` requires the
+/// question type and IXFR authority SOA. This API requires TSIG: the
+/// original request wire must carry a last TSIG record that verifies
+/// with the caller's `dns.TsigProvider`, has a zero TSIG error and a
+/// valid time, before `handler` is called; the verified record
+/// supplies the response key, pin and MAC. An unsigned request never
+/// reaches `handler` and gets an unsigned REFUSED; a malformed,
+/// misordered or invalid TSIG (including a nonzero TSIG error) closes the
+/// connection and fails the typed `Error` or `TsigError` without a
+/// handler call. `handler(query, index)` authorizes and filters the
+/// request by zone and TSIG key (returning `.None` at index 0 sends a
+/// REFUSED signed under the verified request key and ends the connection;
+/// returning `.None` after an envelope ends the transfer cleanly). It
+/// receives the decoded query and the zero-based index of the envelope to
+/// produce, and runs synchronously: it cannot be preempted, and its
+/// deadline is checked before it starts and when it returns. One
+/// invocation may return one bounded [[Envelope]] whose records are sent
+/// as one uncompressed reply message, signed and chained from the
+/// verified request MAC (timers-only after the first message). Every
+/// response after a signed request remains signed, with no unsigned
+/// downgrade. `Transfer.timeout_ms` bounds the whole transfer from the
+/// request and `Transfer.max_messages` / `Transfer.max_records` bound the
+/// stream; `timeout_ms` bounds the handshake, reading the request, each
+/// handler invocation on return and each write. The handler must produce
+/// at most 5956 records per envelope and each packed reply must fit
+/// 65535 octets; otherwise the connection closes with `Error.TooLarge` or
+/// `TransferError.TooManyRecords` / `TooManyMessages`. Graceful close
+/// uses the smaller of the idle close window and the transfer deadline.
+/// Failures are `Io`, `Random`, `Timeout`, `Tls`, `Wire`, `Protocol`,
+/// `Error`, `TsigError`, `ConnError` or `TransferError`; the fd is closed
+/// on every path. Returns the number of response messages written (a
+/// REFUSED counts one).
+pub fn serve_dot_xfr_connection(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    t: Transfer,
+    handler: (Msg, u64) -> Option<Envelope>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider }
+    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    let (poller, live, idle_ms) = dot_xfr_prepare(server,move fd,timeout_ms)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let deadline_ns = dot_idle_deadline(idle_ms)
+    let (after_read, frame) = dot_server_read_frame(live,mut poller,mut plain,deadline_ns)?
+    let .Some(total) = frame else {
+        dot_server_close(move after_read,mut poller,idle_ms)
+        return 0
+    }
+    let (ready, query) = dot_server_query(after_read,plain.view_of()[2..total])?
+    let (verified, out) = dot_xfr_verify(ready,plain.view_of()[2..total],query.clone())?
+    let live = dot_stream_live(verified,deadline_ns)?
+    plain.consume(total)
+    TransferState.check(query) catch { e => { live.close(); fail e } }
+    let (max_messages, max_records, transfer_deadline) = dot_xfr_limits(t)
+    let st = DotXfrState { idle_ms, transfer_deadline, max_messages, max_records, query, sent: 0, records: 0 }
+    dot_xfr_stream(live,mut poller,mut st,out,handler)?
 }
 
 /// Accept one TCP connection from `listener`, then serve it with

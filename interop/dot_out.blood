@@ -1,0 +1,207 @@
+namespace oracle
+
+// Server-side XFR-over-TLS oracle: the Blood single-request AXFR/IXFR
+// over DoT entrypoint (dns.serve_dot_xfr_connection) driven by Go's
+// crypto/tls and miekg/dns transfer client, including TSIG admission,
+// ALPN admission, bounded AXFR/IXFR envelopes and limit failures.
+
+priv const DOT_OUT_SECRET: str = "pRZgBrBvI4NAHZYhxmhs/Q=="
+priv const DOT_OUT_KEY2: str = "NoTCJU+DMqFWywaPyxSijrDEA/eC3nK0xi3AMEZuPVk="
+
+priv fn dot_out_ring() -> dns.TsigKeyring fails { dns.TsigError, dns.Error } {
+    let ring = dns.TsigKeyring.new()
+    let key = dns.TsigKey.from_base64(DOT_OUT_SECRET) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("key.",dns.HMAC_SHA256,move key) catch {
+        e => { ring.wipe(); fail e }
+    }
+    let key2 = dns.TsigKey.from_base64(DOT_OUT_KEY2) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring.add("key2.",dns.HMAC_SHA256,move key2) catch {
+        e => { ring.wipe(); fail e }
+    }
+    ring
+}
+
+priv fn dot_out_soa(serial: u32) -> dns.RR {
+    dns.RR {
+        name: "example.",
+        ttl: 300,
+        data: .Soa(dns.Soa { ns: "ns.example.", mbox: "admin.example.", serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }),
+    }
+}
+
+priv fn dot_out_a(name: str) -> dns.RR {
+    dns.RR { name: name.clone(), ttl: 300, data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+}
+
+priv fn dot_out_many(name: str, count: u64) -> Vec<dns.RR> {
+    let rr: Vec<dns.RR> = []
+    for _ in 0..count { rr.push(dot_out_a(name)) }
+    rr
+}
+
+priv fn dot_out_env(rr: Vec<dns.RR>) -> Option<dns.Envelope> {
+    .Some(dns.Envelope { rr: rr.clone(), error: .None })
+}
+
+priv fn dot_out_at(i: u64, want: u64, rr: Vec<dns.RR>) -> Option<dns.Envelope> {
+    if i == want { dot_out_env(rr) } else { .None }
+}
+
+// The handler authorizes the example. zone and the verified key. only;
+// key2. is held by the keyring but is not authorized for a transfer.
+priv fn dot_out_allowed(q: dns.Msg) -> bool {
+    if q.question.len() != 1 { return false }
+    if dns.canonical_name(q.question[0].name) != "example." { return false }
+    match q.tsig() {
+        .Some(rr) => dns.canonical_name(rr.name) == "key.",
+        .None => false,
+    }
+}
+
+priv fn dot_out_qser(q: dns.Msg) -> u32 {
+    if q.authority.len() == 0 { return 0 }
+    match q.authority[0].data {
+        .Soa(s) => s.serial,
+        _ => 0,
+    }
+}
+
+priv fn dot_out_ixfr(q: dns.Msg, i: u64) -> Option<dns.Envelope> {
+    let qser = dot_out_qser(q)
+    if qser >= 5 { return dot_out_at(i,0,[dot_out_soa(5)]) }
+    if i == 0 {
+        let rr: Vec<dns.RR> = [
+            dot_out_soa(5),
+            dot_out_soa(qser),
+            dot_out_a("deleted.example."),
+            dot_out_soa(5),
+            dot_out_a("added.example."),
+        ]
+        return dot_out_env(rr)
+    }
+    dot_out_at(i,1,[dot_out_soa(5)])
+}
+
+priv fn dot_out_axfr(i: u64) -> Option<dns.Envelope> {
+    if i == 0 { return dot_out_env([dot_out_soa(5),dot_out_a("a.example.")]) }
+    if i == 1 { return dot_out_env([dot_out_a("b.example.")]) }
+    dot_out_at(i,2,[dot_out_soa(5)])
+}
+
+priv fn dot_out_oversize(mode: str, i: u64) -> Option<dns.Envelope> {
+    if i > 0 { return .None }
+    let name: str = if mode == "huge" { "huge.example." } else { "big.example." }
+    let count: u64 = if mode == "huge" { 6000 } else { 3000 }
+    dot_out_env(dot_out_many(name,count))
+}
+
+priv fn dot_out_envelope(q: dns.Msg, i: u64, mode: str) -> Option<dns.Envelope> {
+    if !dot_out_allowed(q) { return .None }
+    if mode == "huge" || mode == "big" { return dot_out_oversize(mode,i) }
+    if q.question[0].qtype == dns.IXFR { return dot_out_ixfr(q,i) }
+    dot_out_axfr(i)
+}
+
+priv fn dot_out_attempt(
+    server_tls: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    t: dns.Transfer,
+    mode: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let ring = dot_out_ring() catch { _ => { std.sys.Net.close_quiet(move fd); return "err ring" } }
+    defer ring.wipe()
+    let served = provide { dns.TsigProvider.Keyring(ring) } {
+        dns.serve_dot_xfr_connection(server_tls,move fd,timeout_ms,t,{ q, i => dot_out_envelope(q,i,mode.clone()) }) catch {
+            dns.TransportError.Timeout => return "err timeout",
+            dns.TransportError.Protocol { .. } => return "err protocol",
+            dns.TransportError.Tls { .. } => return "err tls",
+            dns.TransferError.TooManyMessages => return "err TooManyMessages",
+            dns.TransferError.TooManyRecords => return "err TooManyRecords",
+            dns.Error.TooLarge => return "err TooLarge",
+            dns.TsigError.Sig | dns.TsigError.Time | dns.TsigError.KeyAlg | dns.TsigError.NoSig | dns.TsigError.Auth | dns.TsigError.NotLast | dns.TsigError.Secret | dns.TsigError.BadKey => return "err tsig",
+            _ => return "err other",
+        }
+    }
+    "ok $served"
+}
+
+priv fn dot_out_serve(
+    listener: std.os.Fd,
+    server_tls: tls.Server,
+    count: u64,
+    timeout_ms: u32,
+    t: dns.Transfer,
+    mode: str,
+) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError } {
+    for _ in 0..count {
+        let fd = std.sys.Net.accept(listener)?
+        let outcome = dot_out_attempt(server_tls,move fd,timeout_ms,t,mode.clone())
+        std.sys.Stdio.write_out("$outcome\n")?
+    }
+}
+
+// dot-out <cert.pem> <key.pem> <count> <timeout_ms> <max_messages>
+// <max_records> <transfer_timeout_ms> [mode] [server_name]: listen on
+// loopback, print the port on a line, then accept `count` connections
+// and pass each accepted fd straight to dns.serve_dot_xfr_connection
+// (the caller owns the pre-authorization policy; this loopback oracle
+// is the test caller). The handler authorizes zone example. with key.
+// only; mode "huge" or "big" returns an oversized first envelope. Prints
+// one outcome line per connection, "ok <replies>" or "err <label>".
+
+priv struct DotOutArgs {
+    cert_path: str,
+    key_path: str,
+    server_name: str,
+    count: u64,
+    timeout_ms: u32,
+    t: dns.Transfer,
+    mode: str,
+}
+
+priv fn dot_out_args() -> DotOutArgs needs { std.sys.Env } {
+    let count = dot_srv_arg(3,1)
+    let timeout_ms = std.num.min(dot_srv_arg(4,2000),60000).to_u32()
+    let max_messages = dot_srv_arg(5,0)
+    let max_records = dot_srv_arg(6,0)
+    let transfer_ms = dot_srv_arg(7,0)
+    DotOutArgs {
+        cert_path: std.sys.Env.arg(1) ?? "",
+        key_path: std.sys.Env.arg(2) ?? "",
+        server_name: std.sys.Env.arg(9) ?? "dot.example",
+        count,
+        timeout_ms,
+        t: dns.Transfer { max_messages, max_records, timeout_ms: transfer_ms },
+        mode: std.sys.Env.arg(8) ?? "normal",
+    }
+}
+
+pub fn dot_out_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, dns.TsigError, tls.Error } {
+    let a = dot_out_args()
+    let server_tls = match dot_srv_open_tls(a.cert_path,a.key_path,a.server_name) {
+        .Ok(s) => s
+        .Err(line) => {
+            std.sys.Stdio.write_out("$line\n") ?? ()
+            return
+        }
+    }
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.write_out("!setup port\n") ?? ()
+            return
+        }
+    }
+    std.sys.Stdio.write_out("$port\n")?
+    dot_out_serve(listener,server_tls,a.count,a.timeout_ms,a.t,a.mode)?
+}

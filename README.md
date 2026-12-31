@@ -225,6 +225,12 @@ negotiated ALPN `dot`. Consume the returned `DotTransferIn` with
 `next()` and close it even after a failed transfer. The client never
 falls back to plaintext. A signed request requires a signed stream.
 
+For one inbound transfer request, `dns.serve_dot_xfr_connection` takes
+an accepted socket after the caller checks the peer's IP address. It
+requires negotiated ALPN `dot` and verifies the request's TSIG before
+calling the handler. The handler must authorize the verified key for
+the requested zone. See [the security notes](SECURITY.md) before use.
+
 The pure tier builds TLSA and SMIMEA owner names. The `dns.dot` tier
 creates and checks certificate associations from DER. These checks do
 not validate a certificate chain or establish DNSSEC trust.

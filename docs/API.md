@@ -1827,6 +1827,56 @@ declare, or a not-ported row without a reason fails the suite. See
   when the peer omitted it). That is the only connection state exposed:
   they are not equivalent to miekg's `ConnectionStater` (no addresses,
   cipher suite, peer certificates or state object).
+  For encrypted zone transfers there is a separate scoped,
+  single-request entrypoint, `dns.serve_dot_xfr_connection(server, fd,
+  timeout_ms, transfer, handler)` (a Blood extra): it serves one
+  already-accepted TCP fd, never provides a default public transfer path
+  and has no accept wrapper or loop. [RFC 9103 section
+  7.5](https://www.rfc-editor.org/rfc/rfc9103.html#section-7.5) permits
+  mTLS or an IP ACL combined with TSIG or SIG(0); this profile does not
+  use mTLS identity, so the caller must enforce an explicit peer-IP ACL
+  on the accepted connection before this call, and this API requires
+  TSIG for the request. The fd arrives raw before the TLS handshake and
+  must not be treated as an already-authenticated TLS socket; the
+  entrypoint exposes no peer address or peer-certificate identity and
+  does not rely on mTLS. The caller's `tls.Server` and
+  `dns.TsigProvider` must enforce an identity-bound key policy (for
+  example `TsigProvider.Pinned` or `TsigProvider.Keyring`, because a
+  bare `TsigProvider.Hmac` accepts any owner), and `handler` must
+  authorize both the zone and the verified key. After the TLS 1.3
+  handshake the negotiated ALPN must be exactly `dot` (missing or other
+  ALPN closes and fails `TransportError.Protocol` before any query is
+  read or handler runs). One RFC 7858 framed AXFR or IXFR request is
+  read; `dns.TransferState.check` requires the question type and IXFR
+  authority SOA. This API requires TSIG: the original request wire must
+  carry a last TSIG record that verifies with the caller's provider, has
+  a zero TSIG error and a valid time before the handler is called; the
+  verified record supplies the response key, pin and MAC. An unsigned
+  request never reaches the
+  handler and gets an unsigned REFUSED; a malformed, misordered or
+  invalid TSIG (including a nonzero TSIG error) closes the connection
+  and fails the typed `Error` or `TsigError` without calling the
+  handler. `handler(query, index)` returns one bounded `dns.Envelope`
+  per call, or `.None`: at index 0 `.None` answers with a REFUSED
+  signed under the verified request key and ends the connection, while
+  `.None` after any envelope ends the transfer cleanly. Each envelope
+  is sent as one uncompressed, signed reply chained from the verified
+  request MAC (timers-only after the first message), with no unsigned
+  downgrade after a signed request. One envelope may carry at most
+  5956 records and its packed reply must fit 65535 octets
+  (`dns.Error.TooLarge` otherwise); `transfer.max_messages`,
+  `transfer.max_records` and the whole-transfer `transfer.timeout_ms`
+  bound the stream (`TransferError.TooManyMessages`,
+  `TransferError.TooManyRecords`, `Timeout`), and `timeout_ms` bounds
+  the handshake, request read, each write and graceful close. The
+  handler runs synchronously and cannot be preempted; its deadline is
+  checked before it starts and when it returns. Graceful close uses the
+  smaller of the idle close window and the transfer deadline. Failures
+  are `TransportError`, `IoError`, `ConnError`, `Error`, `TsigError`
+  or `TransferError`, and the fd is closed on every path. The ordinary
+  query-only `serve_dot_connection` adapter and its metadata variants
+  above are unchanged: they still expose only a decoded `Msg` and do
+  not support TSIG.
   DNS over HTTPS (RFC 8484) is the `dns.doh` tier over
   Blood's `http` package: `dns.exchange_doh(endpoint, method, query,
   timeout_ms)` — POST or GET (`?dns=base64url`), the outgoing ID zeroed
@@ -2379,6 +2429,13 @@ docs/PLAN.md item 7, miekg server names and their Blood names:
 |                                | `tls.Server` context and listener; no  |
 |                                | TLS field on `dns.Server` or accept    |
 |                                | loop                                   |
+| (none)                         | `dns.serve_dot_xfr_connection`         |
+|                                | (dns.dot; Blood extra): one caller     |
+|                                | peer-IP-ACL-authorized accepted fd,    |
+|                                | AXFR/IXFR, verified TSIG required,     |
+|                                | caller-owned TLS/TSIG policy and       |
+|                                | handler; no accept loop or default     |
+|                                | transfer path                          |
 | `ConnectionStater.*`           | not ported: the DoT metadata variant  |
 |                                | exposes only the negotiated ALPN      |
 |                                | (`dns.DotConnectionMeta`), not full   |

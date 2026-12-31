@@ -756,3 +756,515 @@ test "accept_dot_connection_with_meta exposes negotiated ALPN" {
     }
     assert out == "81:1:192.0.2.1 1"
 }
+
+// Server-side XFR-over-TLS tests: a real loopback TLS 1.3 server with
+// the pinned PKI above, ALPN "dot", a caller-provided TsigProvider
+// keyring (key. and key2., HMAC-SHA256), and explicit zone/key handler
+// authorization. A raw Blood test client frames and verifies the signed
+// stream with TransferState, so an unsigned downgrade or broken MAC
+// chain fails the test.
+
+priv const DOT_XFR_SECRET: str = "pRZgBrBvI4NAHZYhxmhs/Q=="
+priv const DOT_XFR_KEY2_SECRET: str = "NoTCJU+DMqFWywaPyxSijrDEA/eC3nK0xi3AMEZuPVk="
+
+priv fn dot_xfr_keyring() -> TsigKeyring fails { TsigError, Error } {
+    let ring = TsigKeyring.new()
+    let specs: Vec<(str, str)> = [
+        ("key.",DOT_XFR_SECRET),
+        ("key2.",DOT_XFR_KEY2_SECRET),
+    ]
+    for spec in specs {
+        let (name, secret) = spec
+        let key = TsigKey.from_base64(secret.clone()) catch { e => { ring.wipe(); fail e } }
+        ring.add(name.clone(),HMAC_SHA256,move key) catch { e => { ring.wipe(); fail e } }
+    }
+    ring
+}
+
+priv fn dot_xfr_soa(serial: u32) -> RR {
+    RR {
+        name: "example.",
+        ttl: 300,
+        data: .Soa(Soa { ns: "ns.example.", mbox: "admin.example.", serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }),
+    }
+}
+
+priv fn dot_xfr_a(name: str) -> RR {
+    RR { name: name.clone(), ttl: 300, data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+}
+
+// The handler authorizes example. and the verified key. only; key2. is
+// in the keyring but not authorized for transfer.
+priv fn dot_xfr_authorized(q: Msg) -> bool {
+    if q.question.len() != 1 { return false }
+    if canonical_name(q.question[0].name) != "example." { return false }
+    match q.tsig() {
+        .Some(rr) => canonical_name(rr.name) == "key.",
+        .None => false,
+    }
+}
+
+priv fn dot_xfr_qser(q: Msg) -> u32 {
+    if q.authority.len() == 0 { return 0 }
+    match q.authority[0].data {
+        .Soa(s) => s.serial,
+        _ => 0,
+    }
+}
+
+priv fn dot_xfr_ixfr_env(qser: u32, i: u64) -> Option<Envelope> {
+    if i == 0 {
+        let rr: Vec<RR> = [
+            dot_xfr_soa(5),
+            dot_xfr_soa(qser),
+            dot_xfr_a("deleted.example."),
+            dot_xfr_soa(5),
+            dot_xfr_a("added.example."),
+        ]
+        return .Some(Envelope { rr, error: .None })
+    }
+    if i == 1 {
+        let rr: Vec<RR> = [dot_xfr_soa(5)]
+        return .Some(Envelope { rr, error: .None })
+    }
+    .None
+}
+
+priv fn dot_xfr_axfr_env(i: u64) -> Option<Envelope> {
+    match i {
+        0 => {
+            let rr: Vec<RR> = [dot_xfr_soa(5), dot_xfr_a("a.example.")]
+            .Some(Envelope { rr, error: .None })
+        }
+        1 => {
+            let rr: Vec<RR> = [dot_xfr_a("b.example.")]
+            .Some(Envelope { rr, error: .None })
+        }
+        2 => {
+            let rr: Vec<RR> = [dot_xfr_soa(5)]
+            .Some(Envelope { rr, error: .None })
+        }
+        _ => .None,
+    }
+}
+
+priv fn dot_xfr_handler(q: Msg, i: u64) -> Option<Envelope> {
+    if !dot_xfr_authorized(q) { return .None }
+    if q.question[0].qtype == IXFR { return dot_xfr_ixfr_env(dot_xfr_qser(q),i) }
+    dot_xfr_axfr_env(i)
+}
+
+priv fn dot_xfr_attempt(
+    server_tls: tls.Server,
+    move conn: std.os.Fd,
+    timeout_ms: u32,
+    t: Transfer,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let ring = dot_xfr_keyring() catch {
+        _ => { std.sys.Net.close_quiet(move conn); return "ring" }
+    }
+    defer ring.wipe()
+    provide { TsigProvider.Keyring(ring) } {
+        let served = serve_dot_xfr_connection(server_tls,move conn,timeout_ms,t,dot_xfr_handler) catch {
+            TransportError.Timeout => return "timeout",
+            TransportError.Tls { .. } => return "tls",
+            TransportError.Protocol { .. } => return "protocol",
+            TransferError.TooManyMessages => return "TooManyMessages",
+            TransferError.TooManyRecords => return "TooManyRecords",
+            TransferError.UnsupportedType => return "UnsupportedType",
+            Error.TooLarge => return "TooLarge",
+            TsigError.Sig | TsigError.Time | TsigError.KeyAlg | TsigError.NoSig | TsigError.Auth | TsigError.NotLast | TsigError.Secret | TsigError.BadKey => return "tsig",
+            _ => return "other",
+        }
+        "ok $served"
+    }
+}
+
+priv fn dot_xfr_server(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    count: u64,
+    timeout_ms: u32 = 5000,
+    max_messages: u64 = 0,
+    max_records: u64 = 0,
+    transfer_timeout_ms: u64 = 0,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    dot_xfr_serve(started,count,timeout_ms,max_messages,max_records,transfer_timeout_ms) catch { e => {
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        dbg(e)
+        "setup"
+    } }
+}
+
+priv fn dot_xfr_serve(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    count: u64,
+    timeout_ms: u32,
+    max_messages: u64,
+    max_records: u64,
+    transfer_timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
+    let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) { .Ok(p) => p, .Err(e) => fail e }
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    let t = Transfer { max_messages, max_records, timeout_ms: transfer_timeout_ms }
+    let outcomes: Vec<str> = []
+    for _ in 0..count {
+        let conn = std.sys.Net.accept(listener)?
+        outcomes.push(dot_xfr_attempt(server_tls,move conn,timeout_ms,t))
+    }
+    std.text.join(outcomes,",")
+}
+
+// Open a test TLS client offering `alpn` (empty for no ALPN), reusing
+// the pinned PKI and the bounded handshake.
+priv fn dot_test_open_alpn(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    timeout_ms: u32,
+    alpn: Vec<str>,
+) -> (std.sys.Poller, tls.io.Stream, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let sni = tls.ServerName.parse(server_name) catch { _ => fail .BadServerName { name: server_name.clone() } }
+    let seed = dot_seed32()?
+    let deadline_ns = dot_deadline(timeout_ms)
+    let (poller, fd) = dot_test_socket(addr,deadline_ns)?
+    let cfg = tls.ClientConfig { server_name: sni, roots, alpn: alpn.clone() }
+    let stream = dot_test_handshake(move cfg,move fd,seed,deadline_ns,mut poller) catch {
+        e => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+    (poller,stream,deadline_ns)
+}
+
+struct DotXfrReply { frames: Vec<Vec<u8>>, status: str }
+
+// Take all complete length-prefixed frames currently buffered; an
+// incomplete frame returns `.None`, a framing failure its label.
+priv fn dot_xfr_take_frames(
+    mut plain: std.bytes.Bytes,
+    mut frames: Vec<Vec<u8>>,
+) -> Option<str> {
+    loop {
+        let ready = dot_frame_total(plain.view_of()) catch { e => return .Some(dot_error_label(e)) }
+        match ready {
+            .Some(total) => {
+                frames.push(plain.view_of()[2..total].to_vec())
+                plain.consume(total)
+            }
+            .None => return .None,
+        }
+    }
+}
+
+// Drain complete length-prefixed frames from a client stream until the
+// peer closes at a frame boundary. Failures fold into `status` with
+// whatever frames were complete already.
+priv fn dot_xfr_read_all(
+    move stream: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> DotXfrReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let frames: Vec<Vec<u8>> = []
+    loop (cur: tls.io.Stream = stream) {
+        let bad = dot_xfr_take_frames(mut plain,mut frames)
+        if bad is .Some(status) {
+            cur.close()
+            return DotXfrReply { frames, status }
+        }
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        let step = dot_client_after_read(next,flow,mut poller,deadline_ns,plain.len()) catch {
+            e => return DotXfrReply { frames, status: dot_error_label(e) }
+        }
+        match step {
+            .Some(s) => continue(s),
+            .None => return DotXfrReply { frames, status: "closed" },
+        }
+    }
+    DotXfrReply { frames, status: "closed" }
+}
+
+// Sign `q` under `secret` (empty secret packs an unsigned query).
+priv fn dot_xfr_wire(q: Msg, secret: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock } fails { TsigError, Error } {
+    if q.tsig().is_none() {
+        let wire = q.pack()?
+        return (wire, [])
+    }
+    let key = TsigKey.from_base64(secret)?
+    defer key.wipe()
+    provide { TsigProvider.Hmac(key) } { q.tsig_generate_with([],false,now_seconds())? }
+}
+
+priv fn dot_xfr_send(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    q: Msg,
+    secret: str,
+    timeout_ms: u32,
+) -> (DotXfrReply, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error } {
+    let (wire, mac) = dot_xfr_wire(q,secret)?
+    let (poller, stream, deadline_ns) = dot_test_open(addr,server_name,roots,timeout_ms)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let frame = std.bytes.Bytes.with_capacity(wire.len()+2)
+    frame.push_u16_be(wire.len().to_u16())
+    frame.push_bytes(wire.view_of())
+    let flushed = dot_write_all(stream,mut poller,deadline_ns,frame.view_of())?
+    let after = dot_flush_stream(flushed,mut poller,deadline_ns)?
+    let plain = std.bytes.Bytes.with_capacity(514)
+    (dot_xfr_read_all(after,mut plain,mut poller,deadline_ns),mac)
+}
+
+// The response frames as "<rcode>:<answers>:<sign|nosig>", comma-joined.
+priv fn dot_xfr_frame_summary(frames: Vec<Vec<u8>>) -> str fails { Error } {
+    let out: Vec<str> = []
+    for w in frames.view_of() {
+        let m = unpack(w.view_of())?
+        let signed = match m.tsig() {
+            .Some(_) => "sign",
+            .None => "nosig",
+        }
+        out.push("${m.rcode()}:${m.answer.len()}:$signed")
+    }
+    std.text.join(out,",")
+}
+
+priv fn dot_xfr_env_text(e: Envelope) -> str {
+    let n = e.rr.len()
+    match e.error {
+        .Some(f) => "$n!${f.to_string()}",
+        .None => "$n",
+    }
+}
+
+priv fn dot_xfr_state_run(
+    t: Transfer,
+    q: Msg,
+    frames: Vec<Vec<u8>>,
+    request_mac: [u8],
+) -> str needs { std.sys.Clock, TsigProvider } {
+    let pin: Option<TsigPin> = match q.tsig() {
+        .Some(rr) => .Some(TsigPin.of(rr)),
+        .None => .None,
+    }
+    let state = TransferState.new(t,q,pin,request_mac) catch {
+        e => return e.to_string()
+    }
+    let out: Vec<str> = []
+    for w in frames.view_of() {
+        match state.accept_wire(w.view_of(),now_seconds()) {
+            .Some(e) => out.push(dot_xfr_env_text(e)),
+            .None => (),
+        }
+    }
+    "${std.text.join(out,"|")} done:${state.is_done()} msgs:${state.messages()}"
+}
+
+priv fn dot_xfr_verify_reply(
+    t: Transfer,
+    q: Msg,
+    frames: Vec<Vec<u8>>,
+    verify_secret: str,
+    request_mac: [u8],
+) -> str needs { std.sys.Clock } {
+    if verify_secret == "" {
+        return provide { TsigProvider.None } { dot_xfr_state_run(t,q,frames,request_mac) }
+    }
+    let key = TsigKey.from_base64(verify_secret) catch {
+        _ => return "key"
+    }
+    defer key.wipe()
+    provide { TsigProvider.Hmac(key) } { dot_xfr_state_run(t,q,frames,request_mac) }
+}
+
+priv fn dot_xfr_test_axfr_ixfr(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let q = Msg { id: 101, question: [Question { name: "example.", qtype: AXFR }] }
+    q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_SECRET,5000)?
+    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let axfr = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_SECRET,mac)
+    let qi = Msg {
+        id: 102,
+        question: [Question { name: "example.", qtype: IXFR }],
+        authority: [dot_xfr_soa(3)],
+    }
+    qi.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let (ireply, imac) = dot_xfr_send(addr,"dot.example",dot_roots()?,qi,DOT_XFR_SECRET,5000)?
+    let isummary = dot_xfr_frame_summary(ireply.frames.clone())?
+    let ixfr = dot_xfr_verify_reply(Transfer {},qi,ireply.frames,DOT_XFR_SECRET,imac)
+    "$summary $axfr | $isummary $ixfr"
+}
+
+test "serve_dot_xfr_connection streams signed AXFR and IXFR with chained TSIG" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,2) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_axfr_ixfr(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "0:2:sign,0:1:sign,0:1:sign 2|1|1 done:true msgs:3 | 0:5:sign,0:1:sign 5|1 done:true msgs:2 ok 3,ok 2"
+}
+
+priv fn dot_xfr_test_unsigned(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let q = Msg { id: 201, question: [Question { name: "example.", qtype: AXFR }] }
+    let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,"",5000)?
+    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,"",mac)
+    "$summary $verdict"
+}
+
+test "serve_dot_xfr_connection refuses unsigned requests without calling the handler" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,1) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_unsigned(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "5:0:nosig 0!dns: bad xfr rcode: 5 done:true msgs:1 ok 1"
+}
+
+priv fn dot_xfr_test_refused_key2(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let q = Msg { id: 202, question: [Question { name: "example.", qtype: AXFR }] }
+    q.set_tsig("key2.",HMAC_SHA256,300,now_seconds())
+    let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_KEY2_SECRET,5000)?
+    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_KEY2_SECRET,mac)
+    "$summary $verdict"
+}
+
+test "serve_dot_xfr_connection signs REFUSED for a valid but unauthorized key" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,1) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_refused_key2(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "5:0:sign 0!dns: bad xfr rcode: 5 done:true msgs:1 ok 1"
+}
+
+priv fn dot_xfr_test_bad(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    // Correct owner key., signed with the wrong secret.
+    let bad = Msg { id: 203, question: [Question { name: "example.", qtype: AXFR }] }
+    bad.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let (breply, _) = dot_xfr_send(addr,"dot.example",dot_roots()?,bad,DOT_XFR_KEY2_SECRET,5000)?
+    // Correctly signed, but the TSIG error field is BADTIME.
+    let wrong = Msg { id: 204, question: [Question { name: "example.", qtype: AXFR }] }
+    wrong.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let last = wrong.additional.len()-1
+    match wrong.additional[last].data {
+        .Tsig(tr) => {
+            let edited = tr.clone()
+            edited.error = BADTIME
+            wrong.additional[last].data = .Tsig(edited)
+        }
+        _ => (),
+    }
+    let (wreply, _) = dot_xfr_send(addr,"dot.example",dot_roots()?,wrong,DOT_XFR_SECRET,5000)?
+    "${breply.frames.len()} ${breply.status} ${wreply.frames.len()} ${wreply.status}"
+}
+
+test "serve_dot_xfr_connection rejects bad signatures and nonzero TSIG errors" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,2) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_bad(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "0 tls 0 tls tsig,tsig"
+}
+
+priv fn dot_xfr_test_no_alpn(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, tls.Error } {
+    let alpn: Vec<str> = []
+    let (poller, stream, deadline_ns) = dot_test_open_alpn(addr,"dot.example",dot_roots()?,5000,alpn)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let plain = std.bytes.Bytes.with_capacity(16)
+    let reply = dot_xfr_read_all(stream,mut plain,mut poller,deadline_ns)
+    "${reply.frames.len()}"
+}
+
+test "serve_dot_xfr_connection requires negotiated ALPN dot before reading" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,1) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_no_alpn(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "0 protocol"
+}
+
+priv fn dot_xfr_test_max(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let q = Msg { id: 205, question: [Question { name: "example.", qtype: AXFR }] }
+    q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_SECRET,5000)?
+    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_SECRET,mac)
+    "$summary $verdict"
+}
+
+test "serve_dot_xfr_connection enforces max_messages on a signed stream" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,1,5000,1,0) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_max(addr) catch { _ => "err" }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "0:2:sign 2 done:false msgs:1 TooManyMessages"
+}

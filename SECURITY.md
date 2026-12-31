@@ -36,6 +36,15 @@ within a few days.
   client identity from the negotiated ALPN protocol. Plain DNS
   (the `dns` and `dns.net` tiers) is unauthenticated; use a trusted
   resolver.
+- **Encrypted zone transfers.** Use the dedicated transfer entrypoint,
+  not a regular DoT query handler. This server implements the peer-IP
+  ACL plus TSIG option in [RFC 9103 section 7.5](https://www.rfc-editor.org/rfc/rfc9103.html#section-7.5).
+  Check the peer IP before passing the raw socket to the library.
+  Supply an identity-bound TSIG provider and authorize the verified key
+  for the requested zone. A bare shared HMAC secret does not enforce a
+  key name. The transfer client authenticates the server, not the
+  client's right to read a zone. Configure all transfer peers to use
+  TLS for both AXFR and IXFR; do not retry over cleartext.
 - **DANE.** TLSA and SMIMEA helpers compare certificate association
   bytes only. They do not authenticate the DNS record, enforce the
   usage field, or check a certificate's name, time or trust chain.
