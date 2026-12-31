@@ -1994,6 +1994,68 @@ priv fn notify() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+// Oracle modes that need a task pool: conn/client/tsig-conn/pipeline,
+// serve-tsig and serve-loop.
+priv fn pooled_mode(mode: str) -> bool {
+    mode == "conn" || mode == "client" || mode == "tsig-conn" ||
+        mode == "pipeline" || mode == "serve-tsig" || mode == "serve-loop"
+}
+
+priv fn pooled_run(mode: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError } {
+    if mode == "conn" || mode == "client" || mode == "tsig-conn" || mode == "pipeline" {
+        conn(mode)?
+        return
+    }
+    if mode == "serve-tsig" {
+        server_tsig()?
+        return
+    }
+    provide { dns.TsigProvider.None } { server_loop()? }
+}
+
+// Oracle modes without a task pool: dot, reply, respond-udp/tcp,
+// serve-udp/tcp, and the trailing lookup fallback.
+priv fn dispatch_rest(mode: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, dns.ConnError, dns.TsigError, tls.Error } {
+    if mode == "dot" {
+        provide { tls.Unaudited } { dot_case()? }
+        return
+    }
+    if mode == "reply" {
+        let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
+        reply(std.num.min(code,0xfff).to_u16())?
+        return
+    }
+    if mode == "respond-udp" || mode == "respond-tcp" {
+        let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
+        provide { dns.TsigProvider.None } { responder(mode == "respond-tcp",count)? }
+        return
+    }
+    plain_rest(mode)?
+}
+
+// Non-pooled utility and plain server modes, then the lookup fallback.
+priv fn plain_rest(mode: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error } {
+    if mode == "clientconfig" { client_config()?; return }
+    if mode == "mux" { mux()?; return }
+    if mode == "serve-udp" || mode == "serve-tcp" {
+        let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
+        server(mode == "serve-tcp",count)?
+        return
+    }
+    lookup_mode(mode)?
+}
+
+// Default lookup mode for any other name.
+priv fn lookup_mode(mode: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, dns.Error } {
+    let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
+    let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 0 } }
+    let result = client.lookup(addr,mode,dns.A) catch {
+        dns.Error.Timeout => { std.sys.Stdio.write_out("timeout")?; return }
+        e => fail e
+    }
+    print_reply(result)?
+}
+
 pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError, dns.TsigError, dns.TransferError, std.Malformed, std.Overflow, dns.ParseError, tls.Error } {
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
@@ -2017,50 +2079,15 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "tsig" { tsig()?; return }
         if mode == "tsig-stream" { tsig_stream()?; return }
         if mode == "sig0" { sig0()?; return }
-        if mode == "clientconfig" { client_config()?; return }
-        if mode == "conn" || mode == "client" || mode == "tsig-conn" || mode == "pipeline" {
-            provide { std.tasks.PoolTasks } { conn(mode)? }
-            return
-        }
-        if mode == "dot" {
-            provide { tls.Unaudited } { dot_case()? }
-            return
-        }
         if mode == "set-reply" { set_reply()?; return }
         if mode == "update" { update()?; return }
         if mode == "xfr" { xfr()?; return }
         if mode == "notify" { notify()?; return }
-        if mode == "mux" { mux()?; return }
-        if mode == "reply" {
-            let code = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "")).ok() ?? 0
-            reply(std.num.min(code,0xfff).to_u16())?
+        if pooled_mode(mode) {
+            provide { std.tasks.PoolTasks } { pooled_run(mode)? }
             return
         }
-        if mode == "respond-udp" || mode == "respond-tcp" {
-            let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
-            provide { dns.TsigProvider.None } { responder(mode == "respond-tcp",count)? }
-            return
-        }
-        if mode == "serve-tsig" {
-            provide { std.tasks.PoolTasks } { server_tsig()? }
-            return
-        }
-        if mode == "serve-loop" {
-            provide { std.tasks.PoolTasks, dns.TsigProvider.None } { server_loop()? }
-            return
-        }
-        if mode == "serve-udp" || mode == "serve-tcp" {
-            let count = (try std.num.parse_u64(std.sys.Env.arg(1) ?? "1")).ok() ?? 1
-            server(mode == "serve-tcp",count)?
-            return
-        }
-        let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
-        let client = dns.Client { timeout_ms: if mode == "timeout" { 100 } else { 0 } }
-        let result = client.lookup(addr,mode,dns.A) catch {
-            dns.Error.Timeout => { std.sys.Stdio.write_out("timeout")?; return }
-            e => fail e
-        }
-        print_reply(result)?
+        dispatch_rest(mode)?
     }
 }
 
