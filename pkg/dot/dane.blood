@@ -62,3 +62,28 @@ pub fn tlsa_verify(rr: Tlsa, der: [u8]) fails { DaneError, tls.CertRejected } {
     let want = dane_association_bytes(rr.selector,rr.matching_type,der)?
     if rr.certificate.view_of() != want.view_of() { fail DaneError.Sig }
 }
+
+/// miekg `SMIMEA.Sign` as a free function (`Tlsa` holds SMIMEA RDATA too,
+/// so the method cannot live in `dns.dot`): builds a SMIMEA RDATA value
+/// with `usage` stored verbatim and the association bytes from
+/// `certificate_to_dane` for `der`. The record type (SMIMEA) is the
+/// caller's `Data.Smimea` wrapper, not a field here. Bad selector or
+/// matching type fails `DaneError.Selector`; a DER certificate
+/// `tls.Cert.parse` refuses fails `tls.CertRejected`.
+pub fn smimea_from_cert(usage: u8, selector: u8, matching_type: u8, der: [u8]) -> Tlsa
+    fails { DaneError, tls.CertRejected } {
+    tlsa_from_cert(usage,selector,matching_type,der)?
+}
+
+/// miekg `SMIMEA.Verify` as a free function: parses `der` and checks its
+/// association for `rr.selector`/`rr.matching_type` against
+/// `rr.certificate` byte for byte. A mismatch fails `DaneError.Sig`
+/// (miekg's `ErrSig`); bad selector/matching fails `.Selector` and a
+/// refused DER certificate fails `tls.CertRejected`. `usage` is not
+/// checked, and no chain, validity-period, key-usage or name check is
+/// done. The record's certificate is compared as bytes, so upper- or
+/// mixed-case hex text that parsed to the same bytes verifies here where
+/// miekg compares its `Certificate` hex string verbatim.
+pub fn smimea_verify(rr: Tlsa, der: [u8]) fails { DaneError, tls.CertRejected } {
+    tlsa_verify(rr,der)?
+}

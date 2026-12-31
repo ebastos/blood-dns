@@ -76,14 +76,18 @@ test "certificate_to_dane turns malformed DER into BadEncoding" {
     assert cert_dane(1,1,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
 }
 
-priv fn tlsa_rr(usage: u8, selector: u8, matching_type: u8, cert_hex: str) -> Tlsa fails { std.Malformed } {
+priv fn dane_rr(usage: u8, selector: u8, matching_type: u8, cert_hex: str) -> Tlsa fails { std.Malformed } {
     let certificate = std.enc.hex_decode_vec(cert_hex)?
     Tlsa { usage, selector, matching_type, certificate }
 }
 
-priv fn tlsa_from_out(usage: u8, selector: u8, matching_type: u8, der: [u8]) -> str {
+priv fn dane_from_out(kind: str, usage: u8, selector: u8, matching_type: u8, der: [u8]) -> str {
     try {
-        let t = tlsa_from_cert(usage,selector,matching_type,der)?
+        let t = if kind == "smimea" {
+            smimea_from_cert(usage,selector,matching_type,der)?
+        } else {
+            tlsa_from_cert(usage,selector,matching_type,der)?
+        }
         "ok ${t.usage} ${t.selector} ${t.matching_type} ${std.enc.hex_str(t.certificate.view_of())}"
     } catch {
         DaneError.Fqdn => "dns Fqdn",
@@ -94,9 +98,13 @@ priv fn tlsa_from_out(usage: u8, selector: u8, matching_type: u8, der: [u8]) -> 
     }
 }
 
-priv fn tlsa_verify_out(rr: Tlsa, der: [u8]) -> str {
+priv fn dane_verify_out(kind: str, rr: Tlsa, der: [u8]) -> str {
     try {
-        tlsa_verify(rr,der)?
+        if kind == "smimea" {
+            smimea_verify(rr,der)?
+        } else {
+            tlsa_verify(rr,der)?
+        }
         "ok"
     } catch {
         DaneError.Fqdn => "dns Fqdn",
@@ -137,29 +145,29 @@ test "tlsa_from_cert stores usage and builds the association bytes" {
 test "tlsa_from_cert shares selector, DER and webpki-profile errors" {
     let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
     let bytes = leaf.view_of()
-    assert tlsa_from_out(0,2,0,bytes) == "dns Selector"
-    assert tlsa_from_out(0,0,3,bytes) == "dns Selector"
-    assert tlsa_from_out(0,255,255,bytes) == "dns Selector"
+    assert dane_from_out("tlsa",0,2,0,bytes) == "dns Selector"
+    assert dane_from_out("tlsa",0,0,3,bytes) == "dns Selector"
+    assert dane_from_out("tlsa",0,255,255,bytes) == "dns Selector"
     let empty: [u8] = []
-    assert tlsa_from_out(0,2,0,empty) == "dns Selector"
-    assert tlsa_from_out(0,0,0,empty) == "tls CertError.BadEncoding 0"
+    assert dane_from_out("tlsa",0,2,0,empty) == "dns Selector"
+    assert dane_from_out("tlsa",0,0,0,empty) == "tls CertError.BadEncoding 0"
     let crit = std.enc.hex_decode_vec(DANE_CRITICAL_DER_HEX)?
-    assert tlsa_from_out(0,0,0,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+    assert dane_from_out("tlsa",0,0,0,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
 }
 
 test "tlsa_verify accepts matching associations and ignores usage" {
     let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
     let bytes = leaf.view_of()
     // Leaf SHA-256 of the full DER, with different usages.
-    assert tlsa_verify_out(tlsa_rr(0,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
-    assert tlsa_verify_out(tlsa_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
-    assert tlsa_verify_out(tlsa_rr(255,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(0,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(255,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
     // Leaf SPKI SHA-256 and the raw DER.
-    assert tlsa_verify_out(tlsa_rr(1,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c")?,bytes) == "ok"
-    assert tlsa_verify_out(tlsa_rr(0,0,0,DANE_LEAF_DER_HEX)?,bytes) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(1,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c")?,bytes) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(0,0,0,DANE_LEAF_DER_HEX)?,bytes) == "ok"
     // The CA certificate verifies its own SPKI hash.
     let root = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
-    assert tlsa_verify_out(tlsa_rr(2,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,root.view_of()) == "ok"
+    assert dane_verify_out("tlsa",dane_rr(2,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,root.view_of()) == "ok"
 }
 
 test "tlsa_verify fails ErrSig for a mismatched certificate or association" {
@@ -167,26 +175,108 @@ test "tlsa_verify fails ErrSig for a mismatched certificate or association" {
     let root = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
     let leaf_spki = "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c"
     // The right association for the leaf fails against the CA and vice versa.
-    assert tlsa_verify_out(tlsa_rr(3,1,1,leaf_spki)?,root.view_of()) == "dns Sig"
-    assert tlsa_verify_out(tlsa_rr(3,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,1,leaf_spki)?,root.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,leaf.view_of()) == "dns Sig"
     // A matching digest under the wrong selector or matching type fails.
-    assert tlsa_verify_out(tlsa_rr(3,0,1,leaf_spki)?,leaf.view_of()) == "dns Sig"
-    assert tlsa_verify_out(tlsa_rr(3,1,2,leaf_spki)?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,0,1,leaf_spki)?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,2,leaf_spki)?,leaf.view_of()) == "dns Sig"
     // Too short, empty or altered certificate bytes fail.
-    assert tlsa_verify_out(tlsa_rr(3,1,1,"7335")?,leaf.view_of()) == "dns Sig"
-    assert tlsa_verify_out(tlsa_rr(3,1,1,"")?,leaf.view_of()) == "dns Sig"
-    assert tlsa_verify_out(tlsa_rr(3,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786d")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,1,"7335")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,1,"")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("tlsa",dane_rr(3,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786d")?,leaf.view_of()) == "dns Sig"
 }
 
 test "tlsa_verify reports selector and certificate parse failures" {
     let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
     let bytes = leaf.view_of()
-    assert tlsa_verify_out(tlsa_rr(3,2,0,"")?,bytes) == "dns Selector"
-    assert tlsa_verify_out(tlsa_rr(3,0,3,"")?,bytes) == "dns Selector"
+    assert dane_verify_out("tlsa",dane_rr(3,2,0,"")?,bytes) == "dns Selector"
+    assert dane_verify_out("tlsa",dane_rr(3,0,3,"")?,bytes) == "dns Selector"
     // Selector and matching type are checked before the DER is parsed.
     let empty: [u8] = []
-    assert tlsa_verify_out(tlsa_rr(3,2,0,"")?,empty) == "dns Selector"
-    assert tlsa_verify_out(tlsa_rr(3,0,0,"")?,empty) == "tls CertError.BadEncoding 0"
+    assert dane_verify_out("tlsa",dane_rr(3,2,0,"")?,empty) == "dns Selector"
+    assert dane_verify_out("tlsa",dane_rr(3,0,0,"")?,empty) == "tls CertError.BadEncoding 0"
     let crit = std.enc.hex_decode_vec(DANE_CRITICAL_DER_HEX)?
-    assert tlsa_verify_out(tlsa_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+    assert dane_verify_out("tlsa",dane_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+}
+
+test "smimea_from_cert stores usage and builds the association bytes" {
+    let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = leaf.view_of()
+    let t = smimea_from_cert(3,1,1,bytes)?
+    assert t.usage == 3
+    assert t.selector == 1
+    assert t.matching_type == 1
+    assert std.enc.hex_str(t.certificate.view_of()) == "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c"
+    // Selector 0, matching 0 keeps the whole certificate as RDATA bytes.
+    let raw = smimea_from_cert(0,0,0,bytes)?
+    assert raw.usage == 0
+    assert raw.selector == 0
+    assert raw.matching_type == 0
+    assert raw.certificate == leaf
+    // Every u8 usage is stored verbatim, as miekg's uint8 conversion does.
+    for u in [0u8, 1u8, 2u8, 3u8, 4u8, 255u8] {
+        let r = smimea_from_cert(u,0,1,bytes)?
+        assert r.usage == u
+        assert std.enc.hex_str(r.certificate.view_of()) == "9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70"
+    }
+    let root = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
+    let rt = smimea_from_cert(2,0,2,root.view_of())?
+    assert std.enc.hex_str(rt.certificate.view_of()) == "4d68a4dedfeacd462d2b809cc81847fbe792b8feddae9806ba134fb65e92f3e59cbfc33133e6167d4137b87637e8b78edf758b91d986d8dc15db7b7c51f62a75"
+}
+
+test "smimea_from_cert shares selector, DER and webpki-profile errors" {
+    let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = leaf.view_of()
+    assert dane_from_out("smimea",0,2,0,bytes) == "dns Selector"
+    assert dane_from_out("smimea",0,0,3,bytes) == "dns Selector"
+    assert dane_from_out("smimea",0,255,255,bytes) == "dns Selector"
+    let empty: [u8] = []
+    assert dane_from_out("smimea",0,2,0,empty) == "dns Selector"
+    assert dane_from_out("smimea",0,0,0,empty) == "tls CertError.BadEncoding 0"
+    let crit = std.enc.hex_decode_vec(DANE_CRITICAL_DER_HEX)?
+    assert dane_from_out("smimea",0,0,0,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+}
+
+test "smimea_verify accepts matching associations and ignores usage" {
+    let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = leaf.view_of()
+    // Leaf SHA-256 of the full DER, with different usages.
+    assert dane_verify_out("smimea",dane_rr(0,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    assert dane_verify_out("smimea",dane_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    assert dane_verify_out("smimea",dane_rr(255,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,bytes) == "ok"
+    // Leaf SPKI SHA-256 and the raw DER.
+    assert dane_verify_out("smimea",dane_rr(1,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c")?,bytes) == "ok"
+    assert dane_verify_out("smimea",dane_rr(0,0,0,DANE_LEAF_DER_HEX)?,bytes) == "ok"
+    // The CA certificate verifies its own SPKI hash.
+    let root = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
+    assert dane_verify_out("smimea",dane_rr(2,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,root.view_of()) == "ok"
+}
+
+test "smimea_verify fails ErrSig for a mismatched certificate or association" {
+    let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let root = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
+    let leaf_spki = "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c"
+    // The right association for the leaf fails against the CA and vice versa.
+    assert dane_verify_out("smimea",dane_rr(3,1,1,leaf_spki)?,root.view_of()) == "dns Sig"
+    assert dane_verify_out("smimea",dane_rr(3,1,1,"7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec")?,leaf.view_of()) == "dns Sig"
+    // A matching digest under the wrong selector or matching type fails.
+    assert dane_verify_out("smimea",dane_rr(3,0,1,leaf_spki)?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("smimea",dane_rr(3,1,2,leaf_spki)?,leaf.view_of()) == "dns Sig"
+    // Too short, empty or altered certificate bytes fail.
+    assert dane_verify_out("smimea",dane_rr(3,1,1,"7335")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("smimea",dane_rr(3,1,1,"")?,leaf.view_of()) == "dns Sig"
+    assert dane_verify_out("smimea",dane_rr(3,1,1,"733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786d")?,leaf.view_of()) == "dns Sig"
+}
+
+test "smimea_verify reports selector and certificate parse failures" {
+    let leaf = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = leaf.view_of()
+    assert dane_verify_out("smimea",dane_rr(3,2,0,"")?,bytes) == "dns Selector"
+    assert dane_verify_out("smimea",dane_rr(3,0,3,"")?,bytes) == "dns Selector"
+    // Selector and matching type are checked before the DER is parsed.
+    let empty: [u8] = []
+    assert dane_verify_out("smimea",dane_rr(3,2,0,"")?,empty) == "dns Selector"
+    assert dane_verify_out("smimea",dane_rr(3,0,0,"")?,empty) == "tls CertError.BadEncoding 0"
+    let crit = std.enc.hex_decode_vec(DANE_CRITICAL_DER_HEX)?
+    assert dane_verify_out("smimea",dane_rr(3,0,1,"9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70")?,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
 }

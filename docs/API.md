@@ -639,6 +639,17 @@ declare, or a not-ported row without a reason fails the suite. See
   supplied in upper- or mixed-case hex verifies in Blood where miekg's
   `Verify` returns `ErrSig`; `TestDaneTLSA` pins that divergence and its
   cause. Sign errors return no partially filled record in Blood.
+  `dns.smimea_from_cert(usage, selector, matching_type, der)` (miekg
+  `SMIMEA.Sign`, in the `dns.dot` tier) returns the same `dns.Tlsa` value
+  for SMIMEA RDATA, wrapped by the caller in `Data.Smimea`; the record
+  type is not a field. `dns.smimea_verify(rr, der)` (miekg
+  `SMIMEA.Verify`) follows `tlsa_verify`'s byte-for-byte matching,
+  `.Sig`/`.Selector`/`tls.CertRejected` failures, ignored `usage` and
+  absence of chain, expiry, key-usage or name checks; `TestDaneSMIMEA`
+  pins its comparison and the same uppercase-hex divergence and its
+  cause. For both creation functions Blood takes `u8` parameters, so
+  out-of-range usage, selector and matching types are refused at compile
+  time where miekg's `int` arguments are truncated to `uint8`.
   `dns.DaneError` prints miekg's wording, including `ErrFqdn` and
   `ErrSig`.
 - `dns.normalize_name(name)` validates a presentation name and returns its
@@ -1972,8 +1983,8 @@ Certificate associations (RFC 6698, RFC 8162), in the `dns` (names) and
 | ------------------------------ | ------------------------------------- |
 | `TLSA.Sign`                    | `dns.tlsa_from_cert(usage, selector, matching_type, der)` |
 | `TLSA.Verify`                  | `dns.tlsa_verify(rr, der)`            |
-| `SMIMEA.Sign`                  | not ported: adapter pending           |
-| `SMIMEA.Verify`                | not ported: adapter pending           |
+| `SMIMEA.Sign`                  | `dns.smimea_from_cert(usage, selector, matching_type, der)` |
+| `SMIMEA.Verify`                | `dns.smimea_verify(rr, der)`          |
 | `CertificateToDANE`            | `dns.certificate_to_dane(selector, matching_type, der)` |
 | `TLSAName`                     | `dns.tlsa_name(name, service, network)` |
 | `SMIMEAName`                   | `dns.smimea_name(email, domain)`      |
