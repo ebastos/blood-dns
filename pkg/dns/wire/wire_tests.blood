@@ -734,6 +734,7 @@ test "RR.pack and RR.len agree on standalone uncompressed records" {
     assert a.pack()? == a.pack(false)? && a.len()? == a.pack(false)?.len()
     let ns = RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") }
     assert std.enc.hex_str(ns.pack(false)?.view_of()) == "076578616d706c65036f72670000020001000000000010026e73076578616d706c65036f726700"
+    assert std.enc.hex_str(ns.pack(true)?.view_of()) == "076578616d706c65036f72670000020001000000000005026e73c000"
     assert ns.len()? == ns.pack(false)?.len()
     let relative = RR { name: "relative", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
     let absolute = RR { name: "relative.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }

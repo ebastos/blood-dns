@@ -7,6 +7,7 @@ namespace oracle
 //   buffer, as "ok <wire hex> <offset>,..." or "err <kind>".
 // - "r <rr wire hex>": unpack one record and pack it standalone with
 //   RR.pack(false), as "ok <wire hex> <RR.len>" or "err <kind>".
+// - "rc <rr wire hex>": repack with RR.pack(true) at offset zero.
 // - "rel": pack a relative owner, as for "r".
 // - "bigtxt <chunks>": pack and measure 255-byte TXT chunks, as
 //   "big <pack kind or ok> <len kind or ok>".
@@ -34,6 +35,13 @@ priv fn names_line(f: Vec<str>) -> str fails { std.Malformed } {
     "ok\t${std.enc.hex_str(out.view_of())}\t${std.text.join(offs,",")}"
 }
 
+priv fn rr_from_wire(rrwire: Vec<u8>) -> dns.RR fails { dns.Error } {
+    let wire = rrwire.view_of()
+    let (rr, end) = dns.unpack_rr(wire,0)?
+    if end != rrwire.len() { fail .InvalidMessage }
+    rr
+}
+
 priv fn rr_pack_case(rr: dns.RR) -> str {
     let wire = match try rr.pack(false) {
         .Ok(w) => w,
@@ -45,14 +53,27 @@ priv fn rr_pack_case(rr: dns.RR) -> str {
     }
 }
 
+priv fn rr_compressed_case(rr: dns.RR) -> str {
+    match try rr.pack(true) {
+        .Ok(wire) => "ok\t${std.enc.hex_str(wire.view_of())}",
+        .Err(e) => "err\t${error_kind(e)}",
+    }
+}
+
+priv fn rr_compressed_line(f: Vec<str>) -> str fails { std.Malformed } {
+    let rrwire = std.enc.hex_decode_vec(f[1])?
+    match try rr_from_wire(rrwire) {
+        .Ok(rr) => rr_compressed_case(rr),
+        .Err(e) => "err\t${error_kind(e)}",
+    }
+}
+
 priv fn rr_line(f: Vec<str>) -> str fails { std.Malformed } {
     let rrwire = std.enc.hex_decode_vec(f[1])?
-    let (rr, next) = match try dns.unpack_rr(rrwire.view_of(),0) {
-        .Ok(v) => v,
-        .Err(e) => return "err\t${error_kind(e)}",
+    match try rr_from_wire(rrwire) {
+        .Ok(rr) => rr_pack_case(rr),
+        .Err(e) => "err\t${error_kind(e)}",
     }
-    if next != rrwire.len() { return "err\tInvalidMessage" }
-    rr_pack_case(rr)
 }
 
 priv fn rel_line() -> str {
@@ -62,6 +83,7 @@ priv fn rel_line() -> str {
 
 priv fn big_text_line(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
     let count = num(f[1])?
+    if count > 1024 { fail std.Malformed { at: 0 } }
     let chunk: Vec<u8> = Vec.filled(255,65)
     let chunks: Vec<Vec<u8>> = []
     for _ in 0..count { chunks.push(chunk.clone()) }
@@ -82,6 +104,7 @@ priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } 
     if op == "n" { return name_line(f)? }
     if op == "ns" { return names_line(f)? }
     if op == "r" { return rr_line(f)? }
+    if op == "rc" { return rr_compressed_line(f)? }
     if op == "rel" { return rel_line() }
     if op == "bigtxt" { return big_text_line(f)? }
     fail std.Malformed { at: 0 }

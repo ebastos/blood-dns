@@ -262,3 +262,34 @@ func TestRRPackDivergences(t *testing.T) {
 		t.Errorf("miekg oversized TXT Len: got %d, want %d", ln, 13+10+256*256)
 	}
 }
+
+func TestRRPackCompressedOffsetZero(t *testing.T) {
+	rr, err := dns.NewRR("example.org. 60 IN NS ns.example.org.")
+	if err != nil {
+		t.Fatalf("NewRR: %v", err)
+	}
+	got := runPackAPI(t, []string{"rc\t" + rrWire(t, rr)})
+	const wantBytes = "076578616d706c65036f726700000200010000003c0005026e73c000"
+	const wantRow = "ok\t" + wantBytes
+	if got[0] != wantRow {
+		t.Fatalf("RR.pack(true) NS at offset zero:\n want %q\n  got %q", wantRow, got[0])
+	}
+	buf := make([]byte, 512)
+	n, err := dns.PackRR(rr, buf, 0, map[string]int{}, true)
+	if err != nil {
+		t.Fatalf("PackRR compressed: %v", err)
+	}
+	if n != 28 || hex.EncodeToString(buf[:n]) != wantBytes {
+		t.Fatalf("miekg compressed NS at offset zero: got %x at %d, want %s at 28", buf[:n], n, wantBytes)
+	}
+}
+
+func rrWire(t *testing.T, rr dns.RR) string {
+	t.Helper()
+	buf := make([]byte, 131072)
+	n, err := dns.PackRR(rr, buf, 0, nil, false)
+	if err != nil {
+		t.Fatalf("PackRR(%s): %v", rr.String(), err)
+	}
+	return hex.EncodeToString(buf[:n])
+}

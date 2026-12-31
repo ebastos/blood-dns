@@ -675,8 +675,12 @@ declare, or a not-ported row without a reason fails the suite. See
   report miekg's short-destination error. See `TestPackDomainName`.
   `rr.pack(false)` returns one record at offset zero without compression.
   Unlike miekg's `PackRR` it allocates its own buffer and accepts a
-  relative owner as absolute, like `msg.pack`. The optional compressed
-  form does not yet use offset zero as a pointer target. `rr.len()`
+  relative owner as absolute, like `msg.pack`. With `rr.pack(true)`, an
+  RDATA name can point to the owner at offset zero: an NS record for
+  `example.org.` with target `ns.example.org.` ends in `02 6e 73 c0 00`.
+  Compression compares decoded label bytes, while miekg compares literal
+  presentation strings. Equivalent spellings such as `a.` and `\097.`
+  can therefore take different amounts of space. `rr.len()`
   returns exactly the size of `rr.pack(false)`, with the same validation
   errors, including `TooLarge` for RDATA over 65535 octets. miekg's
   `Len(rr)` can return a size for unencodable records and overestimate
