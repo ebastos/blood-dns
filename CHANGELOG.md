@@ -12,8 +12,10 @@ The capability split, the resolver core, and the encrypted transports.
   core; it opens no socket), `dns.net` (client, server,
   `SystemTransport`), `dns.dot` (RFC 7858, over `tls`/`tls.io`) and
   `dns.doh` (RFC 8484, over `http`). The pure library is a fetched
-  package — `blood pkg add github:ebastos/blood-dns@v0.4.0 --path
-  pkg/dns` (verified against a committed revision from a clone); the
+  package: `blood pkg add github:ebastos/blood-dns@v0.4.0 --path
+  pkg/dns --caps Clock,Fs,Random,Scheduler` (verified from a fresh
+  consumer against the published tag). For a fresh source checkout or
+  the library archive, run `blood pkg fetch` before `blood load .`. The
   other tiers are workspace members, because Blood requires a fetched
   package to declare the namespace its name says. Methods moved to
   their type's package (UPDATE, NOTIFY and AXFR/IXFR builders,
