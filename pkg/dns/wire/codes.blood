@@ -99,6 +99,19 @@ pub const AMTRELAY: u16 = 260
 pub const TA: u16 = 32768
 pub const DLV: u16 = 32769
 
+/// CERT certificate types, miekg's `CertPKIX` through `CertOID`.
+/// `CERT_TYPE_NAMES` holds the presentation mnemonics.
+pub const CERT_PKIX: u16 = 1
+pub const CERT_SPKI: u16 = 2
+pub const CERT_PGP: u16 = 3
+pub const CERT_IPIX: u16 = 4
+pub const CERT_ISPKI: u16 = 5
+pub const CERT_IPGP: u16 = 6
+pub const CERT_ACPKIX: u16 = 7
+pub const CERT_IACPKIX: u16 = 8
+pub const CERT_URI: u16 = 253
+pub const CERT_OID: u16 = 254
+
 pub const QR: u16 = 0x8000
 pub const AA: u16 = 0x0400
 pub const TC: u16 = 0x0200
@@ -318,3 +331,10 @@ pub fn rcode_to_string(code: u16) -> str { name_of(RCODE_NAMES,code) ?? "RCODE$c
 
 /// miekg `StringToRcode`, including its "NOTIMPL" alias.
 pub fn string_to_rcode(name: str) -> Option<u16> { code_of(RCODE_NAMES,name) }
+
+/// miekg `CertTypeToString`. Unknown codes give `.None`, where miekg's map
+/// lookup gives the empty string.
+pub fn cert_type_to_string(cert_type: u16) -> Option<str> { name_of(CERT_TYPE_NAMES,cert_type) }
+
+/// miekg `StringToCertType`. Names match case-sensitively, as miekg's map.
+pub fn string_to_cert_type(name: str) -> Option<u16> { code_of(CERT_TYPE_NAMES,name) }

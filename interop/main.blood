@@ -2073,6 +2073,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "helper-api" { helper_api()?; return }
         if mode == "zone" { zone()?; return }
         if mode == "dnssec" { dnssec()?; return }
+        if mode == "table_api" { table_api()?; return }
         if mode == "verify" { verify()?; return }
         if mode == "dane-api" { dane_api()?; return }
         if mode == "sign" { sign()?; return }

@@ -333,6 +333,22 @@ test "message sizes and reserved type constants match miekg" {
     assert string_to_type("Reserved") == .Some(TYPE_RESERVED)
 }
 
+test "CERT constants and certificate lookups follow miekg" {
+    let expected: [(u16, str); 10] = [
+        (CERT_PKIX, "PKIX"), (CERT_SPKI, "SPKI"), (CERT_PGP, "PGP"),
+        (CERT_IPIX, "IPIX"), (CERT_ISPKI, "ISPKI"), (CERT_IPGP, "IPGP"),
+        (CERT_ACPKIX, "ACPKIX"), (CERT_IACPKIX, "IACPKIX"),
+        (CERT_URI, "URI"), (CERT_OID, "OID"),
+    ]
+    for e in expected {
+        assert cert_type_to_string(e.0) == .Some(e.1.clone())
+        assert string_to_cert_type(e.1) == .Some(e.0)
+    }
+    assert cert_type_to_string(0).is_none() && cert_type_to_string(9).is_none()
+    assert cert_type_to_string(255).is_none()
+    assert string_to_cert_type("pkix").is_none() && string_to_cert_type("OID ").is_none()
+}
+
 test "type names use miekg spellings and unnamed codes print generically" {
     assert type_to_string(A) == "A" && type_to_string(NSAPPTR) == "NSAP-PTR"
     assert type_to_string(0) == "None" && type_to_string(65535) == "Reserved"

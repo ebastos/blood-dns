@@ -1,0 +1,48 @@
+namespace oracle
+
+// table_api: one tab-separated case per line, one result line each.
+// - "c <family> <code>": code_to_string / certificate lookup.
+// - "s <family> <name hex>": string_to_code / certificate lookup.
+priv fn table_api_u16(s: str) -> u16 fails { std.Malformed, std.Overflow } {
+    let n = num(s)?
+    if n <= 0xffff { return n.to_u16() }
+    fail std.Overflow {}
+}
+
+priv fn table_api_code(family: str, code: u16) -> str fails { std.Malformed } {
+    if family == "cert" {
+        return match dns.cert_type_to_string(code) {
+            .Some(s) => s,
+            .None => "-",
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn table_api_name(family: str, name: str) -> str fails { std.Malformed } {
+    if family == "cert" {
+        return match dns.string_to_cert_type(name) {
+            .Some(c) => "$c",
+            .None => "-",
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn table_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    if f[0] == "c" { return table_api_code(f[1], table_api_u16(f[2])?)? }
+    if f[0] == "s" { return table_api_name(f[1], hex_text(f[2])?)? }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn table_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = table_api_case(line.split("\t"))?
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

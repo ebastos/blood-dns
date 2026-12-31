@@ -645,8 +645,12 @@ declare, or a not-ported row without a reason fails the suite. See
   AMTRELAY, RKEY, TKEY and TSIG (KEY, SIG, DLV, TA and RKEY share the DNSKEY,
   RRSIG and DS layouts and Data structs). `dns.TYPE_NONE` and
   `dns.TYPE_RESERVED` are type codes 0 and 65535 (`TypeNone` and
-  `TypeReserved`), while class `dns.NONE` is 254. As in miekg, MB, MD, MF,
-  MG, MR and
+  `TypeReserved`), while class `dns.NONE` is 254. `dns.CERT_PKIX` through
+  `dns.CERT_OID` are miekg's `CertPKIX` through `CertOID`;
+  `dns.cert_type_to_string` and `dns.string_to_cert_type` are
+  `CertTypeToString` and `StringToCertType`, returning `.None` for unknown
+  or differently cased values instead of miekg's empty string/zero. As in
+  miekg, MB, MD, MF, MG, MR and
   MINFO names are compressed; L64 locators print in upper-case and NID node
   IDs in lower-case hex groups, EUI48 and EUI64 as lower-case hex pairs
   joined by `-`, EID and NIMLOC in upper-case hex and DHCID in base64; X25
@@ -1716,9 +1720,9 @@ Record types and their codes. A record is `dns.RR` with its RDATA in
 | `Opcode*`                      | `dns.<NAME>`                          |
 | `AMTRELAY*`, `IPSECGateway*`   | `dns.Gateway` `.None`, `.Ipv4`,       |
 |                                | `.Ipv6`, `.Host`                      |
-| `Cert*`, `CertTypeToString`,   | not ported: `cert_type` is a `u16`;   |
-| `StringToCertType`             | CERT text reads and prints the        |
-|                                | mnemonics                             |
+| `Cert*`                        | `dns.CERT_<NAME>`                     |
+| `CertTypeToString`             | `dns.cert_type_to_string`             |
+| `StringToCertType`             | `dns.string_to_cert_type`             |
 | `LOC_*`                        | not ported: presentation internals of |
 |                                | LOC                                   |
 | `ZoneMD*`                      | not ported: `scheme` and `hash` are   |
