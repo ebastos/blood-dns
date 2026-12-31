@@ -492,7 +492,7 @@ priv fn push_unknown_generic(mut out: std.bytes.Bytes, rr: RR, code: u16, bytes:
 priv fn push_private_unknown(mut out: std.bytes.Bytes, rr: RR, c: PrivateCodec, code: u16, bytes: [u8], budget: u64) -> u64 {
     match private_text(c,bytes,budget) {
         .Some(text) => {
-            push_header(mut out,rr,class_to_string(rr.class),c.name.clone())
+            push_header(mut out,rr,class_to_string(rr.class),c.name)
             out.push_str(text)
             text.len()
         }
@@ -568,6 +568,7 @@ priv fn question_to_string(q: Question, reg: PrivateRegistry, use_reg: bool) -> 
     ";${sprint_name(q.name)}\t${class_to_string(q.qclass)}\t $t"
 }
 
+@derive(Copy)
 priv struct PresentOpts {
     use_reg: bool,
     budget: u64,

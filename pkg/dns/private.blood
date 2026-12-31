@@ -9,7 +9,7 @@ namespace dns
 /// `.Reject` is the default and leaves the first codec in place; `.Replace`
 /// swaps in the new one, matching miekg's overwrite of its global
 /// `PrivateHandle` table.
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum PrivateDuplicate {
     Reject,
     Replace,
@@ -45,7 +45,7 @@ pub struct PrivateRegistry {
 
 /// An empty registry with `duplicate` as its policy for a repeated code.
 pub fn PrivateRegistry.new(duplicate: PrivateDuplicate = .Reject) -> PrivateRegistry {
-    PrivateRegistry { entries: std.Map.new(), duplicate: duplicate.clone() }
+    PrivateRegistry { entries: std.Map.new(), duplicate: duplicate }
 }
 
 // The RFC 6895 private-use range; 0 and 65535 are not private-use codes.

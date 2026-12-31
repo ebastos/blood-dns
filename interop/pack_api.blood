@@ -107,6 +107,7 @@ priv fn writer_error(move w: dns.PacketWriter, e: dns.Error, offs: Vec<str>) -> 
     "err\t${error_kind(e)}\t${std.enc.hex_str(w.into_vec().view_of())}\t${std.text.join(offs,",")}"
 }
 
+@derive(Copy)
 priv enum WriterStep {
     Next(u64),
     Fail(dns.Error),

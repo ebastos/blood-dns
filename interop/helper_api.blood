@@ -56,7 +56,7 @@ priv fn helper_header(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malform
     push_text_hex(mut out,rr.header_string())
 }
 
-priv fn helper_rfc3597_text(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+priv fn helper_rfc3597_text(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed } {
     if f.len() != 2 { fail std.Malformed { at: 0 } }
     match try dns.new_rr(hex_text(f[1])?) {
         .Ok(.None) => out.push_str("none"),
@@ -84,7 +84,7 @@ priv fn push_msg_rfc3597(mut out: std.bytes.Bytes, rrs: Vec<dns.RR>) fails { std
     }
 }
 
-priv fn helper_rfc3597_msg(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+priv fn helper_rfc3597_msg(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed } {
     if f.len() != 2 { fail std.Malformed { at: 0 } }
     let w = unhex(f[1])?
     match try dns.unpack(w.view_of()) {

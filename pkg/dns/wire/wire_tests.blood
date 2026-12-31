@@ -763,7 +763,7 @@ test "PacketWriter appends names and records with shared compression" {
     let header: [u8; 12] = [0,1,0,0,0,0,0,1,0,0,0,0]
     let rw = PacketWriter.new(header,true)?
     let rr = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
-    assert rw.pack_rr(rr.clone())? == 39
+    assert rw.pack_rr(rr)? == 39
     let v = rw.into_vec()
     assert unpack(v.view_of())?.answer == [rr]
     let nw = PacketWriter.new([],true)?

@@ -230,7 +230,7 @@ priv fn pv_msg_row(m: dns.Msg) -> str {
     } else {
         let rr = m.answer[0].clone()
         out.push_str("${rr.rtype()}\t")
-        pv_push_rdata_hex(mut out, rr.clone())
+        pv_push_rdata_hex(mut out, rr)
         out.push_byte('\t')
         let text = rr.to_string()
         push_text_hex(mut out, text)
@@ -303,7 +303,7 @@ priv fn pv_error_text_row(e: dns.ParseError) -> str {
 priv fn pv_zone_row(rr: dns.RR, reg: dns.PrivateRegistry, with_reg: bool) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("ok\t${rr.rtype()}\t")
-    pv_push_rdata_hex(mut out, rr.clone())
+    pv_push_rdata_hex(mut out, rr)
     out.push_byte('\t')
     let text = if with_reg { rr.to_string_with(reg) } else { rr.to_string() }
     out.push_str(pv_hex_text(text))
