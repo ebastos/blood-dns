@@ -45,35 +45,18 @@ priv fn label_eq_parts(buf: [u8], off: u64, bytes: [u8]) -> bool {
 }
 
 @inline(always)
-priv fn suffix_slot_match(slot: u64, key_hi: u64, buf: [u8], bytes: [u8]) -> u16 {
-    if (slot >> 16) != key_hi { return 0 }
-    let key = (slot & 0xffff).to_u16()
-    if label_eq_parts(buf,key.to_u64()-1,bytes) { key } else { 0 }
+priv fn label_eq_key(buf: [u8], key: u64, bytes: [u8]) -> bool {
+    label_eq_parts(buf,key - 1,bytes)
 }
 
 @inline(always)
-priv fn suffix_lookup_inline(e: Encoder, buf: [u8], bytes: [u8], key_hi: u64, hash: u32) -> u16 {
-    let idx = (hash & 63).to_u64()
-    loop {
-        let slot = e.table[idx]
-        if slot == 0 { return 0 }
-        let key = suffix_slot_match(slot,key_hi,buf,bytes)
-        if key != 0 { return key }
-        idx = (idx + 1) & 63
-    }
+priv fn key_from_offset(off: u64) -> u16 {
+    (off + 1).to_u16()
 }
 
 @inline(always)
-priv fn suffix_lookup_spill(e: Encoder, buf: [u8], bytes: [u8], key_hi: u64, hash: u32) -> u16 {
-    let mask = e.spill.len() - 1
-    let idx = hash.to_u64() & mask
-    loop {
-        let slot = e.spill[idx]
-        if slot == 0 { return 0 }
-        let key = suffix_slot_match(slot,key_hi,buf,bytes)
-        if key != 0 { return key }
-        idx = (idx + 1) & mask
-    }
+priv fn compressed_pointer(key: u16) -> u16 {
+    0xc000 | (key - 1)
 }
 
 @inline(always)
@@ -81,9 +64,29 @@ priv fn suffix_lookup_parts(e: Encoder, bytes: [u8], parent: u16, hash: u32) -> 
     let key_hi = parent.to_u64() | (hash.to_u64() << 16)
     let buf = e.buf.view_of()
     if e.spill.is_empty() {
-        return suffix_lookup_inline(e,buf,bytes,key_hi,hash)
+        let idx = (hash & 63).to_u64()
+        loop {
+            let slot = e.table[idx]
+            if slot == 0 { return 0 }
+            if (slot >> 16) == key_hi {
+                let key = slot & 0xffff
+                if label_eq_key(buf,key,bytes) { return key.to_u16() }
+            }
+            idx = (idx + 1) & 63
+        }
+    } else {
+        let mask = e.spill.len() - 1
+        let idx = hash.to_u64() & mask
+        loop {
+            let slot = e.spill[idx]
+            if slot == 0 { return 0 }
+            if (slot >> 16) == key_hi {
+                let key = slot & 0xffff
+                if label_eq_key(buf,key,bytes) { return key.to_u16() }
+            }
+            idx = (idx + 1) & mask
+        }
     }
-    suffix_lookup_spill(e,buf,bytes,key_hi,hash)
 }
 
 priv fn suffix_grow(mut e: Encoder) {
@@ -131,28 +134,20 @@ priv fn suffix_insert(mut e: Encoder, off_key: u16, parent_key: u16, hash: u32) 
     e.count += 1
 }
 
-priv struct NameMatch {
-    matched_from: u64,
-    ptr_from: u64,
-    ptr_off: u16,
-    parent: u16,
-    miss_hash: u32,
-}
-
-priv struct LabelScan {
-    starts: [u8; 16],
-    lens: [u8; 16],
-    woffs: [u8; 16],
-    count: u64,
-    fallback: bool,
-}
-
+// Slow path for escaped names or names with more than 16 labels.
 @cold
-priv fn match_wire_name(e: Encoder, wire: [u8; 256], starts: [u8; 128], nlabels: u64) -> NameMatch {
+priv fn write_name_compressed_slow(mut e: Encoder, name: str, mode: Compression, base: u64) fails { Error } {
+    let wire: [u8; 256] = [0u8; 256]
+    let starts: [u8; 128] = [0u8; 128]
+    let (wire_len, nlabels) = parse_wire_name(name,mut wire,mut starts)?
+    if nlabels == 0 {
+        e.buf.push_byte(0)
+        return
+    }
     let parent: u16 = 0
     let matched_from = nlabels
     let ptr_from = nlabels
-    let ptr_off: u16 = 0
+    let ptr_key: u16 = 0
     let miss_hash: u32 = 0
     let k = nlabels
     while k > 0 {
@@ -170,178 +165,28 @@ priv fn match_wire_name(e: Encoder, wire: [u8; 256], starts: [u8; 128], nlabels:
         matched_from = k
         if found <= 16384 {
             ptr_from = k
-            ptr_off = found - 1
+            ptr_key = found
         }
     }
-    NameMatch { matched_from, ptr_from, ptr_off, parent, miss_hash }
-}
-
-@cold
-priv fn record_wire_suffixes(mut e: Encoder, wire: [u8; 256], starts: [u8; 128], m: NameMatch, base: u64) {
-    let cur_parent = m.parent
-    let j = m.matched_from
-    while j > 0 {
-        j -= 1
-        let s = starts[j].to_u64()
-        let off_key = (base + s + 1).to_u16()
-        let llen = wire[s].to_u64()
-        let h = if j + 1 == m.matched_from { m.miss_hash } else { hash_label_parts(llen.to_u8(),wire[s+1..s+1+llen],cur_parent) }
-        suffix_insert(mut e,off_key,cur_parent,h)
-        cur_parent = off_key
-    }
-}
-
-// Slow path for escaped names or names with more than 16 labels.
-@cold
-priv fn write_name_compressed_slow(mut e: Encoder, name: str, mode: Compression, base: u64) fails { Error } {
-    let wire: [u8; 256] = [0u8; 256]
-    let starts: [u8; 128] = [0u8; 128]
-    let (wire_len, nlabels) = parse_wire_name(name,mut wire,mut starts)?
-    if nlabels == 0 {
-        e.buf.push_byte(0)
-        return
-    }
-    let m = match_wire_name(e,wire,starts,nlabels)
-    if mode == .Allowed && m.ptr_from < nlabels {
-        let prefix_len = starts[m.ptr_from].to_u64()
+    if mode == .Allowed && ptr_from < nlabels {
+        let prefix_len = starts[ptr_from].to_u64()
         if prefix_len > 0 { e.buf.push_bytes(wire[0..prefix_len]) }
-        e.buf.push_u16_be(0xc000 | m.ptr_off)
+        e.buf.push_u16_be(compressed_pointer(ptr_key))
     } else {
         e.buf.push_bytes(wire[0..wire_len])
     }
-    if base < 16384 && m.matched_from > 0 {
-        record_wire_suffixes(mut e,wire,starts,m,base)
-    }
-}
-
-priv struct FastLabel {
-    start: u8,
-    len: u8,
-    woff: u8,
-    next: u64,
-    fallback: bool,
-}
-
-priv fn label_end(s: [u8], n: u64, pos: u64) -> u64 {
-    let end = pos
-    while end < n && s[end] != '.' && s[end] != '\\' { end += 1 }
-    end
-}
-
-priv fn fast_next_label(s: [u8], n: u64, pos: u64, total: u64) -> FastLabel fails { Error } {
-    let start = pos
-    let end = label_end(s,n,pos)
-    if end < n && s[end] == '\\' {
-        return FastLabel { start: 0, len: 0, woff: 0, next: end, fallback: true }
-    }
-    let llen = end - start
-    if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
-    let next = if end < n { end + 1 } else { end }
-    FastLabel { start: start.to_u8(), len: llen.to_u8(), woff: total.to_u8(), next, fallback: false }
-}
-
-priv fn scan_fast_labels(s: [u8], n: u64) -> LabelScan fails { Error } {
-    let lstarts: [u8; 16] = [0u8; 16]
-    let llens: [u8; 16] = [0u8; 16]
-    let woffs: [u8; 16] = [0u8; 16]
-    let count: u64 = 0
-    let pos: u64 = 0
-    let total: u64 = 0
-    let fallback = false
-    while pos < n && count < 16 && !fallback {
-        let lab = fast_next_label(s,n,pos,total)?
-        if lab.fallback {
-            fallback = true
-        } else {
-            lstarts[count] = lab.start
-            llens[count] = lab.len
-            woffs[count] = lab.woff
-            total += 1 + lab.len.to_u64()
-            count += 1
-            pos = lab.next
+    if base < 16384 && matched_from > 0 {
+        let cur_parent = parent
+        let j = matched_from
+        while j > 0 {
+            j -= 1
+            let s = starts[j].to_u64()
+            let off_key = key_from_offset(base + s)
+            let llen = wire[s].to_u64()
+            let h = if j + 1 == matched_from { miss_hash } else { hash_label_parts(llen.to_u8(),wire[s+1..s+1+llen],cur_parent) }
+            suffix_insert(mut e,off_key,cur_parent,h)
+            cur_parent = off_key
         }
-    }
-    if pos < n { fallback = true }
-    LabelScan { starts: lstarts, lens: llens, woffs, count, fallback }
-}
-
-priv fn lookup_fast_label(e: Encoder, s: [u8], scan: LabelScan, k: u64, parent: u16) -> (u32, u16) {
-    let ls = scan.starts[k].to_u64()
-    let ll = scan.lens[k].to_u64()
-    let bytes = s[ls..ls+ll]
-    let h = hash_label_parts(scan.lens[k],bytes,parent)
-    let found = suffix_lookup_parts(e,bytes,parent,h)
-    (h,found)
-}
-
-priv fn match_fast_name(e: Encoder, s: [u8], scan: LabelScan) -> NameMatch {
-    let parent: u16 = 0
-    let matched_from = scan.count
-    let ptr_from = scan.count
-    let ptr_off: u16 = 0
-    let miss_hash: u32 = 0
-    let k = scan.count
-    while k > 0 {
-        k -= 1
-        let (h, found) = lookup_fast_label(e,s,scan,k,parent)
-        if found == 0 {
-            miss_hash = h
-            break
-        }
-        parent = found
-        matched_from = k
-        if found <= 16384 {
-            ptr_from = k
-            ptr_off = found - 1
-        }
-    }
-    NameMatch { matched_from, ptr_from, ptr_off, parent, miss_hash }
-}
-
-priv fn emit_fast_name(mut e: Encoder, s: [u8], scan: LabelScan, m: NameMatch, mode: Compression) {
-    if mode == .Allowed && m.ptr_from < scan.count {
-        for j in 0..m.ptr_from {
-            let ls = scan.starts[j].to_u64()
-            let ll = scan.lens[j].to_u64()
-            e.buf.push_byte(scan.lens[j])
-            e.buf.push_bytes(s[ls..ls+ll])
-        }
-        e.buf.push_u16_be(0xc000 | m.ptr_off)
-    } else {
-        for j in 0..scan.count {
-            let ls = scan.starts[j].to_u64()
-            let ll = scan.lens[j].to_u64()
-            e.buf.push_byte(scan.lens[j])
-            e.buf.push_bytes(s[ls..ls+ll])
-        }
-        e.buf.push_byte(0)
-    }
-}
-
-priv fn record_fast_suffixes(mut e: Encoder, s: [u8], scan: LabelScan, m: NameMatch, base: u64) {
-    let cur_parent = m.parent
-    let j = m.matched_from
-    while j > 0 {
-        j -= 1
-        let off_key = (base + scan.woffs[j].to_u64() + 1).to_u16()
-        let ls = scan.starts[j].to_u64()
-        let ll = scan.lens[j].to_u64()
-        let h = if j + 1 == m.matched_from { m.miss_hash } else { hash_label_parts(scan.lens[j],s[ls..ls+ll],cur_parent) }
-        suffix_insert(mut e,off_key,cur_parent,h)
-        cur_parent = off_key
-    }
-}
-
-priv fn write_name_compressed_fast(mut e: Encoder, name: str, s: [u8], mode: Compression, base: u64) fails { Error } {
-    let scan = scan_fast_labels(s,s.len())?
-    if scan.fallback {
-        write_name_compressed_slow(mut e,name,mode,base)?
-        return
-    }
-    let m = match_fast_name(e,s,scan)
-    emit_fast_name(mut e,s,scan,m,mode)
-    if base < 16384 && m.matched_from > 0 {
-        record_fast_suffixes(mut e,s,scan,m,base)
     }
 }
 
@@ -369,7 +214,87 @@ priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error }
         write_name_compressed_slow(mut e,name,mode,base)?
         return
     }
-    write_name_compressed_fast(mut e,name,s,mode,base)?
+    // Fast path: unescaped name with at most 16 labels, directly over `s`.
+    let lstarts: [u8; 16] = [0u8; 16]
+    let llens: [u8; 16] = [0u8; 16]
+    let woffs: [u8; 16] = [0u8; 16]
+    let nlabels: u64 = 0
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < n {
+        if nlabels >= 16 {
+            write_name_compressed_slow(mut e,name,mode,base)?
+            return
+        }
+        let lstart = pos
+        while pos < n && s[pos] != '.' && s[pos] != '\\' { pos += 1 }
+        if pos < n && s[pos] == '\\' {
+            write_name_compressed_slow(mut e,name,mode,base)?
+            return
+        }
+        let llen = pos - lstart
+        if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
+        lstarts[nlabels] = lstart.to_u8()
+        llens[nlabels] = llen.to_u8()
+        woffs[nlabels] = total.to_u8()
+        total += 1 + llen
+        nlabels += 1
+        if pos < n { pos += 1 }
+    }
+    let parent: u16 = 0
+    let matched_from = nlabels
+    let ptr_from = nlabels
+    let ptr_key: u16 = 0
+    let miss_hash: u32 = 0
+    let k = nlabels
+    while k > 0 {
+        k -= 1
+        let ls = lstarts[k].to_u64()
+        let ll = llens[k].to_u64()
+        let bytes = s[ls..ls+ll]
+        let h = hash_label_parts(llens[k],bytes,parent)
+        let found = suffix_lookup_parts(e,bytes,parent,h)
+        if found == 0 {
+            miss_hash = h
+            break
+        }
+        parent = found
+        matched_from = k
+        if found <= 16384 {
+            ptr_from = k
+            ptr_key = found
+        }
+    }
+    if mode == .Allowed && ptr_from < nlabels {
+        for j in 0..ptr_from {
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            e.buf.push_byte(llens[j])
+            e.buf.push_bytes(s[ls..ls+ll])
+        }
+        e.buf.push_u16_be(compressed_pointer(ptr_key))
+    } else {
+        for j in 0..nlabels {
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            e.buf.push_byte(llens[j])
+            e.buf.push_bytes(s[ls..ls+ll])
+        }
+        e.buf.push_byte(0)
+    }
+    if base < 16384 && matched_from > 0 {
+        let cur_parent = parent
+        let j = matched_from
+        while j > 0 {
+            j -= 1
+            let off_key = key_from_offset(base + woffs[j].to_u64())
+            let ls = lstarts[j].to_u64()
+            let ll = llens[j].to_u64()
+            let h = if j + 1 == matched_from { miss_hash } else { hash_label_parts(llens[j],s[ls..ls+ll],cur_parent) }
+            suffix_insert(mut e,off_key,cur_parent,h)
+            cur_parent = off_key
+        }
+    }
 }
 
 /// `n` as a u16, failing `TooLarge` past 65535 (the wire length prefix
