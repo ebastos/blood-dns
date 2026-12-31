@@ -1,4 +1,4 @@
-.PHONY: test interop check urubu integration fuzz property-fuzz bench bench-ecdsa bench-pipeline bench-oracle bench-wire bench-private bench-reject bench-dane bench-dot bench-xfr bench-all bench-report
+.PHONY: test interop check urubu integration fuzz property-fuzz bench bench-ecdsa bench-pipeline bench-oracle bench-wire bench-private bench-reject bench-dane bench-dot bench-xfr bench-all bench-report bench-private-name
 
 test:
 	blood test
@@ -86,6 +86,12 @@ bench-all:
 	LC_ALL=C awk -f bench/report.awk "$$tmp"
 
 bench-report: bench-all
+
+# Opt-in comparison of PrivateRegistry.code_for_name lookup against miekg.
+# Runs PRIVATE_NAME_ROUNDS (5) interleaved rounds; never part of bench-all,
+# bench-report or make check. Exits non-zero if any ratio exceeds 0.85.
+bench-private-name:
+	bench/private_name.sh
 
 # Simulated TCP, one window per iteration. Keep the benchmark's exit status.
 bench-pipeline:
