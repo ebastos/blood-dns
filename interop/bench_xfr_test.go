@@ -15,8 +15,12 @@ package interop
 //     and answer section, without TSIG or transport framing) divided by
 //     the median elapsed time.
 //
+// Resource metrics (whole_process_cpu_ms and whole_process_peak_rss_mib)
+// measure each isolated client child process, including process startup
+// and setup, not individual calls; parent and server processes are
+// excluded. The reported wall-time values are medians over the timed runs.
+//
 // The servers are created once and serve all workloads by query ID.
-// The reported values are medians over the timed runs.
 
 import (
 	"crypto/tls"
@@ -320,32 +324,12 @@ func xfrClientGoOnce(w *xfrClientWorkload, addr string, roots *x509.CertPool) (x
 	return s, nil
 }
 
-func xfrClientGoSamples(t *testing.T, w *xfrClientWorkload, addr string, roots *x509.CertPool) []xfrClientSample {
+func xfrClientGoSamples(t *testing.T, w *xfrClientWorkload, addr string) ([]xfrClientSample, xfrClientUsage) {
 	t.Helper()
-	for i := 0; i < xfrClientWarmup; i++ {
-		s, err := xfrClientGoOnce(w, addr, roots)
-		if err != nil {
-			t.Fatalf("miekg %s warmup: %v", w.slug, err)
-		}
-		if err := xfrClientValidate(s, w); err != nil {
-			t.Fatalf("miekg %s warmup: %v", w.slug, err)
-		}
-	}
-	samples := make([]xfrClientSample, 0, w.repeats)
-	for i := 0; i < w.repeats; i++ {
-		s, err := xfrClientGoOnce(w, addr, roots)
-		if err != nil {
-			t.Fatalf("miekg %s run %d: %v", w.slug, i, err)
-		}
-		if err := xfrClientValidate(s, w); err != nil {
-			t.Fatalf("miekg %s run %d: %v", w.slug, i, err)
-		}
-		samples = append(samples, s)
-	}
-	return samples
+	return xfrClientGoChildSamples(t, w, addr)
 }
 
-func xfrClientBloodSamples(t *testing.T, w *xfrClientWorkload, addr, caPath string) []xfrClientSample {
+func xfrClientBloodSamples(t *testing.T, w *xfrClientWorkload, addr, caPath string) ([]xfrClientSample, xfrClientUsage) {
 	t.Helper()
 	q := w.query.Copy()
 	stampNow(q)
@@ -365,6 +349,10 @@ func xfrClientBloodSamples(t *testing.T, w *xfrClientWorkload, addr, caPath stri
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("oracle bench-xfr %s: %v: %s", w.slug, err, out)
+	}
+	usage, err := xfrClientProcessUsage(cmd.ProcessState)
+	if err != nil {
+		t.Fatalf("oracle bench-xfr %s usage: %v", w.slug, err)
 	}
 	text := strings.TrimSuffix(string(out), "\n")
 	var lines []string
@@ -402,7 +390,7 @@ func xfrClientBloodSamples(t *testing.T, w *xfrClientWorkload, addr, caPath stri
 		}
 		samples = append(samples, s)
 	}
-	return samples
+	return samples, usage
 }
 
 func xfrClientMedian(vals []float64) float64 {
@@ -452,7 +440,6 @@ func TestBaselineXfr(t *testing.T) {
 	tcpSrv := startXfrServer(t)
 	tlsSrv := startXfrDotServer(t, true)
 	caPath := xfrDotCA(t)
-	roots := xfrDotRoots()
 
 	workloads := xfrClientWorkloads()
 	for _, w := range workloads {
@@ -481,9 +468,10 @@ func TestBaselineXfr(t *testing.T) {
 			if w.transport == "tls" {
 				addr = tlsSrv.addr
 			}
-			blood := xfrClientBloodSamples(t, w, addr, caPath)
-			goSamples := xfrClientGoSamples(t, w, addr, roots)
+			blood, bloodUsage := xfrClientBloodSamples(t, w, addr, caPath)
+			goSamples, goUsage := xfrClientGoSamples(t, w, addr)
 			xfrClientReport(w, blood, goSamples)
+			xfrClientReportResources(w, bloodUsage, goUsage)
 		})
 	}
 	baselineXfrServer(t)
