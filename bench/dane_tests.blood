@@ -1,0 +1,66 @@
+namespace dns_bench
+
+// The DANE benchmarks' inputs do what the benchmarks claim: bench
+// functions cannot fail, so an input that errored would time the error
+// path (or count fewer successes).
+
+priv fn golden_assoc(selector: u8, matching_type: u8) -> str {
+    if selector == 0 {
+        if matching_type == 0 { DANE_FULL_EXACT_HEX }
+        else if matching_type == 1 { DANE_FULL_SHA256_HEX }
+        else { DANE_FULL_SHA512_HEX }
+    } else {
+        if matching_type == 0 { DANE_SPKI_EXACT_HEX }
+        else if matching_type == 1 { DANE_SPKI_SHA256_HEX }
+        else { DANE_SPKI_SHA512_HEX }
+    }
+}
+
+test "dane owner-name fixtures match tlsa_name and smimea_name" {
+    assert dns.tlsa_name(DANE_TLSA_NAME,DANE_TLSA_SERVICE,DANE_TLSA_NETWORK)? == DANE_TLSA_OWNER
+    assert dns.smimea_name(DANE_SMIMEA_EMAIL,DANE_SMIMEA_DOMAIN) == DANE_SMIMEA_OWNER
+}
+
+test "dane certificate association fixtures match tlsa_from_cert and smimea_from_cert" {
+    let der = dane_cert_der()
+    assert der.len() == 381
+    assert std.enc.hex_str(der.view_of()) == DANE_CERT_DER_HEX
+    let bytes = der.view_of()
+    for selector in [0u8,1u8] {
+        for matching in [0u8,1u8,2u8] {
+            let want = golden_assoc(selector,matching)
+            assert dns.certificate_to_dane(selector,matching,bytes)? == want
+            let rr = dns.tlsa_from_cert(DANE_USAGE,selector,matching,bytes)?
+            assert rr.usage == DANE_USAGE && rr.selector == selector && rr.matching_type == matching
+            assert std.enc.hex_str(rr.certificate.view_of()) == want
+            let sr = dns.smimea_from_cert(DANE_USAGE,selector,matching,bytes)?
+            assert sr.usage == DANE_USAGE && sr.selector == selector && sr.matching_type == matching
+            assert std.enc.hex_str(sr.certificate.view_of()) == want
+        }
+    }
+}
+
+test "dane verification fixtures match and reject a one-byte change" {
+    let der = dane_cert_der()
+    let bytes = der.view_of()
+    for selector in [0u8,1u8] {
+        for matching in [0u8,1u8,2u8] {
+            let want = golden_assoc(selector,matching)
+            let rr = dane_rr_from_hex(selector,matching,want)
+            assert rr.usage == DANE_USAGE && rr.selector == selector && rr.matching_type == matching
+            let ok: Option<()> = try dns.tlsa_verify(rr,bytes)
+            assert ok.is_some()
+            let smime_ok: Option<()> = try dns.smimea_verify(rr,bytes)
+            assert smime_ok.is_some()
+
+            let bad = dane_mismatch_rr(selector,matching,want)
+            assert bad.usage == DANE_USAGE && bad.selector == selector && bad.matching_type == matching
+            assert bad.certificate.len() == rr.certificate.len()
+            assert std.enc.hex_str(bad.certificate.view_of()) != want
+            let rejected: Option<()> = try dns.tlsa_verify(bad,bytes)
+            assert rejected.is_none()
+            let smime_rejected: Option<()> = try dns.smimea_verify(bad,bytes)
+            assert smime_rejected.is_none()
+        }
+    }
+}

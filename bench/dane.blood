@@ -1,0 +1,198 @@
+namespace dns_bench
+
+// DANE micro-benchmarks for `make bench` (`blood bench bench`), paired with
+// interop/bench_dane_test.go on the same fixtures, read from the constants
+// below. Neither run has thresholds. The certificate fixture is the fixed
+// leaf from the dot test PKI; selector 0 is its full DER and selector 1 its
+// DER SubjectPublicKeyInfo, with exact, SHA-256 and SHA-512 associations.
+//
+// The owner-name benchmarks time `tlsa_name` and `smimea_name` as called.
+// Association creation and verification time the `dns.dot` entry points
+// `tlsa_from_cert` and `tlsa_verify`; `smimea_from_cert` and
+// `smimea_verify` in pkg/dot/dane.blood delegate to them over the same Tlsa
+// RDATA, so one implementation is timed. No chain, validity-period, usage,
+// key-usage or name check is performed by any benchmark.
+//
+// Parsing boundary: Blood parses the DER certificate on every call inside
+// those functions (`tls.Cert.parse`). miekg's `TLSA.Sign`/`Verify` take an
+// already parsed `*x509.Certificate`, so the Go benchmarks call
+// `x509.ParseCertificate` on every iteration before the operation.
+//
+// Representation boundary: `Tlsa.certificate` is raw association bytes;
+// miekg's `TLSA.Certificate` is lower-case hex text. Go's `TLSA.Sign`
+// therefore includes hex encoding that `tlsa_from_cert` does not, and Go's
+// `TLSA.Verify` compares its freshly encoded hex string verbatim while
+// `tlsa_verify` compares bytes. Both mismatch fixtures flip the last
+// association byte with XOR 1 before timing, so the record has the same
+// length and differs in exactly one byte; verification must reject it with
+// `DaneError.Sig` / `dns.ErrSig`.
+
+pub const DANE_CERT_DER_HEX: str = "3082017930820120a00302010202131ce706c2d5915f534f075408991be9d9a8d83a300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f742e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa34d304b301c0603551d1104153013820b646f742e6578616d706c6587047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203470030440220771caf1a78400410dc5fed9b32ad26e3371f1e8cf5686dc2a8012d38e06e875b02207ebb7bce77dc958455acdd8e2f3a7010a0e02137edeff87f14c09c9438a58ffd"
+pub const DANE_FULL_EXACT_HEX: str = "3082017930820120a00302010202131ce706c2d5915f534f075408991be9d9a8d83a300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f742e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa34d304b301c0603551d1104153013820b646f742e6578616d706c6587047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203470030440220771caf1a78400410dc5fed9b32ad26e3371f1e8cf5686dc2a8012d38e06e875b02207ebb7bce77dc958455acdd8e2f3a7010a0e02137edeff87f14c09c9438a58ffd"
+pub const DANE_FULL_SHA256_HEX: str = "9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70"
+pub const DANE_FULL_SHA512_HEX: str = "fad1b46ef57bb3e0cceec5ba02cc214bad53d78eef2ce2d48c5122459ebcc1de0d48cef8aa8ecae48cbafc8959ea537f9ee2fceda248ba35c7818fc099c12e22"
+pub const DANE_SPKI_EXACT_HEX: str = "3059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055a"
+pub const DANE_SPKI_SHA256_HEX: str = "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c"
+pub const DANE_SPKI_SHA512_HEX: str = "d62379aadbafa9458a3611e35f9e2469a1097d2c1aea4d29c7df4ce8b12aa0dbd2058db470753b7ebbe9e37aaca7e4a116d6898e537935f68cbae3dae8ffad6d"
+
+pub const DANE_TLSA_NAME: str = "example.org."
+pub const DANE_TLSA_SERVICE: str = "443"
+pub const DANE_TLSA_NETWORK: str = "tcp"
+pub const DANE_TLSA_OWNER: str = "_443._tcp.example.org."
+
+// RFC 8162 hashes only the mailbox local-part; `smimea_name` hashes the
+// supplied email argument verbatim.
+pub const DANE_SMIMEA_EMAIL: str = "alice"
+pub const DANE_SMIMEA_DOMAIN: str = "example.org."
+pub const DANE_SMIMEA_OWNER: str = "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db._smimecert.example.org."
+
+priv const DANE_USAGE: u8 = 3
+
+priv fn dane_cert_der() -> Vec<u8> {
+    std.enc.hex_decode_vec(DANE_CERT_DER_HEX) ?? []
+}
+
+priv fn dane_rr_from_hex(selector: u8, matching_type: u8, assoc_hex: str) -> dns.Tlsa {
+    dns.Tlsa { usage: DANE_USAGE, selector, matching_type, certificate: std.enc.hex_decode_vec(assoc_hex) ?? [] }
+}
+
+// The golden association with its last byte XOR 1: same length, one
+// differing byte, and guaranteed not to verify.
+priv fn dane_mismatch_rr(selector: u8, matching_type: u8, assoc_hex: str) -> dns.Tlsa {
+    let cert = std.enc.hex_decode_vec(assoc_hex) ?? []
+    let n = cert.len()
+    if n > 0 { cert[n - 1] = cert[n - 1] ^ 1 }
+    dns.Tlsa { usage: DANE_USAGE, selector, matching_type, certificate: cert }
+}
+
+/// `tlsa_name` for `example.org.`, port 443, TCP.
+pub fn bench_dane_tlsa_name(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let owner = dns.tlsa_name(DANE_TLSA_NAME,DANE_TLSA_SERVICE,DANE_TLSA_NETWORK) ?? ""
+        acc = acc.wrapping_add(owner.len())
+    }
+    acc
+}
+
+/// `smimea_name` for mailbox local-part `alice` at `example.org.`.
+pub fn bench_dane_smimea_name(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let owner = dns.smimea_name(DANE_SMIMEA_EMAIL,DANE_SMIMEA_DOMAIN)
+        acc = acc.wrapping_add(owner.len())
+    }
+    acc
+}
+
+priv fn dane_sign_loop(mut b: std.perf.Bencher, selector: u8, matching_type: u8) -> u64 {
+    let der = dane_cert_der()
+    let acc: u64 = 0u64
+    while b.step() {
+        let parsed: Option<dns.Tlsa> = try dns.tlsa_from_cert(DANE_USAGE,selector,matching_type,der.view_of())
+        let rr = parsed ?? dns.Tlsa { usage: DANE_USAGE, selector, matching_type, certificate: Vec.new() }
+        acc = acc.wrapping_add(rr.certificate.len())
+    }
+    acc
+}
+
+priv fn dane_verify_loop(mut b: std.perf.Bencher, rr: dns.Tlsa, want_ok: bool) -> u64 {
+    let der = dane_cert_der()
+    let bytes = der.view_of()
+    let acc: u64 = 0u64
+    while b.step() {
+        let done: Option<()> = try dns.tlsa_verify(rr,bytes)
+        if done.is_some() == want_ok { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+/// `tlsa_from_cert` with selector 0 (full DER) and matching type 0 (exact).
+pub fn bench_dane_tlsa_sign_full_exact(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,0,0)
+}
+
+/// `tlsa_from_cert` with selector 0 (full DER) and matching type 1 (SHA-256).
+pub fn bench_dane_tlsa_sign_full_sha256(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,0,1)
+}
+
+/// `tlsa_from_cert` with selector 0 (full DER) and matching type 2 (SHA-512).
+pub fn bench_dane_tlsa_sign_full_sha512(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,0,2)
+}
+
+/// `tlsa_from_cert` with selector 1 (SPKI) and matching type 0 (exact).
+pub fn bench_dane_tlsa_sign_spki_exact(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,1,0)
+}
+
+/// `tlsa_from_cert` with selector 1 (SPKI) and matching type 1 (SHA-256).
+pub fn bench_dane_tlsa_sign_spki_sha256(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,1,1)
+}
+
+/// `tlsa_from_cert` with selector 1 (SPKI) and matching type 2 (SHA-512).
+pub fn bench_dane_tlsa_sign_spki_sha512(mut b: std.perf.Bencher) -> u64 {
+    dane_sign_loop(mut b,1,2)
+}
+
+/// `tlsa_verify` of the matching full-DER exact association.
+pub fn bench_dane_tlsa_verify_full_exact_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(0,0,DANE_FULL_EXACT_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered full-DER exact association.
+pub fn bench_dane_tlsa_verify_full_exact_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(0,0,DANE_FULL_EXACT_HEX),false)
+}
+
+/// `tlsa_verify` of the matching full-DER SHA-256 association.
+pub fn bench_dane_tlsa_verify_full_sha256_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(0,1,DANE_FULL_SHA256_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered full-DER SHA-256 association.
+pub fn bench_dane_tlsa_verify_full_sha256_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(0,1,DANE_FULL_SHA256_HEX),false)
+}
+
+/// `tlsa_verify` of the matching full-DER SHA-512 association.
+pub fn bench_dane_tlsa_verify_full_sha512_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(0,2,DANE_FULL_SHA512_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered full-DER SHA-512 association.
+pub fn bench_dane_tlsa_verify_full_sha512_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(0,2,DANE_FULL_SHA512_HEX),false)
+}
+
+/// `tlsa_verify` of the matching SPKI exact association.
+pub fn bench_dane_tlsa_verify_spki_exact_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(1,0,DANE_SPKI_EXACT_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered SPKI exact association.
+pub fn bench_dane_tlsa_verify_spki_exact_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(1,0,DANE_SPKI_EXACT_HEX),false)
+}
+
+/// `tlsa_verify` of the matching SPKI SHA-256 association.
+pub fn bench_dane_tlsa_verify_spki_sha256_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(1,1,DANE_SPKI_SHA256_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered SPKI SHA-256 association.
+pub fn bench_dane_tlsa_verify_spki_sha256_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(1,1,DANE_SPKI_SHA256_HEX),false)
+}
+
+/// `tlsa_verify` of the matching SPKI SHA-512 association.
+pub fn bench_dane_tlsa_verify_spki_sha512_match(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_rr_from_hex(1,2,DANE_SPKI_SHA512_HEX),true)
+}
+
+/// `tlsa_verify` rejecting a one-byte-altered SPKI SHA-512 association.
+pub fn bench_dane_tlsa_verify_spki_sha512_mismatch(mut b: std.perf.Bencher) -> u64 {
+    dane_verify_loop(mut b,dane_mismatch_rr(1,2,DANE_SPKI_SHA512_HEX),false)
+}

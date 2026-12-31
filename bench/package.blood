@@ -1,4 +1,7 @@
 Package {
     name: "dns_bench"
-    deps: [Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }]
+    deps: [
+        Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "dns.dot", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
 }
