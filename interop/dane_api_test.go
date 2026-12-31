@@ -361,3 +361,206 @@ func TestDaneCertificates(t *testing.T) {
 		t.Errorf("critical extension: Go accepted (%s), Blood got %q", assoc, row)
 	}
 }
+
+func daneTLSASignLine(usage, selector, matching uint8, der []byte) string {
+	return "tlsa-sign\t" + strconv.Itoa(int(usage)) + "\t" + strconv.Itoa(int(selector)) + "\t" + strconv.Itoa(int(matching)) + "\t" + hex.EncodeToString(der)
+}
+
+func daneTLSAVerifyLine(usage, selector, matching uint8, certHex string, der []byte) string {
+	return "tlsa-verify\t" + strconv.Itoa(int(usage)) + "\t" + strconv.Itoa(int(selector)) + "\t" + strconv.Itoa(int(matching)) + "\t" + certHex + "\t" + hex.EncodeToString(der)
+}
+
+// TestDaneTLSA compares dns.tlsa_from_cert and dns.tlsa_verify with miekg's
+// TLSA.Sign and TLSA.Verify over the fixed leaf and CA certificates, every
+// selector and matching type, wrong associations, and the error cases.
+// Go takes a parsed *x509.Certificate; Blood takes the DER and parses it
+// with tls.Cert.parse, so malformed DER and webpki-profile refusals are
+// narrow buckets, and the hex-text-versus-bytes comparison divergence is
+// pinned with its cause.
+func TestDaneTLSA(t *testing.T) {
+	leafDER := daneHexBytes(t, daneLeafDERHex)
+	rootDER := daneHexBytes(t, daneRootDERHex)
+	leaf := daneGoCert(t, leafDER)
+	root := daneGoCert(t, rootDER)
+	fixed := []struct {
+		name string
+		der  []byte
+		cert *x509.Certificate
+	}{{"leaf", leafDER, leaf}, {"ca", rootDER, root}}
+
+	// Sign: every usage, selector and matching type on both certificates.
+	var golden dns.TLSA
+	if err := golden.Sign(3, 1, 1, leaf); err != nil {
+		t.Fatalf("Go golden Sign: %v", err)
+	}
+	if golden.Certificate != "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c" {
+		t.Fatalf("fixed leaf SPKI SHA-256 association = %q", golden.Certificate)
+	}
+	var signLines, signWant []string
+	for _, fc := range fixed {
+		for _, usage := range []uint8{0, 1, 2, 3, 4, 255} {
+			for _, selector := range []uint8{0, 1} {
+				for _, matching := range []uint8{0, 1, 2} {
+					var rr dns.TLSA
+					if err := rr.Sign(int(usage), int(selector), int(matching), fc.cert); err != nil {
+						t.Fatalf("Go Sign(%s %d %d %d): %v", fc.name, usage, selector, matching, err)
+					}
+					if rr.Hdr.Rrtype != dns.TypeTLSA {
+						t.Fatalf("Go Sign set Rrtype %d", rr.Hdr.Rrtype)
+					}
+					signLines = append(signLines, daneTLSASignLine(usage, selector, matching, fc.der))
+					signWant = append(signWant, "ok\t"+strconv.Itoa(int(usage))+"\t"+strconv.Itoa(int(selector))+"\t"+strconv.Itoa(int(matching))+"\t"+rr.Certificate)
+				}
+			}
+		}
+	}
+	for j, row := range runDaneAPI(t, signLines) {
+		if row != signWant[j] {
+			t.Errorf("%s\n want %q\n  got %q", signLines[j], signWant[j], row)
+		}
+	}
+
+	// Sign errors for out-of-range selector and matching type match miekg's
+	// error text; Blood returns no partial Tlsa value.
+	var badSignLines []string
+	for _, selector := range []uint8{2, 3, 255} {
+		var rr dns.TLSA
+		err := rr.Sign(3, int(selector), 0, leaf)
+		if err == nil || err.Error() != "dns: bad MatchingType or Selector" {
+			t.Fatalf("Go Sign selector %d: %v", selector, err)
+		}
+		badSignLines = append(badSignLines, daneTLSASignLine(3, selector, 0, leafDER))
+	}
+	for _, matching := range []uint8{3, 4, 255} {
+		var rr dns.TLSA
+		err := rr.Sign(3, 0, int(matching), leaf)
+		if err == nil || err.Error() != "dns: bad MatchingType or Selector" {
+			t.Fatalf("Go Sign matching %d: %v", matching, err)
+		}
+		badSignLines = append(badSignLines, daneTLSASignLine(3, 0, matching, leafDER))
+	}
+	for j, row := range runDaneAPI(t, badSignLines) {
+		if row != daneErr("dns: bad MatchingType or Selector") {
+			t.Errorf("%s: got %q", badSignLines[j], row)
+		}
+	}
+
+	// Verify accepts the association Sign built for each certificate and
+	// ignores Usage, as miekg does.
+	var verifyLines, verifyWant []string
+	for _, fc := range fixed {
+		for _, selector := range []uint8{0, 1} {
+			for _, matching := range []uint8{0, 1, 2} {
+				assoc, err := dns.CertificateToDANE(selector, matching, fc.cert)
+				if err != nil {
+					t.Fatalf("Go CertificateToDANE(%s %d %d): %v", fc.name, selector, matching, err)
+				}
+				for _, usage := range []uint8{0, 3, 255} {
+					rr := dns.TLSA{Usage: usage, Selector: selector, MatchingType: matching, Certificate: assoc}
+					if err := rr.Verify(fc.cert); err != nil {
+						t.Fatalf("Go Verify(%s usage %d sel %d mt %d): %v", fc.name, usage, selector, matching, err)
+					}
+					verifyLines = append(verifyLines, daneTLSAVerifyLine(usage, selector, matching, assoc, fc.der))
+					verifyWant = append(verifyWant, "ok")
+				}
+			}
+		}
+	}
+	for j, row := range runDaneAPI(t, verifyLines) {
+		if row != verifyWant[j] {
+			t.Errorf("%s\n want %q\n  got %q", verifyLines[j], verifyWant[j], row)
+		}
+	}
+
+	// Mismatches: the other certificate's association, the wrong selector
+	// or matching type, empty/truncated/altered bytes, all ErrSig in both.
+	type mismatch struct {
+		usage, selector, matching uint8
+		certHex                   string
+		der                       []byte
+	}
+	var mismatches []mismatch
+	for _, selector := range []uint8{0, 1} {
+		for _, matching := range []uint8{0, 1, 2} {
+			leafAssoc, _ := dns.CertificateToDANE(selector, matching, leaf)
+			rootAssoc, _ := dns.CertificateToDANE(selector, matching, root)
+			mismatches = append(mismatches,
+				mismatch{3, selector, matching, leafAssoc, rootDER},
+				mismatch{3, selector, matching, rootAssoc, leafDER},
+			)
+		}
+	}
+	leafSPKI, _ := dns.CertificateToDANE(1, 1, leaf)
+	mismatches = append(mismatches,
+		mismatch{3, 0, 1, leafSPKI, leafDER}, // SPKI digest under selector 0
+		mismatch{3, 1, 2, leafSPKI, leafDER}, // SHA-256 digest under matching 2
+		mismatch{3, 1, 1, "", leafDER},
+		mismatch{3, 1, 1, leafSPKI[:len(leafSPKI)-2], leafDER},
+		mismatch{3, 1, 1, daneFlipHex(leafSPKI), leafDER},
+	)
+	var mismatchLines []string
+	for _, m := range mismatches {
+		rr := dns.TLSA{Usage: m.usage, Selector: m.selector, MatchingType: m.matching, Certificate: m.certHex}
+		if err := rr.Verify(daneGoCert(t, m.der)); err != dns.ErrSig {
+			t.Fatalf("Go Verify mismatch selector %d matching %d cert %q: %v", m.selector, m.matching, m.certHex, err)
+		}
+		mismatchLines = append(mismatchLines, daneTLSAVerifyLine(m.usage, m.selector, m.matching, m.certHex, m.der))
+	}
+	for j, row := range runDaneAPI(t, mismatchLines) {
+		if row != daneErr("dns: bad signature") {
+			t.Errorf("%s: got %q", mismatchLines[j], row)
+		}
+	}
+
+	// Out-of-range selector or matching type in a record: both fail with
+	// miekg's Selector error, not ErrSig.
+	var badVerifyLines []string
+	for _, c := range []struct{ selector, matching uint8 }{{2, 0}, {3, 0}, {0, 3}, {0, 4}, {255, 255}} {
+		rr := dns.TLSA{Usage: 3, Selector: c.selector, MatchingType: c.matching, Certificate: leafSPKI}
+		err := rr.Verify(leaf)
+		if err == nil || err.Error() != "dns: bad MatchingType or Selector" {
+			t.Fatalf("Go Verify selector %d matching %d: %v", c.selector, c.matching, err)
+		}
+		badVerifyLines = append(badVerifyLines, daneTLSAVerifyLine(3, c.selector, c.matching, leafSPKI, leafDER))
+	}
+	for j, row := range runDaneAPI(t, badVerifyLines) {
+		if row != daneErr("dns: bad MatchingType or Selector") {
+			t.Errorf("%s: got %q", badVerifyLines[j], row)
+		}
+	}
+
+	// Malformed DER: Go's API takes a parsed certificate, so only Blood's
+	// DER-taking free function sees this; the typed refusal is pinned.
+	if row := runDaneAPI(t, []string{
+		daneTLSASignLine(3, 0, 0, leafDER[:10]),
+		daneTLSAVerifyLine(3, 0, 1, leafSPKI, leafDER[:10]),
+	}); row[0] != "reject\tCertError.BadEncoding\t0" || row[1] != "reject\tCertError.BadEncoding\t0" {
+		t.Errorf("malformed DER rows = %q", row)
+	}
+
+	// Divergence bucket: Blood compares certificate bytes, while miekg
+	// compares its Certificate hex string verbatim. The same association
+	// in upper-case hex verifies in Blood but is ErrSig in miekg.
+	upper := strings.ToUpper(leafSPKI)
+	if upper == leafSPKI {
+		t.Fatalf("fixed association has no hex letters: %q", leafSPKI)
+	}
+	upperRR := dns.TLSA{Usage: 3, Selector: 1, MatchingType: 1, Certificate: upper}
+	if err := upperRR.Verify(leaf); err != dns.ErrSig {
+		t.Fatalf("Go Verify upper-case hex: want ErrSig, got %v", err)
+	}
+	line := daneTLSAVerifyLine(3, 1, 1, upper, leafDER)
+	if row := runDaneAPI(t, []string{line})[0]; row != "ok" {
+		t.Errorf("upper-case hex: Go ErrSig (text comparison), Blood got %q", row)
+	}
+}
+
+func daneFlipHex(s string) string {
+	b := []byte(s)
+	if b[0] == '0' {
+		b[0] = '1'
+	} else {
+		b[0] = '0'
+	}
+	return string(b)
+}

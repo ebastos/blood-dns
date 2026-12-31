@@ -6,11 +6,11 @@ namespace oracle
 //   tlsa\t<hex name>\t<hex service>\t<hex network>
 //   smimea\t<hex email>\t<hex domain>
 //   cert\t<decimal selector>\t<decimal matching type>\t<hex DER>
+//   tlsa-sign\t<decimal usage>\t<decimal selector>\t<decimal matching type>\t<hex DER>
+//   tlsa-verify\t<decimal usage>\t<decimal selector>\t<decimal matching type>\t<hex certificate text>\t<hex DER>
 //
 // Out: "ok\t<hex result>" (for tlsa/smimea the result text in hex; for
-// cert the association is already lower-case hex), "err\t<DaneError
-// text>", or "reject\t<shown CertError>\t<depth>", e.g.
-// "reject\tCertError.BadEncoding\t0".
+// cert the association is already lower-case hex), "ok\t<usage>\t<selector>\t<matching>\t<hex association>" for tlsa-sign, "ok" for tlsa-verify, "err\t<DaneError text>", or "reject\t<shown CertError>\t<depth>", e.g. "reject\tCertError.BadEncoding\t0".
 
 priv fn dane_err_text(e: dns.DaneError) -> str { e.to_string() }
 
@@ -47,6 +47,28 @@ priv fn dane_cert_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertReject
     "ok\t${r}"
 }
 
+priv fn dane_tlsa_sign_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, std.Malformed, std.Overflow } {
+    if f.len() < 5 { fail std.Malformed { at: 0 } }
+    let usage = dane_u8(f[1])?
+    let selector = dane_u8(f[2])?
+    let matching = dane_u8(f[3])?
+    let der = std.enc.hex_decode_vec(f[4])?
+    let t = dns.tlsa_from_cert(usage,selector,matching,der.view_of())?
+    "ok\t${t.usage}\t${t.selector}\t${t.matching_type}\t${std.enc.hex_str(t.certificate.view_of())}"
+}
+
+priv fn dane_tlsa_verify_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, std.Malformed, std.Overflow } {
+    if f.len() < 6 { fail std.Malformed { at: 0 } }
+    let usage = dane_u8(f[1])?
+    let selector = dane_u8(f[2])?
+    let matching = dane_u8(f[3])?
+    let certificate = std.enc.hex_decode_vec(f[4])?
+    let der = std.enc.hex_decode_vec(f[5])?
+    let rr: dns.Tlsa = dns.Tlsa { usage, selector, matching_type: matching, certificate }
+    dns.tlsa_verify(rr,der.view_of())?
+    "ok"
+}
+
 priv fn dane_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, std.Malformed, std.Overflow } {
     let cmd = f[0].clone()
     if cmd == "tlsa" {
@@ -55,6 +77,10 @@ priv fn dane_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, s
         dane_smimea_case(f)?
     } else if cmd == "cert" {
         dane_cert_case(f)?
+    } else if cmd == "tlsa-sign" {
+        dane_tlsa_sign_case(f)?
+    } else if cmd == "tlsa-verify" {
+        dane_tlsa_verify_case(f)?
     } else {
         fail std.Malformed { at: 0 }
     }

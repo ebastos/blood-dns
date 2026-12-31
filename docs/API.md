@@ -624,6 +624,21 @@ declare, or a not-ported row without a reason fails the suite. See
   already parsed `*x509.Certificate`) accept it; `TestDaneCertificates`
   pins the unknown-critical-extension case and its cause. No chain
   validation, validity-period check, key-usage or name check is implied.
+  `dns.tlsa_from_cert(usage, selector, matching_type, der)` (miekg
+  `TLSA.Sign`, in the `dns.dot` tier) returns a `dns.Tlsa` whose `usage`
+  is stored verbatim and whose `certificate` holds the association bytes
+  from `certificate_to_dane`; the record type is the caller's `Data.Tlsa`
+  wrapper, not a field. `dns.tlsa_verify(rr, der)` (miekg `TLSA.Verify`)
+  parses `der`, recomputes the association from `rr.selector` and
+  `rr.matching_type`, and succeeds only on a byte-for-byte match; a
+  mismatch fails `.Sig` (`ErrSig`), bad selector/matching fails
+  `.Selector`, and a refused certificate fails `tls.CertRejected`.
+  `usage` is ignored and no chain, validity-period, key-usage or name
+  check is done. Blood stores the association as bytes while miekg
+  compares its `Certificate` hex string verbatim, so an association
+  supplied in upper- or mixed-case hex verifies in Blood where miekg's
+  `Verify` returns `ErrSig`; `TestDaneTLSA` pins that divergence and its
+  cause. Sign errors return no partially filled record in Blood.
   `dns.DaneError` prints miekg's wording, including `ErrFqdn` and
   `ErrSig`.
 - `dns.normalize_name(name)` validates a presentation name and returns its
@@ -1941,8 +1956,10 @@ Certificate associations (RFC 6698, RFC 8162), in the `dns` (names) and
 
 | miekg                          | Blood                                 |
 | ------------------------------ | ------------------------------------- |
-| `TLSA.Sign`, `Verify`          | not ported: adapter pending           |
-| `SMIMEA.Sign`, `Verify`        | not ported: adapter pending           |
+| `TLSA.Sign`                    | `dns.tlsa_from_cert(usage, selector, matching_type, der)` |
+| `TLSA.Verify`                  | `dns.tlsa_verify(rr, der)`            |
+| `SMIMEA.Sign`                  | not ported: adapter pending           |
+| `SMIMEA.Verify`                | not ported: adapter pending           |
 | `CertificateToDANE`            | `dns.certificate_to_dane(selector, matching_type, der)` |
 | `TLSAName`                     | `dns.tlsa_name(name, service, network)` |
 | `SMIMEAName`                   | `dns.smimea_name(email, domain)`      |
