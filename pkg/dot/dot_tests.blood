@@ -199,6 +199,16 @@ priv fn dot_test_reply(q: Msg) -> Msg {
     r
 }
 
+// The metadata-aware handler used by the adapter test: replies with
+// the usual A record only when the negotiated ALPN is "dot".
+priv fn dot_meta_reply(meta: DotConnectionMeta, q: Msg) -> Msg {
+    let negotiated = match meta.alpn {
+        .Some(proto) => proto == "dot",
+        .None => false
+    }
+    if negotiated { dot_test_reply(q) } else { q.reply(NOERROR) }
+}
+
 // A TransportError label for adapter test output.
 priv fn dot_error_label(e: TransportError) -> str {
     match e {
@@ -216,12 +226,29 @@ priv fn dot_adapter_server(
     count: u64,
     max_queries: u64,
     timeout_ms: u32,
+    meta: bool = false,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    dot_adapter_serve(started,count,max_queries,timeout_ms) catch { e => {
+    dot_adapter_serve(started,count,max_queries,timeout_ms,meta) catch { e => {
         let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
         dbg(e)
         "setup"
     } }
+}
+
+// Run one accept through the plain or metadata-aware adapter variant.
+priv fn dot_adapter_attempt(
+    listener: std.os.Fd,
+    server_tls: tls.Server,
+    timeout_ms: u32,
+    max_queries: u64,
+    meta: bool,
+) -> Result<u64, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if meta {
+        try accept_dot_connection_with_meta(listener,server_tls,timeout_ms,{ info, q => dot_meta_reply(info,q) },max_queries)
+    } else {
+        try accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_test_reply(q) },max_queries)
+    }
 }
 
 // Serve `count` accepted connections through dns.accept_dot_connection,
@@ -232,6 +259,7 @@ priv fn dot_adapter_serve(
     count: u64,
     max_queries: u64,
     timeout_ms: u32,
+    meta: bool = false,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError } {
     let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
@@ -243,7 +271,7 @@ priv fn dot_adapter_serve(
     let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
     let outcomes: Vec<str> = []
     for _ in 0..count {
-        let outcome = match (try accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_test_reply(q) },max_queries)) {
+        let outcome = match dot_adapter_attempt(listener,server_tls,timeout_ms,max_queries,meta) {
             .Ok(n) => "${n}"
             .Err(e) => dot_error_label(e)
         }
@@ -706,4 +734,25 @@ test "serve_dot_connection times out handshakes and idle connections" {
         result
     }
     assert out == "NOERROR 192.0.2.1 idle timeout,timeout,1"
+}
+
+test "accept_dot_connection_with_meta exposes negotiated ALPN" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,1,0,5000,true) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let qs: Vec<Msg> = [Msg.query(81,"example.org.",A)]
+            let got: str = match (try dot_client_batch(addr,"dot.example",roots,qs,5000)) {
+                .Ok(s) => s
+                .Err(e) => "err ${dot_error_label(e)}"
+            }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "81:1:192.0.2.1 1"
 }

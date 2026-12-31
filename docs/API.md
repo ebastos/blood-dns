@@ -1689,6 +1689,12 @@ declare, or a not-ported row without a reason fails the suite. See
   replies; the handler owns those policy checks. TSIG is unsupported:
   the handler receives only the decoded `dns.Msg`, not the wire, so one
   requiring TSIG must reject the request or use a TSIG-aware entrypoint.
+  The metadata-aware variants `dns.serve_dot_connection_with_meta` and
+  `dns.accept_dot_connection_with_meta` pass a `dns.DotConnectionMeta`
+  to the handler with `alpn` set to the negotiated ALPN protocol (`.None`
+  when the peer omitted it). That is the only connection state exposed:
+  they are not equivalent to miekg's `ConnectionStater` (no addresses,
+  cipher suite, peer certificates or state object).
   DNS over HTTPS (RFC 8484) is the `dns.doh` tier over
   Blood's `http` package: `dns.exchange_doh(endpoint, method, query,
   timeout_ms)` — POST or GET (`?dns=base64url`), the outgoing ID zeroed
@@ -2227,9 +2233,10 @@ docs/PLAN.md item 7, miekg server names and their Blood names:
 |                                | `tls.Server` context and listener; no  |
 |                                | TLS field on `dns.Server` or accept    |
 |                                | loop                                   |
-| `ConnectionStater.*`           | not ported: the DoT adapter exposes no |
-|                                | connection state; its handler sees     |
-|                                | only `dns.Msg`                         |
+| `ConnectionStater.*`           | not ported: the DoT metadata variant  |
+|                                | exposes only the negotiated ALPN      |
+|                                | (`dns.DotConnectionMeta`), not full   |
+|                                | connection state                       |
 
 ### Transfer and UPDATE API map
 

@@ -3,24 +3,40 @@ namespace oracle
 // The single A record the handler answers with for a one-question
 // query; split from dot_srv_answer so its body is not a clone of the
 // shared oracle answer.
-priv fn dot_srv_record(request: dns.Msg) -> Option<dns.RR> {
+priv fn dot_srv_record(request: dns.Msg, ttl: u32) -> Option<dns.RR> {
     if request.question.len() == 1 {
-        .Some(dns.RR { name: request.question[0].name.clone(), ttl: 42, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+        .Some(dns.RR { name: request.question[0].name.clone(), ttl: ttl, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
     } else {
         .None
     }
 }
 
-// The handler the Blood DoT server oracle runs: an authoritative NOERROR
-// reply with one A record (127.0.0.1, TTL 42) for the single question.
-priv fn dot_srv_answer(request: dns.Msg) -> dns.Msg {
+// An authoritative NOERROR reply with one A record (127.0.0.1) at `ttl`
+// for the single question.
+priv fn dot_srv_answer_ttl(request: dns.Msg, ttl: u32) -> dns.Msg {
     let m = dns.Msg.reply(request,dns.NOERROR)
     m.flags = m.flags | dns.AA
-    match dot_srv_record(request) {
+    match dot_srv_record(request,ttl) {
         .Some(rr) => m.answer.push(rr)
         .None => ()
     }
     m
+}
+
+// The handler the Blood DoT server oracle runs: an authoritative NOERROR
+// reply with one A record (127.0.0.1, TTL 42) for the single question.
+priv fn dot_srv_answer(request: dns.Msg) -> dns.Msg {
+    dot_srv_answer_ttl(request,42)
+}
+
+// The metadata-aware handler exposes the negotiated ALPN through the
+// answer TTL: 42 for "dot", 43 for no ALPN, 44 for any other protocol.
+priv fn dot_srv_meta_answer(meta: dns.DotConnectionMeta, request: dns.Msg) -> dns.Msg {
+    let ttl = match meta.alpn {
+        .Some(proto) => if proto == "dot" { 42 } else { 44 }
+        .None => 43
+    }
+    dot_srv_answer_ttl(request,ttl)
 }
 
 // A stable outcome name for the Go tests.
@@ -38,6 +54,11 @@ priv fn dot_srv_arg(i: u64, fallback: u64) -> u64 needs { std.sys.Env } {
         .Some(text) => (try std.num.parse_u64(text)).ok() ?? fallback
         .None => fallback
     }
+}
+
+// Whether arg 7 selects the metadata-aware handler variant.
+priv fn dot_srv_meta() -> bool needs { std.sys.Env } {
+    (std.sys.Env.arg(7) ?? "") == "meta"
 }
 
 // The count, timeout_ms and max_queries arguments with defaults.
@@ -80,10 +101,16 @@ priv fn dot_srv_serve(
     count: u64,
     timeout_ms: u32,
     max_queries: u64,
+    meta: bool,
 ) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { std.sys.IoError } {
     for _ in 0..count {
-        let outcome = match (try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)) {
+        let attempt = if meta {
+            try dns.accept_dot_connection_with_meta(listener,server_tls,timeout_ms,{ info, q => dot_srv_meta_answer(info,q) },max_queries)
+        } else {
+            try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)
+        }
+        let outcome = match attempt {
             .Ok(n) => "ok $n"
             .Err(e) => "err ${dot_srv_error_label(e)}"
         }
@@ -92,11 +119,12 @@ priv fn dot_srv_serve(
 }
 
 // dot-server <cert.pem> <key.pem> <count> <timeout_ms> <max_queries>
-// [server_name]: listen on loopback, print the port on a line, then
-// accept `count` connections through dns.accept_dot_connection (whose
-// caller-owned TLS server context is built here from the PEM files) and
-// print one outcome line per connection, "ok <replies>" or
-// "err <TransportError label>". A setup failure prints "!setup ...".
+// [server_name] [meta]: listen on loopback, print the port on a line,
+// then accept `count` connections through dns.accept_dot_connection (or
+// its metadata-aware variant when arg 7 is "meta") whose caller-owned
+// TLS server context is built here from the PEM files. Prints one
+// outcome line per connection, "ok <replies>" or "err <TransportError
+// label>". A setup failure prints "!setup ...".
 pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, tls.Error } {
     let (count, timeout_ms, max_queries) = dot_srv_args()
@@ -118,5 +146,5 @@ pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sy
         }
     }
     std.sys.Stdio.write_out("$port\n")?
-    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries)?
+    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries,dot_srv_meta())?
 }

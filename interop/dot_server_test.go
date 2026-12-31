@@ -38,6 +38,17 @@ type dotSrvBlood struct {
 // the Blood oracle's dot-server mode for `count` connections.
 func startDotSrvBlood(t *testing.T, count, timeoutMs, maxQueries int) *dotSrvBlood {
 	t.Helper()
+	return startDotSrvBloodMode(t, count, timeoutMs, maxQueries, "")
+}
+
+// startDotSrvBloodMeta starts dot-server with the metadata-aware handler.
+func startDotSrvBloodMeta(t *testing.T, count, timeoutMs, maxQueries int) *dotSrvBlood {
+	t.Helper()
+	return startDotSrvBloodMode(t, count, timeoutMs, maxQueries, "meta")
+}
+
+func startDotSrvBloodMode(t *testing.T, count, timeoutMs, maxQueries int, mode string) *dotSrvBlood {
+	t.Helper()
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "chain.pem")
 	keyPath := filepath.Join(dir, "key.pem")
@@ -47,8 +58,12 @@ func startDotSrvBlood(t *testing.T, count, timeoutMs, maxQueries int) *dotSrvBlo
 	if err := os.WriteFile(keyPath, []byte(dotKeyPem+"\n"), 0o600); err != nil {
 		t.Fatalf("write key: %v", err)
 	}
-	cmd := oracleWithin(t, 2*time.Minute, "dot-server", certPath, keyPath,
-		strconv.Itoa(count), strconv.Itoa(timeoutMs), strconv.Itoa(maxQueries))
+	args := []string{"dot-server", certPath, keyPath,
+		strconv.Itoa(count), strconv.Itoa(timeoutMs), strconv.Itoa(maxQueries)}
+	if mode != "" {
+		args = append(args, "dot.example", mode)
+	}
+	cmd := oracleWithin(t, 2*time.Minute, args...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
@@ -147,20 +162,32 @@ func dotSrvRoots(t *testing.T) *x509.CertPool {
 
 func dotSrvDial(t *testing.T, addr string, roots *x509.CertPool) *tls.Conn {
 	t.Helper()
+	return dotSrvDialALPN(t, addr, roots, []string{"dot"}, "dot")
+}
+
+// dotSrvDialNoALPN connects without offering ALPN and checks that none
+// was negotiated.
+func dotSrvDialNoALPN(t *testing.T, addr string, roots *x509.CertPool) *tls.Conn {
+	t.Helper()
+	return dotSrvDialALPN(t, addr, roots, nil, "")
+}
+
+func dotSrvDialALPN(t *testing.T, addr string, roots *x509.CertPool, nextProtos []string, want string) *tls.Conn {
+	t.Helper()
 	cfg := &tls.Config{
 		ServerName: "dot.example",
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS13,
-		NextProtos: []string{"dot"},
+		NextProtos: nextProtos,
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	conn, err := tls.DialWithDialer(dialer, "tcp", addr, cfg)
 	if err != nil {
 		t.Fatalf("dial %s: %v", addr, err)
 	}
-	if proto := conn.ConnectionState().NegotiatedProtocol; proto != "dot" {
+	if proto := conn.ConnectionState().NegotiatedProtocol; proto != want {
 		_ = conn.Close()
-		t.Fatalf("dial %s: alpn %q, want dot", addr, proto)
+		t.Fatalf("dial %s: alpn %q, want %q", addr, proto, want)
 	}
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	return conn
@@ -217,6 +244,42 @@ func dotSrvMustReply(t *testing.T, conn net.Conn) *dns.Msg {
 		t.Fatalf("unpack reply: %v", err)
 	}
 	return m
+}
+
+// TestDotServerMetadataALPN checks the metadata-aware handler sees the
+// negotiated ALPN ("dot") and .None when the client omits ALPN.
+func TestDotServerMetadataALPN(t *testing.T) {
+	blood := startDotSrvBloodMeta(t, 2, 5000, 0)
+	roots := dotSrvRoots(t)
+
+	withALPN := dotSrvDial(t, blood.addr, roots)
+	dotSrvWriteFrames(t, withALPN, []*dns.Msg{dotSrvQuery(601, "example.org.")})
+	reply := dotSrvMustReply(t, withALPN)
+	if reply.Id != 601 || len(reply.Answer) != 1 {
+		t.Fatalf("dot alpn reply id=%d answers=%d", reply.Id, len(reply.Answer))
+	}
+	if a, ok := reply.Answer[0].(*dns.A); !ok || a.A.String() != "127.0.0.1" || a.Hdr.Ttl != 42 {
+		t.Fatalf("dot alpn answer %v, want TTL 42", reply.Answer[0])
+	}
+	_ = withALPN.Close()
+	if line := blood.outcome(t); line != "ok 1" {
+		t.Fatalf("dot alpn outcome %q, want ok 1", line)
+	}
+
+	noALPN := dotSrvDialNoALPN(t, blood.addr, roots)
+	dotSrvWriteFrames(t, noALPN, []*dns.Msg{dotSrvQuery(602, "example.org.")})
+	reply = dotSrvMustReply(t, noALPN)
+	if reply.Id != 602 || len(reply.Answer) != 1 {
+		t.Fatalf("no alpn reply id=%d answers=%d", reply.Id, len(reply.Answer))
+	}
+	if a, ok := reply.Answer[0].(*dns.A); !ok || a.A.String() != "127.0.0.1" || a.Hdr.Ttl != 43 {
+		t.Fatalf("no alpn answer %v, want TTL 43", reply.Answer[0])
+	}
+	_ = noALPN.Close()
+	if line := blood.outcome(t); line != "ok 1" {
+		t.Fatalf("no alpn outcome %q, want ok 1", line)
+	}
+	blood.wait(t)
 }
 
 // TestDotServerQueries compares Blood's DoT server adapter with miekg's

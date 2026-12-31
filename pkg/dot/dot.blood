@@ -9,6 +9,15 @@ namespace dns
 
 priv const DOT_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 
+/// Optional connection metadata for a received DNS over TLS connection
+/// (a Blood extra). `alpn` is the negotiated ALPN protocol reported by
+/// the TLS stream, or `.None` when the peer omitted ALPN. This is not
+/// an equivalent of miekg's `ConnectionStater`: only ALPN is exposed,
+/// not addresses, cipher suite or peer certificates.
+pub struct DotConnectionMeta {
+    pub alpn: Option<str>,
+}
+
 // The deadline of an exchange: `timeout_ms` from now.
 priv fn dot_deadline(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
     let ms: u64 = if timeout_ms == 0 { 2000 } else { timeout_ms.to_u64() }
@@ -329,22 +338,26 @@ priv fn dot_server_query(move stream: tls.io.Stream, wire: [u8]) -> (tls.io.Stre
     (stream,query)
 }
 
-// Check the per-query deadline before and after the synchronous
-// handler, consume the query frame, and check the handler's reply.
-priv fn dot_server_answer(
+// Consume one validated query frame, run the metadata-aware handler
+// between deadline checks, check its reply, and write the framed reply.
+priv fn dot_server_process(
     move stream: tls.io.Stream,
     mut plain: std.bytes.Bytes,
     total: u64,
+    mut poller: std.sys.Poller,
     deadline_ns: u64,
-    handler: Msg -> Msg,
-    query: Msg,
-) -> (tls.io.Stream, Msg) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { TransportError } {
-    let live = dot_stream_live(stream,deadline_ns)?
+    handler: (DotConnectionMeta, Msg) -> Msg,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let (ready, query) = dot_server_query(stream,plain.view_of()[2..total])?
+    let live = dot_stream_live(ready,deadline_ns)?
     plain.consume(total)
-    let response = handler(query)
-    let ready = dot_stream_live(live,deadline_ns)?
-    if !response_matches(query,response) { ready.close(); fail .Mismatch }
-    (ready,response)
+    let meta = DotConnectionMeta { alpn: live.alpn() }
+    let response = handler(meta,query)
+    let answered = dot_stream_live(live,deadline_ns)?
+    if !response_matches(query,response) { answered.close(); fail .Mismatch }
+    let (packed, reply) = dot_server_pack(answered,response)?
+    let written = dot_write_all(packed,mut poller,deadline_ns,reply.view_of())?
+    dot_flush_stream(written,mut poller,deadline_ns)?
 }
 
 // Pack a reply and prepend the RFC 7858 length prefix.
@@ -434,6 +447,37 @@ priv fn dot_server_close(move stream: tls.io.Stream, mut poller: std.sys.Poller,
     dot_shutdown(move stream,mut poller,dot_idle_deadline(idle_ms))
 }
 
+// The shared server loop over one accepted TLS connection. The
+// handler receives the connection metadata alongside each query.
+priv fn dot_serve_meta(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    handler: (DotConnectionMeta, Msg) -> Msg,
+    max_queries: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let (poller, stream, idle_ms, limit) = dot_server_begin(server,move fd,timeout_ms,max_queries)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let served: u64 = 0
+    loop (cur: tls.io.Stream = stream) {
+        if served >= limit {
+            dot_server_close(move cur,mut poller,idle_ms)
+            return served
+        }
+        let deadline_ns = dot_idle_deadline(idle_ms)
+        let (after_read, frame) = dot_server_read_frame(cur,mut poller,mut plain,deadline_ns)?
+        let .Some(total) = frame else {
+            dot_server_close(move after_read,mut poller,idle_ms)
+            return served
+        }
+        let flushed = dot_server_process(after_read,mut plain,total,mut poller,deadline_ns,handler)?
+        served += 1
+        continue(flushed)
+    }
+    served
+}
+
 /// Serve one already-accepted TCP connection as a DNS over TLS 1.3
 /// (RFC 7858) server (a Blood extra). `server` is the caller's TLS
 /// server context (built with `tls.Tls.open_server`; no certificate
@@ -461,7 +505,8 @@ priv fn dot_server_close(move stream: tls.io.Stream, mut poller: std.sys.Poller,
 /// Returns the number of replies written. Failures are `Io`, `Random`,
 /// `Timeout`, `Tls`, `Wire`, `Mismatch`, or `Protocol` (QR set, a
 /// question count other than one, a zero-length query, or a stream
-/// that ends mid-frame).
+/// that ends mid-frame). Use [[serve_dot_connection_with_meta]] when
+/// the handler needs the negotiated ALPN.
 pub fn serve_dot_connection(
     server: tls.Server,
     move fd: std.os.Fd,
@@ -469,30 +514,23 @@ pub fn serve_dot_connection(
     handler: Msg -> Msg,
     max_queries: u64 = 0,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
-    let (poller, stream, idle_ms, limit) = dot_server_begin(server,move fd,timeout_ms,max_queries)?
-    defer std.sys.Poll.close(mut poller) ?? ()
-    let plain = std.bytes.Bytes.with_capacity(514)
-    let served: u64 = 0
-    loop (cur: tls.io.Stream = stream) {
-        if served >= limit {
-            dot_server_close(move cur,mut poller,idle_ms)
-            return served
-        }
-        let deadline_ns = dot_idle_deadline(idle_ms)
-        let (after_read, frame) = dot_server_read_frame(cur,mut poller,mut plain,deadline_ns)?
-        let .Some(total) = frame else {
-            dot_server_close(move after_read,mut poller,idle_ms)
-            return served
-        }
-        let (ready, query) = dot_server_query(after_read,plain.view_of()[2..total])?
-        let (answered, response) = dot_server_answer(ready,mut plain,total,deadline_ns,handler,query)?
-        let (packed, reply) = dot_server_pack(answered,response)?
-        let written = dot_write_all(packed,mut poller,deadline_ns,reply.view_of())?
-        let flushed = dot_flush_stream(written,mut poller,deadline_ns)?
-        served += 1
-        continue(flushed)
-    }
-    served
+    dot_serve_meta(server,move fd,timeout_ms,{ _meta, q => handler(q) },max_queries)?
+}
+
+/// Like [[serve_dot_connection]], but the handler receives a
+/// [[DotConnectionMeta]] carrying the negotiated ALPN protocol alongside
+/// each query. Only ALPN is exposed: this is not a full equivalent of
+/// miekg's `ConnectionStater` (no addresses, cipher suite or peer
+/// certificates). Framing, validation, deadlines, closing and the return
+/// value are the same as [[serve_dot_connection]].
+pub fn serve_dot_connection_with_meta(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    handler: (DotConnectionMeta, Msg) -> Msg,
+    max_queries: u64 = 0,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    dot_serve_meta(server,move fd,timeout_ms,handler,max_queries)?
 }
 
 /// Accept one TCP connection from `listener`, then serve it with
@@ -512,6 +550,21 @@ pub fn accept_dot_connection(
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
     let fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
     serve_dot_connection(server,move fd,timeout_ms,handler,max_queries)?
+}
+
+/// Like [[accept_dot_connection]], but uses
+/// [[serve_dot_connection_with_meta]] so the handler receives the
+/// negotiated ALPN metadata alongside each query. It does not expose
+/// full `ConnectionStater` state.
+pub fn accept_dot_connection_with_meta(
+    listener: std.os.Fd,
+    server: tls.Server,
+    timeout_ms: u32,
+    handler: (DotConnectionMeta, Msg) -> Msg,
+    max_queries: u64 = 0,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    serve_dot_connection_with_meta(server,move fd,timeout_ms,handler,max_queries)?
 }
 
 /// The [[QueryTransport]] service over a `Config`'s `.Dot` upstreams (a
