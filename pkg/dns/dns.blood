@@ -290,6 +290,10 @@ pub fn empty_data(code: u16) -> Data {
     }
 }
 
+/// miekg's `DefaultMsgSize` (4096) and `MaxMsgSize` (65535).
+pub const DEFAULT_MSG_SIZE: u16 = 4096
+pub const MAX_MSG_SIZE: u16 = 65535
+
 @derive(Eq)
 pub struct Msg {
     pub id: u16,

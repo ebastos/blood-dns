@@ -10,8 +10,10 @@ pub const CH: u16 = 3
 pub const HS: u16 = 4
 pub const NONE: u16 = 254
 
-/// RR and question types. miekg's TypeNone (0) and TypeReserved (65535)
-/// are named only in the tables, since NONE is the class.
+/// RR and question types. `TYPE_NONE` and `TYPE_RESERVED` are miekg's
+/// `TypeNone` and `TypeReserved`; class `NONE` is 254.
+pub const TYPE_NONE: u16 = 0
+pub const TYPE_RESERVED: u16 = 65535
 pub const A: u16 = 1
 pub const NS: u16 = 2
 pub const MD: u16 = 3

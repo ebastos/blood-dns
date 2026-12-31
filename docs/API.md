@@ -47,7 +47,9 @@ declare, or a not-ported row without a reason fails the suite. See
   counts the text and 1 octet), and TXT, SPF, HINFO, NAPTR, X25, UINFO, GPOS,
   AVC and NINFO strings and CAA tags with escapes (it counts the escaped
   text), so its `Truncate` can drop a record Blood keeps. `msg.clone()` is a
-  deep copy (miekg `Msg.Copy`). The codec checks bounds, RDLENGTH and the
+  deep copy (miekg `Msg.Copy`). `dns.MIN_MSG_SIZE`, `dns.DEFAULT_MSG_SIZE`
+  and `dns.MAX_MSG_SIZE` are `MinMsgSize` (512), `DefaultMsgSize` (4096)
+  and `MaxMsgSize` (65535). The codec checks bounds, RDLENGTH and the
   63-octet label and 255-octet name limits, and rejects reserved label types.
   Bytes after the last record are ignored, as in miekg's `Unpack`. A
   message that ends before its header counts do keeps what is there, as
@@ -592,7 +594,10 @@ declare, or a not-ported row without a reason fails the suite. See
   NSAP-PTR, TALINK, KX, PX, RT, LP, L32, L64, NID, EUI48, EUI64, UID, GID,
   X25, UINFO, GPOS, AVC, NINFO, EID, NIMLOC, DHCID, APL, HIP, IPSECKEY,
   AMTRELAY, RKEY, TKEY and TSIG (KEY, SIG, DLV, TA and RKEY share the DNSKEY,
-  RRSIG and DS layouts and Data structs). As in miekg, MB, MD, MF, MG, MR and
+  RRSIG and DS layouts and Data structs). `dns.TYPE_NONE` and
+  `dns.TYPE_RESERVED` are type codes 0 and 65535 (`TypeNone` and
+  `TypeReserved`), while class `dns.NONE` is 254. As in miekg, MB, MD, MF,
+  MG, MR and
   MINFO names are compressed; L64 locators print in upper-case and NID node
   IDs in lower-case hex groups, EUI48 and EUI64 as lower-case hex pairs
   joined by `-`, EID and NIMLOC in upper-case hex and DHCID in base64; X25
@@ -1602,9 +1607,8 @@ rest of an extended rcode, as on the wire.
 | `IsMsg`                        | not ported: `dns.unpack` checks the   |
 |                                | whole message                         |
 | `MinMsgSize`                   | `dns.MIN_MSG_SIZE`                    |
-| `DefaultMsgSize`, `MaxMsgSize` | not ported: plain sizes (4096,        |
-|                                | 65535); `dns.unpack` fails `TooLarge` |
-|                                | past 65535                            |
+| `DefaultMsgSize`, `MaxMsgSize` | `dns.DEFAULT_MSG_SIZE`,               |
+|                                | `dns.MAX_MSG_SIZE`                    |
 | `Error`, `Error.Error`,        | the error enums and their `to_string` |
 | `ParseError.Error`             |                                       |
 
@@ -1632,9 +1636,8 @@ Record types and their codes. A record is `dns.RR` with its RDATA in
 | `TypeToRR`                     | not applicable:                       |
 |                                | `dns.has_typed_variant`,              |
 |                                | `dns.empty_data`                      |
-| `TypeNone`                     | not ported: 0 is no type (Blood's     |
-|                                | NONE is the class 254)                |
-| `TypeReserved`                 | not ported: 65535 is no type          |
+| `TypeNone`                     | `dns.TYPE_NONE`                       |
+| `TypeReserved`                 | `dns.TYPE_RESERVED`                   |
 | `Type*`                        | `dns.<NAME>`                          |
 | `ClassINET`, `ClassCSNET`,     | `dns.IN`, `dns.CS`, `dns.CH`,         |
 | `ClassCHAOS`, `ClassHESIOD`    | `dns.HS`                              |

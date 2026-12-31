@@ -205,6 +205,16 @@ test "every typed variant is known and cannot be smuggled through Unknown" {
     assert (try q.pack()).is_err()
 }
 
+test "message sizes and reserved type constants match miekg" {
+    assert DEFAULT_MSG_SIZE == 4096 && MAX_MSG_SIZE == 65535
+    assert TYPE_NONE == 0 && TYPE_RESERVED == 65535
+    // Class NONE stays 254; type 0 and 65535 are named None and Reserved.
+    assert TYPE_NONE != NONE && type_to_string(TYPE_NONE) == "None"
+    assert type_to_string(TYPE_RESERVED) == "Reserved"
+    assert string_to_type("None") == .Some(TYPE_NONE)
+    assert string_to_type("Reserved") == .Some(TYPE_RESERVED)
+}
+
 test "type names use miekg spellings and unnamed codes print generically" {
     assert type_to_string(A) == "A" && type_to_string(NSAPPTR) == "NSAP-PTR"
     assert type_to_string(0) == "None" && type_to_string(65535) == "Reserved"
