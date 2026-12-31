@@ -100,12 +100,40 @@ agrees with miekg on what it accepts:
   resolv.conf bounds and `reverse_addr`. `make check` runs seeds 0-7 for
   each; `make property-fuzz` runs `PROP_FUZZ_N` candidates per property
   (100 by default), or run one with
-  `blood test property_tests.blood -k '<name>' --fuzz <n>`.
+  `blood test pkg/dns/property_tests.blood -k '<name>' --fuzz <n>`.
 
 `TestApiMap` holds the API map to miekg v1.1.57 and the Blood source:
-all 1182 exports of `dns` and `dnsutil` are covered, 1064 with a Blood
-name and 118 not ported, blocked or not applicable, each with a reason
-(see the Message API map for its rules).
+all 1182 exports of `dns` and `dnsutil` must be covered, with a Blood
+name or a reason for the omission. To see the current counts, run
+`(cd interop && go test -count=1 -v -run '^TestApiMap$' .)`. These
+count names, not behavioral parity. For instance, mapping a signing
+method does not mean every algorithm is available.
+
+## Standalone codecs and lookup tables
+
+Rebuild the oracle before running focused Go tests. For example:
+
+```sh
+blood build oracle.main -o interop/oracle
+(cd interop && go test -count=1 -run '^Test(PackDomainName|UnpackDomainName|RRPack.*|UnpackRR.*|PacketWriter.*|Helper.*|EdnsAPI.*|TableApi.*|PrivateAPI.*)$' .)
+```
+
+- `TestUnpackDomainName`, `TestUnpackRR` and `TestUnpackRRWithHeader`
+  pass offsets into the original packet. They compare the next offset
+  as well as the value, and distinguish forward pointers, missing
+  headers and partially present fields from ordinary truncation.
+- `TestPackDomainName`, `TestRRPack*` and `TestPacketWriter*` compare
+  bytes and lengths with Go. The Blood tests cover zero-offset pointers,
+  the 14-bit pointer boundary, compression-table growth and rollback.
+  Include `make property-fuzz` when changing the compression paths.
+- `TestHelper*` compares the header-length predicate, header text and
+  RFC 3597 conversion. `TestEdnsAPI*` checks neighboring TTL bits and
+  timestamp parsing. `TestTableApi*` checks lookup strings and missing
+  entries; `TestApiMap` checks the mapped numeric constants.
+- `TestPrivateAPIWire` checks opt-in registration against miekg's global
+  handlers, including empty RDATA, replacement, callback failure and
+  output limits. Keep the Go registration cases serial and unregister
+  test types so other tests see the normal type table.
 
 ## Resolver core, encrypted transports
 
@@ -154,6 +182,15 @@ The transports are tested against real peers:
   (`exchange_dot` with the served CA as its trust store) and by
   miekg's own `tcp-tls` client — the same rcode and answers, the
   query's ID back — with a wrong server name failing both.
+- `interop/dot_server_test.go` exercises the opposite direction: a Go
+  TLS client drives the Blood listener. Check multiple framed requests,
+  query limits, optional ALPN, incomplete frames, deadlines and recovery
+  after a failed handshake.
+- `interop/dane_api_test.go` compares owner names and certificate
+  associations with miekg. Cases cover both selectors and all three
+  matching types, mismatched certificates and data, malformed DER,
+  the stricter TLS certificate profile and hex case. These tests do not
+  establish chain or usage policy.
 
 ## Live resolver checks (`bdig`)
 

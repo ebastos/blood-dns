@@ -97,6 +97,9 @@ same explicit wipe lifecycle as Ed25519. Keep verification independent.
 
 ## Upstream audit and exclusions
 
+The [v1.1.75 comparison](2026-12-31-upstream-audit.md) records the
+export inventory, behavior changes to test and decision to keep the pin.
+
 Compare a newer tagged upstream release in an isolated Go module. List
 added, removed and behavior-changed exports against the pinned module,
 triage each, then decide on an oracle bump in a separate change. Never
