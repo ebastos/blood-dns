@@ -1,0 +1,116 @@
+namespace dns_bench
+
+// Paired rejection-path micro-benchmarks for `make bench`
+// (`blood bench bench`). interop/bench_reject_test.go runs miekg v1.1.57
+// on the same fixtures, read from the constants below; neither run has
+// thresholds. Every fixture is local data, with no network access.
+
+// A response whose answer section has one A record cut off inside its
+// four-octet RDATA: the header counts one answer and RDLENGTH is 4, but
+// only two RDATA octets follow.
+pub const TRUNCATED_RR_HEX: str = "12348180000000010000000000000100010000003c0004c000"
+
+// A question whose name is a compression pointer to offset 32, beyond the
+// 18-octet message.
+pub const INVALID_POINTER_HEX: str = "123481800001000000000000c02000010001"
+
+// A question whose name is four 63-octet labels: 257 wire octets, over
+// the 255-octet DNS name limit.
+pub const OVERLONG_NAME_HEX: str = "1234818000010000000000003f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000010001"
+
+// One zone record with an invalid IPv4 A RDATA.
+pub const MALFORMED_ZONE: str = r#"b. 1 A 300.0.0.1
+"#
+
+// DER bytes that are not a certificate ("not a certificate").
+pub const INVALID_DER_HEX: str = "6e6f742061206365727469666963617465"
+
+// A valid hmac-sha256 TSIG message signed under the miekg testkey secret,
+// as in pkg/dns/dnssec/tsig_tests.blood (time signed 1594855491), verified
+// here with a different secret. Go's TsigVerify uses the current clock,
+// but checks the MAC before the time, so the wrong key rejects first.
+pub const TSIG_MESSAGE_HEX: str = "c60028000001000000010001076578616d706c6503636f6d00000600010161c00c0001000100000e100004c000020107746573746b65790000fa00ff00000000003d0b686d61632d7368613235360000005f0f9043012c00208cf23e0081d915478a182edcea7ff48ad102948e6c7ef8e887536957d1fa5616c60000000000"
+
+// A valid base64 secret, but not the one that signed TSIG_MESSAGE_HEX.
+pub const TSIG_WRONG_SECRET: str = "pRZgBrBvI4NAHZYhxmhs/Q=="
+
+// The message's signing time, used by the deterministic Blood verifier.
+pub const TSIG_NOW: u64 = 1594855491
+
+// `dns.unpack` of the wire message decoded from `hex`, counting rejections.
+priv fn reject_wire_loop(mut b: std.perf.Bencher, hex: str) -> u64 {
+    let w = std.enc.hex_decode_vec(hex) ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        let rejected = match try dns.unpack(w.view_of()) {
+            .Ok(_) => 0u64,
+            .Err(_) => 1u64,
+        }
+        acc = acc.wrapping_add(rejected)
+    }
+    acc
+}
+
+/// `dns.unpack` of a message with a truncated answer RR.
+pub fn bench_reject_truncated_rr(mut b: std.perf.Bencher) -> u64 {
+    reject_wire_loop(mut b, TRUNCATED_RR_HEX)
+}
+
+/// `dns.unpack` of a message with a compression pointer past the end.
+pub fn bench_reject_invalid_pointer(mut b: std.perf.Bencher) -> u64 {
+    reject_wire_loop(mut b, INVALID_POINTER_HEX)
+}
+
+/// `dns.unpack` of a message with an over-255-octet question name.
+pub fn bench_reject_overlong_name(mut b: std.perf.Bencher) -> u64 {
+    reject_wire_loop(mut b, OVERLONG_NAME_HEX)
+}
+
+/// `ZoneParser.next` of a one-record zone with a malformed A record.
+pub fn bench_reject_malformed_zone(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let zp = dns.ZoneParser.new(MALFORMED_ZONE,"","")
+        let rejected = match try zp.next() {
+            .Ok(_) => 0u64,
+            .Err(_) => 1u64,
+        }
+        acc = acc.wrapping_add(rejected)
+    }
+    acc
+}
+
+/// `dns.certificate_to_dane` of DER that does not parse as a certificate.
+pub fn bench_reject_invalid_der(mut b: std.perf.Bencher) -> u64 {
+    let der = std.enc.hex_decode_vec(INVALID_DER_HEX) ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        let got: Option<str> = try dns.certificate_to_dane(0,0,der.view_of())
+        let rejected = match got {
+            .Some(_) => 0u64,
+            .None => 1u64,
+        }
+        acc = acc.wrapping_add(rejected)
+    }
+    acc
+}
+
+/// `dns.tsig_verify_at` of a signed message under the wrong secret.
+pub fn bench_reject_incorrect_tsig(mut b: std.perf.Bencher) -> u64 {
+    let msg = std.enc.hex_decode_vec(TSIG_MESSAGE_HEX) ?? []
+    let acc: u64 = 0u64
+    while b.step() {
+        let key = match try dns.TsigKey.from_base64(TSIG_WRONG_SECRET) {
+            .Ok(k) => k,
+            .Err(_) => return acc,
+        }
+        let rr: Option<dns.RR> = try dns.tsig_verify_at(msg.view_of(),key,[],false,TSIG_NOW)
+        let rejected = match rr {
+            .Some(_) => 0u64,
+            .None => 1u64,
+        }
+        key.wipe()
+        acc = acc.wrapping_add(rejected)
+    }
+    acc
+}

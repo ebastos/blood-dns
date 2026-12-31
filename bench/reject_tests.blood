@@ -1,0 +1,52 @@
+namespace dns_bench
+
+// Fixture checks for bench/reject.blood: every benchmark input is rejected
+// by the same API the benchmark times, so no benchmark silently parses a
+// valid or unparseable input.
+
+priv fn unpack_outcome(w: [u8]) -> str {
+    match try dns.unpack(w) {
+        .Ok(_) => "ok",
+        .Err(.ShortPacket) => "ShortPacket",
+        .Err(.BadPointer) => "BadPointer",
+        .Err(.InvalidName) => "InvalidName",
+        .Err(_) => "other",
+    }
+}
+
+test "wire rejection fixtures are rejected with the expected cause" {
+    let trunc = std.enc.hex_decode_vec(TRUNCATED_RR_HEX)?
+    assert unpack_outcome(trunc.view_of()) == "ShortPacket"
+    let pointer = std.enc.hex_decode_vec(INVALID_POINTER_HEX)?
+    assert unpack_outcome(pointer.view_of()) == "BadPointer"
+    let overlong = std.enc.hex_decode_vec(OVERLONG_NAME_HEX)?
+    assert unpack_outcome(overlong.view_of()) == "InvalidName"
+}
+
+test "malformed zone fixture is rejected and the error sticks" {
+    let zp = dns.ZoneParser.new(MALFORMED_ZONE,"","")
+    let rejected = match try zp.next() {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert rejected
+    let again = match try zp.next() {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert again
+}
+
+test "invalid DER fixture is rejected" {
+    let der = std.enc.hex_decode_vec(INVALID_DER_HEX)?
+    let got: Option<str> = try dns.certificate_to_dane(0,0,der.view_of())
+    assert got.is_none()
+}
+
+test "incorrect TSIG fixture is rejected" {
+    let msg = std.enc.hex_decode_vec(TSIG_MESSAGE_HEX)?
+    let key = dns.TsigKey.from_base64(TSIG_WRONG_SECRET)?
+    let rr: Option<dns.RR> = try dns.tsig_verify_at(msg.view_of(),key,[],false,TSIG_NOW)
+    key.wipe()
+    assert rr.is_none()
+}
