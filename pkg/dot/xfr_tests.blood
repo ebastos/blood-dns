@@ -1,0 +1,431 @@
+namespace dns
+
+// AXFR/IXFR over TLS against a scripted loopback DoT server: the server
+// reads one framed query (verifying its TSIG if signed), signs and frames
+// the scripted answer messages, and closes cleanly or holds the stream.
+
+priv const XD_SECRET: str = "NoTCJU+DMqFWywaPyxSijrDEA/eC3nK0xi3AMEZuPVk="
+
+priv struct XdOpts {
+    alpn: bool = true,
+    coalesce: bool = false,
+    hold: bool = false,
+    quiet: bool = false,
+    name: str = "dot.example",
+    pause_ms: u64 = 0,
+}
+
+priv fn xd_axfr() -> Msg {
+    let q = Msg { id: 7, question: [Question { name: "example.", qtype: AXFR }] }
+    q
+}
+
+priv fn xd_rr(tok: str) -> RR fails { std.Malformed, std.Overflow } {
+    if tok == "E" { return RR { name: "example.", ttl: 0, data: empty_data(SOA) } }
+    if tok.starts_with("S") {
+        let n = std.num.parse_u64(tok[1..tok.len()])?.to_u32()
+        return RR { name: "example.", ttl: 300, data: .Soa(Soa { ns: "ns.example.", mbox: "admin.example.", serial: n, refresh: 1, retry: 2, expire: 3, minimum: 4 }) }
+    }
+    RR { name: "www.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) }
+}
+
+priv struct XdFrame { msg: Msg, unsigned: bool, tamper: bool }
+
+priv fn xd_msg_head(s: str) -> Msg fails { std.Malformed, std.Overflow } {
+    let head = s.split(":")
+    let ir = head[0].split("/")
+    let m = Msg { id: std.num.parse_u64(ir[0])?.to_u16(), flags: QR | AA }
+    m.set_rcode(std.num.parse_u64(ir[1])?.to_u16())
+    if head.len() > 1 && head[1] != "" {
+        for t in head[1].split(" ") { m.answer.push(xd_rr(t)?) }
+    }
+    m
+}
+
+priv fn xd_frame(spec: str) -> XdFrame fails { std.Malformed, std.Overflow } {
+    let unsigned = spec.starts_with("u")
+    let tamper = spec.starts_with("t")
+    let s = if unsigned || tamper { spec[1..spec.len()].clone() } else { spec.clone() }
+    XdFrame { msg: xd_msg_head(s)?, unsigned, tamper }
+}
+
+priv fn xd_rec(r: RR) -> str {
+    match r.data {
+        .Soa(s) => "S${s.serial}"
+        .Empty { .. } => "E"
+        _ => "a"
+    }
+}
+
+// An envelope as text: its records as tokens (SOA as S<serial>, empty
+// as E, others a), then "!" and the error if any.
+priv fn xd_text(e: Envelope) -> str {
+    let toks: Vec<str> = []
+    for r in e.rr { toks.push(xd_rec(r)) }
+    let t = std.text.join(toks," ")
+    match e.error {
+        .Some(f) => "$t!${f.to_string()}"
+        .None => t
+    }
+}
+
+// The signed query's key and MAC (empty when unsigned).
+priv fn xd_request_mac(qwire: [u8]) -> (Option<RR>, Vec<u8>) needs { std.sys.Clock, dns.TsigProvider } fails { std.Malformed, std.Overflow, TsigError, Error } {
+    let q = unpack(qwire)?
+    let signed = q.tsig()
+    let mac: Vec<u8> = []
+    if signed.is_some() { mac = (RR.tsig(tsig_verify_with(qwire,[],false,now_seconds())?) ?? zero_tsig()).mac }
+    (signed, mac)
+}
+
+// The scripted message with its TSIG appended when the query was signed
+// and the spec asks for one, plus whether its MAC is tampered.
+priv fn xd_prepared(move f: XdFrame, signed: Option<RR>, now: u64) -> (Msg, bool) {
+    let m = f.msg
+    if signed is .Some(rr) {
+        if !f.unsigned { m.set_tsig(rr.name,(RR.tsig(rr) ?? zero_tsig()).algorithm,300,now) }
+    }
+    (m,f.tamper)
+}
+
+// The signed/unsigned wire messages of the scripted answer to the query
+// `qwire`, chained from its MAC if it is signed.
+priv fn xd_wires(qwire: [u8], specs: [str]) -> Vec<Vec<u8>> needs { std.sys.Clock, dns.TsigProvider } fails { std.Malformed, std.Overflow, TsigError, Error } {
+    let (signed, mac) = xd_request_mac(qwire)?
+    let s = TsigStream.new(mac.view_of())
+    let out: Vec<Vec<u8>> = []
+    for spec in specs {
+        let (m,tamper) = xd_prepared(xd_frame(spec)?,signed,now_seconds())
+        let w = s.sign(m,now_seconds())?
+        if tamper { let i = w.len()-10; w[i] = w[i] ^ 1 }
+        out.push(w)
+    }
+    out
+}
+
+// The scripted answer frames: one TLS write when `coalesce` is set,
+// otherwise one write per frame, then shuts down cleanly or holds the
+// stream until the client closes it. Returns 1 for any completed
+// exchange, including a client that aborts.
+priv fn xd_wire_frame(w: Vec<u8>) -> Vec<u8> {
+    let frame = std.bytes.Bytes.with_capacity(w.len()+2)
+    frame.push_u16_be(w.len().to_u16())
+    frame.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move frame)
+}
+
+priv fn xd_wire_frames(wires: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    for w in wires { frames.push(xd_wire_frame(w)) }
+    frames
+}
+
+priv fn xd_send_coalesced(move stream: tls.io.Stream, mut poller: std.sys.Poller, frames: Vec<Vec<u8>>, deadline_ns: u64) -> Result<tls.io.Stream, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let all = std.bytes.Bytes.new()
+    for f in frames { all.push_bytes(f.view_of()) }
+    let bytes = std.bytes.Bytes.into_vec(move all)
+    let res: Result<tls.io.Stream, TransportError> = try {
+        let written = dot_write_all(stream,mut poller,deadline_ns,bytes.view_of())?
+        .Ok(dot_flush_stream(written,mut poller,deadline_ns)?)
+    } catch { e => .Err(e) }
+    res
+}
+
+priv fn xd_send_sequential(move stream: tls.io.Stream, mut poller: std.sys.Poller, frames: Vec<Vec<u8>>, deadline_ns: u64) -> Result<tls.io.Stream, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let res: Result<tls.io.Stream, TransportError> = try {
+        loop (cur: tls.io.Stream = stream, i: u64 = 0) {
+            if i >= frames.len() { break .Ok(cur) }
+            let next = dot_flush_stream(dot_write_all(cur,mut poller,deadline_ns,frames[i].view_of())?,mut poller,deadline_ns)?
+            continue(next,i+1)
+        }
+    } catch { e => .Err(e) }
+    res
+}
+
+priv fn xd_send_frames(move stream: tls.io.Stream, mut poller: std.sys.Poller, frames: Vec<Vec<u8>>, coalesce: bool, deadline_ns: u64) -> Result<tls.io.Stream, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if coalesce { xd_send_coalesced(stream,mut poller,frames,deadline_ns) } else { xd_send_sequential(stream,mut poller,frames,deadline_ns) }
+}
+
+priv fn xd_hold_client(move cur: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let plain = std.bytes.Bytes.new()
+    let res: Result<(tls.io.Stream, Option<u64>), TransportError> = try dot_server_read_frame(cur,mut poller,mut plain,deadline_ns)
+    match res {
+        .Ok((after,_)) => after.close()
+        .Err(_) => ()
+    }
+}
+
+priv fn xd_answer_script(move stream: tls.io.Stream, mut poller: std.sys.Poller, wires: Vec<Vec<u8>>, coalesce: bool, hold: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let deadline_ns = dot_deadline(10000)
+    let sent = match xd_send_frames(stream,mut poller,xd_wire_frames(wires),coalesce,deadline_ns) {
+        .Ok(s) => s
+        .Err(_) => return 1
+    }
+    if hold {
+        xd_hold_client(sent,mut poller,deadline_ns)
+        return 1
+    }
+    let _ = sent.shutdown_write().close()
+    1
+}
+
+priv fn xd_tls_alpn(alpn: bool) -> Vec<str> {
+    if alpn { ["dot"] } else { [] }
+}
+
+priv fn xd_server_tls(alpn: bool) -> tls.Server needs { tls.Tls } fails { tls.ServerConfigError, tls.Error } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
+    tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: xd_tls_alpn(alpn) })?
+}
+
+priv fn xd_listener(started: std.sync.Channel<std.sys.SocketAddr>) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(e) => { std.sys.Net.close_quiet(move listener); fail e }
+    }
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    (listener,port)
+}
+
+// Reads the query of a scripted server connection; closes the stream and
+// returns `.None` on a clean close, failure or timeout.
+priv fn xd_read_script_query(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64) -> Option<(tls.io.Stream, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let plain = std.bytes.Bytes.new()
+    let res: Result<(tls.io.Stream, Option<u64>), TransportError> = try dot_server_read_frame(stream,mut poller,mut plain,deadline_ns)
+    match res {
+        .Ok((cur,.Some(total))) => .Some((cur,plain.view_range(2,total).to_vec()))
+        .Ok((cur,.None)) => { cur.close(); .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn xd_specs(spec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec != "" {
+        for part in spec.split("|") { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn xd_serve(started: std.sync.Channel<std.sys.SocketAddr>, spec: str, alpn: bool, coalesce: bool, hold: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError, TsigError, Error, std.Malformed, std.Overflow } {
+    let server_tls = xd_server_tls(alpn)?
+    defer tls.Tls.close_server(move server_tls)
+    let (listener, _) = xd_listener(started)?
+    defer std.sys.Net.close_quiet(move listener)
+    let conn = std.sys.Net.accept(listener)?
+    let (poller, stream, _, _) = dot_server_begin(server_tls,move conn,10000,0) catch { _ => return 1 }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let deadline_ns = dot_deadline(10000)
+    let got = match xd_read_script_query(stream,mut poller,deadline_ns) {
+        .Some(pair) => pair
+        .None => return 1
+    }
+    let (cur, qwire) = got
+    let wires = try { xd_wires(qwire.view_of(),xd_specs(spec))? } catch { e => { cur.close(); fail e } }
+    xd_answer_script(cur,mut poller,wires,coalesce,hold)
+}
+
+priv fn xd_server(started: std.sync.Channel<std.sys.SocketAddr>, spec: str, alpn: bool, coalesce: bool, hold: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let key = match (try TsigKey.from_base64(XD_SECRET)) {
+        .Ok(k) => k
+        .Err(_) => {
+            let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+            return 999
+        }
+    }
+    defer key.wipe()
+    provide { dns.TsigProvider.Hmac(key) } {
+        xd_serve(started,spec,alpn,coalesce,hold) catch { e => {
+            let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+            dbg(e)
+            999
+        } }
+    }
+}
+
+// The transfer setup failure as a short label (or the miekg error string
+// for query errors).
+priv fn xd_open(move roots: tls.TrustStore, addr: std.sys.SocketAddr, name: str, t: Transfer, q: Msg) -> Result<DotTransferIn, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider } {
+    try { .Ok(transfer_dot(addr,name,move roots,t,q)?) } catch {
+        TransportError.BadServerName { .. } => .Err("BadServerName"),
+        TransportError.Tls { .. } => .Err("Tls"),
+        TransportError.Io { .. } => .Err("Io"),
+        TransportError.Timeout => .Err("Timeout"),
+        TransportError.Protocol { .. } => .Err("Protocol"),
+        TransferError.UnsupportedType => .Err(TransferError.UnsupportedType.to_string()),
+        TransferError.NoIxfrSoa => .Err(TransferError.NoIxfrSoa.to_string()),
+        _ => .Err("Unexpected"),
+    }
+}
+
+priv fn xd_maybe_pause(count: u64, pause_ms: u64) needs { std.sys.Clock } {
+    if pause_ms > 0 && count == 1 { std.sys.Clock.sleep(std.time.millis(pause_ms.to_i64())) }
+}
+
+priv fn xd_finish(move x: DotTransferIn, out: Vec<str>, opts: XdOpts) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider } {
+    let done = x.is_done()
+    let msgs = x.messages()
+    let again = match x.next() { .None => "none", .Some(e) => xd_text(e) }
+    let text = std.text.join(out,"|")
+    if opts.quiet { x.close_quiet() } else { x.close() }
+    "$text #$done/$msgs/$again"
+}
+
+priv fn xd_client(move roots: tls.TrustStore, addr: std.sys.SocketAddr, name: str, t: Transfer, q: Msg, opts: XdOpts = XdOpts {}) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider } {
+    let x = match xd_open(move roots,addr,name,t,q) {
+        .Ok(x) => x
+        .Err(label) => return label
+    }
+    let out: Vec<str> = []
+    let count: u64 = 0
+    loop {
+        match x.next() {
+            .Some(e) => {
+                out.push(xd_text(e))
+                count += 1
+                xd_maybe_pause(count,opts.pause_ms)
+            }
+            .None => break
+        }
+    }
+    xd_finish(move x,out,opts)
+}
+
+priv fn xd_case(move roots: tls.TrustStore, t: Transfer, q: Msg, spec: str, opts: XdOpts = XdOpts {}) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider } {
+    let alpn = opts.alpn
+    let coalesce = opts.coalesce
+    let hold = opts.hold
+    let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+    let result = ""
+    scope {
+        let task = fork { xd_server(started,spec,alpn,coalesce,hold) }
+        let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+        let client = xd_client(move roots,addr,opts.name,t,q,opts)
+        result = "$client ${task.join_ok()}"
+    }
+    started.close_drain({ move _x => () })
+    result
+}
+
+test "AXFR over TLS matches the TCP endings and closes cleanly" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let t = Transfer {}
+        xd_case(move roots,t,xd_axfr(),"7/0:S5 a|7/0:a|7/0:a S5")
+    }
+    assert out == "S5 a|a|a S5 #true/3/none 1"
+}
+
+test "AXFR over TLS coalesced frames and close_quiet" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let t = Transfer {}
+        xd_case(move roots,t,xd_axfr(),"7/0:S5 a|7/0:a|7/0:a S5",XdOpts { coalesce: true, quiet: true })
+    }
+    assert out == "S5 a|a|a S5 #true/3/none 1"
+}
+
+priv fn xd_signed_axfr() -> Msg needs { std.sys.Clock } {
+    let q = xd_axfr()
+    q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    q
+}
+
+test "signed AXFR over TLS verifies the TSIG chain" {
+    let key = TsigKey.from_base64(XD_SECRET)?
+    defer key.wipe()
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.Hmac(key) } {
+        let roots = dot_roots()?
+        xd_case(move roots,Transfer {},xd_signed_axfr(),"7/0:S5 a|7/0:a|7/0:a S5")
+    }
+    assert out == "S5 a|a|a S5 #true/3/none 1"
+}
+
+test "a signed AXFR over TLS rejects an unsigned message after the signed query" {
+    let key = TsigKey.from_base64(XD_SECRET)?
+    defer key.wipe()
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.Hmac(key) } {
+        let roots = dot_roots()?
+        let a = xd_case(move roots,Transfer {},xd_signed_axfr(),"7/0:S5 a|u7/0:a|7/0:a S5")
+        let roots2 = dot_roots()?
+        let b = xd_case(move roots2,Transfer {},xd_signed_axfr(),"7/0:S5 a|t7/0:a|7/0:a S5")
+        "$a;$b"
+    }
+    assert out == "S5 a|!dns: no signature found #true/2/none 1;S5 a|!dns: bad signature #true/1/none 1"
+}
+
+test "AXFR over TLS enforces message and record bounds and EOF" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let a = xd_case(move roots,Transfer { max_messages: 2 },xd_axfr(),"7/0:S5 a|7/0:a|7/0:a S5")
+        let roots2 = dot_roots()?
+        let b = xd_case(move roots2,Transfer { max_records: 3 },xd_axfr(),"7/0:S5 a|7/0:a S5")
+        let roots3 = dot_roots()?
+        let c = xd_case(move roots3,Transfer {},xd_axfr(),"7/0:S5 a")
+        "$a;$b;$c"
+    }
+    assert out == "S5 a|a|!dns: too many messages in transfer #true/2/none 1;S5 a|!dns: too many records in transfer #true/2/none 1;S5 a|!EOF #true/1/none 1"
+}
+
+test "a stalled AXFR over TLS times out on read" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        xd_case(move roots,Transfer { read_timeout_ms: 50 },xd_axfr(),"7/0:S5 a",XdOpts { hold: true })
+    }
+    assert out == "S5 a|!i/o timeout #true/1/none 1"
+}
+
+test "coalesced buffered frame still obeys the transfer deadline" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        xd_case(move roots,Transfer { read_timeout_ms: 5000, timeout_ms: 500 },xd_axfr(),"7/0:S5 a|7/0:a S5",XdOpts { coalesce: true, hold: true, pause_ms: 600 })
+    }
+    assert out == "S5 a|!i/o timeout #true/1/none 1"
+}
+
+test "wrong server name, missing ALPN and a silent listener fail before the transfer" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let wrong = xd_case(move roots,Transfer {},xd_axfr(),"7/0:S5 a|7/0:a S5",XdOpts { name: "other.example" })
+        let roots2 = dot_roots()?
+        let no_alpn = xd_case(move roots2,Transfer {},xd_axfr(),"7/0:S5 a|7/0:a S5",XdOpts { alpn: false })
+        let roots3 = dot_roots()?
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = match (try std.sys.Net.local_port(silent)) { .Ok(p) => p, .Err(e) => fail e }
+        let timed = xd_client(move roots3,std.sys.SocketAddr.localhost(port),"dot.example",Transfer { dial_timeout_ms: 200 },xd_axfr())
+        "$wrong;$no_alpn;$timed"
+    }
+    assert out == "Tls 1;Protocol 1;Timeout"
+}
+
+test "invalid queries and server names fail before dialing" {
+    provide { std.sys.Host, tls.Unaudited, dns.TsigProvider.None } {
+        let addr = std.sys.SocketAddr.localhost(853)
+        let roots = dot_roots()?
+        assert xd_client(move roots,addr,"not a name!",Transfer {},xd_axfr()) == "BadServerName"
+        let roots2 = dot_roots()?
+        assert xd_client(move roots2,addr,"127.0.0.1",Transfer {},xd_axfr()) == "BadServerName"
+        let roots3 = dot_roots()?
+        assert xd_client(move roots3,addr,"::1",Transfer {},xd_axfr()) == "BadServerName"
+        let roots4 = dot_roots()?
+        assert xd_client(move roots4,addr,"dot.example",Transfer {},Msg.query(7,"example.",SOA)) == "dns: unsupported question type"
+        let roots5 = dot_roots()?
+        let no_soa = Msg { id: 7, question: [Question { name: "example.", qtype: IXFR }] }
+        assert xd_client(move roots5,addr,"dot.example",Transfer {},no_soa) == "dns: ixfr query has no SOA in the authority section"
+    }
+}

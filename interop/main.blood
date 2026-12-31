@@ -2090,6 +2090,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "dot-server" { provide { tls.Unaudited } { dot_server_case()? }; return }
         if mode == "update" { update()?; return }
         if mode == "xfr" { xfr()?; return }
+        if mode == "xfr-dot" { xfr_dot()?; return }
         if mode == "notify" { notify()?; return }
         if pooled_mode(mode) {
             provide { std.tasks.PoolTasks } { pooled_run(mode)? }

@@ -1,0 +1,112 @@
+namespace oracle
+
+// AXFR/IXFR over TLS (RFC 9103): "oracle xfr-dot <addr> <server-name>
+// <cert.pem>", lines of "<query hex>\t<keys>\t<read ms>\t<timeout ms>\t
+// <max messages>\t<max records>\t<dial ms>". Out: like xfr, the
+// envelopes "|"-separated, each its records ";"-separated and, for the
+// last, "!" and its error; or "!" and the setup failure.
+
+priv struct XfrDotInput {
+    query: dns.Msg,
+    t: dns.Transfer,
+    keys: str,
+}
+
+priv fn xfr_dot_parse(f: Vec<str>) -> XfrDotInput
+    needs { std.sys.Clock } fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    if f.len() < 7 { fail std.Malformed { at: 0 } }
+    let query = dns.unpack(std.enc.hex_decode_vec(f[0])?.view_of())?
+    let t = dns.Transfer {
+        dial_timeout_ms: num(f[6])?.to_u32(),
+        read_timeout_ms: num(f[2])?.to_u32(),
+        timeout_ms: num(f[3])?,
+        max_messages: num(f[4])?,
+        max_records: num(f[5])?,
+    }
+    XfrDotInput { query, t, keys: f[1].clone() }
+}
+
+// One envelope as the xfr oracle prints it: records ";"-separated, then
+// "!" and the error if any.
+priv fn xfr_dot_envelope(e: dns.Envelope) -> str {
+    let rrs: Vec<str> = []
+    for rr in e.rr { rrs.push(rr.to_string()) }
+    let text = std.text.join(rrs,";")
+    match e.error {
+        .Some(err) => "$text!${err.to_string()}"
+        .None => text
+    }
+}
+
+// The setup failure as the oracle labels it.
+priv fn xfr_dot_open(addr: std.sys.SocketAddr, name: str, move roots: tls.TrustStore, t: dns.Transfer, query: dns.Msg) -> Result<dns.DotTransferIn, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider } {
+    let opened: Result<dns.DotTransferIn, str> = try {
+        .Ok(dns.transfer_dot(addr,name,move roots,t,query)?)
+    } catch {
+        dns.TransferError.UnsupportedType => .Err("!${dns.TransferError.UnsupportedType.to_string()}"),
+        dns.TransferError.NoIxfrSoa => .Err("!${dns.TransferError.NoIxfrSoa.to_string()}"),
+        dns.TransportError.BadServerName { .. } => .Err("!bad server name"),
+        dns.TransportError.Tls { .. } => .Err("!tls"),
+        dns.TransportError.Protocol { detail } => .Err("!protocol $detail"),
+        dns.TransportError.Io(i) => .Err("!io ${i.kind}"),
+        dns.TransportError.Timeout => .Err("!i/o timeout"),
+        dns.TsigError.Secret => .Err("!${dns.TsigError.Secret.to_string()}"),
+        _ => .Err("!failed"),
+    }
+    opened
+}
+
+priv fn xfr_dot_case(f: Vec<str>, addr: std.sys.SocketAddr, name: str, move roots: tls.TrustStore) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    let input = xfr_dot_parse(f)?
+    let ring = dns.TsigKeyring.new()
+    defer ring.wipe()
+    add_keys(mut ring,input.keys)?
+    provide { dns.TsigProvider.Keyring(ring) } {
+        match xfr_dot_open(addr,name,move roots,input.t,input.query) {
+            .Ok(x) => {
+                let out: Vec<str> = []
+                loop {
+                    match x.next() {
+                        .Some(e) => out.push(xfr_dot_envelope(e))
+                        .None => break
+                    }
+                }
+                x.close()
+                std.text.join(out,"|")
+            }
+            .Err(label) => label,
+        }
+    }
+}
+
+priv fn xfr_dot_lines(input: str, addr: std.sys.SocketAddr, name: str, roots: tls.TrustStore) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        if line.is_empty() { continue }
+        let res = xfr_dot_case(line.split("\t"),addr,name,roots.clone())?
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn xfr_dot_run() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow, tls.Error } {
+    let addr = std.sys.SocketAddr.parse(std.sys.Env.arg(1) ?? "")?
+    let name = std.sys.Env.arg(2) ?? ""
+    let cert = std.sys.Fs.read(std.sys.Env.arg(3) ?? "")?
+    let roots = tls.TrustStore.from_pem(cert.view_of())?
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = xfr_dot_lines(input,addr,name,roots)?
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+pub fn xfr_dot() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow, tls.Error } {
+    provide { tls.Unaudited } { xfr_dot_run()? }
+}

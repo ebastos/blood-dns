@@ -1,0 +1,390 @@
+namespace dns
+
+// DNS zone transfer over TLS (RFC 9103) for the client side: the
+// RFC 7858 section 3.4 length framing, AXFR/IXFR endings and TSIG stream
+// rules shared with the TCP transfer client, over TLS 1.3 with
+// authenticated roots and SNI, requiring ALPN "dot", and no plaintext
+// fallback.
+
+// An open TLS stream and the poller driving its socket.
+priv struct XdOpen {
+    stream: tls.io.Stream,
+    poller: std.sys.Poller,
+}
+
+// A TLS failure as a transfer failure: a socket error stays `.Io`, any
+// other TLS failure ends the transfer as `.Conn(.Closed)`.
+priv fn xd_read_error(move error: tls.Error) -> TransferFailure {
+    match move error {
+        .Io { fault } => .Io(fault),
+        _ => .Conn(.Closed)
+    }
+}
+
+// A poll failure while reading a transfer message.
+priv fn xd_wait_error(move error: TransportError) -> TransferFailure {
+    match move error {
+        .Timeout => .Conn(.Timeout),
+        .Io(fault) => .Io(fault),
+        _ => .Conn(.Closed)
+    }
+}
+
+// Takes one complete 2-octet length-prefixed message from `plain`, leaving
+// any bytes of later messages buffered. A frame shorter than the 12-octet
+// DNS header is `ConnError.ShortRead`, as `Conn.read_packet` reports it.
+priv fn xd_take_frame(mut plain: std.bytes.Bytes) -> Result<Option<Vec<u8>>, TransferFailure> {
+    if plain.len() < 2 { return .Ok(.None) }
+    let n = std.bytes.load_u16_be(plain.view_of(),0).to_u64()
+    if plain.len() < 2+n { return .Ok(.None) }
+    let msg = plain.view_range(2,2+n).to_vec()
+    plain.consume(2+n)
+    if msg.len() < 12 { return .Err(.Conn(.ShortRead)) }
+    .Ok(.Some(msg))
+}
+
+// Closes the stream and poller, ignoring errors.
+priv fn xd_close(move open: XdOpen) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let XdOpen { stream, poller } = move open
+    stream.close()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+// Requires the server to have selected ALPN "dot" (RFC 9103 section
+// 7.1); closes the stream and fails `.Protocol` otherwise.
+priv fn xd_require_alpn(move stream: tls.io.Stream) -> tls.io.Stream
+    needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    match stream.alpn() {
+        .Some("dot") => stream,
+        _ => {
+            stream.close()
+            fail .Protocol { detail: "DoT server did not select ALPN dot" }
+        }
+    }
+}
+
+// Drives the client TLS handshake to completion under `deadline_ns`.
+priv fn xd_handshake(move hs0: tls.io.Handshake, mut poller: std.sys.Poller, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (hs: tls.io.Handshake = hs0) {
+        if std.sys.Clock.now() >= deadline_ns { hs.close(); fail .Timeout }
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match step {
+            .Ok(.Open { stream }) => {
+                let ready = xd_require_alpn(move stream)?
+                break ready
+            }
+            .Ok(.Waiting { hs: waiting }) => continue(dot_handshake_wait(mut poller,move waiting,deadline_ns)?)
+            .Err(tls_err) => fail .Tls { detail: "$tls_err" }
+        }
+    }
+}
+
+// Connects a TCP socket and makes it nonblocking within `dial_ms` (0 is
+// the 2 s default), returning it and the absolute deadline. On failure
+// the socket is closed.
+priv fn xd_connect_fd(addr: std.sys.SocketAddr, dial_ms: u32) -> (std.os.Fd, u64)
+    needs { std.sys.Net, std.sys.Clock } fails { TransportError } {
+    let deadline_ns = dot_deadline(dial_ms)
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= deadline_ns { fail .Timeout }
+    let left_ns: u64 = deadline_ns-now_ns
+    let limit = std.os.Timespec { sec: (left_ns/1000000000).to_i64(), nsec: (left_ns%1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr,.Some(limit)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout
+        e => fail .Io(e)
+    }
+    std.sys.Net.set_nonblocking(fd,true) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    (fd, deadline_ns)
+}
+
+// Opens a poller, registers `hs0` and drives it to an authenticated
+// stream; any failure closes the handshake and poller.
+priv fn xd_drive_handshake(move hs0: tls.io.Handshake, deadline_ns: u64) -> XdOpen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let poller = std.sys.Poll.open() catch { e => { hs0.close(); fail .Io(e) } }
+    std.sys.Poll.register_fd(mut poller,hs0.borrow_fd(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => { std.sys.Poll.close(mut poller) ?? (); hs0.close(); fail .Io(e) }
+    }
+    match (try xd_handshake(hs0,mut poller,deadline_ns)) {
+        .Ok(stream) => XdOpen { stream, poller },
+        .Err(e) => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+}
+
+// Connects, authenticates the server against `roots` with `sni` and ALPN
+// "dot", and completes the TLS 1.3 handshake within `dial_ms` (0 is the
+// 2 s default). Any failure closes the socket and poller.
+priv fn xd_connect(addr: std.sys.SocketAddr, move sni: tls.ServerName, move roots: tls.TrustStore, dial_ms: u32) -> XdOpen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let seed = dot_seed32()?
+    let (fd, deadline_ns) = xd_connect_fd(addr,dial_ms)?
+    let cfg = tls.ClientConfig { server_name: sni, roots, alpn: ["dot"] }
+    let hs0 = tls.io.Handshake.client_manual(move cfg,move fd,seed,std.sys.Clock.wall()) catch { e => fail .Tls { detail: "$e" } }
+    xd_drive_handshake(move hs0,deadline_ns)?
+}
+
+// Writes the 2-octet length prefix and query body and drains the TLS
+// transmit buffer within `deadline_ns`. On failure the stream and poller
+// are closed.
+priv fn xd_send_query(move open: XdOpen, wire: Vec<u8>, deadline_ns: u64) -> Result<XdOpen, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if wire.len() > 65535 {
+        xd_close(open)
+        return .Err(.Protocol { detail: "DoT query is too large" })
+    }
+    let frame = std.bytes.Bytes.with_capacity(wire.len()+2)
+    frame.push_u16_be(wire.len().to_u16())
+    frame.push_bytes(wire.view_of())
+    let XdOpen { stream, poller } = move open
+    let sent: Result<tls.io.Stream, TransportError> = try {
+        let written = dot_write_all(stream,mut poller,deadline_ns,frame.view_of())?
+        .Ok(dot_flush_stream(written,mut poller,deadline_ns)?)
+    } catch { e => .Err(e) }
+    match sent {
+        .Ok(stream) => .Ok(XdOpen { stream, poller })
+        .Err(e) => {
+            std.sys.Poll.close(mut poller) ?? ()
+            .Err(e)
+        }
+    }
+}
+
+/// One incoming DNS zone transfer over TLS (RFC 9103), a Blood extra: it
+/// owns the TLS 1.3 stream and the shared `TransferState`, so `next`
+/// enforces the same AXFR/IXFR endings, rcode, TSIG chain, message and
+/// record bounds and timeouts as `TransferIn` over TCP. Take envelopes
+/// with `next` until it returns `.None`, then `close` it.
+pub linear struct DotTransferIn {
+    stream: Option<tls.io.Stream>,
+    poller: std.sys.Poller,
+    plain: std.bytes.Bytes,
+    state: TransferState,
+}
+
+// Stores a stream back into the transfer after taking it out to read.
+priv fn xd_put_stream(mut x: DotTransferIn, move s: tls.io.Stream) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<tls.io.Stream>>(mut x.stream,.Some(move s))
+    match move old {
+        .Some(prev) => prev.close()
+        .None => ()
+    }
+}
+
+// Takes the stream out of the transfer to read on it.
+priv fn xd_take_stream(mut x: DotTransferIn) -> Result<tls.io.Stream, TransferFailure>
+    needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.replace<Option<tls.io.Stream>>(mut x.stream,.None)
+    match move taken {
+        .Some(s) => .Ok(s)
+        .None => .Err(.Conn(.Closed))
+    }
+}
+
+// A complete frame already buffered in `x.plain`, if any, or `.None`
+// when the stream must be read for more. Checked under `deadline_ns`
+// before taking a buffered frame, so a coalesced frame cannot outlive
+// the transfer or read deadline.
+priv fn xd_ready_frame(mut x: DotTransferIn, deadline_ns: u64) -> Result<Option<Vec<u8>>, TransferFailure>
+    needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline_ns { return .Err(.Conn(.Timeout)) }
+    xd_take_frame(mut x.plain)
+}
+
+// Waits for a blocked read to become ready, puts the stream back and maps
+// the wait failure.
+priv fn xd_block_read(mut x: DotTransferIn, move next: tls.io.Stream, deadline_ns: u64) -> Result<(), TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let interest = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let waited: Result<(), TransportError> = try dot_wait(mut x.poller,next.borrow_fd(),interest,deadline_ns)
+    xd_put_stream(mut x,move next)
+    match waited {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(xd_wait_error(move e))
+    }
+}
+
+// Handles one TLS read flow, storing the stream back into the transfer.
+// `.Ok` continues the read loop; `.Err` ends the read with its failure.
+priv fn xd_handle_flow(mut x: DotTransferIn, move next: tls.io.Stream, move flow: tls.io.Flow, deadline_ns: u64) -> Result<(), TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move flow {
+        .Moved { .. } => {
+            xd_put_stream(mut x,move next)
+            .Ok(())
+        }
+        .Blocked => xd_block_read(mut x,move next,deadline_ns),
+        .Ended => {
+            xd_put_stream(mut x,move next)
+            if x.plain.is_empty() { .Err(.Conn(.Eof)) } else { .Err(.Conn(.UnexpectedEof)) }
+        }
+        .Failed { error } => {
+            xd_put_stream(mut x,move next)
+            .Err(xd_read_error(move error))
+        }
+    }
+}
+
+// Takes one TLS read from the stream into `plain` and handles its flow.
+priv fn xd_read_from_stream(mut x: DotTransferIn, deadline_ns: u64) -> Result<(), TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match xd_take_stream(mut x) {
+        .Ok(cur) => {
+            let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut x.plain)
+            xd_handle_flow(mut x,move next,move flow,deadline_ns)
+        }
+        .Err(f) => .Err(f)
+    }
+}
+
+// One read step: a complete buffered frame, or `.None` after reading
+// more bytes into `plain`.
+priv fn xd_read_step(mut x: DotTransferIn, deadline_ns: u64) -> Result<Option<Vec<u8>>, TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match xd_ready_frame(mut x,deadline_ns) {
+        .Ok(.Some(msg)) => .Ok(.Some(msg))
+        .Ok(.None) => match xd_read_from_stream(mut x,deadline_ns) {
+            .Ok(_) => .Ok(.None)
+            .Err(f) => .Err(f)
+        }
+        .Err(f) => .Err(f)
+    }
+}
+
+// Reads one complete frame from the TLS stream, preserving bytes of later
+// coalesced frames in `plain`. The stream stays owned by the transfer on
+// failure so the caller closes it.
+priv fn DotTransferIn.read_frame(mut x: DotTransferIn, deadline_ns: u64) -> Result<Vec<u8>, TransferFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    loop {
+        match xd_read_step(mut x,deadline_ns) {
+            .Ok(.Some(msg)) => return .Ok(msg)
+            .Ok(.None) => ()
+            .Err(f) => return .Err(f)
+        }
+    }
+}
+
+// The server name for SNI and certificate verification: a DNS name only
+// (RFC 9103 section 7.5 requires an authentication domain name, and IP
+// literals send no SNI).
+priv fn xd_sni(server_name: str) -> tls.ServerName fails { TransportError } {
+    let parsed = tls.ServerName.parse(server_name) catch { _ => fail .BadServerName { name: server_name.clone() } }
+    match parsed {
+        .Dns { .. } => parsed
+        _ => fail .BadServerName { name: server_name.clone() }
+    }
+}
+
+// The pinned key and algorithm of a signed query, if any.
+priv fn xd_pin(signed: Option<RR>) -> Option<TsigPin> {
+    match signed {
+        .Some(rr) => .Some(TsigPin.of(rr))
+        .None => .None
+    }
+}
+
+// Packs the query, signing it now if it carries TSIG, and returns the
+// wire message and its MAC (empty when unsigned).
+priv fn xd_pack_query(q: Msg, signed: bool) -> (Vec<u8>, Vec<u8>)
+    needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
+    if signed { tsig_generate_packed(q,[],false,now_seconds(),false)? } else { (q.pack(false)?, []) }
+}
+
+/// Starts a client transfer of `q` to `addr` over TLS 1.3 (RFC 9103), a
+/// Blood extra: `q` is checked before dialing (`.UnsupportedType`,
+/// `.NoIxfrSoa`), `server_name` is the SNI and certificate name
+/// (`.BadServerName` before dialing; IP literals are refused because no
+/// SNI is sent and RFC 9103 section 7.5 requires an authentication domain
+/// name), the server's certificate path must end at `roots`, and it must
+/// select ALPN "dot" (RFC 9103 section 7.1; `.Protocol` or `.Tls`
+/// otherwise). It never falls back to plaintext DNS. The query is signed when its last additional record is
+/// TSIG, signed after the authenticated handshake; the answer must then
+/// carry the TSIG chain under that key and algorithm, as
+/// `TransferState.accept_wire` requires. This is client transfer support
+/// only: authorization of the client (RFC 9103 section 7.5) is the
+/// caller's policy. `t` supplies the
+/// same bounds and timeouts as for TCP: dial within `dial_timeout_ms`,
+/// query write within `write_timeout_ms`, each message read within
+/// `read_timeout_ms`, all within `timeout_ms` from the query write after
+/// the authenticated handshake, plus `max_messages` and `max_records`.
+/// Runs under the caller's `tls.Tls` layer (`provide { tls.Unaudited }`
+/// until Blood's TLS is audited); the server must authorize its clients
+/// (RFC 9103 section 7.5).
+pub fn transfer_dot(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    t: Transfer,
+    q: Msg,
+) -> DotTransferIn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, dns.TsigProvider }
+    fails { TransportError, TransferError, Error, TsigError } {
+    TransferState.check(q)?
+    let sni = xd_sni(server_name)?
+    let signed = q.tsig()
+    let has_sig = signed is .Some(_)
+    let pin = xd_pin(signed)
+    let opened = xd_connect(addr,move sni,move roots,t.dial_timeout_ms)?
+    let (wire, mac) = try { xd_pack_query(q,has_sig)? } catch { e => { xd_close(opened); fail e } }
+    let state = match (try TransferState.new(t,q,pin,mac.view_of())) {
+        .Ok(s) => s
+        .Err(e) => { xd_close(opened); fail e }
+    }
+    let after_write = xd_send_query(opened,wire,state.write_deadline())?
+    let XdOpen { stream, poller } = move after_write
+    DotTransferIn { stream: .Some(move stream), poller, plain: std.bytes.Bytes.new(), state }
+}
+
+/// The next envelope of the TLS transfer, `.None` once it has ended, a
+/// Blood extra: reads one 2-octet length-prefixed frame within the read
+/// timeout and the whole-transfer deadline, preserving coalesced frames
+/// for later calls, then passes it to `TransferState.accept_wire`. A
+/// clean TLS close at a frame boundary is `.Conn(.Eof)`, a close inside
+/// a frame `.Conn(.UnexpectedEof)`, a read deadline `.Conn(.Timeout)`,
+/// and other TLS session failures `.Conn(.Closed)` (a socket error
+/// `.Io`); the failed read is returned as the final envelope.
+pub fn DotTransferIn.next(mut x: DotTransferIn) -> Option<Envelope>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider } {
+    if x.state.is_done() { return .None }
+    match x.state.begin() {
+        .Some(e) => return .Some(e)
+        .None => ()
+    }
+    let deadline_ns = x.state.read_deadline()
+    let msg = match x.read_frame(deadline_ns) {
+        .Ok(m) => m
+        .Err(f) => return .Some(x.state.fail_read(f))
+    }
+    x.state.accept_wire(msg.view_of(),now_seconds())
+}
+
+/// Whether the TLS transfer has ended: `next` returns `.None`.
+pub fn DotTransferIn.is_done(x: DotTransferIn) -> bool { x.state.is_done() }
+
+/// The messages read so far.
+pub fn DotTransferIn.messages(x: DotTransferIn) -> u64 { x.state.messages() }
+
+/// Closes the TLS stream with a bounded best-effort `close_notify` drain
+/// and closes the poller; failures do not fail.
+pub fn DotTransferIn.close(move x: DotTransferIn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let DotTransferIn { stream, poller, .. } = move x
+    match move stream {
+        .Some(s) => dot_shutdown(s,mut poller,dot_deadline(2000)),
+        .None => ()
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Closes the TLS stream and poller without sending `close_notify`.
+pub fn DotTransferIn.close_quiet(move x: DotTransferIn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let DotTransferIn { stream, poller, .. } = move x
+    match move stream {
+        .Some(s) => s.close(),
+        .None => ()
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+}

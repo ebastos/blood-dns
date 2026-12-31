@@ -430,3 +430,24 @@ test "TransferState accepts a signed wire chain and rejects an unsigned message 
     }
     assert out == "S5 a;a;a S5;true/3|!dns: no signature found;done;true/1"
 }
+
+test "TransferState write_deadline and fail_read bound writes and end a pending read" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let a = xt_axfr()
+        let t0 = std.sys.Clock.now()
+        let tw = TransferState.new(Transfer { write_timeout_ms: 25, timeout_ms: 100000 },a,.None,[])?
+        let wd = tw.write_deadline()
+        let t1 = std.sys.Clock.now()
+        let within = wd >= t0+25000000 && wd <= t1+25000000
+        let tl = TransferState.new(Transfer { write_timeout_ms: 5000, timeout_ms: 10 },a,.None,[])?
+        let ld = tl.write_deadline()
+        let limited = ld >= t0+10000000 && ld <= std.sys.Clock.now()+10000000
+        let s = TransferState.new(Transfer {},a,.None,[])?
+        let started = match s.begin() { .None => "go", .Some(e) => xt_text(e) }
+        let e = s.fail_read(.Conn(.Timeout))
+        let text = xt_text(e)
+        let after = match s.begin() { .None => "done", .Some(e) => xt_text(e) }
+        "$within/$limited/$started/$text/${s.is_done()}/${s.messages()}/$after"
+    }
+    assert out == "true/true/go/!i/o timeout/true/0/done"
+}

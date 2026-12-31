@@ -136,6 +136,7 @@ pub struct TransferState {
     messages: u64,
     records: u64,
     read_ms: u64,
+    write_ms: u64,
     deadline: u64,
     max_messages: u64,
     max_records: u64,
@@ -204,6 +205,7 @@ pub fn TransferState.new(t: Transfer, q: Msg, pin: Option<TsigPin>, request_mac:
         stream: TsigStream.new(request_mac), pin: pin.clone(), signed, id: q.id, ixfr, qser, serial: 0,
         first: true, axfr: true, n: 0, done: false, reading: false, messages: 0, records: 0,
         read_ms: or_default(t.read_timeout_ms).to_u64(),
+        write_ms: or_default(t.write_timeout_ms).to_u64(),
         deadline: after_ms(or_else(t.timeout_ms,TRANSFER_TIMEOUT_MS)),
         max_messages: or_else(t.max_messages,TRANSFER_MAX_MESSAGES),
         max_records: or_else(t.max_records,TRANSFER_MAX_RECORDS),
@@ -245,6 +247,22 @@ pub fn TransferState.begin(mut x: TransferState) -> Option<Envelope> {
 /// read timeout from now, limited by the whole-transfer deadline.
 pub fn TransferState.read_deadline(x: TransferState) -> u64 needs { std.sys.Clock } {
     within(x.read_ms,x.deadline)
+}
+
+/// The deadline of the query write, in monotonic nanoseconds: the write
+/// timeout from now, limited by the whole-transfer deadline.
+pub fn TransferState.write_deadline(x: TransferState) -> u64 needs { std.sys.Clock } {
+    within(x.write_ms,x.deadline)
+}
+
+/// Ends a pending read with `f` and returns its final error envelope:
+/// clears the pending read, leaves the transfer terminal, and counts no
+/// message. A transport calls this when its read of the message begun by
+/// `begin` fails before there is wire to pass to `accept_wire`.
+pub fn TransferState.fail_read(mut x: TransferState, move f: TransferFailure) -> Envelope {
+    x.reading = false
+    x.done = true
+    ended([],f)
 }
 
 /// Whether the transfer has ended or a read is pending: true while a
@@ -425,7 +443,7 @@ pub fn Transfer.in_conn(t: Transfer, move conn: Conn, q: Msg) -> TransferIn
         .Ok(s) => s
         .Err(e) => { conn.close_quiet(); fail e }
     }
-    conn.set_write_deadline(.Some(within(or_default(t.write_timeout_ms).to_u64(),state.deadline)))
+    conn.set_write_deadline(.Some(state.write_deadline()))
     try { conn.write_msg(q)? } catch { e => { conn.close_quiet(); fail e } }
     state.pin = conn.tsig_pin()
     state.signed = state.pin.is_some()

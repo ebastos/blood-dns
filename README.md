@@ -73,7 +73,9 @@ deps: [
 ```
 
 (the release tarball carries `workspace.blood`, `package.lock` and
-`pkg/` for exactly this). `dns.dot` and `dns.doh` additionally take
+`pkg/` for exactly this). On the development branch, `dns.dot` needs
+`dns.net` for the shared zone-transfer state. This adds no capabilities
+to either package. `dns.dot` and `dns.doh` additionally take
 Blood's `tls`, `tls.io` (and, for DoH, `http`/`schedule`) as direct
 deps; those packages are pre-alpha and unaudited, which is why the
 encrypted transports are a separate tier instead of everyone paying
@@ -217,6 +219,12 @@ accepted socket. The caller supplies the TLS server context and owns
 the accept loop. The `_with_meta` variants expose negotiated ALPN.
 These adapters are not a TLS mode for `dns.Server`.
 
+For encrypted AXFR and IXFR, `dns.transfer_dot` uses a fresh TLS 1.3
+connection and requires a DNS authentication name, trusted roots and
+negotiated ALPN `dot`. Consume the returned `DotTransferIn` with
+`next()` and close it even after a failed transfer. The client never
+falls back to plaintext. A signed request requires a signed stream.
+
 The pure tier builds TLSA and SMIMEA owner names. The `dns.dot` tier
 creates and checks certificate associations from DER. These checks do
 not validate a certificate chain or establish DNSSEC trust.
@@ -303,8 +311,8 @@ onto an efficiency core.
 ## Scope
 
 This is not a full port of miekg/dns, and not a recursive resolver. It
-does not implement recursive resolution, DNSSEC chain validation, RSA
-or ECDSA signing, or zone transfer over TLS (RFC 9103). `Client.Net =
+does not implement recursive resolution, DNSSEC chain validation, or
+RSA or ECDSA signing. `Client.Net =
 "tcp-tls"` stays unported — a TLS stream is not a socket, so DoT is the
 `QueryTransport` (`DotTransport`) instead, which `bdig +dot` uses.
 

@@ -8,6 +8,7 @@ Package {
     test_caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]

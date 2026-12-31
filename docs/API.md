@@ -1004,12 +1004,47 @@ declare, or a not-ported row without a reason fails the suite. See
   `TransferIn` uses: `check(q)` validates an AXFR or IXFR query without
   opening anything, `new(t, q, pin, request_mac)` starts the deadlines and
   bounds, `begin()` is called before a message read (`TooManyMessages` when
-  the message bound is reached without reading), `read_deadline()` is the
-  next read's deadline, and `accept_wire(wire, now)` decodes and verifies one
-  message, enforces the required signature and applies the rules; `is_done()`
-  and `messages()` report its state. A transport supplies only dialing,
-  reading and writing, so another transport shares the same AXFR and IXFR
-  behavior.
+  the message bound is reached without reading), `read_deadline()` and
+  `write_deadline()` are the next read and write deadlines, and
+  `accept_wire(wire, now)` decodes and verifies one message, enforces the
+  required signature and applies the rules; `fail_read(error)` ends a pending
+  read as a transport failure without counting a message; `is_done()` and
+  `messages()` report its state. A transport supplies only dialing, reading
+  and writing, so another transport shares the same AXFR and IXFR behavior.
+- Zone transfers over TLS (miekg's xfr.go `Transfer.In` and `ReadMsg` with a
+  `tcp-tls` `Conn`): `dns.transfer_dot(addr, server_name, roots, t, q)`
+  starts an AXFR or IXFR client transfer over TLS 1.3 (RFC 9103) to `addr`
+  and returns a `dns.DotTransferIn` (Blood extras in dns.dot). It validates
+  the query with `TransferState.check(q)` before dialing, accepts only a DNS
+  `server_name` (`.BadServerName` for an unparsable name and for IPv4/IPv6
+  literals, which would send no SNI and are not an authentication domain
+  name, RFC 9103 section 7.5), verifies the server certificate path against
+  `roots` with SNI, and requires the server to select ALPN "dot" (RFC 9103
+  section 7.1; a missing ALPN selection fails `.Protocol` after closing the
+  stream, before the query is written; an unsupported selection may fail
+  the handshake `.Tls`). There is no plaintext fallback.
+  If the query's last additional record is TSIG it is signed after the
+  authenticated handshake; over the RFC 7858 section 3.4 2-octet length
+  framing `DotTransferIn.next()` reads each message within
+  `read_timeout_ms` and the whole-transfer deadline and passes it to
+  `TransferState.accept_wire`, so AXFR and IXFR endings, rcode, TSIG chain,
+  required signatures, key pin, `max_messages` and `max_records` are the
+  same as `TransferIn` over TCP. `timeout_ms` runs from the query write,
+  after the authenticated handshake and packing; dialing uses
+  `dial_timeout_ms` and the query write `write_timeout_ms`. A clean TLS
+  close at a frame boundary is `.Conn(.Eof)`, a close inside a frame
+  `.Conn(.UnexpectedEof)`, a read deadline `.Conn(.Timeout)`, other TLS
+  session failures `.Conn(.Closed)`, and a socket failure `.Io`; the failed
+  read is the final envelope. `is_done()` and `messages()` report state;
+  `close()` drains `close_notify` within a bounded wait and `close_quiet()`
+  closes without it. This is a single-transfer client, not a full XoT
+  authorization policy: the server must apply RFC 9103 section 7.5
+  authorization (mTLS, or an ACL combined with TSIG or SIG(0)); unsigned
+  TLS-only is not sufficient. `TestTransferDotAXFR` compares 200 random
+  signed and unsigned AXFRs over TLS against miekg with narrow buckets for
+  Blood's stricter ALPN, required-signature, key-pin and bound behavior;
+  `TestTransferDotFailures` checks bad names, wrong SNI, missing ALPN and
+  dial timeouts.
 - Zone transfers out (miekg's `Transfer.Out`): in a handler,
   `t.out(mut w, q, ch)` answers the query `q` with a message per
   `dns.Envelope` taken from a `std.sync.Channel` until it is closed and empty
@@ -2377,7 +2412,11 @@ docs/PLAN.md item 8, miekg names and their Blood names:
 | (none)                         | `dns.TransferState` (dns.net): the    |
 |                                | shared transfer state (`check`,       |
 |                                | `new`, `begin`, `read_deadline`,      |
+|                                | `write_deadline`, `fail_read`,        |
 |                                | `accept_wire`, `is_done`, `messages`) |
+| (none)                         | `dns.transfer_dot`, `dns.DotTransferIn` |
+|                                | (dns.dot): `next`, `is_done`,         |
+|                                | `messages`, `close`, `close_quiet`    |
 | `Transfer.Out(w, q, ch)`       | `t.out(mut w, q, ch)`, `out_all`      |
 | `Msg.SetNotify(z)`             | `msg.set_notify(zone)` (ID kept)      |
 | `Client.Exchange` of a NOTIFY  | `c.notify(addr, zone, soa, key)`      |
