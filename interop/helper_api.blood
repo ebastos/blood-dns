@@ -1,0 +1,26 @@
+namespace oracle
+
+// The helper-api mode: one operation per line, tab-separated, with the
+// result on its own line. Operations are added one miekg helper at a time.
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(s)?
+}
+
+pub fn helper_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        let op = f[0].clone()
+        if op == "is-msg" {
+            if f.len() != 2 { fail std.Malformed { at: 0 } }
+            let w = unhex(f[1])?
+            out.push_str(if dns.is_msg(w.view_of()) { "true" } else { "false" })
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

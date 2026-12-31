@@ -536,6 +536,10 @@ priv fn questions(mut r: Reader, count: u16, mut out: Vec<Question>) fails { Err
     }
 }
 
+/// miekg `IsMsg`: whether `w` is long enough for a 12-octet message
+/// header. It checks only the length; `unpack` validates the message.
+pub fn is_msg(w: [u8]) -> bool { w.len() >= 12 }
+
 /// miekg `Msg.Unpack`: the message `w`. Octets after the last record
 /// are ignored, and counts over what `w` holds keep what is there (see
 /// `questions` and `section`), as in miekg. Over 65535 octets is

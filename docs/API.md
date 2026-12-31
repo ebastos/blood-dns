@@ -68,7 +68,10 @@ declare, or a not-ported row without a reason fails the suite. See
   literally or wraps the value modulo 256. Escaped output changed with this
   release: a space is now `\ ` rather than `\032` (`a\032b.` normalizes to
   `a\ b.`), and `"`, `'`, `@`, `;`, `(`, `)` are escaped too. TCP length
-  framing is handled separately.
+  framing is handled separately. `dns.is_msg(packet)` ports miekg `IsMsg`:
+  it is true exactly when `packet` is at least the 12-octet header, even
+  when the message is malformed or over 65535 octets; use `dns.unpack` to
+  decode the message.
 - `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
   per RRset, with a 512-octet floor, and returns whether to pack compressed:
   false if the message already fits uncompressed, which leaves it unchanged.
@@ -1608,8 +1611,7 @@ rest of an extended rcode, as on the wire.
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |
 | `Len(rr)`                      | not ported: `msg.len` measures the    |
 |                                | message                               |
-| `IsMsg`                        | not ported: `dns.unpack` checks the   |
-|                                | whole message                         |
+| `IsMsg`                        | `dns.is_msg(packet)`                  |
 | `MinMsgSize`                   | `dns.MIN_MSG_SIZE`                    |
 | `DefaultMsgSize`, `MaxMsgSize` | `dns.DEFAULT_MSG_SIZE`,               |
 |                                | `dns.MAX_MSG_SIZE`                    |

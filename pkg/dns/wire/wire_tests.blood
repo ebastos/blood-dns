@@ -1733,3 +1733,15 @@ test "Subnet.new masks the address so set_client_subnet round-trips" {
         assert back.edns_options()[0] is .Subnet
     }
 }
+
+test "is_msg checks only the 12-octet header length" {
+    assert !is_msg([])
+    let short: [u8; 11] = [0; 11]
+    assert !is_msg(short)
+    let header: [u8; 12] = [0; 12]
+    assert is_msg(header)
+    let bad: [u8; 13] = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0]
+    assert is_msg(bad) && (try unpack(bad)).is_err()
+    let huge = Vec.filled(65536,255u8)
+    assert is_msg(huge.view_of())
+}
