@@ -50,6 +50,12 @@ pub struct Loc {
     pub latitude: u32, pub longitude: u32, pub altitude: u32,
 }
 
+/// ZONEMD schemes and hash algorithms (RFC 8976), miekg's `ZoneMD*`
+/// constants.
+pub const ZONEMD_SCHEME_SIMPLE: u8 = 1
+pub const ZONEMD_HASH_ALG_SHA384: u8 = 1
+pub const ZONEMD_HASH_ALG_SHA512: u8 = 2
+
 /// TXT, SPF, HINFO and NAPTR strings, NULL data, URI targets and unrecognized RDATA
 /// are binary, not necessarily UTF-8.
 @derive(Eq)

@@ -652,7 +652,10 @@ declare, or a not-ported row without a reason fails the suite. See
   or differently cased values instead of miekg's empty string/zero.
   `dns.LOC_EQUATOR` and `dns.LOC_PRIMEMERIDIAN` (2^31), `dns.LOC_HOURS`
   (60000), `dns.LOC_DEGREES` (3600000) and `dns.LOC_ALTITUDEBASE` (100000)
-  are miekg's LOC constants. As in miekg, MB, MD, MF, MG, MR and
+  are miekg's LOC constants. `dns.ZONEMD_SCHEME_SIMPLE`,
+  `dns.ZONEMD_HASH_ALG_SHA384` and `dns.ZONEMD_HASH_ALG_SHA512` are
+  miekg's `ZoneMDSchemeSimple`, `ZoneMDHashAlgSHA384` and
+  `ZoneMDHashAlgSHA512`. As in miekg, MB, MD, MF, MG, MR and
   MINFO names are compressed; L64 locators print in upper-case and NID node
   IDs in lower-case hex groups, EUI48 and EUI64 as lower-case hex pairs
   joined by `-`, EID and NIMLOC in upper-case hex and DHCID in base64; X25
@@ -1726,8 +1729,9 @@ Record types and their codes. A record is `dns.RR` with its RDATA in
 | `CertTypeToString`             | `dns.cert_type_to_string`             |
 | `StringToCertType`             | `dns.string_to_cert_type`             |
 | `LOC_*`                        | `dns.LOC_<NAME>`                      |
-| `ZoneMD*`                      | not ported: `scheme` and `hash` are   |
-|                                | plain `u8` fields                     |
+| `ZoneMDSchemeSimple`,          | `dns.ZONEMD_SCHEME_SIMPLE`,           |
+| `ZoneMDHashAlgSHA384`,         | `dns.ZONEMD_HASH_ALG_SHA384`,         |
+| `ZoneMDHashAlgSHA512`          | `dns.ZONEMD_HASH_ALG_SHA512`          |
 
 ### Error API map
 

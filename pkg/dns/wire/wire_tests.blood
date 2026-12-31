@@ -339,6 +339,11 @@ test "LOC constants match miekg values" {
     assert LOC_DEGREES == 60 * LOC_HOURS
 }
 
+test "ZONEMD constants match miekg values" {
+    assert ZONEMD_SCHEME_SIMPLE == 1
+    assert ZONEMD_HASH_ALG_SHA384 == 1 && ZONEMD_HASH_ALG_SHA512 == 2
+}
+
 test "CERT constants and certificate lookups follow miekg" {
     let expected: [(u16, str); 10] = [
         (CERT_PKIX, "PKIX"), (CERT_SPKI, "SPKI"), (CERT_PGP, "PGP"),
