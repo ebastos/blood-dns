@@ -159,16 +159,7 @@ priv fn dot_answer(server_tls: tls.Server, move conn: std.os.Fd) -> u64
     // The reply: the query echoed, an A record - a CNAME first for
     // www.example.org.
     let q: Msg = match query { .Some(q) => q, .None => { read_stream.close(); return 0 } }
-    let r = q.reply(NOERROR)
-    if q.question.len() == 1 {
-        let name = q.question[0].name.clone()
-        if canonical_name(name) == "www.example.org." {
-            r.answer.push(RR { name, ttl: 60, data: .Cname("api.example.org.") })
-            r.answer.push(RR { name: "api.example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
-        } else {
-            r.answer.push(RR { name, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
-        }
-    }
+    let r = dot_test_reply(q)
     let body = match (try r.pack()) { .Ok(b) => b, .Err(_) => { read_stream.close(); return 0 } }
     let frame = std.bytes.Bytes.with_capacity(body.len()+2)
     frame.push_u16_be(body.len().to_u16())
@@ -189,6 +180,292 @@ priv fn dot_answer(server_tls: tls.Server, move conn: std.os.Fd) -> u64
     }
     let _ = written.shutdown_write().close()
     1
+}
+
+// The reply shape the loopback DoT servers use: the query echoed and
+// an A record (a CNAME first for www.example.org., as the resolver
+// helpers chase one).
+priv fn dot_test_reply(q: Msg) -> Msg {
+    let r = q.reply(NOERROR)
+    if q.question.len() == 1 {
+        let name = q.question[0].name.clone()
+        if canonical_name(name) == "www.example.org." {
+            r.answer.push(RR { name, ttl: 60, data: .Cname("api.example.org.") })
+            r.answer.push(RR { name: "api.example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        } else {
+            r.answer.push(RR { name, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+        }
+    }
+    r
+}
+
+// A TransportError label for adapter test output.
+priv fn dot_error_label(e: TransportError) -> str {
+    match e {
+        .Timeout => "timeout"
+        .Tls { .. } => "tls"
+        .Protocol { .. } => "protocol"
+        other => TransportError.to_string(other)
+    }
+}
+
+// The forkable adapter server: wakes a test waiting on `started` with
+// an unusable address when setup fails, then folds the error.
+priv fn dot_adapter_server(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    count: u64,
+    max_queries: u64,
+    timeout_ms: u32,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    dot_adapter_serve(started,count,max_queries,timeout_ms) catch { e => {
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        dbg(e)
+        "setup"
+    } }
+}
+
+// Serve `count` accepted connections through dns.accept_dot_connection,
+// one outcome per connection: the reply count, or a TransportError
+// label.
+priv fn dot_adapter_serve(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    count: u64,
+    max_queries: u64,
+    timeout_ms: u32,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
+    let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) { .Ok(p) => p, .Err(e) => fail e }
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    let outcomes: Vec<str> = []
+    for _ in 0..count {
+        let outcome = match (try accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_test_reply(q) },max_queries)) {
+            .Ok(n) => "${n}"
+            .Err(e) => dot_error_label(e)
+        }
+        outcomes.push(outcome)
+    }
+    std.text.join(outcomes,",")
+}
+
+// Build a nonblocking client socket and its poller, with a bounded
+// connect to `addr`; on failure cleans up what it opened.
+priv fn dot_test_socket(addr: std.sys.SocketAddr, deadline_ns: u64) -> (std.sys.Poller, std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let left_ns: u64 = deadline_ns-std.sys.Clock.now()
+    let limit = std.os.Timespec { sec: (left_ns/1000000000).to_i64(), nsec: (left_ns%1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr,.Some(limit)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout
+        e => fail .Io(e)
+    }
+    std.sys.Net.set_nonblocking(fd,true) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    std.sys.Poll.register_fd(mut poller,fd.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Io(e)
+        }
+    }
+    (poller,fd)
+}
+
+// Run the client TLS handshake under `deadline_ns`.
+priv fn dot_test_handshake(
+    move cfg: tls.ClientConfig,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg,move fd,seed,std.sys.Clock.wall()) catch {
+        e => fail .Tls { detail: "$e" }
+    }) {
+        if std.sys.Clock.now() >= deadline_ns { hs.close(); fail .Timeout }
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match step {
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: waiting }) => continue(dot_handshake_wait(mut poller,move waiting,deadline_ns)?)
+            .Err(tls_err) => fail .Tls { detail: "$tls_err" }
+        }
+    }
+}
+
+// Open one test client TLS connection; returns its poller, stream and
+// absolute deadline. Fails after closing everything it opened.
+priv fn dot_test_open(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    timeout_ms: u32,
+) -> (std.sys.Poller, tls.io.Stream, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let sni = tls.ServerName.parse(server_name) catch { _ => fail .BadServerName { name: server_name.clone() } }
+    let seed = dot_seed32()?
+    let deadline_ns = dot_deadline(timeout_ms)
+    let (poller, fd) = dot_test_socket(addr,deadline_ns)?
+    let cfg = tls.ClientConfig { server_name: sni, roots, alpn: ["dot"] }
+    let stream = dot_test_handshake(move cfg,move fd,seed,deadline_ns,mut poller) catch {
+        e => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+    (poller,stream,deadline_ns)
+}
+
+// Pack every query as one RFC 7858 length-prefixed frame.
+priv fn dot_client_frames(queries: [Msg]) -> std.bytes.Bytes fails { TransportError } {
+    let frames = std.bytes.Bytes.new()
+    for i in 0..queries.len() {
+        let wire = queries[i].pack() catch { e => fail .Wire(e) }
+        if wire.len() > 65535 { fail .Wire(.TooLarge) }
+        frames.push_u16_be(wire.len().to_u16())
+        frames.push_bytes(wire.view_of())
+    }
+    frames
+}
+
+// Take one complete framed reply from `plain` if available, checking
+// it answers `query` and consuming its bytes.
+priv fn dot_client_take(mut plain: std.bytes.Bytes, query: Msg) -> Option<Msg> fails { TransportError } {
+    let ready = dot_frame_total(plain.view_of()) catch { e => fail e }
+    let .Some(total) = ready else { return .None }
+    let m = unpack(plain.view_of()[2..total]) catch { e => fail .Wire(e) }
+    if !response_matches(query,m) { fail .Mismatch }
+    plain.consume(total)
+    .Some(m)
+}
+
+// The stable summary of one reply for test comparisons.
+priv fn dot_client_summary(m: Msg) -> str {
+    "${m.id}:${m.answer.len()}:${std.text.join(m.addresses(),";")}"
+}
+
+// Take one already-buffered reply if complete, closing the stream on a
+// framing or matching failure.
+priv fn dot_client_maybe_reply(
+    move stream: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    query: Msg,
+) -> (tls.io.Stream, Option<Msg>) needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    let taken = dot_client_take(mut plain,query) catch { e => { stream.close(); fail e } }
+    (stream,taken)
+}
+
+// Advance the test client stream after a read. Returns the stream to
+// keep reading, or `.None` at a clean peer close with nothing pending;
+// a truncated frame closes and fails.
+priv fn dot_client_after_read(
+    move stream: tls.io.Stream,
+    flow: tls.io.Flow,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+    pending: u64,
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    match flow {
+        .Moved { .. } => .Some(stream)
+        .Blocked => .Some(dot_read_wait(stream,mut poller,deadline_ns)?)
+        .Ended => {
+            if pending == 0 {
+                let _ = stream.shutdown_write().close()
+                return .None
+            }
+            stream.close()
+            fail .Protocol { detail: "DoT stream closed before the response completed" }
+        }
+        .Failed { error } => { stream.close(); fail .Tls { detail: "$error" } }
+    }
+}
+
+// Read one framed reply from a test client stream. Returns the stream
+// for the next reply, and a summary (or "closed" when the peer closed
+// cleanly at a frame boundary). Closes the stream on failure.
+priv fn dot_client_read_one(
+    move stream: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+    query: Msg,
+) -> (Option<tls.io.Stream>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let done: (tls.io.Stream, Msg) = loop (cur: tls.io.Stream = stream) {
+        let (ready, taken) = dot_client_maybe_reply(cur,mut plain,query)?
+        match taken {
+            .Some(m) => break (ready,m)
+            .None => ()
+        }
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = ready.read(mut plain)
+        match dot_client_after_read(next,flow,mut poller,deadline_ns,plain.len())? {
+            .Some(s) => continue(s)
+            .None => return (.None,"closed")
+        }
+    }
+    let (after,m) = done
+    (.Some(after),dot_client_summary(m))
+}
+
+// Read one reply per remaining query, closing the stream when done or
+// when the peer has closed cleanly. Recursion keeps the linear stream
+// in one owner across replies.
+priv fn dot_client_read_many(
+    move stream: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+    queries: [Msg],
+    move summaries: Vec<str>,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    if queries.len() == 0 {
+        let _ = stream.shutdown_write().close()
+        return summaries
+    }
+    let (next,line) = dot_client_read_one(move stream,mut plain,mut poller,deadline_ns,queries[0].clone())?
+    summaries.push(line)
+    match next {
+        .None => summaries
+        .Some(s) => dot_client_read_many(move s,mut plain,mut poller,deadline_ns,queries[1..],move summaries)?
+    }
+}
+
+// A Blood test client: one TLS connection, all `queries` written as
+// pipelined framed queries, then one reply read per query. Summaries
+// are comma-separated, with "closed" if the peer closed cleanly before
+// all replies.
+priv fn dot_client_batch(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    queries: Vec<Msg>,
+    timeout_ms: u32,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let frames = dot_client_frames(queries[..])?
+    let (poller, stream, deadline_ns) = dot_test_open(addr,server_name,roots,timeout_ms)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let flushed = dot_write_all(stream,mut poller,deadline_ns,frames.view_of())?
+    let after = dot_flush_stream(flushed,mut poller,deadline_ns)?
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let summaries: Vec<str> = []
+    let got = dot_client_read_many(move after,mut plain,mut poller,deadline_ns,queries[..],move summaries)?
+    std.text.join(got,",")
+}
+
+// A test client that completes the TLS handshake, holds the connection
+// open for `wait_ms` without sending a query, then closes it.
+priv fn dot_idle_client(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    wait_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let (poller, stream, _) = dot_test_open(addr,server_name,roots,5000)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    let _ = stream.shutdown_write().close()
+    "idle"
 }
 
 test "exchange_dot speaks TLS 1.3 with a real loopback server" {
@@ -291,4 +568,142 @@ test "DotTransport answers a config's Dot upstreams and refuses others" {
         result
     }
     assert out == "NOERROR 2 192.0.2.1 2"
+}
+
+test "serve_dot_connection answers several pipelined queries on one TLS connection" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,1,0,5000) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let qs: Vec<Msg> = [
+                Msg.query(31,"example.org.",A),
+                Msg.query(32,"www.example.org.",A),
+                Msg.query(33,"dot.example.",A),
+            ]
+            let got: str = match (try dot_client_batch(addr,"dot.example",roots,qs,5000)) {
+                .Ok(s) => s
+                .Err(e) => "err ${dot_error_label(e)}"
+            }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "31:1:192.0.2.1,32:2:192.0.2.1,33:1:192.0.2.1 3"
+}
+
+test "serve_dot_connection stops at max_queries and closes cleanly" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,1,2,5000) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let qs: Vec<Msg> = [
+                Msg.query(41,"example.org.",A),
+                Msg.query(42,"example.org.",A),
+                Msg.query(43,"example.org.",A),
+            ]
+            let got: str = match (try dot_client_batch(addr,"dot.example",roots,qs,5000)) {
+                .Ok(s) => s
+                .Err(e) => "err ${dot_error_label(e)}"
+            }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "41:1:192.0.2.1,42:1:192.0.2.1,closed 2"
+}
+
+test "serve_dot_connection recovers after a failed handshake" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,2,0,5000) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            match (try std.sys.Net.connect(addr,.None)) {
+                .Ok(raw) => {
+                    std.sys.Net.close_quiet(move raw)
+                    let got: str = match (try exchange_dot(addr,"dot.example",roots,Msg.query(51,"example.org.",A),5000)) {
+                        .Ok(m) => "${rcode_to_string(m.rcode())} ${std.text.join(m.addresses(),",")}"
+                        .Err(e) => "err ${dot_error_label(e)}"
+                    }
+                    result = "$got ${t.join_ok()}"
+                }
+                .Err(e) => { result = "connect ${dot_error_label(.Io(e))} ${t.join_ok()}" }
+            }
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "NOERROR 192.0.2.1 tls,1"
+}
+
+test "serve_dot_connection rejects responses and wrong question counts" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,2,0,5000) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let bad_response: Vec<Msg> = [Msg {
+                id: 71,
+                flags: QR,
+                question: [Question { name: "example.org.", qtype: A }],
+            }]
+            let _ = match (try dot_client_batch(addr,"dot.example",roots.clone(),bad_response,5000)) {
+                .Ok(s) => s
+                .Err(e) => dot_error_label(e)
+            }
+            let bad_count: Vec<Msg> = [Msg { id: 72, flags: RD, question: [] }]
+            let _ = match (try dot_client_batch(addr,"dot.example",roots,bad_count,5000)) {
+                .Ok(s) => s
+                .Err(e) => dot_error_label(e)
+            }
+            result = "${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "protocol,protocol"
+}
+
+test "serve_dot_connection times out handshakes and idle connections" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_adapter_server(started,3,0,200) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            // First connection never sends a ClientHello; second completes
+            // the handshake and then sends no query; third is answered.
+            match (try std.sys.Net.connect(addr,.None)) {
+                .Ok(silent) => {
+                    defer std.sys.Net.close_quiet(move silent)
+                    let idle = match (try dot_idle_client(addr,"dot.example",roots.clone(),500)) {
+                        .Ok(s) => s
+                        .Err(e) => "err ${dot_error_label(e)}"
+                    }
+                    let got: str = match (try exchange_dot(addr,"dot.example",roots,Msg.query(61,"example.org.",A),5000)) {
+                        .Ok(m) => "${rcode_to_string(m.rcode())} ${std.text.join(m.addresses(),",")}"
+                        .Err(e) => "err ${dot_error_label(e)}"
+                    }
+                    result = "$got $idle ${t.join_ok()}"
+                }
+                .Err(e) => { result = "connect ${dot_error_label(.Io(e))} ${t.join_ok()}" }
+            }
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "NOERROR 192.0.2.1 idle timeout,timeout,1"
 }

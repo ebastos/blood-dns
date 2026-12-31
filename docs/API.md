@@ -1673,7 +1673,23 @@ declare, or a not-ported row without a reason fails the suite. See
   `tls.TrustStore`, the 2-octet length framing of RFC 7858 section 3.4,
   and the reply checked to answer the query — and the
   `dns.DotTransport(config, roots)` layer for a `Config`'s `.Dot`
-  upstreams. DNS over HTTPS (RFC 8484) is the `dns.doh` tier over
+  upstreams. For serving, `dns.serve_dot_connection(server, fd,
+  timeout_ms, handler, max_queries)` drives one accepted connection
+  with a caller-supplied `tls.Server` (built from the caller's PEM
+  identity, ALPN "dot"): up to `max_queries` (0 is 128) framed queries
+  are read in order, each must be a query with one question, the
+  handler's reply is checked by `dns.response_matches`, and the server
+  frames the pack. `timeout_ms` bounds the handshake, each query's
+  read, handler plus write, and graceful close; reaching the limit or
+  the peer's `close_notify` queues a best-effort close, other failures
+  close abruptly. `dns.accept_dot_connection` adds one `accept` on a
+  caller-owned listener; the caller owns the listener loop, shutdown
+  and concurrency. The adapter does not apply `default_msg_accept`
+  opcode or record-count screening, or synthesize FORMERR/NOTIMP
+  replies; the handler owns those policy checks. TSIG is unsupported:
+  the handler receives only the decoded `dns.Msg`, not the wire, so one
+  requiring TSIG must reject the request or use a TSIG-aware entrypoint.
+  DNS over HTTPS (RFC 8484) is the `dns.doh` tier over
   Blood's `http` package: `dns.exchange_doh(endpoint, method, query,
   timeout_ms)` — POST or GET (`?dns=base64url`), the outgoing ID zeroed
   for HTTP caches and restored on the reply (RFC 8484 section 4.1), 2xx
@@ -2205,11 +2221,15 @@ docs/PLAN.md item 7, miekg server names and their Blood names:
 | `SessionUDP.*`,                | not ported: UDP sessions are internal |
 | `ReadFromSessionUDP`,          | to `serve` (`w.local_addr()` gives    |
 | `WriteToSessionUDP`            | the address)                          |
-| `Server.TLSConfig`,            | blocked: RFC 9103 (DoT serving) is    |
-|                                | out of scope; DoT client is the dot   |
-|                                | tier                                 |
-| `ListenAndServeTLS`            |                                       |
-| `ConnectionStater.*`           | blocked, as `tcp-tls`                 |
+| `Server.TLSConfig`,            | `dns.serve_dot_connection`,            |
+| `ListenAndServeTLS`            | `dns.accept_dot_connection` (dns.dot;  |
+|                                | Blood extras): caller supplies the     |
+|                                | `tls.Server` context and listener; no  |
+|                                | TLS field on `dns.Server` or accept    |
+|                                | loop                                   |
+| `ConnectionStater.*`           | not ported: the DoT adapter exposes no |
+|                                | connection state; its handler sees     |
+|                                | only `dns.Msg`                         |
 
 ### Transfer and UPDATE API map
 

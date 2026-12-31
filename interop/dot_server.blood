@@ -1,0 +1,122 @@
+namespace oracle
+
+// The single A record the handler answers with for a one-question
+// query; split from dot_srv_answer so its body is not a clone of the
+// shared oracle answer.
+priv fn dot_srv_record(request: dns.Msg) -> Option<dns.RR> {
+    if request.question.len() == 1 {
+        .Some(dns.RR { name: request.question[0].name.clone(), ttl: 42, data: .A(std.sys.Ipv4Addr.LOCALHOST) })
+    } else {
+        .None
+    }
+}
+
+// The handler the Blood DoT server oracle runs: an authoritative NOERROR
+// reply with one A record (127.0.0.1, TTL 42) for the single question.
+priv fn dot_srv_answer(request: dns.Msg) -> dns.Msg {
+    let m = dns.Msg.reply(request,dns.NOERROR)
+    m.flags = m.flags | dns.AA
+    match dot_srv_record(request) {
+        .Some(rr) => m.answer.push(rr)
+        .None => ()
+    }
+    m
+}
+
+// A stable outcome name for the Go tests.
+priv fn dot_srv_error_label(e: dns.TransportError) -> str {
+    match e {
+        .Timeout => "timeout"
+        .Tls { .. } => "tls"
+        .Protocol { .. } => "protocol"
+        other => dns.TransportError.to_string(other)
+    }
+}
+
+priv fn dot_srv_arg(i: u64, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.arg(i) {
+        .Some(text) => (try std.num.parse_u64(text)).ok() ?? fallback
+        .None => fallback
+    }
+}
+
+// The count, timeout_ms and max_queries arguments with defaults.
+priv fn dot_srv_args() -> (u64, u32, u64) needs { std.sys.Env } {
+    let count = dot_srv_arg(3,1)
+    let timeout_ms = std.num.min(dot_srv_arg(4,2000),60000).to_u32()
+    let max_queries = dot_srv_arg(5,0)
+    (count,timeout_ms,max_queries)
+}
+
+// Read the caller's cert/key files and build the caller-supplied TLS
+// server context, with a setup failure line for the Go harness.
+priv fn dot_srv_open_tls(cert_path: str, key_path: str, server_name: str) -> Result<tls.Server, str>
+    needs { std.sys.Fs, tls.Tls } {
+    let cert = std.sys.Fs.read(cert_path) catch { _ => return .Err("!setup files") }
+    let key = std.sys.Fs.read(key_path) catch { _ => return .Err("!setup files") }
+    let identity = tls.ServerIdentity.from_pem(cert.view_of(),key.view_of(),[server_name.clone()]) catch {
+        _ => return .Err("!setup identity")
+    }
+    let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] }) catch {
+        _ => return .Err("!setup server")
+    }
+    .Ok(server_tls)
+}
+
+// Build the caller-supplied TLS server context from the PEM path and
+// server-name arguments.
+priv fn dot_srv_tls_context() -> Result<tls.Server, str> needs { std.sys.Env, std.sys.Fs, tls.Tls } {
+    let cert_path = std.sys.Env.arg(1) ?? ""
+    let key_path = std.sys.Env.arg(2) ?? ""
+    let server_name = std.sys.Env.arg(6) ?? "dot.example"
+    dot_srv_open_tls(cert_path,key_path,server_name)
+}
+
+// Accept `count` connections on the listener and print one outcome line
+// per connection through the Blood DoT server adapter.
+priv fn dot_srv_serve(
+    listener: std.os.Fd,
+    server_tls: tls.Server,
+    count: u64,
+    timeout_ms: u32,
+    max_queries: u64,
+) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError } {
+    for _ in 0..count {
+        let outcome = match (try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)) {
+            .Ok(n) => "ok $n"
+            .Err(e) => "err ${dot_srv_error_label(e)}"
+        }
+        std.sys.Stdio.write_out("$outcome\n")?
+    }
+}
+
+// dot-server <cert.pem> <key.pem> <count> <timeout_ms> <max_queries>
+// [server_name]: listen on loopback, print the port on a line, then
+// accept `count` connections through dns.accept_dot_connection (whose
+// caller-owned TLS server context is built here from the PEM files) and
+// print one outcome line per connection, "ok <replies>" or
+// "err <TransportError label>". A setup failure prints "!setup ...".
+pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error, tls.Error } {
+    let (count, timeout_ms, max_queries) = dot_srv_args()
+    let server_tls = match dot_srv_tls_context() {
+        .Ok(s) => s
+        .Err(line) => {
+            std.sys.Stdio.write_out("$line\n") ?? ()
+            return
+        }
+    }
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.write_out("!setup port\n") ?? ()
+            return
+        }
+    }
+    std.sys.Stdio.write_out("$port\n")?
+    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries)?
+}

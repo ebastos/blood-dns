@@ -157,6 +157,363 @@ pub fn exchange_dot(
     reply
 }
 
+// Drain a queued close_notify within `deadline_ns`, then release the
+// socket. Shutdown failures are best-effort and do not fail the caller.
+priv fn dot_shutdown(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let state: tls.io.Shutdown = stream.shutdown_write()
+    loop (cur: tls.io.Shutdown = state) {
+        match cur {
+            .Done | .Failed { .. } => break
+            .Pending { closing } => {
+                if !closing.wants_write() || std.sys.Clock.now() >= deadline_ns {
+                    closing.close()
+                    break
+                }
+                let ready = try dot_wait(mut poller,closing.borrow(),std.sys.Interest.of(.Writable),deadline_ns)
+                match ready {
+                    .Ok(_) => continue(closing.finish())
+                    .Err(_) => { closing.close(); break }
+                }
+            }
+        }
+    }
+}
+
+// Random bytes for a TLS seed; on failure closes nothing, as the caller
+// owns its socket until it hands it to the TLS engine.
+priv fn dot_seed32() -> [u8; 32] needs { std.sys.Random } fails { TransportError } {
+    let raw_seed = std.sys.Random.bytes(32) catch { _ => fail .Random }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw_seed[i] }
+    seed
+}
+
+// The 2 s default for a zero timeout, in milliseconds.
+priv fn dot_default_timeout(timeout_ms: u32) -> u64 {
+    if timeout_ms == 0 { 2000 } else { timeout_ms.to_u64() }
+}
+
+// The 128 default for a zero query limit.
+priv fn dot_default_limit(max_queries: u64) -> u64 {
+    if max_queries == 0 { 128 } else { max_queries }
+}
+
+// The absolute deadline `idle_ms` from now.
+priv fn dot_idle_deadline(idle_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(),idle_ms*1000000)
+}
+
+// Fail `Timeout` (and close the stream) once `deadline_ns` has passed.
+priv fn dot_stream_live(move stream: tls.io.Stream, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { TransportError } {
+    if std.sys.Clock.now() >= deadline_ns { stream.close(); fail .Timeout }
+    stream
+}
+
+// Wait until `stream` is readable (or writable when the TLS engine has
+// pending ciphertext), closing it on failure.
+priv fn dot_read_wait(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let interest = if stream.wants_write() {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    match (try dot_wait(mut poller,stream.borrow_fd(),interest,deadline_ns)) {
+        .Ok(_) => stream
+        .Err(e) => { stream.close(); fail e }
+    }
+}
+
+// Wait until `stream` is writable, closing it on failure.
+priv fn dot_wait_write(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    match (try dot_wait(mut poller,stream.borrow_fd(),std.sys.Interest.of(.Writable),deadline_ns)) {
+        .Ok(_) => stream
+        .Err(e) => { stream.close(); fail e }
+    }
+}
+
+// Wait for a handshake to be ready, closing it on failure.
+priv fn dot_handshake_wait(mut poller: std.sys.Poller, move waiting: tls.io.Handshake, deadline_ns: u64) -> tls.io.Handshake
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let interest = if waiting.wants_write() {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    match (try dot_wait(mut poller,waiting.borrow_fd(),interest,deadline_ns)) {
+        .Ok(_) => waiting
+        .Err(e) => { waiting.close(); fail e }
+    }
+}
+
+// The complete frame length (`2 + payload`) when `view` holds a whole
+// length-prefixed frame, or `.None` when more bytes are needed.
+priv fn dot_frame_total(view: [u8]) -> Option<u64> fails { TransportError } {
+    if view.len() < 2 { return .None }
+    let hdr: [u8] = view
+    let n: u64 = ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
+    if n == 0 { fail .Protocol { detail: "DoT frame declared zero length" } }
+    if view.len() >= 2+n { .Some(2+n) } else { .None }
+}
+
+// Write `bytes` and drain any ciphertext left queued under
+// backpressure, closing the stream on failure.
+priv fn dot_write_all(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64, bytes: [u8]) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (w: tls.io.Stream = stream) {
+        let live = dot_stream_live(w,deadline_ns)?
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = live.write(bytes)
+        match flow {
+            .Moved { .. } => break next
+            .Blocked => continue(dot_wait_write(next,mut poller,deadline_ns)?)
+            .Ended => { next.close(); fail .Protocol { detail: "DoT stream closed while writing" } }
+            .Failed { error } => { next.close(); fail .Tls { detail: "$error" } }
+        }
+    }
+}
+
+// Flush queued TLS records within `deadline_ns`, closing on failure.
+priv fn dot_flush_stream(move stream: tls.io.Stream, mut poller: std.sys.Poller, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (w: tls.io.Stream = stream) {
+        let live = dot_stream_live(w,deadline_ns)?
+        if !live.wants_write() { break live }
+        match live.flush() {
+            .Done => break live
+            .Pending => continue(dot_wait_write(live,mut poller,deadline_ns)?)
+            .Failed { error } => { live.close(); fail .Tls { detail: "$error" } }
+        }
+    }
+}
+
+// Drive the server TLS handshake to completion under its deadline.
+// `server_manual` closes the fd if the handshake cannot start, and
+// `advance` closes it on a TLS refusal or truncation.
+priv fn dot_server_handshake(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server,move fd,seed) catch {
+        e => fail .Tls { detail: "$e" }
+    }) {
+        if std.sys.Clock.now() >= deadline_ns { hs.close(); fail .Timeout }
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match step {
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: waiting }) => continue(dot_handshake_wait(mut poller,move waiting,deadline_ns)?)
+            .Err(tls_err) => fail .Tls { detail: "$tls_err" }
+        }
+    }
+}
+
+// Validate one unpacked request: it must be a query with one question.
+priv fn dot_server_query(move stream: tls.io.Stream, wire: [u8]) -> (tls.io.Stream, Msg)
+    needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    let query = unpack(wire) catch {
+        e => { stream.close(); fail .Wire(e) }
+    }
+    if query.is_response() {
+        stream.close()
+        fail .Protocol { detail: "DoT request has QR set" }
+    }
+    if query.question.len() != 1 {
+        stream.close()
+        fail .Protocol { detail: "DoT request must have exactly one question" }
+    }
+    (stream,query)
+}
+
+// Check the per-query deadline before and after the synchronous
+// handler, consume the query frame, and check the handler's reply.
+priv fn dot_server_answer(
+    move stream: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    total: u64,
+    deadline_ns: u64,
+    handler: Msg -> Msg,
+    query: Msg,
+) -> (tls.io.Stream, Msg) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let live = dot_stream_live(stream,deadline_ns)?
+    plain.consume(total)
+    let response = handler(query)
+    let ready = dot_stream_live(live,deadline_ns)?
+    if !response_matches(query,response) { ready.close(); fail .Mismatch }
+    (ready,response)
+}
+
+// Pack a reply and prepend the RFC 7858 length prefix.
+priv fn dot_server_pack(move stream: tls.io.Stream, response: Msg) -> (tls.io.Stream, std.bytes.Bytes)
+    needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    let body = response.pack() catch {
+        e => { stream.close(); fail .Wire(e) }
+    }
+    if body.len() > 65535 { stream.close(); fail .Wire(.TooLarge) }
+    let reply = std.bytes.Bytes.with_capacity(body.len()+2)
+    reply.push_u16_be(body.len().to_u16())
+    reply.push_bytes(body.view_of())
+    (stream,reply)
+}
+
+// Handle a peer close at a frame boundary: clean only when no partial
+// frame bytes are pending.
+priv fn dot_server_ended(move stream: tls.io.Stream, pending: u64) -> (tls.io.Stream, Option<u64>)
+    needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    if pending == 0 { return (stream,.None) }
+    stream.close()
+    fail .Protocol { detail: "DoT stream closed before the query completed" }
+}
+
+// Read one complete length-prefixed query frame, retaining any
+// pipelined frame bytes already decrypted in `plain`. Returns `.None`
+// at a clean peer close at a frame boundary; the stream stays open for
+// the caller's close_notify.
+priv fn dot_server_read_frame(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (reading: tls.io.Stream = stream) {
+        let live = dot_stream_live(reading,deadline_ns)?
+        let total = dot_frame_total(plain.view_of()) catch {
+            e => { live.close(); fail e }
+        }
+        if total is .Some(_) { break (live,total) }
+        let (next,flow): (tls.io.Stream, tls.io.Flow) = live.read(mut plain)
+        match flow {
+            .Moved { .. } => continue(next)
+            .Blocked => continue(dot_read_wait(next,mut poller,deadline_ns)?)
+            .Ended => { break dot_server_ended(next,plain.len())? }
+            .Failed { error } => { next.close(); fail .Tls { detail: "$error" } }
+        }
+    }
+}
+
+// Set up the nonblocking connection, seed and poller, then complete
+// the TLS handshake. On a handshake failure the TLS engine owns the
+// fd, and the poller opened here is closed.
+priv fn dot_server_begin(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    max_queries: u64,
+) -> (std.sys.Poller, tls.io.Stream, u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let idle_ms = dot_default_timeout(timeout_ms)
+    let limit = dot_default_limit(max_queries)
+    std.sys.Net.set_nonblocking(fd,true) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    let seed = dot_seed32() catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    std.sys.Poll.register_fd(mut poller,fd.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Io(e)
+        }
+    }
+    let deadline_ns = std.u64.saturating_add(std.sys.Clock.now(),idle_ms*1000000)
+    let stream = match (try dot_server_handshake(server,move fd,seed,deadline_ns,mut poller)) {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+    (poller,stream,idle_ms,limit)
+}
+
+// Close gracefully at a frame boundary within `idle_ms`.
+priv fn dot_server_close(move stream: tls.io.Stream, mut poller: std.sys.Poller, idle_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    dot_shutdown(move stream,mut poller,dot_idle_deadline(idle_ms))
+}
+
+/// Serve one already-accepted TCP connection as a DNS over TLS 1.3
+/// (RFC 7858) server (a Blood extra). `server` is the caller's TLS
+/// server context (built with `tls.Tls.open_server`; no certificate
+/// files are loaded here) and `fd` is transferred to this function,
+/// which closes it on every path. The connection is driven under the
+/// caller's `tls.Tls` layer (`provide { tls.Unaudited }` until Blood's
+/// TLS is audited). After the TLS 1.3 handshake, up to `max_queries` (0
+/// is 128) framed queries are read and answered by `handler` in order
+/// on this one connection. Every request is unpacked, required to be
+/// a query (QR clear) with exactly one question, and answered with a
+/// reply checked by `response_matches` and packed with the RFC 7858
+/// section 3.4 length prefix. `timeout_ms` bounds the handshake, the
+/// read of each query and its reply write (the per-query deadline also
+/// covers the handler, so one that overruns it fails `Timeout` before
+/// the reply is written), and each graceful close (0 is the 2 s
+/// default). The handler runs synchronously and cannot be preempted.
+/// This adapter does not apply miekg's `default_msg_accept` opcode and
+/// record-count screening, does not synthesize FORMERR/NOTIMP replies
+/// or ignore other opcodes, and does not support TSIG (the handler gets
+/// only the decoded Msg, so a handler that requires TSIG must reject
+/// the request or use a TSIG-aware entrypoint). The handler owns those
+/// policy checks. Reaching the query limit or
+/// receiving the peer's `close_notify` queues the server's
+/// `close_notify` best-effort; all other failures close the stream.
+/// Returns the number of replies written. Failures are `Io`, `Random`,
+/// `Timeout`, `Tls`, `Wire`, `Mismatch`, or `Protocol` (QR set, a
+/// question count other than one, a zero-length query, or a stream
+/// that ends mid-frame).
+pub fn serve_dot_connection(
+    server: tls.Server,
+    move fd: std.os.Fd,
+    timeout_ms: u32,
+    handler: Msg -> Msg,
+    max_queries: u64 = 0,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let (poller, stream, idle_ms, limit) = dot_server_begin(server,move fd,timeout_ms,max_queries)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let plain = std.bytes.Bytes.with_capacity(514)
+    let served: u64 = 0
+    loop (cur: tls.io.Stream = stream) {
+        if served >= limit {
+            dot_server_close(move cur,mut poller,idle_ms)
+            return served
+        }
+        let deadline_ns = dot_idle_deadline(idle_ms)
+        let (after_read, frame) = dot_server_read_frame(cur,mut poller,mut plain,deadline_ns)?
+        let .Some(total) = frame else {
+            dot_server_close(move after_read,mut poller,idle_ms)
+            return served
+        }
+        let (ready, query) = dot_server_query(after_read,plain.view_of()[2..total])?
+        let (answered, response) = dot_server_answer(ready,mut plain,total,deadline_ns,handler,query)?
+        let (packed, reply) = dot_server_pack(answered,response)?
+        let written = dot_write_all(packed,mut poller,deadline_ns,reply.view_of())?
+        let flushed = dot_flush_stream(written,mut poller,deadline_ns)?
+        served += 1
+        continue(flushed)
+    }
+    served
+}
+
+/// Accept one TCP connection from `listener`, then serve it with
+/// [[serve_dot_connection]] (a Blood extra): the listener adapter for a
+/// caller-owned socket from `std.sys.Net.listen`. Returns the replies
+/// written on the connection. Accepting fails `Io`; the listener's own
+/// blocking mode and accept timeout apply before this call's
+/// `timeout_ms` starts, so a blocking listener can wait indefinitely
+/// when empty. There is no unbounded accept loop here, so the caller
+/// controls connection count, shutdown and concurrency.
+pub fn accept_dot_connection(
+    listener: std.os.Fd,
+    server: tls.Server,
+    timeout_ms: u32,
+    handler: Msg -> Msg,
+    max_queries: u64 = 0,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    serve_dot_connection(server,move fd,timeout_ms,handler,max_queries)?
+}
+
 /// The [[QueryTransport]] service over a `Config`'s `.Dot` upstreams (a
 /// Blood extra): the same res_send loop [[exchange_system]] runs, per
 /// query, over DNS over TLS — the upstreams in order, `attempts`
