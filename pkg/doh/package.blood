@@ -2,7 +2,8 @@
 /// Blood's `http` package (pre-alpha, unaudited). Shares `namespace dns`
 /// with the pure `dns` package. `schedule`, `tls` and `tls.io` are direct
 /// deps so their authority stays on the Dep edge (they are what `http`
-/// itself uses; the root package's `caps: []` cannot carry grants).
+/// itself uses; the root package's caller-provided service caps cannot
+/// carry grants).
 Package {
     name: "dns.doh"
     version: "0.4.0"

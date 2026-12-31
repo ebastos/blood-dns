@@ -43,7 +43,7 @@ test "dig parse_cli takes server, flags, name and type" {
     let .Some(a) = o.server else { return assert false }
     assert a.text() == "1.1.1.1:53"
     assert o.qtype == dns.AAAA && o.name == "example.com"
-    assert o.tcp && o.dnssec
+    assert o.transport == .Tcp && o.dnssec
     assert !o.show_question && o.show_answer && !o.show_authority && !o.show_additional && !o.show_stats
     assert !o.norecurse && !o.cd && !o.cookie && !o.nsid && !o.short
 
@@ -96,7 +96,7 @@ test "dig parse_check_line reads server, flags, type, name, expectations" {
     let .Some(c) = c else { return assert false }
     let .Some(a) = c.opts.server else { return assert false }
     assert a.text() == "8.8.8.8:53"
-    assert c.opts.dnssec && c.opts.tcp
+    assert c.opts.dnssec && c.opts.transport == .Tcp
     assert c.opts.qtype == dns.DNSKEY && c.opts.name == "example.com"
     assert c.expectations.len() == 4
     assert c.expectations[0].key == "rcode" && c.expectations[0].value == "NOERROR"
@@ -189,24 +189,21 @@ test "dig check_reply collects every failure" {
 test "dig format_reply +short prints answers only" {
     let r = base_reply()
     let opts = parse_cli(["+short","example.com"]) ?? return assert false
-    let srv = parse_server("1.1.1.1") ?? return assert false
-    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    let s = format_reply(r.msg,opts,r.elapsed_ns,"1.1.1.1:53")
     assert s == "example.com.\t60\tIN\tA\t93.184.216.34\n"
 }
 
 test "dig format_reply +noall +answer hides the header and other sections" {
     let r = base_reply()
     let opts = parse_cli(["+noall","+answer","example.com"]) ?? return assert false
-    let srv = parse_server("1.1.1.1") ?? return assert false
-    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    let s = format_reply(r.msg,opts,r.elapsed_ns,"1.1.1.1:53")
     assert s == "\n;; ANSWER SECTION:\nexample.com.\t60\tIN\tA\t93.184.216.34\n"
 }
 
 test "dig format_reply default includes header, question, answer and stats" {
     let r = base_reply()
     let opts = parse_cli(["example.com"]) ?? return assert false
-    let srv = parse_server("1.1.1.1:53") ?? return assert false
-    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    let s = format_reply(r.msg,opts,r.elapsed_ns,"1.1.1.1:53")
     assert s.contains(";; opcode: QUERY, status: NOERROR, id: 7")
     assert s.contains(";; QUESTION SECTION:")
     assert s.contains(";; ANSWER SECTION:")
@@ -218,8 +215,7 @@ test "dig format_reply with +noadditional keeps question/answer/authority" {
     let r = base_reply()
     r.msg.set_edns(1232,false)
     let opts = parse_cli(["+noadditional","example.com"]) ?? return assert false
-    let srv = parse_server("1.1.1.1") ?? return assert false
-    let s = format_reply(r.msg,opts,r.elapsed_ns,srv)
+    let s = format_reply(r.msg,opts,r.elapsed_ns,"1.1.1.1:53")
     assert s.contains(";; QUESTION SECTION:")
     assert s.contains(";; ANSWER SECTION:")
     assert !s.contains("OPT PSEUDOSECTION")
@@ -237,10 +233,13 @@ test "dig cookie query round-trips through pack" {
 
 test "dig +dot and +doh flags parse with and without values" {
     let o = parse_cli(["+dot","+doh","example.org"])?
-    assert o.dot && o.doh && o.dot_server_name == "" && o.doh_endpoint == ""
+    assert o.transport == .Doh { endpoint: "" }
+    let bare = parse_cli(["+dot","example.org"])?
+    assert bare.transport == .Dot { server_name: "" }
     let n = parse_cli(["@1.1.1.1","+dot=cloudflare-dns.com","+doh=https://dns.example/dns-query","example.org","A"])?
-    assert n.dot && n.dot_server_name == "cloudflare-dns.com"
-    assert n.doh && n.doh_endpoint == "https://dns.example/dns-query"
+    assert n.transport == .Doh { endpoint: "https://dns.example/dns-query" }
+    let d = parse_cli(["@1.1.1.1","+dot=cloudflare-dns.com","example.org","A"])?
+    assert d.transport == .Dot { server_name: "cloudflare-dns.com" }
     if n.server is .Some(a) { assert a.port() == 53 } else { assert false }
     // +dot maps the default port to 853 (RFC 7858), and a bare +dot
     // uses the server's IP as the SNI name (the certificate must carry

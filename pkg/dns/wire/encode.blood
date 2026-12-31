@@ -281,7 +281,9 @@ priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error }
     }
 }
 
-priv fn checked16(n: u64) -> u16 fails { Error } {
+/// `n` as a u16, failing `TooLarge` past 65535 (the wire length prefix
+/// and count fields). A Blood extra, shared across the tier packages.
+pub fn checked16(n: u64) -> u16 fails { Error } {
     if n > 65535 { fail .TooLarge }
     n.to_u16()
 }

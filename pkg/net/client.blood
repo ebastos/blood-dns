@@ -347,14 +347,6 @@ priv fn write_frame(fd: std.os.Fd, mut w: Waiter, packet: [u8])
     }
 }
 
-// `n` as a u16, failing `TooLarge` past 65535: the TCP length prefix.
-// (The wire package's `checked16` is private; this copy keeps the client
-// package self-contained.)
-priv fn checked16(n: u64) -> u16 fails { Error } {
-    if n > 65535 { fail .TooLarge }
-    n.to_u16()
-}
-
 priv fn tcp_exchange(addr: std.sys.SocketAddr, request: Msg, packet: [u8], deadline: u64) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
     let ns = remaining(deadline)?.to_i64()

@@ -79,10 +79,6 @@ deps; those packages are pre-alpha and unaudited, which is why the
 encrypted transports are a separate tier instead of everyone paying
 for them.
 
-`dns.dot` and `dns.doh` also take `tls`, `tls.io` (and, for DoH,
-`http`/`schedule`) as direct deps; Blood's crypto/TLS packages are
-pre-alpha and unaudited, which is why the encrypted transports are
-separate tiers instead of everyone paying for them.
 
 ## What it does
 
@@ -169,8 +165,8 @@ directories: `pkg/dns/` holds `dns.blood`, `util.blood`,
 A query, with the resolver core over the system's servers:
 
 ```blood
-// app/package.blood: Dep { name: "dns", caps: [.Clock, .Fs, .Random] }
-//                    Dep { name: "dns.net", caps: [.Clock, .Net, .Random] }
+// app/package.blood: Dep { name: "dns", caps: [.Clock, .Fs, .Random, .Scheduler] }
+//                    Dep { name: "dns.net", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
 
 provide { std.sys.Host } {
     let cfg = dns.Config.from_system()   // resolv.conf, else 127.0.0.1:53
@@ -184,7 +180,7 @@ provide { std.sys.Host } {
 DNS over TLS (RFC 7858), with Blood's unaudited TLS engine:
 
 ```blood
-// + Dep { name: "dns.dot", caps: [.Clock, .Fs, .Net, .Random] }
+// + Dep { name: "dns.dot", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
 // + Dep { name: "tls", source: .Blood, caps: [.Fs] }
 // + Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
 

@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -75,7 +76,7 @@ func dotServer(t *testing.T) net.Addr {
 				r := bufio.NewReader(c)
 				for {
 					var frame [2]byte
-					if _, err := ioReadFull(r, frame[:]); err != nil {
+					if _, err := io.ReadFull(r, frame[:]); err != nil {
 						return
 					}
 					n := int(frame[0])<<8 | int(frame[1])
@@ -83,7 +84,7 @@ func dotServer(t *testing.T) net.Addr {
 						return
 					}
 					wire := make([]byte, n)
-					if _, err := ioReadFull(r, wire); err != nil {
+					if _, err := io.ReadFull(r, wire); err != nil {
 						return
 					}
 					m := new(dns.Msg)
@@ -111,18 +112,6 @@ func dotServer(t *testing.T) net.Addr {
 		}
 	}()
 	return ln.Addr()
-}
-
-func ioReadFull(r *bufio.Reader, p []byte) (int, error) {
-	got := 0
-	for got < len(p) {
-		n, err := r.Read(p[got:])
-		got += n
-		if err != nil {
-			return got, err
-		}
-	}
-	return got, nil
 }
 
 // TestDot runs Blood's exchange_dot and miekg's tcp-tls client against

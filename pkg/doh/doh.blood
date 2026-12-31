@@ -106,33 +106,14 @@ pub layer DohTransport(config: Config): QueryTransport needs { http.Client } fai
 /// the layer.
 pub fn exchange_doh_upstreams(config: Config, query: Msg) -> Msg
     needs { http.Client } fails { TransportError } {
-    if config.servers.is_empty() { fail .NoServers }
-    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
-    let last_reply: Option<Msg> = .None
-    let last_error: Option<TransportError> = .None
-    for _ in 0..rounds {
-        for i in 0..config.servers.len() {
-            match config.servers[i] {
-                .Doh { endpoint, method } => {
-                    match (try exchange_doh(endpoint.clone(),method,query,config.timeout_ms)) {
-                        .Ok(m) => {
-                            let rcode = m.rcode()
-                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
-                                last_reply = .Some(m)
-                                continue
-                            }
-                            return m
-                        }
-                        .Err(e) => { last_error = .Some(e) }
-                    }
-                }
-                .Udp { .. } => fail .Unsupported { protocol: "udp" }
-                .Tcp { .. } => fail .Unsupported { protocol: "tcp" }
-                .Dot { .. } => fail .Unsupported { protocol: "dot" }
-            }
-        }
+    exchange_upstreams(config,query,{ upstream, q => doh_attempt(config,upstream,q) })?
+}
+
+// One try of the shared res_send loop over a DoH upstream.
+priv fn doh_attempt(config: Config, upstream: Upstream, query: Msg) -> Result<Msg, TransportError>
+    needs { http.Client } {
+    match upstream {
+        .Doh { endpoint, method } => try { .Ok(exchange_doh(endpoint,method,query,config.timeout_ms)?) } catch { e => .Err(e) }
+        other => .Err(.Unsupported { protocol: other.protocol() })
     }
-    if last_reply is .Some(m) { return m }
-    if last_error is .Some(e) { fail e }
-    fail .Timeout
 }

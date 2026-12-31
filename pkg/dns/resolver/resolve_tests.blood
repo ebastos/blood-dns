@@ -30,26 +30,32 @@ priv fn script_reply(q: Msg, e: ScriptEntry) -> Msg {
         .None => ()
     }
     if e.wrong_question {
-        let q = r.question[0].clone()
-        r.question = [Question { name: "elsewhere.example.org.", qtype: q.qtype, qclass: q.qclass }]
+        let question = r.question[0].clone()
+        r.question = [Question { name: "elsewhere.example.org.", qtype: question.qtype, qclass: question.qclass }]
     }
     for rr in e.answers { r.answer.push(rr.clone()) }
     r
+}
+
+// The scripted reply for `query`, or NoServers when the script has no
+// entry for it.
+priv fn script_exchange(query: Msg, script: Script) -> Msg fails { TransportError } {
+    if query.question.len() != 1 { fail .Mismatch }
+    let qname = canonical_name(query.question[0].name)
+    let qtype = query.question[0].qtype
+    for e in script.entries {
+        if canonical_name(e.qname) == qname && e.qtype == qtype {
+            return script_reply(query,e)
+        }
+    }
+    fail .NoServers
 }
 
 // A QueryTransport that answers from `script` by canonical query name
 // and type, and fails NoServers for a query it does not know.
 priv layer Scripted(script: Script): QueryTransport fails { TransportError } {
     fn exchange(query: Msg) -> Msg fails { TransportError } {
-        if query.question.len() != 1 { fail .Mismatch }
-        let qname = canonical_name(query.question[0].name)
-        let qtype = query.question[0].qtype
-        for e in script.entries {
-            if canonical_name(e.qname) == qname && e.qtype == qtype {
-                return script_reply(query,e)
-            }
-        }
-        fail .NoServers
+        script_exchange(query,script)?
     }
 }
 
@@ -58,15 +64,7 @@ priv layer Scripted(script: Script): QueryTransport fails { TransportError } {
 priv layer Counting(counter: std.sync.Shared<std.sync.Atomic<u64>>, script: Script): QueryTransport fails { TransportError } {
     fn exchange(query: Msg) -> Msg fails { TransportError } {
         let _ = counter.with({ a => a.fetch_add(1u64,.SeqCst) })
-        if query.question.len() != 1 { fail .Mismatch }
-        let qname = canonical_name(query.question[0].name)
-        let qtype = query.question[0].qtype
-        for e in script.entries {
-            if canonical_name(e.qname) == qname && e.qtype == qtype {
-                return script_reply(query,e)
-            }
-        }
-        fail .NoServers
+        script_exchange(query,script)?
     }
 }
 
@@ -207,15 +205,7 @@ priv layer ShapeChecking(script: Script, want_edns: Option<u16>, want_do: bool, 
             .None => if query.opt_index().is_some() { fail .Mismatch }
         }
         if ((query.flags & CD) != 0) != want_cd { fail .Mismatch }
-        if query.question.len() != 1 { fail .Mismatch }
-        let qname = canonical_name(query.question[0].name)
-        let qtype = query.question[0].qtype
-        for e in script.entries {
-            if canonical_name(e.qname) == qname && e.qtype == qtype {
-                return script_reply(query,e)
-            }
-        }
-        fail .NoServers
+        script_exchange(query,script)?
     }
 }
 
@@ -324,19 +314,15 @@ test "resolve_cached serves a hit with counted-down TTLs until expiry" {
 test "Config.from_client_config maps resolv.conf to upstreams and bounds" {
     let c = ClientConfig {
         servers: ["192.0.2.1","ns.example","2001:db8::53"],
-        search: ["example.org","example.net"],
-        ndots: 2,
         timeout: 3,
         attempts: 4,
     }
     let cfg = Config.from_client_config(c)
-    // server_addrs drops the host name; attempts, timeout, ndots and
-    // search come across.
+    // server_addrs drops the host name; attempts and timeout come across.
     assert cfg.servers.len() == 2
     if cfg.servers[0] is .Udp { addr } { assert addr.is_v4() } else { assert false }
     if cfg.servers[1] is .Udp { addr } { assert addr.is_v6() } else { assert false }
-    assert cfg.attempts == 4 && cfg.timeout_ms == 3000 && cfg.ndots == 2
-    assert cfg.search == ["example.org","example.net"]
+    assert cfg.attempts == 4 && cfg.timeout_ms == 3000
     // No usable server: empty, so a query fails NoServers, not a
     // silent fallback.
     let empty = Config.from_client_config(ClientConfig { servers: ["ns.example"] })

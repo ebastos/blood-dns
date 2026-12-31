@@ -10,7 +10,7 @@ namespace dns
 /// of them, the next upstream on SERVFAIL, REFUSED or NOTIMP or an I/O
 /// failure, the first other reply the result — the loop glibc's
 /// `res_send` runs, per query, without its search list (that is
-/// `Client.resolve`'s, or the resolver helpers' with `search`). A
+/// `Client.resolve`'s). A
 /// `.Dot` or `.Doh` upstream fails `TransportError.Unsupported` at
 /// once: provide [[DotTransport]] or [[DohTransport]] instead. Every
 /// try is a `Client.exchange` with `Config.timeout_ms`, so a truncated
@@ -31,63 +31,17 @@ pub layer SystemTransport(config: Config): QueryTransport
 /// transports can document what the plain one does.
 pub fn exchange_system(config: Config, query: Msg) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
-    if config.servers.is_empty() { fail .NoServers }
-    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
-    let last_reply: Option<Msg> = .None
-    let last_error: Option<TransportError> = .None
-    for _ in 0..rounds {
-        for i in 0..config.servers.len() {
-            match config.servers[i] {
-                .Dot { .. } => fail .Unsupported { protocol: "dot" }
-                .Doh { .. } => fail .Unsupported { protocol: "doh" }
-                .Udp { addr } => {
-                    match (try sys_try(config,.Udp,addr,query)) {
-                        .Ok(m) => {
-                            let rcode = m.rcode()
-                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
-                                last_reply = .Some(m)
-                                continue
-                            }
-                            return m
-                        }
-                        .Err(e) => { last_error = .Some(e) }
-                    }
-                }
-                .Tcp { addr } => {
-                    match (try sys_try(config,.Tcp,addr,query)) {
-                        .Ok(m) => {
-                            let rcode = m.rcode()
-                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
-                                last_reply = .Some(m)
-                                continue
-                            }
-                            return m
-                        }
-                        .Err(e) => { last_error = .Some(e) }
-                    }
-                }
-            }
-        }
-    }
-    // Out of rounds: the last reply if one arrived, else the last
-    // failure, else a timeout (no server was asked successfully).
-    if last_reply is .Some(m) { return m }
-    if last_error is .Some(e) { fail e }
-    fail .Timeout
+    exchange_upstreams(config,query,{ upstream, q => system_attempt(config,upstream,q) })?
 }
 
-// One try over `transport` to `addr`: a Client.exchange with the
-// config's timeout and TCP fallback, its errors mapped.
-priv fn sys_try(config: Config, transport: Transport, addr: std.sys.SocketAddr, query: Msg) -> Msg
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
-    let c = Client { transport, timeout_ms: config.timeout_ms, tcp_fallback: config.tcp_fallback }
-    let x = c.exchange(addr,query) catch {
-        std.sys.IoError { kind, path } => fail .Io(std.sys.IoError { kind, path })
-        Error.Timeout => fail .Timeout
-        Error.Mismatch => fail .Mismatch
-        e => fail .Wire(e)
+// One try of the shared res_send loop over a plain-DNS upstream.
+priv fn system_attempt(config: Config, upstream: Upstream, query: Msg) -> Result<Msg, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match upstream {
+        .Udp { addr } => try { .Ok(exchange_plain(config,.Udp,addr,query)?.message) } catch { e => .Err(e) }
+        .Tcp { addr } => try { .Ok(exchange_plain(config,.Tcp,addr,query)?.message) } catch { e => .Err(e) }
+        other => .Err(.Unsupported { protocol: other.protocol() })
     }
-    x.message
 }
 
 /// One plain-DNS exchange of `query` with `addr` over `transport`, as

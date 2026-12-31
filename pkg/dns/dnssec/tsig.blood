@@ -323,7 +323,9 @@ pub fn RR.tsig(rr: RR) -> Option<Tsig> {
     }
 }
 
-priv fn zero_tsig() -> Tsig { Tsig { algorithm: "", time_signed: 0, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] } }
+/// The all-zero TSIG RDATA, as miekg unpacks an empty TSIG (RDLENGTH 0).
+/// A Blood extra, shared by the client and server tiers.
+pub fn zero_tsig() -> Tsig { Tsig { algorithm: "", time_signed: 0, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] } }
 
 priv fn push_u48(mut b: std.bytes.Bytes, v: u64) {
     b.push_u16_be(((v >> 32) & 0xffff).to_u16())

@@ -54,6 +54,17 @@ test "compute_cache_ttl follows RFC 2181 and RFC 2308" {
     assert compute_cache_ttl(zero,CacheConfig { min_ttl_secs: 5 }) == .Some(5)
 }
 
+test "a zero computed TTL is not stored" {
+    provide { std.sys.Random.Live } {
+        let cache = Cache.new(CacheConfig.default())?
+        let key = CacheKey.new("zero.example.org",A)?
+        let zero = reply_for("zero.example.org.",A,NOERROR,[cache_a_rr("zero.example.org.",0xc0000201,0)],[])
+        cache.put(key,zero,0)
+        assert Cache.len(cache) == 0
+        assert cache.get(key,0) is .None
+    }
+}
+
 test "the cache serves a hit with counted-down TTLs and drops the expired" {
     provide { std.sys.Random.Live } {
         provide { std.sys.Clock.Test } {

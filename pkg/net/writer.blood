@@ -1,10 +1,5 @@
 namespace dns
 
-// The TSIG RDATA of a record with none: all zero, as miekg unpacks an
-// empty TSIG. (The pure package keeps the same helper private; this copy
-// is shared by the writer and this package's TSIG tests.)
-priv fn zero_tsig() -> Tsig { Tsig { algorithm: "", time_signed: 0, fudge: 0, mac: [], orig_id: 0, error: 0, other: [] } }
-
 /// The errors of a `ResponseWriter` used after `close`, with miekg's
 /// messages.
 @derive(Copy, Eq, Show)

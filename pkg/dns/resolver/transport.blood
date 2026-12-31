@@ -110,9 +110,7 @@ pub fn Upstream.protocol(u: Upstream) -> str {
 /// `Config.from_system`. Each exchange asks the upstreams in order,
 /// `attempts` rounds, next upstream on SERVFAIL, REFUSED or NOTIMP or
 /// an I/O failure, first other reply wins: the loop glibc's `res_send`
-/// runs, without its search list (that is `Client.resolve`, or the
-/// `search` and `ndots` here read by `resolve_with_transport`'s callers
-/// through `ClientConfig.name_list`).
+/// runs, without its search list (that is `Client.resolve`).
 pub struct Config {
     /// Upstream servers in the order a query tries them.
     pub servers: Vec<Upstream> = [],
@@ -134,13 +132,6 @@ pub struct Config {
     /// CNAME hops `resolve_with_transport` follows before failing
     /// `TransportError.CnameLoop`.
     pub max_cname_hops: u8 = 8,
-    /// Search suffixes, as resolv.conf's `search`: names for
-    /// `resolve_with_transport`'s callers to build with
-    /// `ClientConfig.name_list`, kept here so one type carries a
-    /// resolver's whole configuration.
-    pub search: Vec<str> = [],
-    /// The dot threshold of `search` (resolv.conf `ndots`).
-    pub ndots: u64 = 1,
 }
 
 /// The default configuration: no servers (see [[Config]]), a 2 s
@@ -170,10 +161,10 @@ pub fn Config.with_doh(endpoint: str, method: DohMethod) -> Config {
 }
 
 /// The configuration a `ClientConfig` (resolv.conf) describes: its
-/// usable servers as UDP upstreams, its timeout, attempts, search list
-/// and `ndots`. Servers that are not addresses are dropped, as
-/// `ClientConfig.server_addrs` drops them; an empty result stays empty
-/// (a query then fails `TransportError.NoServers`).
+/// usable servers as UDP upstreams, its timeout and attempts. Servers
+/// that are not addresses are dropped, as `ClientConfig.server_addrs`
+/// drops them; an empty result stays empty (a query then fails
+/// `TransportError.NoServers`).
 pub fn Config.from_client_config(c: ClientConfig) -> Config {
     let servers: Vec<Upstream> = []
     for addr in c.server_addrs() {
@@ -183,8 +174,6 @@ pub fn Config.from_client_config(c: ClientConfig) -> Config {
         servers
         timeout_ms: (std.num.min(c.timeout,4294967)*1000).to_u32()
         attempts: std.num.min(c.attempts,255).to_u8()
-        search: c.search.clone()
-        ndots: c.ndots
     }
 }
 
@@ -200,6 +189,38 @@ pub fn Config.from_system() -> Config needs { std.sys.Fs } {
         if !cfg.servers.is_empty() { return cfg }
     }
     Config.with_udp(std.sys.SocketAddr.localhost(53))
+}
+
+/// The res_send loop every transport layer shares (a Blood extra):
+/// `config`'s upstreams in order, `config.attempts` rounds, the next
+/// upstream on SERVFAIL, REFUSED or NOTIMP or a failure, the first other
+/// reply the result, and the last reply out of rounds. `attempt` runs
+/// one try against one upstream; a layer fails `Unsupported` there for
+/// an upstream of another tier's protocol.
+pub fn exchange_upstreams(config: Config, query: Msg, attempt: (Upstream, Msg) -> Result<Msg, TransportError>) -> Msg
+    fails { TransportError } {
+    if config.servers.is_empty() { fail .NoServers }
+    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
+    let last_reply: Option<Msg> = .None
+    let last_error: Option<TransportError> = .None
+    for _ in 0..rounds {
+        for i in 0..config.servers.len() {
+            match attempt(config.servers[i].clone(),query) {
+                .Ok(m) => {
+                    let rcode = m.rcode()
+                    if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
+                        last_reply = .Some(m)
+                        continue
+                    }
+                    return m
+                }
+                .Err(e) => { last_error = .Some(e) }
+            }
+        }
+    }
+    if last_reply is .Some(m) { return m }
+    if last_error is .Some(e) { fail e }
+    fail .Timeout
 }
 
 /// The error as a message, like `ConnError.to_string`: Go-style for the

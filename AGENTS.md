@@ -25,7 +25,7 @@ One `dns.*` API, four capability-tier packages (every file still declares
 `namespace dns`; consumers see one merged namespace by depending on the
 tiers they use):
 
-- `dns` — the root member, `caps: [.Clock, .Fs, .Random]` (all
+- `dns` — the root member, `caps: [.Clock, .Fs, .Random, .Scheduler]` (all
   caller-provided services: a fetched package's manifest must allow
   everything its `needs` touch, and this tier opens no socket, runs no
   process, spawns nothing): `dns.blood`, `util.blood`,
@@ -35,12 +35,13 @@ tiers they use):
   SIG(0)), `crypto/` (field arithmetic and HMAC) and `resolver/` (the
   `QueryTransport` service, `Config`, the TTL cache, SRV discovery, the
   resolve helpers).
-- `dns.net` (`net/`, caps `[.Net, .Clock, .Random]`) — the client
+- `dns.net` (`net/`, caps `[.Clock, .Fs, .Net, .Random, .Scheduler]`) — the client
   (`Conn`, `Client`, `Pipeline`, `client.resolve`), the server (`Server`,
   `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport`.
-- `dns.dot` (`dot/`) — DNS over TLS 1.3 over Blood's `tls`/`tls.io`
-  (pre-alpha, unaudited).
-- `dns.doh` (`doh/`) — DNS over HTTPS over Blood's `http`.
+- `dns.dot` (`dot/`, caps `[.Clock, .Fs, .Net, .Random, .Scheduler]`) —
+  DNS over TLS 1.3 over Blood's `tls`/`tls.io` (pre-alpha, unaudited).
+- `dns.doh` (`doh/`, caps `[.Clock, .Fs, .Net, .Process, .Random,
+  .Scheduler]`) — DNS over HTTPS over Blood's `http`.
 
 `*_tests.blood` sit beside their sources; `net/test_support.blood` holds
 the net tests' private copies of the pure package's test helpers. The
@@ -68,7 +69,7 @@ other members: `interop/` (the Go oracle and tests), `bench/`,
 | Porting a miekg export? | Add its row to the matching "API map" table in `docs/API.md` and the declaration in the package | Leaving it unmapped — `TestApiMap` fails |
 | Adding a Blood-only extra (e.g. `Pipeline`, `Client.lookup`)? | Say it is a Blood extra in `docs/API.md` | Giving it a miekg-shaped name |
 | Need a helper? | Check `std` and packages first: `blood map --sig 'std.*<kw>*'`, `blood pkg search <kw>` | Hand-rolling it |
-| Code belongs to a new capability? | Put it in the tier package with that cap (`net/`, `dot/`, `doh/`), same namespace, and add the tier to the consumer's `deps` | Widening an existing tier's caps, or bloating the pure `caps: []` package |
+| Code belongs to a new capability? | Put it in the tier package with that cap (`net/`, `dot/`, `doh/`), same namespace, and add the tier to the consumer's `deps` | Widening an existing tier's caps, or bloating the pure tier |
 | A method on a type? | Declare it in the package that declares the type (the compiler refuses otherwise) | A method in another package on a foreign type |
 | Untrusted map keys? | `std.SecureMap` (seeded SipHash; the cache uses it) | `std.Map`/`std.Set`/the `cache` package (all unseeded by their own docs) |
 | Encrypted transports? | Use the caller's `tls.TrustStore`; provide `tls.Unaudited` yourself only in tests and tools | Trusting `tls`/`http` in production paths (unaudited; see SECURITY.md) |

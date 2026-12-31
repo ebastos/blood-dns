@@ -177,33 +177,14 @@ pub layer DotTransport(config: Config, roots: tls.TrustStore): QueryTransport
 /// the layer.
 pub fn exchange_dot_upstreams(config: Config, roots: tls.TrustStore, query: Msg) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
-    if config.servers.is_empty() { fail .NoServers }
-    let rounds: u64 = if config.attempts == 0 { 1 } else { config.attempts.to_u64() }
-    let last_reply: Option<Msg> = .None
-    let last_error: Option<TransportError> = .None
-    for _ in 0..rounds {
-        for i in 0..config.servers.len() {
-            match config.servers[i] {
-                .Dot { addr, server_name } => {
-                    match (try exchange_dot(addr,server_name.clone(),roots.clone(),query,config.timeout_ms)) {
-                        .Ok(m) => {
-                            let rcode = m.rcode()
-                            if rcode == SERVFAIL || rcode == REFUSED || rcode == NOTIMP {
-                                last_reply = .Some(m)
-                                continue
-                            }
-                            return m
-                        }
-                        .Err(e) => { last_error = .Some(e) }
-                    }
-                }
-                .Udp { .. } => fail .Unsupported { protocol: "udp" }
-                .Tcp { .. } => fail .Unsupported { protocol: "tcp" }
-                .Doh { .. } => fail .Unsupported { protocol: "doh" }
-            }
-        }
+    exchange_upstreams(config,query,{ upstream, q => dot_attempt(config,roots,upstream,q) })?
+}
+
+// One try of the shared res_send loop over a DoT upstream.
+priv fn dot_attempt(config: Config, roots: tls.TrustStore, upstream: Upstream, query: Msg) -> Result<Msg, TransportError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    match upstream {
+        .Dot { addr, server_name } => try { .Ok(exchange_dot(addr,server_name,roots.clone(),query,config.timeout_ms)?) } catch { e => .Err(e) }
+        other => .Err(.Unsupported { protocol: other.protocol() })
     }
-    if last_reply is .Some(m) { return m }
-    if last_error is .Some(e) { fail e }
-    fail .Timeout
 }

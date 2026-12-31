@@ -62,7 +62,9 @@ priv fn key_bytes(k: CacheKey) -> Vec<u8> {
     b.push_byte(0)
     b.push_u16_be(k.qtype)
     b.push_u16_be(k.qclass)
-    let flags: u8 = if k.dnssec_ok { 1 } else { 0 } | if k.checking_disabled { 2 } else { 0 }
+    let flags: u8 = 0
+    if k.dnssec_ok { flags = flags | 1 }
+    if k.checking_disabled { flags = flags | 2 }
     b.push_byte(flags)
     std.bytes.Bytes.into_vec(move b)
 }
@@ -142,13 +144,14 @@ pub fn Cache.get(mut c: Cache, key: CacheKey, now_ns: u64) -> Option<Msg> {
 
 /// Stores `msg` as the answer to `key` at `now_ns`, if it is cacheable
 /// ([[compute_cache_ttl]]): a truncated reply, one with an rcode other
-/// than NOERROR and NXDOMAIN, or a negative answer without a SOA is
-/// not. The entry lives as long as the message's smallest TTL says,
+/// than NOERROR and NXDOMAIN, a negative answer without a SOA, or a
+/// reply whose computed TTL is 0 is not. The entry lives as long as the message's smallest TTL says,
 /// clamped to the config's bounds; at `max_entries` the expired entries
 /// go first, then the one that expires soonest.
 pub fn Cache.put(mut c: Cache, key: CacheKey, move msg: Msg, now_ns: u64) {
     if c.config.max_entries == 0 { return }
     let .Some(ttl_secs) = compute_cache_ttl(msg,c.config) else { return }
+    if ttl_secs == 0 { return }
     let kb = key_bytes(key)
     if !c.entries.contains(kb) && c.entries.len() >= c.config.max_entries {
         let _ = c.evict_expired(now_ns)

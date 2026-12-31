@@ -23,7 +23,7 @@ The capability split, the resolver core, and the encrypted transports.
   `client_compress`).
 - Resolver core (pure, `resolver/`): the pluggable `QueryTransport`
   service; `Config` with `Upstream` (UDP/TCP/DoT/DoH), res_send
-  failover semantics, EDNS/DO/CD and search/ndots; CNAME chasing with
+  failover semantics, EDNS/DO/CD; CNAME chasing with
   cycle and hop limits; an RFC 2308-aware TTL cache on `std.SecureMap`
   keyed by name/type/class/DO/CD; RFC 2782 SRV discovery with the
   weighted selection a pure function of explicit draws; typed lookups;

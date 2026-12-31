@@ -109,7 +109,7 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 ## History
 
 - 0.4.0: the capability split (four packages, one `namespace dns`, the
-  pure root at `caps: []`), the resolver core (`QueryTransport`,
+  pure root at `caps: [.Clock, .Fs, .Random, .Scheduler]`), the resolver core (`QueryTransport`,
   `Config`, CNAME chasing, the RFC 2308 cache, RFC 2782 SRV discovery,
   deduplicated batches), the encrypted transports (`dns.dot`, RFC 7858,
   over tls/tls.io; `dns.doh`, RFC 8484, over http), DoT interop against

@@ -13,12 +13,22 @@ pub fn ParseError.to_string(e: ParseError) -> str {
     match e { .Bad { message } => message.clone() }
 }
 
+/// How one query travels: plain UDP or TCP, DNS over TLS, or DNS over
+/// HTTPS.
+@derive(Eq, Show)
+pub enum TransportMode {
+    Udp
+    Tcp
+    Dot { server_name: str }
+    Doh { endpoint: str }
+}
+
 /// The flags and query of one `bdig` invocation, or of one `--check` line.
 pub struct Opts {
     pub server: Option<std.sys.SocketAddr> = .None,
     pub name: str = "",
     pub qtype: u16 = dns.A,
-    pub tcp: bool = false,
+    pub transport: TransportMode = .Udp,
     pub dnssec: bool = false,
     pub norecurse: bool = false,
     pub cd: bool = false,
@@ -31,13 +41,6 @@ pub struct Opts {
     pub show_additional: bool = true,
     pub show_stats: bool = true,
     pub timeout_ms: u32 = 3000,
-    /// DNS over TLS (RFC 7858): `+dot`, or `+dot=server-name` for the
-    /// SNI name (an IP address of `@server` when empty).
-    pub dot: bool = false,
-    pub dot_server_name: str = "",
-    /// DNS over HTTPS (RFC 8484): `+doh`, or `+doh=endpoint`.
-    pub doh: bool = false,
-    pub doh_endpoint: str = "",
 }
 
 @derive(Copy, Eq)
@@ -95,7 +98,7 @@ priv fn parse_bool(s: str) -> Option<bool> {
 
 pub fn apply_flag(mut opts: Opts, tok: str) fails { ParseError } {
     match tok {
-        "+tcp" => opts.tcp = true
+        "+tcp" => opts.transport = .Tcp
         "+dnssec" => opts.dnssec = true
         "+norecurse" => opts.norecurse = true
         "+recurse" => opts.norecurse = false
@@ -127,17 +130,15 @@ pub fn apply_flag(mut opts: Opts, tok: str) fails { ParseError } {
         "+noadditional" => opts.show_additional = false
         "+stats" => opts.show_stats = true
         "+nostats" => opts.show_stats = false
-        "+dot" => opts.dot = true
-        "+doh" => opts.doh = true
+        "+dot" => opts.transport = .Dot { server_name: "" }
+        "+doh" => opts.transport = .Doh { endpoint: "" }
         t if t.starts_with("+dot=") => {
             if t.len() == 5 { fail ParseError.Bad { message: "empty value for +dot=" } }
-            opts.dot = true
-            opts.dot_server_name = t[5..].clone()
+            opts.transport = .Dot { server_name: t[5..].clone() }
         }
         t if t.starts_with("+doh=") => {
             if t.len() == 5 { fail ParseError.Bad { message: "empty value for +doh=" } }
-            opts.doh = true
-            opts.doh_endpoint = t[5..].clone()
+            opts.transport = .Doh { endpoint: t[5..].clone() }
         }
         _ => fail ParseError.Bad { message: "unknown flag: $tok" }
     }

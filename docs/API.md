@@ -7,7 +7,7 @@ reason it is not ported.
 
 One API, four capability tiers: the workspace is the pure `dns` package
 (the codec, zone parser, DNSSEC, crypto, `ClientConfig` and the resolver
-core; `caps: [.Clock, .Fs, .Random]`, all caller-provided services — it
+core; `caps: [.Clock, .Fs, .Random, .Scheduler]`, all caller-provided services — it
 opens no socket, runs no process, spawns nothing), `dns.net` (`net/`:
 the client and server), `dns.dot` (`dot/`: DNS over TLS) and `dns.doh`
 (`doh/`: DNS over HTTPS).
@@ -1419,7 +1419,7 @@ declare, or a not-ported row without a reason fails the suite. See
   - `dns.Config` carries the upstreams (`Upstream`: `.Udp`, `.Tcp`,
     `.Dot`, `.Doh`), `timeout_ms`, `attempts` (2), `tcp_fallback`,
     `edns` (`.Some(1232)`), `dnssec_ok`, `checking_disabled`,
-    `max_cname_hops` (8), `search` and `ndots`. `Config.default()`
+    `max_cname_hops` (8). `Config.default()`
     names no servers — no silent third-party fallback; take them from
     the system with `Config.from_system()` (resolv.conf, else
     `127.0.0.1:53` as glibc and Go do) or `Config.from_client_config`.
@@ -1484,14 +1484,18 @@ declare, or a not-ported row without a reason fails the suite. See
   and `doh_get_url`/`doh_decode_dns_param` for DoH servers.
   `bdig +dot[=name]` and `+doh[=endpoint]` are the CLI over them.
 - Helpers the tier split made public (Blood extras, once private to one
-  file): `dns.response_matches(request, response)` (the ID, QR, opcode
-  and question check), `RR.pack(rr, compress)` (one record as wire
-  bytes), `dns.unpack_into(w, question)` (`unpack` reading the questions
-  into a reused vector — the server's fast path), `RR.tsig(rr)` (the
-  TSIG RDATA of a record), `dns.now_seconds()` (the wall clock in
-  seconds), `dns.tsig_generate_packed` and `dns.tsig_sign_body` (the
-  signing halves of `Msg.tsig_generate`), and `dns.client_compress(m,
-  compress)` (whether a client packs an UPDATE compressed: never).
+  file): `dns.exchange_upstreams(config, query, attempt)` (the res_send
+  failover loop every transport layer shares),
+  `dns.response_matches(request, response)` (the ID, QR, opcode and
+  question check), `RR.pack(rr, compress)` (one record as wire bytes),
+  `dns.unpack_into(w, question)` (`unpack` reading the questions into a
+  reused vector — the server's fast path), `dns.checked16(n)` (the
+  16-bit wire field bound), `RR.tsig(rr)` and `dns.zero_tsig()` (the
+  TSIG RDATA of a record and its all-zero empty form),
+  `dns.now_seconds()` (the wall clock in seconds),
+  `dns.tsig_generate_packed` and `dns.tsig_sign_body` (the signing
+  halves of `Msg.tsig_generate`), and `dns.client_compress(m, compress)`
+  (whether a client packs an UPDATE compressed: never).
 
 ### Message API map
 
@@ -1872,6 +1876,7 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `with_tcp`, `with_dot`, `with_doh`,   |
 |                                | `Config.from_client_config`,          |
 |                                | `Config.from_system`                  |
+| (none)                         | `dns.exchange_upstreams`,             |
 | (none)                         | `dns.response_matches`,               |
 |                                | `resolve_with_transport`,             |
 |                                | `resolve_cached`,                     |
@@ -1905,7 +1910,8 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `DOH_MEDIA_TYPE`,                     |
 |                                | `DOH_MAX_RESPONSE_BYTES` (dns.doh)    |
 | (none)                         | `dns.RR.pack`, `dns.unpack_into`,     |
-|                                | `RR.tsig`, `dns.now_seconds`,         |
+|                                | `dns.checked16`, `RR.tsig`,           |
+|                                | `dns.zero_tsig`, `dns.now_seconds`,   |
 |                                | `dns.tsig_generate_packed`,           |
 |                                | `dns.tsig_sign_body`,                 |
 |                                | `dns.client_compress`                 |

@@ -80,8 +80,8 @@ and unaudited (as `std.crypto` is); the README and `SECURITY.md` say so.
   resolver that wants system discovery uses `Config.from_system`),
   `timeout_ms` (default `DNS_TIMEOUT_MS`), `attempts` (2, resolv.conf
   semantics), `tcp_fallback`, `edns: Option<u16>` (default
-  `.Some(1232)`, `None` for no OPT), `dnssec_ok`, `max_cname_hops` (8),
-  `search`, `ndots`. Constructors `default`, `with_udp`, `with_tcp`,
+  `.Some(1232)`, `None` for no OPT), `dnssec_ok`, `max_cname_hops` (8).
+  Constructors `default`, `with_udp`, `with_tcp`,
   `with_dot`, `with_doh`, `from_client_config` (pure) and — in dns.net,
   where `ClientConfig` already lives — `Config.from_system`
   (`needs { std.sys.Fs }`; resolv.conf, else `127.0.0.1:53` as glibc
@@ -141,16 +141,15 @@ per step), so tests pin the distribution without a mock random source.
 
 ### `net/transport.blood` (dns.net)
 
-`pub layer SystemTransport(client: Client, config: Config): Transport`
-— one exchange runs the res_send loop our `client.resolve` runs, minus
-the search list (that is `resolve_with_transport`'s job with
-`search`/`ndots`): every upstream in order, `attempts` rounds, next
-server on SERVFAIL/REFUSED/NOTIMP or an I/O failure, first other reply
-wins, `tcp_fallback` honored per upstream. A `.Dot`/`.Doh` upstream
-fails `Unsupported` naming the package that implements it. Search-list
-resolution stays on `Client.resolve`/`Config.search` (both apply
-`name_list` semantics: the name as-is first if it has `ndots` dots,
-else last).
+`pub layer SystemTransport(config: Config): QueryTransport` — one
+exchange runs the res_send loop our `client.resolve` runs, minus the
+search list (that is `Client.resolve`'s job with `ClientConfig.name_list`):
+every upstream in order, `attempts` rounds, next server on
+SERVFAIL/REFUSED/NOTIMP or an I/O failure, first other reply wins,
+`tcp_fallback` honored per upstream. A `.Dot`/`.Doh` upstream fails
+`Unsupported` naming the package that implements it. Search-list
+resolution stays on `Client.resolve` (`name_list` semantics: the name
+as-is first if it has `ndots` dots, else last).
 
 ### `dot/dot.blood` (dns.dot)
 

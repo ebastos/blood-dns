@@ -66,7 +66,7 @@ pub fn sort_srv_by_priority(targets: [SrvTarget]) -> Vec<SrvTarget> {
 pub fn select_srv_order(targets: [SrvTarget], draws: [u64]) -> Vec<SrvTarget> {
     let sorted = sort_srv_by_priority(targets)
     let out: Vec<SrvTarget> = Vec.with_capacity<SrvTarget>(sorted.len())
-    let draw: u64 = 0
+    let next_draw: u64 = 0
     let group: u64 = 0
     while group < sorted.len() {
         let priority = sorted[group].priority
@@ -79,11 +79,11 @@ pub fn select_srv_order(targets: [SrvTarget], draws: [u64]) -> Vec<SrvTarget> {
             let total: u64 = 0
             for i in 0..pool.len() { total += pool[i].weight.to_u64() }
             let pick: u64 = if total == 0 {
-                (if draw < draws.len() { draws[draw] } else { 0 }) % pool.len()
+                (if next_draw < draws.len() { draws[next_draw] } else { 0 }) % pool.len()
             } else {
                 // A uniform value in 0..=total; the first target whose
                 // running weight reaches it is chosen.
-                let want: u64 = (if draw < draws.len() { draws[draw] } else { 0 }) % (total+1)
+                let want: u64 = (if next_draw < draws.len() { draws[next_draw] } else { 0 }) % (total+1)
                 let running: u64 = 0
                 let chosen: u64 = pool.len()-1
                 for i in 0..pool.len() {
@@ -92,7 +92,7 @@ pub fn select_srv_order(targets: [SrvTarget], draws: [u64]) -> Vec<SrvTarget> {
                 }
                 chosen
             }
-            draw += 1
+            next_draw += 1
             out.push(pool[pick].clone())
             let _ = (try pool.remove(pick)).ok()
         }

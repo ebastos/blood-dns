@@ -134,14 +134,22 @@ pub fn resolve_cached(mut cache: Cache, name: str, qtype: u16, config: Config) -
     reply
 }
 
+// Resolves `name` for `qtype` and fails Response on a non-NOERROR
+// rcode; the typed lookups' shared front half.
+priv fn resolve_checked(name: str, qtype: u16, config: Config) -> Msg
+    needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let reply = resolve_with_transport(name,qtype,config)?
+    check_noerror(name,reply)?
+    reply
+}
+
 /// The IPv4 addresses of `name`'s A records over the active
 /// [[QueryTransport]] (a Blood extra). A reply whose rcode is not NOERROR
 /// fails `TransportError.Response`; no answer (NODATA) gives an empty
 /// result.
 pub fn lookup_a_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv4Addr>
     needs { QueryTransport, std.sys.Random } fails { TransportError } {
-    let reply = resolve_with_transport(name,A,config)?
-    check_noerror(name,reply)?
+    let reply = resolve_checked(name,A,config)?
     let out: Vec<std.sys.Ipv4Addr> = []
     for rr in reply.answer {
         if rr.data is .A(ip) { out.push(ip) }
@@ -153,8 +161,7 @@ pub fn lookup_a_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv4Add
 /// [[QueryTransport]] (a Blood extra; see [[lookup_a_with_transport]]).
 pub fn lookup_aaaa_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv6Addr>
     needs { QueryTransport, std.sys.Random } fails { TransportError } {
-    let reply = resolve_with_transport(name,AAAA,config)?
-    check_noerror(name,reply)?
+    let reply = resolve_checked(name,AAAA,config)?
     let out: Vec<std.sys.Ipv6Addr> = []
     for rr in reply.answer {
         if rr.data is .Aaaa(ip) { out.push(ip) }
@@ -168,8 +175,7 @@ pub fn lookup_aaaa_with_transport(name: str, config: Config) -> Vec<std.sys.Ipv6
 /// `TransportError.InvalidText`.
 pub fn lookup_txt_with_transport(name: str, config: Config) -> Vec<str>
     needs { QueryTransport, std.sys.Random } fails { TransportError } {
-    let reply = resolve_with_transport(name,TXT,config)?
-    check_noerror(name,reply)?
+    let reply = resolve_checked(name,TXT,config)?
     let out: Vec<str> = []
     for rr in reply.answer {
         if rr.data is .Txt { chunks } {
@@ -186,8 +192,7 @@ pub fn lookup_txt_with_transport(name: str, config: Config) -> Vec<str>
 /// [[QueryTransport]] (a Blood extra).
 pub fn lookup_mx_with_transport(name: str, config: Config) -> Vec<(u16, str)>
     needs { QueryTransport, std.sys.Random } fails { TransportError } {
-    let reply = resolve_with_transport(name,MX,config)?
-    check_noerror(name,reply)?
+    let reply = resolve_checked(name,MX,config)?
     let out: Vec<(u16, str)> = []
     for rr in reply.answer {
         if rr.data is .Mx { preference, exchange } { out.push((preference,exchange.clone())) }
@@ -210,33 +215,41 @@ priv fn check_noerror(name: str, reply: Msg) fails { TransportError } {
 pub fn resolve_many_with_transport(queries: [(str, u16)], config: Config) -> Vec<Result<Msg, TransportError>>
     needs { QueryTransport, std.sys.Random, std.tasks.Tasks } {
     if queries.is_empty() { return [] }
-    // The unique queries and where each input's result comes from.
+    // The unique queries and where each input's result comes from. The
+    // map is SecureMap: query names can come from untrusted input.
     let unique: Vec<(str, u16)> = []
-    let index: Map<str, u64> = Map.new<str, u64>()
+    let index: std.SecureMap<str, u64> = std.SecureMap.new<str, u64>() catch { _ => {
+        let out: Vec<Result<Msg, TransportError>> = Vec.with_capacity<Result<Msg, TransportError>>(queries.len())
+        for _ in queries { out.push(.Err(.Random)) }
+        return out
+    } }
+    let slots: Vec<u64> = Vec.with_capacity<u64>(queries.len())
     for q in queries {
-        let key: str = match (try normalize_name(q.0)) {
-            .Ok(name) => "${q.1}|${canonical_name(name)}"
-            .Err(_) => "${q.1}|${q.0}"
-        }
-        if index.get_view(key) is .None {
-            index.insert(key,unique.len())
-            unique.push((q.0.clone(),q.1))
+        let key = query_key(q.0,q.1)
+        match index.get_cloned_str(key.clone()) {
+            .Some(i) => slots.push(i)
+            .None => {
+                let i = unique.len()
+                index.insert(key,i)
+                unique.push((q.0.clone(),q.1))
+                slots.push(i)
+            }
         }
     }
     let resolved = std.tasks.par_map(unique.view_of(),{ item =>
         try resolve_with_transport(item.0,item.1,config)
     })
     let out: Vec<Result<Msg, TransportError>> = Vec.with_capacity<Result<Msg, TransportError>>(queries.len())
-    for q in queries {
-        let key: str = match (try normalize_name(q.0)) {
-            .Ok(name) => "${q.1}|${canonical_name(name)}"
-            .Err(_) => "${q.1}|${q.0}"
-        }
-        // Every input's key was inserted above.
-        let i = index.get(key) ?? 0
-        out.push(clone_result(resolved[i]))
-    }
+    for i in slots { out.push(clone_result(resolved[i])) }
     out
+}
+
+// The deduplication key of one query: its canonical name and type.
+priv fn query_key(name: str, qtype: u16) -> str {
+    match (try normalize_name(name)) {
+        .Ok(n) => "${qtype}|${canonical_name(n)}"
+        .Err(_) => "${qtype}|${name}"
+    }
 }
 
 // A result with its message or error copied, for the batch's duplicates.

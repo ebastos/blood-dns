@@ -47,9 +47,9 @@ fn build_msg(opts: Opts) -> dns.Msg needs { std.sys.Random } fails { dns.Error }
     m
 }
 
-priv fn push_stats(mut out: std.bytes.Bytes, elapsed_ns: u64, server: std.sys.SocketAddr) {
+priv fn push_stats(mut out: std.bytes.Bytes, elapsed_ns: u64, server: str) {
     out.push_str("\n;; Query time: ${elapsed_ns / 1000000} msec\n")
-    out.push_str(";; SERVER: ${server.text()}\n")
+    out.push_str(";; SERVER: $server\n")
 }
 
 priv fn push_section(mut out: std.bytes.Bytes, title: str, rrs: Vec<dns.RR>, skip_opt: bool) {
@@ -75,7 +75,7 @@ priv fn push_header(mut out: std.bytes.Bytes, m: dns.Msg) {
     out.push_str("AUTHORITY: ${m.authority.len()}, ADDITIONAL: ${m.additional.len()}\n")
 }
 
-pub fn format_reply(m: dns.Msg, opts: Opts, elapsed_ns: u64, server: std.sys.SocketAddr) -> str {
+pub fn format_reply(m: dns.Msg, opts: Opts, elapsed_ns: u64, server: str) -> str {
     let out = std.bytes.Bytes.new()
     if opts.short {
         for rr in m.answer {
@@ -129,18 +129,12 @@ priv fn error_text(e: dns.Error) -> str {
     }
 }
 
-// One exchange, whichever transport the flags pick: its message, how
-// it came and how long it took.
-priv struct Attempt {
-    msg: dns.Msg,
-    transport: str,
-    elapsed_ns: u64,
-}
+priv const DOH_DEFAULT_ENDPOINT: str = "https://cloudflare-dns.com/dns-query"
 
-// The SNI name of a +dot query: the one given, or the server's address
+// The SNI name of a DoT query: the one given, or the server's address
 // (its IP, which the certificate must then carry as a SAN).
-priv fn dot_name(opts: Opts, server: std.sys.SocketAddr) -> str {
-    if !opts.dot_server_name.is_empty() { return opts.dot_server_name.clone() }
+priv fn dot_sni(server_name: str, server: std.sys.SocketAddr) -> str {
+    if !server_name.is_empty() { return server_name.clone() }
     server.ip().text()
 }
 
@@ -150,62 +144,76 @@ priv fn dot_addr(server: std.sys.SocketAddr) -> std.sys.SocketAddr {
     server
 }
 
+// The effective DoH endpoint: the flag's, or Cloudflare's default.
+priv fn doh_url(endpoint: str) -> str {
+    if endpoint.is_empty() { DOH_DEFAULT_ENDPOINT.clone() } else { endpoint.clone() }
+}
+
+// The `@target` a check line prints for `opts` and `server`.
+priv fn check_target(opts: Opts, server: std.sys.SocketAddr) -> str {
+    match opts.transport {
+        .Udp | .Tcp => "@${server.text()}"
+        .Dot { server_name } => "@${dot_addr(server).text()} ${dot_sni(server_name,server)}"
+        .Doh { endpoint } => "@${doh_url(endpoint)}"
+    }
+}
+
+// The server shown in `;; SERVER:` for `opts` and `server`.
+priv fn stats_server(opts: Opts, server: std.sys.SocketAddr) -> str {
+    match opts.transport {
+        .Udp | .Tcp => server.text()
+        .Dot { .. } => dot_addr(server).text()
+        .Doh { endpoint } => doh_url(endpoint)
+    }
+}
+
 // A plain UDP/TCP exchange through the client.
-priv fn plain_attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Attempt
+priv fn plain_attempt(opts: Opts, transport: dns.Transport, server: std.sys.SocketAddr, msg: dns.Msg) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dns.TransportError } {
-    let cfg = dns.Config { timeout_ms: opts.timeout_ms, tcp_fallback: !opts.tcp }
-    let ex = dns.exchange_plain(cfg,if opts.tcp { .Tcp } else { .Udp },server,msg)?
-    Attempt { msg: ex.message, transport: if ex.transport == .Tcp { "TCP" } else { "UDP" }, elapsed_ns: ex.elapsed_ns }
+    let cfg = dns.Config { timeout_ms: opts.timeout_ms, tcp_fallback: transport == .Udp }
+    let ex = dns.exchange_plain(cfg,transport,server,msg)?
+    Reply { msg: ex.message, transport: if ex.transport == .Tcp { "TCP" } else { "UDP" }, elapsed_ns: ex.elapsed_ns }
 }
 
 // A DNS over TLS (RFC 7858) exchange, verified against the system's
 // roots, under Blood's unaudited TLS engine.
-priv fn dot_attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Attempt
+priv fn dot_attempt(opts: Opts, server_name: str, server: std.sys.SocketAddr, msg: dns.Msg) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dns.TransportError } {
     let start = std.sys.Clock.now()
     provide { tls.Unaudited } {
         let roots = tls.TrustStore.system() catch { e => fail dns.TransportError.Tls { detail: "cannot load the system roots: $e" } }
-        let reply = dns.exchange_dot(dot_addr(server),dot_name(opts,server),roots,msg,opts.timeout_ms)?
-        Attempt { msg: reply, transport: "DOT", elapsed_ns: std.sys.Clock.now()-start }
+        let reply = dns.exchange_dot(dot_addr(server),dot_sni(server_name,server),roots,msg,opts.timeout_ms)?
+        Reply { msg: reply, transport: "DOT", elapsed_ns: std.sys.Clock.now()-start }
     }
 }
 
 // A DNS over HTTPS (RFC 8484) exchange through a live HTTP client:
 // Blood's unaudited TLS engine, DNS name lookups for the endpoint's
 // host, and the streaming client over them.
-priv fn doh_attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Attempt
+priv fn doh_attempt(opts: Opts, endpoint: str, msg: dns.Msg) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dns.TransportError } {
-    let endpoint = if opts.doh_endpoint.is_empty() {
-        "https://cloudflare-dns.com/dns-query"
-    } else {
-        opts.doh_endpoint.clone()
-    }
     let start = std.sys.Clock.now()
     provide { tls.Unaudited, std.sys.Dns.Live, http.DnsLookup, http.Client.Live } {
-        let reply = dns.exchange_doh(endpoint,.Post,msg,opts.timeout_ms)?
-        Attempt { msg: reply, transport: "DOH", elapsed_ns: std.sys.Clock.now()-start }
+        let reply = dns.exchange_doh(doh_url(endpoint),.Post,msg,opts.timeout_ms)?
+        Reply { msg: reply, transport: "DOH", elapsed_ns: std.sys.Clock.now()-start }
     }
 }
 
-// The attempt the flags pick, its failures already text.
-priv fn attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Result<Attempt, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
-    if opts.doh {
-        match (try doh_attempt(opts,server,msg)) {
-            .Ok(a) => .Ok(a)
-            .Err(e) => .Err("network error: ${dns.TransportError.to_string(e)}")
-        }
-    } else if opts.dot {
-        match (try dot_attempt(opts,server,msg)) {
-            .Ok(a) => .Ok(a)
-            .Err(e) => .Err("network error: ${dns.TransportError.to_string(e)}")
-        }
-    } else {
-        match (try plain_attempt(opts,server,msg)) {
-            .Ok(a) => .Ok(a)
-            .Err(e) => .Err("network error: ${dns.TransportError.to_string(e)}")
-        }
+// The attempt the transport mode picks.
+priv fn dispatch(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dns.TransportError } {
+    match opts.transport {
+        .Udp => plain_attempt(opts,.Udp,server,msg)?
+        .Tcp => plain_attempt(opts,.Tcp,server,msg)?
+        .Dot { server_name } => dot_attempt(opts,server_name,server,msg)?
+        .Doh { endpoint } => doh_attempt(opts,endpoint,msg)?
     }
+}
+
+// The attempt the transport mode picks, its failures already text.
+priv fn attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Result<Reply, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    try { .Ok(dispatch(opts,server,msg)?) } catch { e => .Err("network error: ${dns.TransportError.to_string(e)}") }
 }
 
 priv fn run_one(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -242,7 +250,7 @@ priv fn run_one(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys
             return 1
         }
         .Ok(a) => {
-            std.sys.Stdio.write_out(format_reply(a.msg,opts,a.elapsed_ns,server))?
+            std.sys.Stdio.write_out(format_reply(a.msg,opts,a.elapsed_ns,stats_server(opts,server)))?
             return 0
         }
     }
@@ -255,14 +263,8 @@ priv struct Lined {
 
 priv fn check_label(c: Check, server: std.sys.SocketAddr) -> str {
     let out = std.bytes.Bytes.new()
-    if c.opts.doh {
-        let endpoint = if c.opts.doh_endpoint.is_empty() { "https://cloudflare-dns.com/dns-query" } else { c.opts.doh_endpoint.clone() }
-        out.push_str("@$endpoint ")
-    } else if c.opts.dot {
-        out.push_str("@${dot_addr(server).text()} ${dot_name(c.opts,server)} ")
-    } else {
-        out.push_str("@${server.text()} ")
-    }
+    out.push_str(check_target(c.opts,server))
+    out.push_byte(' ')
     out.push_str("${dns.type_to_string(c.opts.qtype)} ${c.opts.name}")
     for e in c.expectations {
         out.push_byte(' ')
@@ -328,8 +330,7 @@ priv fn run_checks(path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.C
                 continue
             }
             .Ok(a) => {
-                let reply = Reply { msg: a.msg, transport: a.transport, elapsed_ns: a.elapsed_ns }
-                let failures = check_reply(c,reply)
+                let failures = check_reply(c,a)
                 if failures.is_empty() {
                     out.push_str("ok   ${check_label(c,server)}\n")
                     passed += 1
