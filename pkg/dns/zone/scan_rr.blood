@@ -519,9 +519,6 @@ priv fn parse_rdata(mut c: Lexer, origin: str, code: u16) -> Data fails { ParseE
     }
 }
 
-// miekg LOC_EQUATOR: latitude and longitude 0.
-priv const LOC_EQUATOR: u32 = 0x80000000
-
 // miekg locCheckNorth and locCheckEast: a hemisphere letter after the
 // degrees, minutes or seconds.
 priv fn loc_hemisphere(token: str, v: u32, max: u32, plus: str, minus: str) -> Option<u32> {

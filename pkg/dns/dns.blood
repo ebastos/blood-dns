@@ -32,6 +32,15 @@ pub struct Naptr {
     pub regexp: Vec<u8>, pub replacement: str,
 }
 
+/// miekg's LOC constants (RFC 1876): the zero offsets (1 << 31), thousandths
+/// of an arc second per minute (`LOC_HOURS`) and degree (`LOC_DEGREES`), and
+/// the altitude base in metres (`LOC_ALTITUDEBASE`).
+pub const LOC_EQUATOR: u32 = 0x80000000
+pub const LOC_PRIMEMERIDIAN: u32 = 0x80000000
+pub const LOC_HOURS: u32 = 60000
+pub const LOC_DEGREES: u32 = 3600000
+pub const LOC_ALTITUDEBASE: u32 = 100000
+
 /// LOC RDATA (RFC 1876) in wire units: sizes and precisions in the
 /// mantissa/exponent byte form, latitude and longitude in thousandths of an
 /// arc second offset by 2^31, altitude in centimetres above -100000 m.

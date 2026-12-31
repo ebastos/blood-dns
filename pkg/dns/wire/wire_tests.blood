@@ -333,6 +333,12 @@ test "message sizes and reserved type constants match miekg" {
     assert string_to_type("Reserved") == .Some(TYPE_RESERVED)
 }
 
+test "LOC constants match miekg values" {
+    assert LOC_EQUATOR == 0x80000000 && LOC_PRIMEMERIDIAN == 0x80000000
+    assert LOC_HOURS == 60000 && LOC_DEGREES == 3600000 && LOC_ALTITUDEBASE == 100000
+    assert LOC_DEGREES == 60 * LOC_HOURS
+}
+
 test "CERT constants and certificate lookups follow miekg" {
     let expected: [(u16, str); 10] = [
         (CERT_PKIX, "PKIX"), (CERT_SPKI, "SPKI"), (CERT_PGP, "PGP"),
