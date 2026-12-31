@@ -103,8 +103,41 @@ declare, or a not-ported row without a reason fails the suite. See
   `PrivateHandle`/`PrivateHandleRemove` overwrite by default, skip the
   private-range and name checks and have no cumulative output cap. Blood's
   range/name validation is covered by unit tests, and its stricter wire
-  behavior is pinned in interop. `from_text` and `to_text` are carried for
-  zone text; wire decoding calls only `from_wire`.
+  behavior is pinned in interop.
+- Private zone text is opt-in through
+  `dns.new_rr_with_registry(text, reg)` and
+  `dns.ZoneParser.new_with_registry(text, origin, file, reg)` (Blood extras):
+  registered mnemonics and numeric `TYPEnnn` records route to the codec,
+  `\#` uses `from_wire` (except RDLENGTH 0 skips the callback) and any
+  other RDATA tokenizes into string tokens for `from_text`. A registered
+  private record has no dynamic-update empty shortcut: `a. ISBN\n` (an
+  immediate newline) fails `unexpected newline`, while `a. ISBN   \n`
+  (only blanks before the newline) calls `from_text` with an empty list, as
+  miekg's private records do. The parser snapshots the caller's registry by
+  value, and `$INCLUDE` and `$GENERATE` inherit that snapshot. `from_text`
+  receives at most `max_tokens` tokens totaling at most `max_text` octets,
+  and both text parsers check their canonical output against `max_rdata`
+  before returning it. In RFC 3597 form a declared length over
+  `max_rdata` is refused before its hex is read or decoded, and hex
+  accumulation is bounded by the declared length. Blood refuses over-bound
+  records with a `ParseError` naming the bound (`private RDATA exceeds
+  max_rdata`, `max_text` or `max_tokens`) where miekg accepts them; codec
+  errors keep the codec's message with miekg's locations.
+- Private record presentation is opt-in through
+  `dns.RR.to_string_with(rr, reg)` and
+  `dns.Msg.to_string_with(msg, reg)` (Blood extras): registered `Unknown`
+  records print the codec's `to_text` with the registered mnemonic and
+  class mnemonic, questions use the registered mnemonic, and the ordinary
+  `RR.to_string`/`Msg.to_string` never consult a codec. `to_text` output is
+  used only when the record's canonical bytes fit `max_rdata`, the text
+  fits `max_text`, and the text contains no CR or LF; otherwise that record
+  falls back to RFC 3597 (`CLASSn TYPEn \# ...`). A standalone
+  `RR.to_string_with` also enforces that 65535-octet cap on its record. The
+  message shares one 65535-octet presentation budget across the OPT
+  pseudo-section and all sections, counting only successful private text, so
+  records that do not fit fall back without consuming the remaining
+  budget. Empty canonical RDATA still calls `to_text`. Registered
+  question types keep their mnemonic even when records fall back.
 - `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
   per RRset, with a 512-octet floor, and returns whether to pack compressed:
   false if the message already fits uncompressed, which leaves it unchanged.
@@ -179,7 +212,10 @@ declare, or a not-ported row without a reason fails the suite. See
   fails with `$INCLUDE directive not allowed`, where miekg's `NewRR` reads
   the file. `$GENERATE` gives its first record, as in miekg's `NewRR`,
   and fails if reading it reached a bad `${...}` modifier.
-  `dns.string_to_ttl` ports `stringToTTL`. For every type it parses
+  `dns.string_to_ttl` ports `stringToTTL`. `dns.new_rr_with_registry(text,
+  reg)` is a Blood extra that also recognizes `reg`'s private mnemonics and
+  parses their RDATA with its codecs (see the private RR bullet). For every
+  type it parses
   `new_rr(rr.to_string()) == rr`, except with empty RDATA, a TKEY (it
   prints as a comment), an X25 address with a blank, `;`, `(` or `)` (it
   prints unescaped, as in miekg), a CAA value or URI target octet `\` (its
@@ -245,7 +281,10 @@ declare, or a not-ported row without a reason fails the suite. See
   Interop compares random zone files, mutated or not, with includes
   (nested, absolute, relative with `..`, missing, recursive) and
   `$GENERATE` lines, against miekg's `ZoneParser`: records, wire, text,
-  comments and errors with file:line:col. Known divergence: an `$INCLUDE`
+  comments and errors with file:line:col. `dns.ZoneParser.new_with_registry(
+  text, origin, file, reg)` is a Blood extra for private RR text: it
+  snapshots `reg` by value and inherits it through `$INCLUDE` and
+  `$GENERATE` subparsers (see the private RR bullet). Known divergence: an `$INCLUDE`
   of a directory fails to open with `is a directory`, where miekg opens it
   and fails with Go's bare `read` error.
 - A relative name that the origin makes longer than 255 octets (an owner, a
@@ -1818,7 +1857,9 @@ rest of an extended rcode, as on the wire.
 | `MsgHdr.Opcode`, `Rcode`       | `msg.opcode()`, `set_opcode`,         |
 |                                | `rcode()`, `set_rcode`                |
 | `MsgHdr.String`, `Msg.String`  | `msg.to_string()`                     |
-|                                | (`dns.Msg.to_string`)                 |
+|                                | (`dns.Msg.to_string`),                |
+|                                | `dns.Msg.to_string_with(msg, reg)`    |
+|                                | (Blood extra)                         |
 | `Msg.Compress`                 | the `compress` argument of            |
 |                                | `msg.pack`, `Conn.compress`           |
 | `Msg.Pack`, `PackBuffer`       | `msg.pack(compress)` (`dns.Msg.pack`) |
@@ -1839,6 +1880,8 @@ rest of an extended rcode, as on the wire.
 | `Qclass`                       |                                       |
 | `Question.String`              | `q.to_string()`                       |
 | `RR`, `RR.String`              | `dns.RR`, `rr.to_string()`            |
+|                                | (`dns.RR.to_string_with(rr, reg)` is  |
+|                                | a Blood extra)                        |
 | `RR.Header()`                  | `rr.name`, `class`, `ttl`, `rtype()`  |
 | `RR_Header`                    | `dns.RRHeader`                        |
 | `RR_Header.Header`             | the header itself                     |
@@ -1952,8 +1995,11 @@ Presentation format, records from text and zone files:
 
 | miekg                          | Blood                                 |
 | ------------------------------ | ------------------------------------- |
-| `NewRR`                        | `dns.new_rr(s)`                       |
-| `ReadRR`, `NewZoneParser`      | `dns.ZoneParser.new`, then `next`     |
+| `NewRR`                        | `dns.new_rr(s)`, plus Blood extra     |
+|                                | `dns.new_rr_with_registry(s, reg)`    |
+| `ReadRR`, `NewZoneParser`      | `dns.ZoneParser.new`, then `next`;    |
+|                                | Blood extra                           |
+|                                | `dns.ZoneParser.new_with_registry(text, origin, file, reg)` |
 | `ZoneParser`                   | `dns.ZoneParser`                      |
 | `ZoneParser.Next`, `Err`       | `p.next()`, `next_including`, and     |
 |                                | their failure                         |

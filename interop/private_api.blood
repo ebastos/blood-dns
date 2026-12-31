@@ -24,6 +24,16 @@ priv fn pv_bomb_wire(_b: [u8]) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
+priv fn pv_fail_text(_tokens: [str]) -> Result<Vec<u8>, str> { .Err("private parse failed") }
+
+priv fn pv_fail_present(_b: [u8]) -> Result<str, str> { .Err("private presentation failed") }
+
+priv fn pv_crlf_present(_b: [u8]) -> Result<str, str> { .Ok("a\nb") }
+
+priv fn pv_big_present(_b: [u8]) -> Result<str, str> { .Ok("0123456789") }
+
+priv fn pv_expand_present(_b: [u8]) -> Result<str, str> { .Ok("x".repeat(40000)) }
+
 // miekg's ISBN.Parse: join the tokens with a space and trim.
 priv fn pv_isbn_text(tokens: [str]) -> Result<Vec<u8>, str> {
     let list = tokens.to_vec()
@@ -55,6 +65,19 @@ priv fn pv_make_codec(name: str, max_rdata: u16, from_wire: fn([u8]) -> Result<V
         max_text: 255,
         max_tokens: 16,
         from_wire,
+        from_text,
+        to_text,
+    }
+}
+
+// Like `pv_make_codec`, with explicit text/token bounds and `pv_id_wire`.
+priv fn pv_zone_codec(name: str, max_rdata: u16, max_text: u32, max_tokens: u32, from_text: fn([str]) -> Result<Vec<u8>, str>, to_text: fn([u8]) -> Result<str, str>) -> dns.PrivateCodec {
+    dns.PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text,
+        max_tokens,
+        from_wire: pv_id_wire,
         from_text,
         to_text,
     }
@@ -154,6 +177,43 @@ priv fn pv_registry(profile: str) -> dns.PrivateRegistry fails { std.Malformed }
     fail std.Malformed { at: 0 }
 }
 
+// The zone text and presentation profiles added for slice 2 live in
+// separate helpers, so the wire registry remains independent.
+priv fn pv_text_extra_codec(profile: str) -> Option<dns.PrivateCodec> {
+    if profile == "textfail" { return .Some(pv_zone_codec("TEXTFAIL",64,255,16,pv_fail_text,pv_show)) }
+    if profile == "textsmall" { return .Some(pv_zone_codec("TSMALL",16,4,16,pv_isbn_text,pv_show)) }
+    if profile == "toksmall" { return .Some(pv_zone_codec("TOKSMALL",64,255,1,pv_isbn_text,pv_show)) }
+    .None
+}
+
+priv fn pv_pres_extra_codec(profile: str) -> Option<dns.PrivateCodec> {
+    if profile == "presfail" { return .Some(pv_zone_codec("PRESFAIL",64,255,16,pv_isbn_text,pv_fail_present)) }
+    if profile == "prescrlf" { return .Some(pv_zone_codec("CRLF",64,255,16,pv_isbn_text,pv_crlf_present)) }
+    if profile == "presbig" { return .Some(pv_zone_codec("BIG",1,4,16,pv_isbn_text,pv_big_present)) }
+    if profile == "presexpand" { return .Some(pv_zone_codec("HUGE",1,40000,16,pv_isbn_text,pv_expand_present)) }
+    .None
+}
+
+priv fn pv_extra_registry(profile: str) -> Option<dns.PrivateRegistry> fails { std.Malformed } {
+    let codec = match pv_text_extra_codec(profile) {
+        .Some(c) => c,
+        .None => match pv_pres_extra_codec(profile) {
+            .Some(c) => c,
+            .None => return .None,
+        }
+    }
+    let reg = dns.PrivateRegistry.new()
+    pv_add(mut reg, 65280, move codec)?
+    .Some(reg)
+}
+
+priv fn pv_registry_any(profile: str) -> dns.PrivateRegistry fails { std.Malformed } {
+    match pv_extra_registry(profile)? {
+        .Some(reg) => reg,
+        .None => pv_registry(profile)?,
+    }
+}
+
 priv fn pv_push_rdata_hex(mut out: std.bytes.Bytes, rr: dns.RR) {
     if rr.data is .Unknown { bytes, .. } {
         for x in bytes { out.push_hex(x.to_u64(),2,.Lower) }
@@ -230,9 +290,129 @@ priv fn pv_iso_row(w: [u8]) -> str fails { std.Malformed } {
     }
 }
 
+priv fn pv_hex_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { out.push_hex(b.to_u64(),2,.Lower) }
+    out.into_str_lossy()
+}
+
+priv fn pv_error_text_row(e: dns.ParseError) -> str {
+    "err\t${pv_hex_text(e.to_string())}"
+}
+
+priv fn pv_zone_row(rr: dns.RR, reg: dns.PrivateRegistry, with_reg: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ok\t${rr.rtype()}\t")
+    pv_push_rdata_hex(mut out, rr.clone())
+    out.push_byte('\t')
+    let text = if with_reg { rr.to_string_with(reg) } else { rr.to_string() }
+    out.push_str(pv_hex_text(text))
+    out.into_str_lossy()
+}
+
+priv fn pv_zone_result_row(res: Result<Option<dns.RR>, dns.ParseError>, reg: dns.PrivateRegistry, with_reg: bool) -> str {
+    match res {
+        .Err(e) => pv_error_text_row(e),
+        .Ok(.None) => "none",
+        .Ok(.Some(rr)) => pv_zone_row(rr, reg, with_reg),
+    }
+}
+
+priv fn pv_ztext_row(profile: str, text: str) -> str fails { std.Malformed } {
+    if profile == "none" {
+        let res = try dns.new_rr(text)
+        return pv_zone_result_row(res, dns.PrivateRegistry.new(), false)
+    }
+    let reg = pv_registry_any(profile)?
+    let res = try dns.new_rr_with_registry(text, reg)
+    pv_zone_result_row(res, reg, true)
+}
+
+priv fn pv_zones_collect(mut zp: dns.ZoneParser, reg: dns.PrivateRegistry, with_reg: bool) -> str {
+    let rows: Vec<str> = []
+    while true {
+        match try zp.next() {
+            .Ok(.Some(rr)) => rows.push(pv_zone_row(rr, reg, with_reg)),
+            .Ok(.None) => break,
+            .Err(e) => { rows.push(pv_error_text_row(e)); break }
+        }
+    }
+    if rows.is_empty() { return "none" }
+    std.text.join(rows, "|")
+}
+
+priv fn pv_zones_row(profile: str, text: str) -> str fails { std.Malformed } {
+    if profile == "none" {
+        let zp = dns.ZoneParser.new(text, "example.org.", "")
+        zp.set_default_ttl(3600)
+        return pv_zones_collect(mut zp, dns.PrivateRegistry.new(), false)
+    }
+    let reg = pv_registry_any(profile)?
+    let zp = dns.ZoneParser.new_with_registry(text, "example.org.", "", reg)
+    zp.set_default_ttl(3600)
+    pv_zones_collect(mut zp, reg, true)
+}
+
+priv fn pv_present_row(m: dns.Msg, reg: dns.PrivateRegistry, with_reg: bool) -> str {
+    let rrtext = if m.answer.is_empty() { "-" } else {
+        let rr = m.answer[0].clone()
+        let text = if with_reg { rr.to_string_with(reg) } else { rr.to_string() }
+        pv_hex_text(text)
+    }
+    let msgtext = if with_reg { m.to_string_with(reg) } else { m.to_string() }
+    "ok\t${rrtext}\t${pv_hex_text(msgtext)}"
+}
+
+priv fn pv_present_plain(w: [u8]) -> str {
+    match try dns.unpack(w) {
+        .Err(e) => "err\t${error_kind(e)}",
+        .Ok(m) => pv_present_row(m, dns.PrivateRegistry.new(), false),
+    }
+}
+
+priv fn pv_present_with(profile: str, w: [u8]) -> str fails { std.Malformed } {
+    let reg = pv_registry_any(profile)?
+    match try dns.unpack_with(w, reg) {
+        .Err(e) => "err\t${error_kind(e)}",
+        .Ok(m) => pv_present_row(m, reg, true),
+    }
+}
+
+priv fn pv_text_arg(f: Vec<str>) -> str fails { std.Malformed } {
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    std.enc.hex_decode_vec(f[2])?.to_str()?
+}
+
+priv fn pv_ztext_op(f: Vec<str>) -> str fails { std.Malformed } {
+    let text = pv_text_arg(f)?
+    pv_ztext_row(f[1].clone(), text)?
+}
+
+priv fn pv_zones_op(f: Vec<str>) -> str fails { std.Malformed } {
+    let text = pv_text_arg(f)?
+    pv_zones_row(f[1].clone(), text)?
+}
+
+priv fn pv_present_op(f: Vec<str>) -> str fails { std.Malformed } {
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let w = std.enc.hex_decode_vec(f[2])?
+    if f[1] == "none" { return pv_present_plain(w) }
+    pv_present_with(f[1].clone(), w)?
+}
+
+priv fn pv_extra_row(op: str, f: Vec<str>) -> str fails { std.Malformed } {
+    if op == "ztext" { return pv_ztext_op(f)? }
+    if op == "zones" { return pv_zones_op(f)? }
+    if op == "present" { return pv_present_op(f)? }
+    fail std.Malformed { at: 0 }
+}
+
 // Stdin lines, tab-separated:
 //   unpack<TAB>profile<TAB>message-hex
 //   iso<TAB>message-hex
+//   ztext<TAB>profile<TAB>text-hex
+//   zones<TAB>profile<TAB>text-hex
+//   present<TAB>profile<TAB>message-hex
 // One output row per input line.
 priv fn private_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
@@ -250,7 +430,7 @@ priv fn private_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malfo
             let w = std.enc.hex_decode_vec(f[1])?
             pv_iso_row(w)?
         } else {
-            fail std.Malformed { at: 0 }
+            pv_extra_row(op, f)?
         }
         out.push_str(row)
         out.push_byte('\n')

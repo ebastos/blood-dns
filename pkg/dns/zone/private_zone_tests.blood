@@ -1,0 +1,208 @@
+namespace dns
+
+priv fn pvz_wire_echo(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn pvz_wire_fail(b: [u8]) -> Result<Vec<u8>, str> { .Err("wire nope") }
+
+priv fn pvz_text_join(tokens: [str]) -> Result<Vec<u8>, str> {
+    let s = std.text.join(tokens.to_vec(),"|")
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn pvz_text_fail(tokens: [str]) -> Result<Vec<u8>, str> { .Err("text nope") }
+
+priv fn pvz_text_big(tokens: [str]) -> Result<Vec<u8>, str> { .Ok([1u8,2,3].to_vec()) }
+
+priv fn pvz_present(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("rdata is not text"),
+    }
+}
+
+priv fn pvz_codec(name: str, max_rdata: u16, max_text: u32, max_tokens: u32) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(), max_rdata, max_text, max_tokens,
+        from_wire: pvz_wire_echo, from_text: pvz_text_join, to_text: pvz_present,
+    }
+}
+
+priv fn pvz_codec_join(name: str, max_rdata: u16, max_text: u32, max_tokens: u32) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(), max_rdata, max_text, max_tokens,
+        from_wire: pvz_wire_fail, from_text: pvz_text_join, to_text: pvz_present,
+    }
+}
+
+priv fn pvz_codec_fail(name: str, max_rdata: u16, max_text: u32, max_tokens: u32) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(), max_rdata, max_text, max_tokens,
+        from_wire: pvz_wire_fail, from_text: pvz_text_fail, to_text: pvz_present,
+    }
+}
+
+priv fn pvz_codec_big(name: str, max_rdata: u16, max_text: u32, max_tokens: u32) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(), max_rdata, max_text, max_tokens,
+        from_wire: pvz_wire_fail, from_text: pvz_text_big, to_text: pvz_present,
+    }
+}
+
+priv fn pvz_basic_reg() -> PrivateRegistry fails { Error } {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pvz_codec("ISBN", 16, 32, 4))?
+    reg
+}
+
+priv fn pvz_text_err(s: str, reg: PrivateRegistry) -> str {
+    match try new_rr_with_registry(s,reg) {
+        .Ok(.Some(rr)) => "ok ${rr.to_string_with(reg)}",
+        .Ok(.None) => "none",
+        .Err(e) => e.to_string(),
+    }
+}
+
+priv fn pvz_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+
+test "private zone parser recognizes mnemonics and RFC3597 with a registry" {
+    let reg = pvz_basic_reg()?
+    let rr = new_rr_with_registry("a. ISBN x y\n",reg)? ?? fail std.Malformed { at: 0 }
+    assert rr == RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("x|y") } }
+    assert rr.to_string_with(reg) == "a.\t3600\tIN\tISBN\tx|y"
+    assert rr.to_string() == "a.\t3600\tCLASS1\tTYPE65280\t\\# 3 787c79"
+
+    // Case-insensitive mnemonic, all header forms and numeric TYPE route to
+    // the registered codec.
+    assert new_rr_with_registry("a. isbn x\n",reg)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("x") } })
+    assert new_rr_with_registry("a. 30 IN ISBN x y\n",reg)? == .Some(RR { name: "a.", ttl: 30, data: .Unknown { code: 65280, bytes: pvz_bytes("x|y") } })
+    assert new_rr_with_registry("a. IN 30 ISBN x y\n",reg)? == .Some(RR { name: "a.", ttl: 30, data: .Unknown { code: 65280, bytes: pvz_bytes("x|y") } })
+    assert new_rr_with_registry("a. IN ISBN x y\n",reg)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("x|y") } })
+    assert new_rr_with_registry(" ISBN x\n",reg)? == .Some(RR { name: "", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("x") } })
+    let num = new_rr_with_registry("a. 60 CH TYPE65280 x y\n",reg)? ?? fail std.Malformed { at: 0 }
+    assert num == RR { name: "a.", ttl: 60, class: CH, data: .Unknown { code: 65280, bytes: pvz_bytes("x|y") } }
+    assert num.to_string_with(reg) == "a.\t60\tCH\tISBN\tx|y"
+
+    // A code or mnemonic not in the registry keeps the ordinary behavior.
+    let unreg = new_rr_with_registry("a. TYPE65281 \\# 2 0102\n",reg)? ?? fail std.Malformed { at: 0 }
+    assert unreg.data == .Unknown { code: 65281, bytes: [1,2] }
+    assert unreg.to_string_with(reg) == "a.\t3600\tCLASS1\tTYPE65281\t\\# 2 0102"
+    match try new_rr("a. ISBN x y\n") {
+        .Err(_) => (),
+        .Ok(_) => assert false,
+    }
+    assert new_rr_with_registry("",reg)?.is_none()
+}
+
+test "private zone text tokens, comments and parens reach from_text as miekg does" {
+    let reg = pvz_basic_reg()?
+    // Blanks, quotes, parentheses and comments are ignored by miekg's
+    // PrivateRR.parse; only string tokens are joined.
+    let rr = new_rr_with_registry("a. ISBN ( \"x y\" ; comment\n z ) ; tail\n",reg)? ?? fail std.Malformed { at: 0 }
+    assert rr.data == .Unknown { code: 65280, bytes: pvz_bytes("x y|z") }
+    // No string tokens still calls from_text with an empty list.
+    let reg_empty = PrivateRegistry.new()
+    assert reg_empty.add(65280, pvz_codec_join("EMPTY", 8, 8, 4))?
+    assert new_rr_with_registry("a. EMPTY ; just a comment\n",reg_empty)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+    assert new_rr_with_registry("a. EMPTY ( )\n",reg_empty)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+
+    // A registered private record has no dynamic-update no-RDATA shortcut.
+    assert pvz_text_err("a. ISBN\n",reg) == "dns: unexpected newline: \"\\n\" at line: 1:7"
+    assert new_rr_with_registry("a. ISBN   \n",reg)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+
+    // A failing callback is located at the terminating token.
+    let reg_fail = PrivateRegistry.new()
+    assert reg_fail.add(65280, pvz_codec_fail("FAIL", 8, 8, 4))?
+    assert pvz_text_err("a. FAIL one two\n",reg_fail) == "dns: text nope: \"\\n\" at line: 1:15"
+    assert pvz_text_err("a. FAIL one two",reg_fail) == "dns: text nope: \"\\n\" at line: 1:15"
+}
+
+test "private zone RFC3597 calls from_wire except for RDLENGTH zero" {
+    let reject = PrivateRegistry.new()
+    assert reject.add(65280, pvz_codec_fail("REJECT", 8, 8, 4))?
+    // RDLENGTH 0 skips the codec, like miekg fromRFC3597's noRdata.
+    assert new_rr_with_registry("a. REJECT \\# 0\n",reject)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+    assert new_rr_with_registry("a. TYPE65280 \\# 0\n",reject)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+    // A nonempty RFC3597 form calls from_wire and a callback error is
+    // located at the token before the RDATA, as miekg's fromRFC3597 does.
+    assert pvz_text_err("a. REJECT \\# 1 61\n",reject) == "dns: wire nope: \" \" at line: 1:10"
+    let reg = pvz_basic_reg()?
+    assert new_rr_with_registry("a. ISBN \\# 2 6869\n",reg)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [104,105] } })
+    assert new_rr_with_registry("a. ISBN \\# 0\n",reg)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: [] } })
+}
+
+test "private zone parsing bounds text and RFC3597 before allocating or calling codecs" {
+    // max_tokens: two tokens are refused before from_text sees them; a
+    // rejecting callback proves it was not called.
+    let rtok = PrivateRegistry.new()
+    assert rtok.add(65280, pvz_codec_fail("TOK", 8, 32, 1))?
+    assert pvz_text_err("a. TOK one two\n",rtok) == "dns: private RDATA exceeds max_tokens: \"two\" at line: 1:14"
+    let rtok_ok = PrivateRegistry.new()
+    assert rtok_ok.add(65280, pvz_codec_join("TOK", 8, 32, 1))?
+    assert new_rr_with_registry("a. TOK one\n",rtok_ok)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("one") } })
+
+    // max_text bounds cumulative token octets before from_text and cloning.
+    let rtext = PrivateRegistry.new()
+    assert rtext.add(65280, pvz_codec_fail("TEXT", 8, 3, 4))?
+    assert pvz_text_err("a. TEXT ab cd\n",rtext) == "dns: private RDATA exceeds max_text: \"cd\" at line: 1:13"
+    let rtext_ok = PrivateRegistry.new()
+    assert rtext_ok.add(65280, pvz_codec_join("TEXT", 8, 3, 4))?
+    assert new_rr_with_registry("a. TEXT ab\n",rtext_ok)? == .Some(RR { name: "a.", ttl: 3600, data: .Unknown { code: 65280, bytes: pvz_bytes("ab") } })
+
+    // Canonical from_text output is checked against max_rdata before cloning.
+    let rbig = PrivateRegistry.new()
+    assert rbig.add(65280, pvz_codec_big("BIG", 2, 8, 4))?
+    assert pvz_text_err("a. BIG x\n",rbig) == "dns: private RDATA exceeds max_rdata: \"\\n\" at line: 1:8"
+
+    // RFC3597 input over max_rdata is refused without calling from_wire.
+    let rwire = PrivateRegistry.new()
+    assert rwire.add(65280, pvz_codec_fail("WIRE", 1, 8, 4))?
+    assert pvz_text_err("a. WIRE \\# 2 0102\n",rwire) == "dns: private RDATA exceeds max_rdata: \" \" at line: 1:8"
+    // One-byte input at the bound reaches from_wire.
+    assert pvz_text_err("a. WIRE \\# 1 61\n",rwire) == "dns: wire nope: \" \" at line: 1:8"
+    // A declared length over max_rdata is refused before any hex is read or
+    // decoded, even when the payload is missing.
+    assert pvz_text_err("a. WIRE \\# 9\n",rwire) == "dns: private RDATA exceeds max_rdata: \" \" at line: 1:8"
+    // A long multi-token excess for a small declared length is refused at
+    // the first token past the bound rather than accumulated.
+    let excess = "61".repeat(10000)
+    let err = pvz_text_err("a. WIRE \\# 1 ${excess}\n",rwire)
+    assert std.text.contains(err,"bad RFC3597 Rdata")
+    assert std.text.contains(err,"\"1\" at line: 1:")
+    let err2 = pvz_text_err("a. WIRE \\# 1 61 ${excess}\n",rwire)
+    assert std.text.contains(err2,"bad RFC3597 Rdata")
+}
+
+test "ZoneParser inherits the registry through INCLUDE and GENERATE and snapshots it" {
+    provide { std.sys.MemFs, dns.ZoneFiles.Fs } {
+        std.sys.Fs.make_dir_all("/tmp/pvz/z")?
+        std.sys.Fs.write("/tmp/pvz/z/inc.zone",std.bytes.of_str("i ISBN included\n"))?
+        let reg = pvz_basic_reg()?
+        let text = "$$TTL 60\n$$GENERATE 1-2 g$$ ISBN gen$$\n$$INCLUDE inc.zone\n"
+        let zp = ZoneParser.new_with_registry(text,"example.","/tmp/pvz/z/top.zone",reg)
+        zp.set_include_allowed(true)
+        let rows: Vec<str> = []
+        while true {
+            match try zp.next_including() {
+                .Ok(.Some(rr)) => rows.push(rr.to_string_with(reg)),
+                .Ok(.None) => break,
+                .Err(e) => { rows.push(e.to_string()); break }
+            }
+        }
+        assert rows == [
+            "g1.example.\t3600\tIN\tISBN\tgen1",
+            "g2.example.\t3600\tIN\tISBN\tgen2",
+            "i.example.\t60\tIN\tISBN\tincluded",
+        ]
+        // The parser owns a snapshot: removing the codec from the caller's
+        // registry does not change an already constructed parser.
+        let reg2 = pvz_basic_reg()?
+        let zp2 = ZoneParser.new_with_registry("$$TTL 60\na ISBN kept\n","example.","f",reg2)
+        assert reg2.remove(65280)
+        let rr = zp2.next()? ?? fail std.Malformed { at: 0 }
+        assert rr.data == .Unknown { code: 65280, bytes: pvz_bytes("kept") }
+    }
+}

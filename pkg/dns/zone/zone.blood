@@ -59,6 +59,9 @@ pub struct ZoneParser {
     cur: Scanner,
     parents: Vec<Scanner> = [],
     err: Option<ParseError> = .None,
+    // Optional snapshot of the caller-owned registry; inherited by
+    // $INCLUDE and $GENERATE records parsed through this ZoneParser.
+    reg: Option<PrivateRegistry> = .None,
 }
 
 /// miekg `NewZoneParser`: parse `text` with `origin` for relative names,
@@ -66,6 +69,17 @@ pub struct ZoneParser {
 /// A bad origin makes the first `next` fail with "bad initial origin
 /// name". Includes are off and there is no default TTL.
 pub fn ZoneParser.new(text: str, origin: str, file: str) -> ZoneParser {
+    ZoneParser.new_optional_registry(text,origin,file,.None)
+}
+
+/// Like `ZoneParser.new`, with an opt-in caller-owned `reg` for private RR
+/// text. The registry is inherited by `$INCLUDE` and `$GENERATE`
+/// subparsers. A Blood extra.
+pub fn ZoneParser.new_with_registry(text: str, origin: str, file: str, reg: PrivateRegistry) -> ZoneParser {
+    ZoneParser.new_optional_registry(text,origin,file,.Some(copy_private_registry(reg)))
+}
+
+priv fn ZoneParser.new_optional_registry(text: str, origin: str, file: str, move reg: Option<PrivateRegistry>) -> ZoneParser {
     let o = origin.clone()
     let err: Option<ParseError> = .None
     if !o.is_empty() {
@@ -79,7 +93,7 @@ pub fn ZoneParser.new(text: str, origin: str, file: str) -> ZoneParser {
         }
         if !ok { err = .Some(ParseError { file: file.clone(), message: "bad initial origin name", token: "", line: 0, column: 0 }) }
     }
-    ZoneParser { cur: Scanner { c: Lexer { src: text.clone() }, origin: o, file: file.clone() }, err }
+    ZoneParser { cur: Scanner { c: Lexer { src: text.clone() }, origin: o, file: file.clone() }, err, reg }
 }
 
 /// miekg `SetDefaultTTL`: the TTL for records before any explicit TTL or
@@ -106,13 +120,17 @@ pub fn ZoneParser.next(mut zp: ZoneParser) -> Option<RR> fails { ParseError } {
     provide { dns.ZoneFiles.Denied } { zp.next_including()? }
 }
 
+priv fn zone_scanner_step(mut zp: ZoneParser) -> Step fails { ParseError } {
+    scanner_step(mut zp.cur,zp.reg)?
+}
+
 /// miekg `Next`: the next record, or `.None` at the end of the input.
 /// `$INCLUDE` files are read with `dns.ZoneFiles.read`; a read error fails
 /// as miekg does: "failed to open `name' as `path': open path: reason".
 pub fn ZoneParser.next_including(mut zp: ZoneParser) -> Option<RR> needs { dns.ZoneFiles } fails { ParseError } {
     if zp.err is .Some(e) { fail e.clone() }
     while true {
-        let r = try { scanner_step(mut zp.cur)? }
+        let r = try { zone_scanner_step(mut zp)? }
         match r {
             .Err(e) => {
                 zp.err = .Some(e.clone())

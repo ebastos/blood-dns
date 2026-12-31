@@ -108,6 +108,39 @@ priv struct Lexer {
     read_err: Option<ParseError> = .None,
 }
 
+// Copy a registry when a ZoneParser takes an owned snapshot. Codecs are
+// plain values and callbacks are function pointers, so the copy has no
+// shared mutable state with the caller's registry.
+priv fn copy_private_codec(c: PrivateCodec) -> PrivateCodec {
+    PrivateCodec {
+        name: c.name.clone(),
+        max_rdata: c.max_rdata,
+        max_text: c.max_text,
+        max_tokens: c.max_tokens,
+        from_wire: c.from_wire,
+        from_text: c.from_text,
+        to_text: c.to_text,
+    }
+}
+
+priv fn copy_private_registry(reg: PrivateRegistry) -> PrivateRegistry {
+    let out = PrivateRegistry.new(reg.duplicate)
+    for e in reg.entries.entries() {
+        out.entries.insert(e.0, copy_private_codec(e.1))
+    }
+    out
+}
+
+// Standard RR type mnemonics first, then registered private mnemonics.
+// Length and spelling checks happen in `code_for_name` before any lookup.
+priv fn lookup_type(reg: Option<PrivateRegistry>, up: str) -> Option<u16> {
+    if string_to_type(up) is .Some(t) { return .Some(t) }
+    match reg {
+        .Some(r) => r.code_for_name(up),
+        .None => .None,
+    }
+}
+
 priv fn Lexer.read_byte(mut z: Lexer) -> Option<u8> {
     let c: u8 = 0
     if z.generated {
@@ -214,7 +247,7 @@ priv fn text_of(b: std.bytes.Bytes) -> str { b.to_str() ?? "" }
 // Classify a token that a blank ended, as miekg does there: the first type
 // mnemonic or TYPEnnn on a line is the RR type, and a class mnemonic or
 // CLASSnnn a class. Returns false after flagging a bad TYPE or CLASS.
-priv fn Lexer.classify(mut z: Lexer) -> bool {
+priv fn Lexer.classify(mut z: Lexer, reg: Option<PrivateRegistry>) -> bool {
     if z.rrtype { return true }
     let b: [u8] = z.l.token
     if b.is_empty() { return true }
@@ -222,7 +255,7 @@ priv fn Lexer.classify(mut z: Lexer) -> bool {
     // No RR type or class mnemonic starts with an ASCII digit.
     if c0 >= '0' && c0 <= '9' { return true }
     let up = upper(z.l.token)
-    if string_to_type(up) is .Some(t) {
+    if lookup_type(reg,up) is .Some(t) {
         z.l.value = .Rrtype
         z.l.torc = t
         z.rrtype = true
@@ -236,19 +269,37 @@ priv fn Lexer.classify(mut z: Lexer) -> bool {
         z.l.torc = t
         z.rrtype = true
     }
+    classify_class(mut z,up)
+}
+
+// The class half of `Lexer.classify`, split out so its expressions stay
+// under the maintainability budget.
+priv fn classify_class(mut z: Lexer, up: str) -> bool {
     if string_to_class(up) is .Some(t) {
         z.l.value = .Class
         z.l.torc = t
-    } else if up.starts_with("CLASS") {
-        let .Some(t) = class_to_int(z.l.token) else {
-            z.l.token = "unknown class"
-            z.l.err = true
-            return false
-        }
-        z.l.value = .Class
+        return true
+    }
+    if !up.starts_with("CLASS") { return true }
+    let .Some(t) = class_to_int(z.l.token) else {
+        z.l.token = "unknown class"
+        z.l.err = true
+        return false
+    }
+    z.l.value = .Class
+    z.l.torc = t
+    true
+}
+
+// A line-ending type mnemonic may be a registered private type. A numeric
+// token or TYPEnnn cannot be a registered name, so no digit guard is needed.
+priv fn Lexer.eol_type(mut z: Lexer, reg: Option<PrivateRegistry>) {
+    if z.rrtype { return }
+    if lookup_type(reg,upper(z.l.token)) is .Some(t) {
+        z.rrtype = true
+        z.l.value = .Rrtype
         z.l.torc = t
     }
-    true
 }
 
 priv fn Lexer.fault(mut z: Lexer, message: str) -> (Lex, bool) {
@@ -259,9 +310,9 @@ priv fn Lexer.fault(mut z: Lexer, message: str) -> (Lex, bool) {
 
 // miekg zlexer.Peek. Like miekg, a second peek after one that produced two
 // tokens shows the second.
-priv fn Lexer.peek(mut z: Lexer) -> Lex {
+priv fn Lexer.peek(mut z: Lexer, reg: Option<PrivateRegistry>) -> Lex {
     if z.next_l { return z.l.clone() }
-    let (l, ok) = z.lex()
+    let (l, ok) = z.lex(reg)
     if !ok { return l }
     if z.next_l { z.cached = .Some(l.clone()) } else { z.next_l = true }
     l
@@ -270,13 +321,16 @@ priv fn Lexer.peek(mut z: Lexer) -> Lex {
 // The next token, for the RDATA parsers in scan_rr.blood (a `priv` method
 // is for its own file only). At the end of the input it is the end token.
 priv fn next_token(mut c: Lexer) -> Lex {
-    let (l, _) = c.lex()
+    let (l, _) = c.lex_plain()
     l
 }
 
+// The lexer without a private registry (ordinary zone text and typed RDATA).
+priv fn Lexer.lex_plain(mut z: Lexer) -> (Lex, bool) { z.lex(.None) }
+
 // miekg zlexer.Next: the next token, or false at the end of the input. A
 // lexer error is a token with `err` set, after which only the end follows.
-priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
+priv fn Lexer.lex(mut z: Lexer, reg: Option<PrivateRegistry>) -> (Lex, bool) {
     if z.cached is .Some(c) {
         let out = c.clone()
         z.cached = .None
@@ -436,7 +490,7 @@ priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
                         } else {
                             z.l.value = .String
                             z.l.token = tok
-                            if !z.classify() { return (z.l.clone(), true) }
+                            if !z.classify(reg) { return (z.l.clone(), true) }
                         }
                         let ret = z.l.clone()
                         z.space = true
@@ -459,15 +513,7 @@ priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
                             z.space = false
                             z.l.value = .String
                             z.l.token = z.src[tok_start..at].clone()
-                            if !z.rrtype {
-                                if !(x >= '0' && x <= '9') {
-                                    if string_to_type(upper(z.l.token)) is .Some(t) {
-                                        z.rrtype = true
-                                        z.l.value = .Rrtype
-                                        z.l.torc = t
-                                    }
-                                }
-                            }
+                            z.eol_type(reg)
                             let ret = z.l.clone()
                             z.l.value = .Newline
                             z.l.token = "\n"
@@ -484,11 +530,11 @@ priv fn Lexer.lex(mut z: Lexer) -> (Lex, bool) {
             }
         }
     }
-    z.lex_slow()
+    z.lex_slow(reg)
 }
 
 @cold
-priv fn Lexer.lex_slow(mut z: Lexer) -> (Lex, bool) {
+priv fn Lexer.lex_slow(mut z: Lexer, reg: Option<PrivateRegistry>) -> (Lex, bool) {
     let text = std.bytes.Bytes.new()
     let com = std.bytes.Bytes.new()
     let com_cap = MAX_TOK
@@ -535,7 +581,7 @@ priv fn Lexer.lex_slow(mut z: Lexer) -> (Lex, bool) {
             } else {
                 z.l.value = .String
                 z.l.token = text_of(text)
-                if !z.classify() { return (z.l.clone(), true) }
+                if !z.classify(reg) { return (z.l.clone(), true) }
                 ret = .Some(z.l.clone())
             }
             z.owner = false
@@ -595,13 +641,7 @@ priv fn Lexer.lex_slow(mut z: Lexer) -> (Lex, bool) {
                     z.l.value = .String
                     z.l.token = text_of(text)
                     // Only a type mnemonic counts here, not TYPEnnn or a class.
-                    if !z.rrtype {
-                        if string_to_type(upper(z.l.token)) is .Some(t) {
-                            z.rrtype = true
-                            z.l.value = .Rrtype
-                            z.l.torc = t
-                        }
-                    }
+                    z.eol_type(reg)
                     ret = .Some(z.l.clone())
                 }
                 z.l.value = .Newline
@@ -755,6 +795,13 @@ priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
     if !directive { p.default_ttl = .Some(TtlState { ttl, by_directive: false }) }
 }
 
+priv fn Scanner.take_dir_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
+    if l.value != .String { fail p.error("expecting $$TTL value, not this...",l) }
+    slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
+    let ttl = string_to_ttl(l.token) ?? fail p.error("expecting $$TTL value, not this...",l)
+    p.default_ttl = .Some(TtlState { ttl, by_directive: true })
+}
+
 // miekg ZoneParser.Next, for the forms a record can take:
 //
 //   0. RRTYPE                        (everything up to the type omitted)
@@ -767,10 +814,10 @@ priv fn Scanner.take_ttl(mut p: Scanner, l: Lex) fails { ParseError } {
 // and the $TTL, $ORIGIN, $INCLUDE and $GENERATE directives. An $INCLUDE
 // that passes miekg's checks is returned for the caller to read, and a
 // $GENERATE line as the sub parser that reads its records.
-priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
+priv fn Scanner.step(mut p: Scanner, reg: Option<PrivateRegistry>) -> Step fails { ParseError } {
     let st: State = .OwnerDir
     while true {
-        let (l, ok) = p.c.lex()
+        let (l, ok) = p.c.lex(reg)
         if !ok { break }
         if l.err { fail p.error(l.token,l) }
         match st {
@@ -869,7 +916,7 @@ priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
                 p.h.rrtype = l.torc
                 st = .Rdata
             }
-            .Rdata => return .Record { rr: p.record(l)? }
+            .Rdata => return .Record { rr: p.record(l,reg)? }
             .DirIncludeBl => {
                 if l.value != .Blank { fail p.error("no blank after $$INCLUDE-directive",l) }
                 st = .DirInclude
@@ -880,10 +927,7 @@ priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
                 st = .DirTtl
             }
             .DirTtl => {
-                if l.value != .String { fail p.error("expecting $$TTL value, not this...",l) }
-                slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
-                let ttl = string_to_ttl(l.token) ?? fail p.error("expecting $$TTL value, not this...",l)
-                p.default_ttl = .Some(TtlState { ttl, by_directive: true })
+                p.take_dir_ttl(l)?
                 st = .OwnerDir
             }
             .DirOriginBl => {
@@ -915,7 +959,7 @@ priv fn Scanner.step(mut p: Scanner) -> Step fails { ParseError } {
 }
 
 // Scanner.step and Scanner.error for zone.blood (methods stay in their file).
-priv fn scanner_step(mut p: Scanner) -> Step fails { ParseError } { p.step()? }
+priv fn scanner_step(mut p: Scanner, reg: Option<PrivateRegistry>) -> Step fails { ParseError } { p.step(reg)? }
 priv fn scanner_error(p: Scanner, message: str, l: Lex) -> ParseError { p.error(message,l) }
 
 // miekg's $INCLUDE state: `l` is the file name. An optional origin may
@@ -942,11 +986,11 @@ priv fn Scanner.include(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
 // default TTL of 3600 and no owner, and no $GENERATE of its own.
 priv fn Scanner.generate(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
     let r = gen_range(l.token) catch { e => fail p.error(e.message,l) }
-    let (b, ok) = p.c.lex()
+    let (b, ok) = p.c.lex_plain()
     if !ok || b.value != .Blank { fail p.error("garbage after $$GENERATE range",b) }
     let text = std.bytes.Bytes.new()
     while true {
-        let (t, more) = p.c.lex()
+        let (t, more) = p.c.lex_plain()
         if !more { break }
         if t.err { fail p.error("bad data in $$GENERATE directive",t) }
         if t.value == .Newline { break }
@@ -965,27 +1009,57 @@ priv fn Scanner.generate(mut p: Scanner, l: Lex) -> Step fails { ParseError } {
     .Generate { sub }
 }
 
+priv fn registry_codec(reg: Option<PrivateRegistry>, code: u16) -> Option<PrivateCodec> {
+    match reg {
+        .Some(r) => r.codec(code),
+        .None => .None,
+    }
+}
+
+// Private RDATA: a registered private record never takes the dynamic-update
+// no-RDATA shortcut, since miekg's PrivateRR is excluded from it and an
+// immediate newline is "unexpected newline". `\#` uses `from_wire`; any
+// other RDATA text is tokenized and passed to `from_text`.
+priv fn private_selected_rdata(mut p: Scanner, l: Lex, cdc: PrivateCodec, peeked: Lex) -> Data fails { ParseError } {
+    if l.value == .Newline { fail p.error("unexpected newline",l) }
+    let parsed = try {
+        if peeked.token == "\\#" { private_rfc3597_rdata(mut p.c,p.h.rrtype,cdc,l)? } else { private_text_rdata(mut p.c,p.h.rrtype,cdc)? }
+    }
+    match parsed {
+        .Ok(d) => d
+        .Err(e) => fail p.located(e,l)
+    }
+}
+
+// RDATA for a record without a registered private codec: the RFC 2136
+// empty form, or the typed/RFC 3597 parser. Types with a typed variant (and
+// ANY) take their own syntax or the RFC 3597 form; other types only the
+// RFC 3597 form.
+priv fn ordinary_rdata(mut p: Scanner, l: Lex, code: u16, typed: bool, peeked: Lex) -> Data fails { ParseError } {
+    if peeked.token.is_empty() {
+        slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
+        return empty_data(code)
+    }
+    if l.value == .Newline { fail p.error("unexpected newline",l) }
+    let generic = typed && peeked.token == "\\#"
+    let parsed = try {
+        if generic || !typed { generic_rdata(mut p.c,code,typed)? } else { parse_rdata(mut p.c,p.origin,code)? }
+    }
+    match parsed {
+        .Ok(d) => d
+        .Err(e) => fail p.located(e,l)
+    }
+}
+
 // The RDATA of the record whose header is in `p.h`; `l` is the token after
-// the type. Types with a typed variant (and ANY) take their own syntax or
-// the RFC 3597 form; other types only the RFC 3597 form.
-priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
+// the type.
+priv fn Scanner.record(mut p: Scanner, l: Lex, reg: Option<PrivateRegistry>) -> RR fails { ParseError } {
     let code = p.h.rrtype
     let typed = has_typed_variant(code) || code == ANY
-    let peeked = p.c.peek()
-    let data: Data = if peeked.token.is_empty() {
-        // No RDATA at all: an RFC 2136 update record.
-        slurp_remainder(mut p.c) catch { e => fail p.located(e,l) }
-        empty_data(code)
-    } else {
-        if l.value == .Newline { fail p.error("unexpected newline",l) }
-        let generic = typed && peeked.token == "\\#"
-        let parsed = try {
-            if generic || !typed { generic_rdata(mut p.c,code,typed)? } else { parse_rdata(mut p.c,p.origin,code)? }
-        }
-        match parsed {
-            .Ok(d) => d
-            .Err(e) => fail p.located(e,l)
-        }
+    let peeked = p.c.peek(reg)
+    let data: Data = match registry_codec(reg,code) {
+        .Some(cdc) => private_selected_rdata(mut p,l,cdc,peeked)?,
+        .None => ordinary_rdata(mut p,l,code,typed,peeked)?,
     }
     RR { name: p.h.name.clone(), class: p.h.class, ttl: p.h.ttl, data }
 }
@@ -1006,9 +1080,20 @@ priv fn Scanner.record(mut p: Scanner, l: Lex) -> RR fails { ParseError } {
 /// record, as in miekg, and fails if a bad `${...}` modifier was reached
 /// while reading it.
 pub fn new_rr(s: str) -> Option<RR> fails { ParseError } {
+    new_rr_with_optional_registry(s,.None)?
+}
+
+/// Like `new_rr`, but with `reg` recognizing its private type mnemonics and
+/// parsing their RDATA with `from_text` (or `from_wire` for `\#`). A Blood
+/// extra; an unregistered code still takes the RFC 3597 form only.
+pub fn new_rr_with_registry(s: str, reg: PrivateRegistry) -> Option<RR> fails { ParseError } {
+    new_rr_with_optional_registry(s,.Some(copy_private_registry(reg)))?
+}
+
+priv fn new_rr_with_optional_registry(s: str, move reg: Option<PrivateRegistry>) -> Option<RR> fails { ParseError } {
     // The lexer needs a closing newline.
     let text = if !s.is_empty() && !s.ends_with("\n") { "$s\n" } else { s.clone() }
-    let zp = ZoneParser { cur: Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) } }
+    let zp = ZoneParser { cur: Scanner { c: Lexer { src: text }, origin: ".", default_ttl: .Some(TtlState { ttl: 3600, by_directive: false }) }, reg }
     let rr = zp.next()?
     // miekg ReadRR returns Err after the first record, which includes a
     // $GENERATE modifier error its lexer has already run into.

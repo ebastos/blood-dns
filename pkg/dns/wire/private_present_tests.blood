@@ -1,0 +1,129 @@
+namespace dns
+
+priv fn pvp_wire_echo(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn pvp_text_id(tokens: [str]) -> Result<Vec<u8>, str> {
+    let s = std.text.join(tokens.to_vec()," ")
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn pvp_present(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("rdata is not text"),
+    }
+}
+
+priv fn pvp_present_fail(b: [u8]) -> Result<str, str> { .Err("present nope") }
+
+priv fn pvp_present_crlf(b: [u8]) -> Result<str, str> { .Ok("a\nb") }
+
+priv fn pvp_present_empty(b: [u8]) -> Result<str, str> { .Ok("empty") }
+
+priv fn pvp_present_big(b: [u8]) -> Result<str, str> { .Ok("0123456789") }
+
+priv fn pvp_present_expand(b: [u8]) -> Result<str, str> { .Ok("x".repeat(40000)) }
+
+priv fn pvp_codec(name: str, max_rdata: u16, max_text: u32, tt: fn([u8]) -> Result<str, str>) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text,
+        max_tokens: 4,
+        from_wire: pvp_wire_echo,
+        from_text: pvp_text_id,
+        to_text: tt,
+    }
+}
+
+priv fn pvp_private(code: u16, owner: str, bytes: Vec<u8>) -> RR {
+    RR { name: owner.clone(), ttl: 1, data: .Unknown { code, bytes: bytes.clone() } }
+}
+
+test "RR.to_string_with uses the codec and falls back to RFC3597 on failure or bounds" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pvp_codec("ISBN", 4, 8, pvp_present))?
+    let rr = RR { name: "u.", ttl: 1, data: .Unknown { code: 65280, bytes: std.bytes.of_str("hi") } }
+    assert rr.to_string_with(reg) == "u.\t1\tIN\tISBN\thi"
+    assert rr.to_string() == "u.\t1\tCLASS1\tTYPE65280\t\\# 2 6869"
+    let ch = RR { name: "u.", class: CH, ttl: 1, data: .Unknown { code: 65280, bytes: std.bytes.of_str("hi") } }
+    assert ch.to_string_with(reg) == "u.\t1\tCH\tISBN\thi"
+    let custom = RR { name: "u.", class: 77, ttl: 1, data: .Unknown { code: 65280, bytes: std.bytes.of_str("hi") } }
+    assert custom.to_string_with(reg) == "u.\t1\tCLASS77\tISBN\thi"
+
+    // Empty canonical bytes still go to to_text for presentation.
+    let empty_reg = PrivateRegistry.new()
+    assert empty_reg.add(65280, pvp_codec("EMPTY", 4, 8, pvp_present_empty))?
+    let empty = RR { name: "u.", ttl: 1, data: .Unknown { code: 65280, bytes: [] } }
+    assert empty.to_string_with(empty_reg) == "u.\t1\tIN\tEMPTY\tempty"
+
+    // An unregistered code stays RFC3597, and a failing callback falls back.
+    let unreg = RR { name: "u.", ttl: 1, data: .Unknown { code: 65281, bytes: std.bytes.of_str("hi") } }
+    assert unreg.to_string_with(reg) == "u.\t1\tCLASS1\tTYPE65281\t\\# 2 6869"
+    let fail_reg = PrivateRegistry.new()
+    assert fail_reg.add(65280, pvp_codec("FAIL", 4, 8, pvp_present_fail))?
+    assert rr.to_string_with(fail_reg) == "u.\t1\tCLASS1\tTYPE65280\t\\# 2 6869"
+
+    // Input over max_rdata, output over max_text, and CR/LF all fall back.
+    let over_input = RR { name: "u.", ttl: 1, data: .Unknown { code: 65280, bytes: std.bytes.of_str("hello") } }
+    assert over_input.to_string_with(reg) == "u.\t1\tCLASS1\tTYPE65280\t\\# 5 68656c6c6f"
+    let small_reg = PrivateRegistry.new()
+    assert small_reg.add(65280, pvp_codec("BIG", 4, 8, pvp_present_big))?
+    assert rr.to_string_with(small_reg) == "u.\t1\tCLASS1\tTYPE65280\t\\# 2 6869"
+    let crlf_reg = PrivateRegistry.new()
+    assert crlf_reg.add(65280, pvp_codec("CRLF", 4, 8, pvp_present_crlf))?
+    assert rr.to_string_with(crlf_reg) == "u.\t1\tCLASS1\tTYPE65280\t\\# 2 6869"
+}
+
+test "Msg.to_string_with renders private questions and all sections like miekg" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pvp_codec("ISBN", 4, 8, pvp_present))?
+    assert reg.add(65281, pvp_codec("VER", 4, 8, pvp_present))?
+    let a = pvp_private(65280, "a.", std.bytes.of_str("hi"))
+    let b = RR { name: "b.", class: CH, ttl: 1, data: .Unknown { code: 65281, bytes: std.bytes.of_str("v") } }
+    let c = pvp_private(65280, "c.", std.bytes.of_str("z"))
+    let m = Msg {
+        id: 7, flags: 0,
+        question: [Question { name: "q.", qtype: 65280 }],
+        answer: [a.clone()],
+        authority: [b.clone()],
+        additional: [RR { name: ".", class: 1232, ttl: 0, data: .Opt([]) }, c.clone()],
+    }
+    let text = m.to_string_with(reg)
+    assert std.text.contains(text,";; QUESTION SECTION:\n;q.\tIN\t ISBN\n")
+    assert std.text.contains(text,";; ANSWER SECTION:\na.\t1\tIN\tISBN\thi\n")
+    assert std.text.contains(text,";; AUTHORITY SECTION:\nb.\t1\tCH\tVER\tv\n")
+    assert std.text.contains(text,";; ADDITIONAL SECTION:\nc.\t1\tIN\tISBN\tz\n")
+    assert std.text.contains(text,";; OPT PSEUDOSECTION:\n; EDNS: version 0; flags:; udp: 1232\n")
+
+    // Without a registry, the same message keeps the ordinary numeric
+    // question type and RFC3597 records.
+    let plain = m.to_string()
+    assert std.text.contains(plain,";; QUESTION SECTION:\n;q.\tIN\t TYPE65280\n")
+    assert std.text.contains(plain,";; ANSWER SECTION:\na.\t1\tCLASS1\tTYPE65280\t\\# 2 6869\n")
+    assert std.text.contains(plain,";; AUTHORITY SECTION:\nb.\t1\tCLASS3\tTYPE65281\t\\# 1 76\n")
+}
+
+test "Msg.to_string_with shares one private text budget across sections" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pvp_codec("BIG", 1, 40000, pvp_present_expand))?
+    let a = pvp_private(65280, "a.", [97u8])
+    let b = pvp_private(65280, "b.", [98u8])
+    let c = pvp_private(65280, "c.", [99u8])
+    let m = Msg {
+        id: 1, flags: 0,
+        answer: [a.clone()],
+        authority: [b],
+        additional: [c],
+    }
+    let text = m.to_string_with(reg)
+    let expanded = "x".repeat(40000)
+    assert std.text.contains(text,";; ANSWER SECTION:\na.\t1\tIN\tBIG\t${expanded}\n")
+    // The second record exceeds the remaining 25535 octets and falls back;
+    // the third sees an exhausted budget and also falls back.
+    assert std.text.contains(text,";; AUTHORITY SECTION:\nb.\t1\tCLASS1\tTYPE65280\t\\# 1 62\n")
+    assert std.text.contains(text,";; ADDITIONAL SECTION:\nc.\t1\tCLASS1\tTYPE65280\t\\# 1 63\n")
+    // A single record can still use its full max_text.
+    assert a.to_string_with(reg) == "a.\t1\tIN\tBIG\t${expanded}"
+}

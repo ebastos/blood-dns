@@ -205,6 +205,107 @@ priv fn generic_rdata(mut c: Lexer, code: u16, typed: bool) -> Data fails { Pars
     parse_data(mut r,code) catch { _ => fail bad_here("bad RFC3597 Rdata for ${type_to_string(code)}") }
 }
 
+// Append one RFC3597 hex token to `out`, refusing any token that would push
+// the accumulated hex past `limit` (twice the declared RDLENGTH). This keeps
+// a malformed record with a long excess payload from being copied out.
+priv fn private_hex_part(mut out: std.bytes.Bytes, t: Lex, limit: u64, n: Lex) fails { ParseError } {
+    if t.err { fail bad("bad RFC3597 Rdata",t) }
+    match t.value {
+        .String => {
+            if out.len() > limit || t.token.len() > limit - out.len() {
+                fail bad("bad RFC3597 Rdata",n)
+            }
+            out.push_str(t.token)
+        }
+        .Blank => ()
+        _ => fail bad("bad RFC3597 Rdata",t)
+    }
+}
+
+// The bounded RFC3597 hex reader for private records: the declared length was
+// already checked against max_rdata, and at most its hex is accumulated.
+priv fn private_hex_tokens(mut c: Lexer, size: u64, n: Lex) -> str fails { ParseError } {
+    let limit = size * 2
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let first = next_token(mut c)
+    let t = first
+    while t.value != .Newline && t.value != .Eof {
+        private_hex_part(mut out,t,limit,n)?
+        let nt = next_token(mut c)
+        t = nt
+    }
+    if out.len() != limit { fail bad("bad RFC3597 Rdata",n) }
+    out.to_str() ?? ""
+}
+
+priv fn private_rfc3597_hex(mut c: Lexer, max_rdata: u16, l: Lex) -> str fails { ParseError } {
+    let hash = next_token(mut c)
+    if hash.token != "\\#" { fail bad("bad RFC3597 Rdata",hash) }
+    skip(mut c)
+    let n = next_token(mut c)
+    let size = match parse_uint(n.token,0xffff) {
+        .Some(v) if !n.err => v
+        _ => fail bad("bad RFC3597 Rdata ",n)
+    }
+    if size > max_rdata.to_u64() { fail bad("private RDATA exceeds max_rdata",l) }
+    private_hex_tokens(mut c,size,n)?
+}
+
+// Registered private RDATA in RFC 3597 form `\# len hex`: decode the
+// octets and pass nonempty bytes to the codec's `from_wire`. RDLENGTH 0
+// skips the callback, as miekg's fromRFC3597 does before r.unpack. Callback
+// errors are located at `l`, the token before the RDATA, as miekg's
+// setParseError does for fromRFC3597. A declared length over max_rdata is
+// rejected before its hex is read or decoded.
+priv fn private_rfc3597_rdata(mut c: Lexer, code: u16, cdc: PrivateCodec, l: Lex) -> Data fails { ParseError } {
+    let bytes = hex_octets(private_rfc3597_hex(mut c,cdc.max_rdata,l)?)?
+    if bytes.len() > cdc.max_rdata.to_u64() { fail bad("private RDATA exceeds max_rdata",l) }
+    if bytes.is_empty() { return .Unknown { code, bytes } }
+    let result = (cdc.from_wire)(bytes.view_of())
+    let canon = match result {
+        .Ok(b) => {
+            if b.len() > cdc.max_rdata.to_u64() { fail bad("private RDATA exceeds max_rdata",l) }
+            b.clone()
+        }
+        .Err(msg) => fail bad(msg.clone(),l),
+    }
+    .Unknown { code, bytes: canon }
+}
+
+// Registered private RDATA in text form. Like miekg's PrivateRR.parse, only
+// string tokens reach `from_text`; blanks and quote delimiters are ignored,
+// and the terminating newline (or EOF) token locates a callback error. The
+// token count and their total octets are bounded before the callback and
+// before cloning any token; the canonical output is bounded by max_rdata
+// before it is cloned.
+priv fn private_text_finish(cdc: PrivateCodec, code: u16, tokens: Vec<str>, t: Lex) -> Data fails { ParseError } {
+    let result = (cdc.from_text)(tokens.view_of())
+    let out = match result {
+        .Ok(b) => {
+            if b.len() > cdc.max_rdata.to_u64() { fail bad("private RDATA exceeds max_rdata",t) }
+            b.clone()
+        }
+        .Err(msg) => fail bad(msg.clone(),t),
+    }
+    .Unknown { code, bytes: out }
+}
+
+priv fn private_text_rdata(mut c: Lexer, code: u16, cdc: PrivateCodec) -> Data fails { ParseError } {
+    let tokens: Vec<str> = []
+    let total: u64 = 0
+    loop {
+        let t = next_token(mut c)
+        if t.err { fail bad(t.token,t) }
+        if t.value == .Newline || t.value == .Eof { return private_text_finish(cdc,code,tokens,t)? }
+        if t.value != .String { continue }
+        if tokens.len() >= cdc.max_tokens.to_u64() { fail bad("private RDATA exceeds max_tokens",t) }
+        let next_total = total + t.token.len()
+        if next_total > cdc.max_text.to_u64() { fail bad("private RDATA exceeds max_text",t) }
+        tokens.push(t.token.clone())
+        total = next_total
+    }
+}
+
 priv fn parse_a(mut c: Lexer) -> Data fails { ParseError } {
     let l = next_token(mut c)
     // IPv4 text has no colon; Ipv4Addr.parse is as strict as Go's ParseIP.

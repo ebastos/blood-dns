@@ -433,35 +433,122 @@ pub fn RR.header_string(rr: RR) -> str {
     out.to_str() ?? ""
 }
 
+// Shared cap on the private text of one record or one message rendered by
+// `RR.to_string_with` or `Msg.to_string_with`; a record whose codec text
+// would pass what is left falls back to RFC 3597.
+priv const MAX_PRIVATE_TEXT: u64 = 65535
+
+// A codec `to_text` result must stay on one zone line.
+priv fn has_crlf(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c == '\r' || c == '\n' { return true } }
+    false
+}
+
+priv fn codec_for_rr(rr: RR, reg: PrivateRegistry) -> Option<PrivateCodec> {
+    match rr.data {
+        .Unknown { code, .. } => reg.codec(code),
+        _ => .None,
+    }
+}
+
 /// miekg `RR.String`: "name\tttl\tclass\ttype\t" and the RDATA. OPT gives
 /// miekg's pseudo-section text instead, and Unknown the RFC 3597 form with
-/// numeric class and type ("CLASS1\tTYPE65280\t\\# 2 abcd").
+/// numeric class and type ("CLASS1\tTYPE65280\t\# 2 abcd").
 pub fn RR.to_string(rr: RR) -> str {
-    let out = std.bytes.Bytes.new()
-    match rr.data {
-        .Opt(options) => push_opt(mut out,rr,options)
-        .Unknown { code, bytes } => {
-            push_header(mut out,rr,"CLASS${rr.class}","TYPE$code")
-            push_generic(mut out,bytes.view_of())
+    let (s, _) = rr.to_string_opt(.None, MAX_PRIVATE_TEXT)
+    s
+}
+
+/// Like `RR.to_string`, but prints a registered private-use `Unknown`
+/// record through its codec's `to_text`, using the registered mnemonic in
+/// the header like miekg's `PrivateRR.String`. A Blood extra. If the codec
+/// fails, returns CR or LF, its input exceeds `max_rdata`, or its text
+/// exceeds `max_text` or the 65535-octet shared presentation cap, the
+/// record falls back to the same RFC 3597 form as an unregistered `Unknown`;
+/// the unregistered `RR.to_string` never calls a codec.
+pub fn RR.to_string_with(rr: RR, reg: PrivateRegistry) -> str {
+    let cdc = codec_for_rr(rr,reg)
+    let (s, _) = rr.to_string_opt(cdc, MAX_PRIVATE_TEXT)
+    s
+}
+
+// Private text rendering: the callback runs in-bounds of max_rdata, and its
+// result must fit max_text and what remains of the shared presentation
+// budget, with no line breaks; otherwise the record falls back to RFC 3597.
+priv fn private_text(c: PrivateCodec, bytes: [u8], budget: u64) -> Option<str> {
+    if bytes.len() > c.max_rdata.to_u64() || budget == 0 { return .None }
+    match (c.to_text)(bytes) {
+        .Ok(text) if text.len() <= c.max_text.to_u64() && text.len() <= budget && !has_crlf(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn push_unknown_generic(mut out: std.bytes.Bytes, rr: RR, code: u16, bytes: [u8]) {
+    push_header(mut out,rr,"CLASS${rr.class}","TYPE$code")
+    push_generic(mut out,bytes)
+}
+
+priv fn push_private_unknown(mut out: std.bytes.Bytes, rr: RR, c: PrivateCodec, code: u16, bytes: [u8], budget: u64) -> u64 {
+    match private_text(c,bytes,budget) {
+        .Some(text) => {
+            push_header(mut out,rr,class_to_string(rr.class),c.name.clone())
+            out.push_str(text)
+            text.len()
         }
-        .Null(bytes) => {
-            // miekg NULL.String: a comment line with the raw data. Data that
-            // is not UTF-8 cannot be in a str, so it is shown in RFC 3597 form.
-            out.push_byte(';')
-            push_header(mut out,rr,class_to_string(rr.class),"NULL")
-            if (try std.text.from_utf8(bytes)) is .Ok(s) { out.push_str(s) } else { push_generic(mut out,bytes.view_of()) }
-        }
-        // miekg prints TKEY as a comment and TSIG as a pseudo-section, each
-        // with a space after the header.
-        _ => {
-            let t = rr.rtype()
-            if t == TSIG { out.push_str("\n;; TSIG PSEUDOSECTION:\n; ") } else if t == TKEY { out.push_byte(';') }
-            push_header(mut out,rr,class_to_string(rr.class),type_to_string(t))
-            if t == TSIG || t == TKEY { out.push_byte(' ') }
-            push_rdata(mut out,rr.data)
+        .None => {
+            push_unknown_generic(mut out,rr,code,bytes)
+            0
         }
     }
-    out.to_str() ?? ""
+}
+
+priv fn push_null_record(mut out: std.bytes.Bytes, rr: RR, bytes: Vec<u8>) {
+    out.push_byte(';')
+    push_header(mut out,rr,class_to_string(rr.class),"NULL")
+    if (try std.text.from_utf8(bytes)) is .Ok(s) { out.push_str(s) } else { push_generic(mut out,bytes.view_of()) }
+}
+
+priv fn push_ordinary(mut out: std.bytes.Bytes, rr: RR) {
+    let t = rr.rtype()
+    if t == TSIG { out.push_str("\n;; TSIG PSEUDOSECTION:\n; ") } else if t == TKEY { out.push_byte(';') }
+    push_header(mut out,rr,class_to_string(rr.class),type_to_string(t))
+    if t == TSIG || t == TKEY { out.push_byte(' ') }
+    push_rdata(mut out,rr.data)
+}
+
+priv fn rr_data_text(mut out: std.bytes.Bytes, rr: RR, cdc: Option<PrivateCodec>, budget: u64) -> u64 {
+    match rr.data {
+        .Opt(options) => {
+            push_opt(mut out,rr,options)
+            0
+        }
+        .Unknown { code, bytes } => match cdc {
+            .Some(c) => push_private_unknown(mut out,rr,c,code,bytes.view_of(),budget),
+            .None => {
+                push_unknown_generic(mut out,rr,code,bytes.view_of())
+                0
+            }
+        }
+        .Null(bytes) => {
+            push_null_record(mut out,rr,bytes)
+            0
+        }
+        _ => {
+            push_ordinary(mut out,rr)
+            0
+        }
+    }
+}
+
+// Render one RR, returning how many octets of the shared private text budget
+// its codec used. `cdc` is looked up by the caller so a message does not copy
+// the registry for every record.
+priv fn RR.to_string_opt(rr: RR, cdc: Option<PrivateCodec>, budget: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let used = rr_data_text(mut out,rr,cdc,budget)
+    let text = out.to_str() ?? ""
+    (text, used)
 }
 
 /// miekg `Question.String`, dig style: ";name\tclass\t type".
@@ -469,12 +556,32 @@ pub fn Question.to_string(q: Question) -> str {
     ";${sprint_name(q.name)}\t${class_to_string(q.qclass)}\t ${type_to_string(q.qtype)}"
 }
 
-priv fn push_section(mut out: std.bytes.Bytes, title: str, records: Vec<RR>, skip_opt: bool) {
+// A question's type mnemonic uses the registry for private-use codes, as
+// miekg's global TypeToString table does when a PrivateHandle is installed.
+priv fn question_to_string(q: Question, reg: PrivateRegistry, use_reg: bool) -> str {
+    let t = if use_reg {
+        match reg.codec(q.qtype) {
+            .Some(c) => c.name,
+            .None => type_to_string(q.qtype),
+        }
+    } else { type_to_string(q.qtype) }
+    ";${sprint_name(q.name)}\t${class_to_string(q.qclass)}\t $t"
+}
+
+priv struct PresentOpts {
+    use_reg: bool,
+    budget: u64,
+}
+
+priv fn push_section(mut out: std.bytes.Bytes, title: str, records: Vec<RR>, skip_opt: bool, reg: PrivateRegistry, mut opts: PresentOpts) {
     out.push_str("\n;; $title SECTION:\n")
     for rr in records {
         if skip_opt && rr.rtype() == OPT { continue }
-        out.push_str(rr.to_string())
+        let cdc: Option<PrivateCodec> = if opts.use_reg { codec_for_rr(rr,reg) } else { .None }
+        let (s, used) = rr.to_string_opt(cdc,opts.budget)
+        out.push_str(s)
         out.push_byte('\n')
+        if used <= opts.budget { opts.budget -= used }
     }
 }
 
@@ -485,34 +592,89 @@ priv fn push_section(mut out: std.bytes.Bytes, title: str, records: Vec<RR>, ski
 /// (`opt_index`); miekg's `IsEdns0` takes the last, the same record since
 /// unpack and pack allow only one.
 pub fn Msg.to_string(m: Msg) -> str {
-    let out = std.bytes.Bytes.new()
-    let opcode = m.opcode()
+    m.to_string_inner(PrivateRegistry.new(),false)
+}
+
+/// Like `Msg.to_string`, but prints registered private-use records in every
+/// section through the registry's `to_text`, as `RR.to_string_with` does,
+/// and question types by their registered mnemonic. A Blood extra; the
+/// pseudo-section OPT and ordinary records are unchanged. The private text
+/// of all records shares a 65535-octet budget; a record that would exceed it
+/// falls back to RFC 3597.
+pub fn Msg.to_string_with(m: Msg, reg: PrivateRegistry) -> str {
+    m.to_string_inner(reg,true)
+}
+
+priv fn push_msg_status(mut out: std.bytes.Bytes, m: Msg, opcode: u16) {
     out.push_str(";; opcode: ${name_of(OPCODE_NAMES,opcode) ?? ""}")
     out.push_str(", status: ${name_of(RCODE_NAMES,m.rcode()) ?? ""}, id: ${m.id}\n;; flags:")
+}
+
+priv fn push_msg_flags(mut out: std.bytes.Bytes, m: Msg) {
     let bits: [(u16, str); 8] = [
         (QR, " qr"), (AA, " aa"), (TC, " tc"), (RD, " rd"), (RA, " ra"), (Z_FLAG, " z"), (AD, " ad"), (CD, " cd"),
     ]
     for b in bits { if (m.flags & b.0) != 0 { out.push_str(b.1) } }
-    let update = opcode == UPDATE
+}
+
+priv fn push_msg_counts(mut out: std.bytes.Bytes, m: Msg, update: bool) {
     let names: [str; 4] = if update { ["ZONE", "PREREQ", "UPDATE", "ADDITIONAL"] } else { ["QUERY", "ANSWER", "AUTHORITY", "ADDITIONAL"] }
     out.push_str("; ${names[0]}: ${m.question.len()}, ${names[1]}: ${m.answer.len()}, ")
     out.push_str("${names[2]}: ${m.authority.len()}, ${names[3]}: ${m.additional.len()}\n")
-    let opt = m.opt_index()
-    if opt is .Some(i) {
-        out.push_str(m.additional[i].to_string())
+}
+
+priv fn push_msg_header(mut out: std.bytes.Bytes, m: Msg) -> bool {
+    let opcode = m.opcode()
+    push_msg_status(mut out,m,opcode)
+    push_msg_flags(mut out,m)
+    let update = opcode == UPDATE
+    push_msg_counts(mut out,m,update)
+    update
+}
+
+priv fn push_opt_part(mut out: std.bytes.Bytes, m: Msg, opt: Option<u64>, reg: PrivateRegistry, mut opts: PresentOpts) {
+    let .Some(i) = opt else { return }
+    let cdc: Option<PrivateCodec> = if opts.use_reg { codec_for_rr(m.additional[i],reg) } else { .None }
+    let (s, used) = m.additional[i].to_string_opt(cdc,opts.budget)
+    out.push_str(s)
+    out.push_byte('\n')
+    if used <= opts.budget { opts.budget -= used }
+}
+
+priv fn push_questions(mut out: std.bytes.Bytes, m: Msg, update: bool, reg: PrivateRegistry, use_reg: bool) {
+    if m.question.is_empty() { return }
+    out.push_str(if update { "\n;; ZONE SECTION:\n" } else { "\n;; QUESTION SECTION:\n" })
+    for q in m.question {
+        out.push_str(question_to_string(q,reg,use_reg))
         out.push_byte('\n')
     }
-    if !m.question.is_empty() {
-        out.push_str(if update { "\n;; ZONE SECTION:\n" } else { "\n;; QUESTION SECTION:\n" })
-        for q in m.question {
-            out.push_str(q.to_string())
-            out.push_byte('\n')
-        }
+}
+
+priv fn has_additional(m: Msg, opt: Option<u64>) -> bool {
+    if m.additional.is_empty() { return false }
+    if opt.is_none() { return true }
+    m.additional.len() > 1
+}
+
+priv fn push_sections(mut out: std.bytes.Bytes, m: Msg, update: bool, opt: Option<u64>, reg: PrivateRegistry, mut opts: PresentOpts) {
+    if !m.answer.is_empty() {
+        push_section(mut out,if update { "PREREQUISITE" } else { "ANSWER" },m.answer,false,reg,mut opts)
     }
-    if !m.answer.is_empty() { push_section(mut out,if update { "PREREQUISITE" } else { "ANSWER" },m.answer,false) }
-    if !m.authority.is_empty() { push_section(mut out,if update { "UPDATE" } else { "AUTHORITY" },m.authority,false) }
-    if !m.additional.is_empty() && (opt.is_none() || m.additional.len() > 1) {
-        push_section(mut out,"ADDITIONAL",m.additional,true)
+    if !m.authority.is_empty() {
+        push_section(mut out,if update { "UPDATE" } else { "AUTHORITY" },m.authority,false,reg,mut opts)
     }
+    if has_additional(m,opt) {
+        push_section(mut out,"ADDITIONAL",m.additional,true,reg,mut opts)
+    }
+}
+
+priv fn Msg.to_string_inner(m: Msg, reg: PrivateRegistry, use_reg: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let update = push_msg_header(mut out,m)
+    let opts = PresentOpts { use_reg, budget: MAX_PRIVATE_TEXT }
+    let opt = m.opt_index()
+    push_opt_part(mut out,m,opt,reg,mut opts)
+    push_questions(mut out,m,update,reg,use_reg)
+    push_sections(mut out,m,update,opt,reg,mut opts)
     out.to_str() ?? ""
 }

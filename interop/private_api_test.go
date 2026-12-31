@@ -57,13 +57,13 @@ func (rd *pvText) Copy(dest dns.PrivateRdata) error {
 }
 func (rd *pvText) rawBytes() []byte { return []byte(rd.x) }
 
-func pvISBNGen() dns.PrivateRdata    { return &pvText{} }
-func pvVersionGen() dns.PrivateRdata { return &pvText{} }
-func pvAltGen() dns.PrivateRdata     { return &pvText{upper: true} }
-func pvFailGen() dns.PrivateRdata    { return &pvFail{} }
+func pvISBNGen() dns.PrivateRdata     { return &pvText{} }
+func pvVersionGen() dns.PrivateRdata  { return &pvText{} }
+func pvAltGen() dns.PrivateRdata      { return &pvText{upper: true} }
+func pvFailGen() dns.PrivateRdata     { return &pvFail{} }
 func pvZeroFailGen() dns.PrivateRdata { return &pvZeroFail{} }
-func pvExpandGen() dns.PrivateRdata  { return &pvExpand{} }
-func pvBombGen() dns.PrivateRdata    { return &pvBomb{} }
+func pvExpandGen() dns.PrivateRdata   { return &pvExpand{} }
+func pvBombGen() dns.PrivateRdata     { return &pvBomb{} }
 
 type pvFail struct{}
 
@@ -154,6 +154,78 @@ func (rd *pvBomb) Copy(dest dns.PrivateRdata) error {
 	return nil
 }
 func (rd *pvBomb) rawBytes() []byte { return append([]byte(nil), rd.x...) }
+
+// pvCustom covers the zone-text and presentation oracle codecs that are not
+// already modelled by pvText/pvExpand. It mirrors the Blood callbacks: text
+// tokens are joined with a space and trimmed, Unpack consumes either all
+// remaining bytes or one byte (pvHuge), and String can be a fixed or expanded
+// presentation independent of the canonical bytes.
+type pvCustom struct {
+	x         string
+	parseErr  string
+	unpackErr string
+	display   string
+	huge      bool
+	oneByte   bool
+}
+
+func (rd *pvCustom) Len() int { return len(rd.x) }
+func (rd *pvCustom) String() string {
+	if rd.huge {
+		return strings.Repeat("x", 40000)
+	}
+	if rd.display != "" {
+		return rd.display
+	}
+	return rd.x
+}
+func (rd *pvCustom) Parse(txt []string) error {
+	if rd.parseErr != "" {
+		return errors.New(rd.parseErr)
+	}
+	rd.x = strings.TrimSpace(strings.Join(txt, " "))
+	return nil
+}
+func (rd *pvCustom) Pack(buf []byte) (int, error) {
+	b := []byte(rd.x)
+	n := copy(buf, b)
+	if n != len(b) {
+		return n, dns.ErrBuf
+	}
+	return n, nil
+}
+func (rd *pvCustom) Unpack(buf []byte) (int, error) {
+	if rd.unpackErr != "" {
+		return 0, errors.New(rd.unpackErr)
+	}
+	if rd.oneByte {
+		if len(buf) == 0 {
+			return 0, errors.New("empty private RDATA")
+		}
+		rd.x = string(buf[:1])
+		return 1, nil
+	}
+	rd.x = string(buf)
+	return len(buf), nil
+}
+func (rd *pvCustom) Copy(dest dns.PrivateRdata) error {
+	d, ok := dest.(*pvCustom)
+	if !ok {
+		return dns.ErrRdata
+	}
+	*d = *rd
+	return nil
+}
+func (rd *pvCustom) rawBytes() []byte { return []byte(rd.x) }
+
+func pvZoneFailGen() dns.PrivateRdata { return &pvCustom{unpackErr: "private codec failed"} }
+func pvTextFailGen() dns.PrivateRdata { return &pvCustom{parseErr: "private parse failed"} }
+func pvTSmallGen() dns.PrivateRdata   { return &pvCustom{} }
+func pvTokSmallGen() dns.PrivateRdata { return &pvCustom{} }
+func pvPresFailGen() dns.PrivateRdata { return &pvCustom{display: "FAILTEXT"} }
+func pvPresCRLFGen() dns.PrivateRdata { return &pvCustom{display: "a\nb"} }
+func pvPresBigGen() dns.PrivateRdata  { return &pvCustom{display: "0123456789"} }
+func pvHugeGen() dns.PrivateRdata     { return &pvCustom{huge: true, oneByte: true} }
 
 type pvRegSpec struct {
 	name string
@@ -471,4 +543,427 @@ func TestPrivateAPIWire(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got[i], c.want)
 		}
 	}
+}
+
+// pvSpecsFor is the miekg PrivateHandle table matching a Blood oracle codec
+// profile. "none" and "empty" leave the private codes unregistered.
+func pvSpecsFor(profile string) []pvRegSpec {
+	switch profile {
+	case "none", "empty":
+		return nil
+	case "isbn", "tiny":
+		return []pvRegSpec{{name: "ISBN", code: 65280, gen: pvISBNGen}}
+	case "version":
+		return []pvRegSpec{{name: "VERSION", code: 65281, gen: pvVersionGen}}
+	case "alt":
+		return []pvRegSpec{{name: "ALT", code: 65280, gen: pvAltGen}}
+	case "fail":
+		return []pvRegSpec{{name: "FAIL", code: 65280, gen: pvZoneFailGen}}
+	case "expand":
+		return []pvRegSpec{{name: "EXPAND", code: 65280, gen: pvExpandGen}}
+	case "textfail":
+		return []pvRegSpec{{name: "TEXTFAIL", code: 65280, gen: pvTextFailGen}}
+	case "textsmall":
+		return []pvRegSpec{{name: "TSMALL", code: 65280, gen: pvTSmallGen}}
+	case "toksmall":
+		return []pvRegSpec{{name: "TOKSMALL", code: 65280, gen: pvTokSmallGen}}
+	case "presfail":
+		return []pvRegSpec{{name: "PRESFAIL", code: 65280, gen: pvPresFailGen}}
+	case "prescrlf":
+		return []pvRegSpec{{name: "CRLF", code: 65280, gen: pvPresCRLFGen}}
+	case "presbig":
+		return []pvRegSpec{{name: "BIG", code: 65280, gen: pvPresBigGen}}
+	case "presexpand":
+		return []pvRegSpec{{name: "HUGE", code: 65280, gen: pvHugeGen}}
+	default:
+		panic("unknown private profile " + profile)
+	}
+}
+
+func pvWithSpecs(specs []pvRegSpec, fn func()) {
+	pvCleanupSpecs(specs)
+	for _, s := range specs {
+		dns.PrivateHandle(s.name, s.code, s.gen)
+	}
+	defer pvCleanupSpecs(specs)
+	fn()
+}
+
+func pvHexBytes(b []byte) string { return hex.EncodeToString(b) }
+
+func pvZoneSuccessRow(t *testing.T, rr dns.RR) string {
+	t.Helper()
+	raw, err := pvCanonicalBytes(rr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("ok\t%d\t%s\t%s",
+		rr.Header().Rrtype,
+		pvHexBytes(raw),
+		pvHexBytes([]byte(rr.String())))
+}
+
+func pvZTextExpected(t *testing.T, text string, specs []pvRegSpec) (string, error) {
+	t.Helper()
+	var (
+		row string
+		err error
+	)
+	pvWithSpecs(specs, func() {
+		rr, e := dns.NewRR(text)
+		err = e
+		if e != nil {
+			row = "err\t" + pvHexBytes([]byte(e.Error()))
+		} else {
+			row = pvZoneSuccessRow(t, rr)
+		}
+	})
+	return row, err
+}
+
+func pvZonesExpected(t *testing.T, text string, specs []pvRegSpec) (string, error) {
+	t.Helper()
+	var (
+		out string
+		err error
+	)
+	pvWithSpecs(specs, func() {
+		zp := dns.NewZoneParser(strings.NewReader(text), "example.org.", "")
+		zp.SetDefaultTTL(3600)
+		var rows []string
+		for {
+			rr, ok := zp.Next()
+			if !ok {
+				break
+			}
+			rows = append(rows, pvZoneSuccessRow(t, rr))
+		}
+		err = zp.Err()
+		if err != nil {
+			rows = append(rows, "err\t"+pvHexBytes([]byte(err.Error())))
+		}
+		if len(rows) == 0 {
+			out = "none"
+		} else {
+			out = strings.Join(rows, "|")
+		}
+	})
+	return out, err
+}
+
+func pvPresentExpected(t *testing.T, wire []byte, specs []pvRegSpec) string {
+	t.Helper()
+	var out string
+	pvWithSpecs(specs, func() {
+		msg := new(dns.Msg)
+		if err := msg.Unpack(wire); err != nil {
+			t.Fatalf("miekg unpack: %v", err)
+		}
+		rrtext := "-"
+		if len(msg.Answer) > 0 {
+			rrtext = pvHexBytes([]byte(msg.Answer[0].String()))
+		}
+		out = fmt.Sprintf("ok\t%s\t%s", rrtext, pvHexBytes([]byte(msg.String())))
+	})
+	return out
+}
+
+// pvPresentFallbackExpected builds the Blood expected row for records at
+// fallback indexes printed as RFC 3597 instead of PrivateRR text. Other
+// answers keep their codec presentation.
+func pvPresentFallbackExpected(t *testing.T, wire []byte, specs []pvRegSpec, fallback map[int]bool) string {
+	t.Helper()
+	var out string
+	pvWithSpecs(specs, func() {
+		msg := new(dns.Msg)
+		if err := msg.Unpack(wire); err != nil {
+			t.Fatalf("miekg unpack: %v", err)
+		}
+		answers := make([]dns.RR, 0, len(msg.Answer))
+		for i, rr := range msg.Answer {
+			if !fallback[i] {
+				answers = append(answers, rr)
+				continue
+			}
+			raw, err := pvCanonicalBytes(rr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			answers = append(answers, &dns.RFC3597{
+				Hdr:   *rr.Header(),
+				Rdata: strings.ToLower(hex.EncodeToString(raw)),
+			})
+		}
+		expected := *msg
+		expected.Answer = answers
+		rrtext := "-"
+		if len(answers) > 0 {
+			rrtext = pvHexBytes([]byte(answers[0].String()))
+		}
+		out = fmt.Sprintf("ok\t%s\t%s", rrtext, pvHexBytes([]byte(expected.String())))
+	})
+	return out
+}
+
+func pvZTextLine(profile, text string) string {
+	return "ztext\t" + profile + "\t" + pvHexBytes([]byte(text))
+}
+
+func pvZonesLine(profile, text string) string {
+	return "zones\t" + profile + "\t" + pvHexBytes([]byte(text))
+}
+
+func pvPresentLine(profile string, wire []byte) string {
+	return "present\t" + profile + "\t" + pvHexBytes(wire)
+}
+
+func pvRunPrivateLines(t *testing.T, lines []string) []string {
+	t.Helper()
+	cmd := oracle(t, "private")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("oracle private: %s: %v", out, err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(got) != len(lines) {
+		t.Fatalf("oracle rows %d, want %d:\n%s", len(got), len(lines), out)
+	}
+	return got
+}
+
+type pvOracleCase struct {
+	name string
+	line string
+	want string
+}
+
+func pvRunPrivateCases(t *testing.T, cases []pvOracleCase) []string {
+	t.Helper()
+	lines := make([]string, 0, len(cases))
+	for _, c := range cases {
+		lines = append(lines, c.line)
+	}
+	got := pvRunPrivateLines(t, lines)
+	for i, c := range cases {
+		if got[i] != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got[i], c.want)
+		}
+	}
+	return got
+}
+
+func pvDecodeErrorRow(t *testing.T, row string) string {
+	t.Helper()
+	if !strings.HasPrefix(row, "err\t") {
+		t.Fatalf("row %q is not an err row", row)
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(row, "err\t"))
+	if err != nil {
+		t.Fatalf("err row hex: %v", err)
+	}
+	return string(b)
+}
+
+func TestPrivateAPIZoneText(t *testing.T) {
+	type zTextCase struct {
+		name    string
+		profile string
+		text    string
+		goErr   bool
+	}
+	direct := []zTextCase{
+		{name: "isbn-space", profile: "isbn", text: "a. ISBN x y\n"},
+		{name: "isbn-lower-mnemonic", profile: "isbn", text: "a. isbn x\n"},
+		{name: "isbn-ttl-class", profile: "isbn", text: "a. 60 CH ISBN x\n"},
+		{name: "isbn-class-ttl", profile: "isbn", text: "a. IN 30 ISBN x\n"},
+		{name: "isbn-numeric-type-rfc", profile: "isbn", text: "a. TYPE65280 \\# 2 6869\n"},
+		{name: "isbn-rfc", profile: "isbn", text: "a. ISBN \\# 1 61\n"},
+		{name: "isbn-tokens-comments-parens", profile: "isbn", text: "a. ISBN ( \"hello world\" ; c\n next ) ; tail\n"},
+		{name: "isbn-empty-spaces", profile: "isbn", text: "a. ISBN   \n"},
+		{name: "isbn-empty-comment", profile: "isbn", text: "a. ISBN ; c\n"},
+		{name: "isbn-empty-parens", profile: "isbn", text: "a. ISBN ( )\n"},
+		{name: "isbn-rfc-zero", profile: "isbn", text: "a. ISBN \\# 0\n"},
+		{name: "none-registered-mnemonic", profile: "none", text: "a. ISBN x\n", goErr: true},
+		{name: "none-numeric-rfc", profile: "none", text: "a. TYPE65280 \\# 2 6869\n"},
+		{name: "empty-numeric-rfc", profile: "empty", text: "a. TYPE65280 \\# 2 6869\n"},
+		{name: "unregistered-other-code", profile: "isbn", text: "a. TYPE65281 \\# 2 0102\n"},
+		{name: "isbn-no-rdata", profile: "isbn", text: "a. ISBN\n", goErr: true},
+		{name: "fail-rfc-zero-skips-callback", profile: "fail", text: "a. FAIL \\# 0\n"},
+		{name: "fail-text-uses-from-text", profile: "fail", text: "a. FAIL x\n"},
+		{name: "fail-rfc-from-wire", profile: "fail", text: "a. FAIL \\# 1 61\n", goErr: true},
+		{name: "textfail-callback", profile: "textfail", text: "a. TEXTFAIL x\n", goErr: true},
+		{name: "textsmall-at-bounds", profile: "textsmall", text: "a. TSMALL abcd\n"},
+		{name: "toksmall-single-token", profile: "toksmall", text: "a. TOKSMALL one\n"},
+	}
+	var cases []pvOracleCase
+	for _, tc := range direct {
+		want, err := pvZTextExpected(t, tc.text, pvSpecsFor(tc.profile))
+		if (err != nil) != tc.goErr {
+			t.Fatalf("%s: Go err=%v, want error=%v", tc.name, err, tc.goErr)
+		}
+		cases = append(cases, pvOracleCase{name: tc.name, line: pvZTextLine(tc.profile, tc.text), want: want})
+	}
+	pvRunPrivateCases(t, cases)
+
+	// Deliberate safety divergences: miekg accepts over-bound text/RDATA;
+	// Blood reports a typed ParseError naming the bound.
+	type boundCase struct {
+		name    string
+		profile string
+		text    string
+		cause   string
+		raw     string
+	}
+	bounds := []boundCase{
+		{name: "tiny-text-output", profile: "tiny", text: "a. ISBN abcde\n", cause: "private RDATA exceeds max_rdata", raw: "abcde"},
+		{name: "tiny-rfc-input", profile: "tiny", text: "a. ISBN \\# 5 6162636465\n", cause: "private RDATA exceeds max_rdata", raw: "abcde"},
+		{name: "expand-rfc-output", profile: "expand", text: "a. EXPAND \\# 1 61\n", cause: "private RDATA exceeds max_rdata", raw: "\x01\x02\x03\x04\x05\x06"},
+		{name: "textsmall-text", profile: "textsmall", text: "a. TSMALL abcde\n", cause: "private RDATA exceeds max_text", raw: "abcde"},
+		{name: "toksmall-tokens", profile: "toksmall", text: "a. TOKSMALL one two\n", cause: "private RDATA exceeds max_tokens", raw: "one two"},
+	}
+	var boundLines []string
+	for _, bc := range bounds {
+		goRow, goErr := pvZTextExpected(t, bc.text, pvSpecsFor(bc.profile))
+		if goErr != nil || !strings.HasPrefix(goRow, "ok\t") {
+			t.Fatalf("%s: miekg did not accept over-bound record: row=%q err=%v", bc.name, goRow, goErr)
+		}
+		fields := strings.Split(goRow, "\t")
+		if len(fields) != 4 || fields[2] != pvHexBytes([]byte(bc.raw)) {
+			t.Fatalf("%s: miekg canonical %q, want %s (row %q)", bc.name, fields[2], pvHexBytes([]byte(bc.raw)), goRow)
+		}
+		boundLines = append(boundLines, pvZTextLine(bc.profile, bc.text))
+	}
+	boundGot := pvRunPrivateLines(t, boundLines)
+	for i, bc := range bounds {
+		msg := pvDecodeErrorRow(t, boundGot[i])
+		if !strings.Contains(msg, bc.cause) {
+			t.Errorf("%s: Blood error %q lacks cause %q", bc.name, msg, bc.cause)
+		}
+	}
+
+	// ZoneParser direct comparison: $TTL, explicit TTLs, $GENERATE, relative
+	// origin, parentheses/comments, a later parse error, and zero-length RFC
+	// skipping the codec in both implementations.
+	type zonesCase struct {
+		name    string
+		profile string
+		text    string
+		goErr   bool
+	}
+	directZones := []zonesCase{
+		{name: "zones-ttl-two", profile: "isbn", text: "$TTL 30\na. ISBN x\nb. 40 ISBN y\n"},
+		{name: "zones-generate", profile: "isbn", text: "$TTL 30\na. ISBN x\n$GENERATE 1-2 h$ ISBN g$\n"},
+		{name: "zones-relative-parens", profile: "isbn", text: "$TTL 60\n@ ISBN ( one\n two ) ; c\n"},
+		{name: "zones-error-second", profile: "isbn", text: "$TTL 30\na. ISBN x\nb. ISBN\n", goErr: true},
+		{name: "zones-fail-zero-skip", profile: "fail", text: "$TTL 30\na. FAIL \\# 0\n"},
+		{name: "zones-none-rfc", profile: "none", text: "$TTL 30\na. TYPE65280 \\# 2 6869\n"},
+	}
+	var zoneCases []pvOracleCase
+	for _, tc := range directZones {
+		want, err := pvZonesExpected(t, tc.text, pvSpecsFor(tc.profile))
+		if (err != nil) != tc.goErr {
+			t.Fatalf("%s: Go err=%v, want error=%v", tc.name, err, tc.goErr)
+		}
+		zoneCases = append(zoneCases, pvOracleCase{name: tc.name, line: pvZonesLine(tc.profile, tc.text), want: want})
+	}
+	pvRunPrivateCases(t, zoneCases)
+
+	// ZoneParser bound divergence: the first record matches, the second is
+	// refused by Blood after from_text while miekg parses both.
+	boundText := "$TTL 30\na. ISBN ok\nb. ISBN abcde\n"
+	specs := pvSpecsFor("tiny")
+	goAll, goErr := pvZonesExpected(t, boundText, specs)
+	if goErr != nil || strings.Count(goAll, "|") != 1 {
+		t.Fatalf("zones bound: miekg expected two accepted records, got %q err=%v", goAll, goErr)
+	}
+	goFirst, _ := pvZonesExpected(t, "$TTL 30\na. ISBN ok\n", specs)
+	gotZoneBound := pvRunPrivateLines(t, []string{pvZonesLine("tiny", boundText)})[0]
+	parts := strings.Split(gotZoneBound, "|")
+	if len(parts) != 2 {
+		t.Fatalf("zones bound: got %q, want two rows", gotZoneBound)
+	}
+	if parts[0] != goFirst {
+		t.Errorf("zones bound first row:\n got %q\nwant %q", parts[0], goFirst)
+	}
+	if msg := pvDecodeErrorRow(t, parts[1]); !strings.Contains(msg, "private RDATA exceeds max_rdata") {
+		t.Errorf("zones bound second error %q lacks max_rdata cause", msg)
+	}
+}
+
+func pvWireQType(t *testing.T, qtype, code uint16, rdata []byte) []byte {
+	t.Helper()
+	m := new(dns.Msg)
+	m.Id = 9
+	m.Question = []dns.Question{{Name: "example.org.", Qtype: qtype, Qclass: dns.ClassINET}}
+	m.Answer = []dns.RR{&dns.RFC3597{
+		Hdr:   dns.RR_Header{Name: ".", Rrtype: code, Class: dns.ClassINET, Ttl: 0},
+		Rdata: strings.ToLower(hex.EncodeToString(rdata)),
+	}}
+	wire, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func TestPrivateAPIPresentation(t *testing.T) {
+	lower := pvWire(t, 65280, []byte("abc"))
+	versionWire := pvWire(t, 65281, []byte("v1"))
+	questionWire := pvWireQType(t, 65280, 65280, []byte("abc"))
+	oneByte := pvWire(t, 65280, []byte("a"))
+
+	type directCase struct {
+		name    string
+		profile string
+		wire    []byte
+		specs   []pvRegSpec
+	}
+	direct := []directCase{
+		{name: "none-ordinary", profile: "none", wire: lower, specs: nil},
+		{name: "empty-ordinary", profile: "empty", wire: lower, specs: nil},
+		{name: "isbn", profile: "isbn", wire: lower, specs: pvSpecsFor("isbn")},
+		{name: "isbn-question-mnemonic", profile: "isbn", wire: questionWire, specs: pvSpecsFor("isbn")},
+		{name: "version", profile: "version", wire: versionWire, specs: pvSpecsFor("version")},
+		{name: "alt", profile: "alt", wire: lower, specs: pvSpecsFor("alt")},
+	}
+	var cases []pvOracleCase
+	for _, tc := range direct {
+		cases = append(cases, pvOracleCase{
+			name: tc.name,
+			line: pvPresentLine(tc.profile, tc.wire),
+			want: pvPresentExpected(t, tc.wire, tc.specs),
+		})
+	}
+	pvRunPrivateCases(t, cases)
+
+	// Presentation fallbacks are Blood safety behavior: failing to_text,
+	// output over max_text, raw CR/LF, and the shared 65535-octet message
+	// budget all print RFC 3597 instead of the codec's text. miekg prints the
+	// codec text unconditionally, so check the cause and the exact fallback
+	// presentation against a generic RFC 3597 substitution.
+	type fallbackCase struct {
+		name     string
+		profile  string
+		wire     []byte
+		specs    []pvRegSpec
+		fallback map[int]bool
+	}
+	twoAnswers := pvOneByteAnswers(65280, 2)
+	fallbacks := []fallbackCase{
+		{name: "presfail", profile: "presfail", wire: lower, specs: pvSpecsFor("presfail"), fallback: map[int]bool{0: true}},
+		{name: "presbig-max-text", profile: "presbig", wire: oneByte, specs: pvSpecsFor("presbig"), fallback: map[int]bool{0: true}},
+		{name: "prescrlf-raw-newline", profile: "prescrlf", wire: lower, specs: pvSpecsFor("prescrlf"), fallback: map[int]bool{0: true}},
+		{name: "presexpand-shared-budget", profile: "presexpand", wire: twoAnswers, specs: pvSpecsFor("presexpand"), fallback: map[int]bool{1: true}},
+	}
+	var fbCases []pvOracleCase
+	for _, fc := range fallbacks {
+		want := pvPresentFallbackExpected(t, fc.wire, fc.specs, fc.fallback)
+		actual := pvPresentExpected(t, fc.wire, fc.specs)
+		if actual == want {
+			t.Fatalf("%s: miekg output unexpectedly equals Blood fallback", fc.name)
+		}
+		fbCases = append(fbCases, pvOracleCase{name: fc.name, line: pvPresentLine(fc.profile, fc.wire), want: want})
+	}
+	pvRunPrivateCases(t, fbCases)
 }
