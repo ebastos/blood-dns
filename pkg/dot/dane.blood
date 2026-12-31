@@ -1,0 +1,37 @@
+namespace dns
+
+// DANE certificate associations (RFC 6698, RFC 8162) in the TLS-aware
+// `dns.dot` tier, where certificates can be parsed with `tls.Cert.parse`.
+// The pure `dns` tier keeps the owner-name builders and `DaneError`.
+
+// The bytes a matching type associates with a certificate: the full DER
+// certificate (selector 0) or its SubjectPublicKeyInfo (selector 1),
+// either verbatim (matching 0) or hashed with SHA-256 (1) or SHA-512 (2).
+priv fn dane_association_bytes(selector: u8, matching_type: u8, der: [u8]) -> Vec<u8>
+    fails { DaneError, tls.CertRejected } {
+    if selector > 1 || matching_type > 2 { fail DaneError.Selector }
+    let cert = tls.Cert.parse(der)?
+    let off = cert.spki.off.to_u64()
+    let len = cert.spki.len.to_u64()
+    if off > der.len() || len > der.len() - off {
+        fail tls.CertRejected { fault: tls.CertError.BadEncoding, depth: 0 }
+    }
+    let data: [u8] = if selector == 0 { der } else { der[off..off+len] }
+    if matching_type == 0 { return data.to_vec() }
+    if matching_type == 1 { return std.crypto.sha256(data)[..].to_vec() }
+    std.crypto.sha512(data)[..].to_vec()
+}
+
+/// miekg `CertificateToDANE`: the certificate association in lower-case
+/// hex. `selector` 0 is the whole DER certificate and 1 its
+/// SubjectPublicKeyInfo; `matching_type` 0 copies the bytes, 1 hashes them
+/// with SHA-256 and 2 with SHA-512. The DER is parsed with
+/// `tls.Cert.parse`, so malformed DER and certificates outside its webpki
+/// profile fail `tls.CertRejected`; any other selector or matching type
+/// fails `DaneError.Selector` before parsing. No chain, validity-period,
+/// key-usage or name check is done here.
+pub fn certificate_to_dane(selector: u8, matching_type: u8, der: [u8]) -> str
+    fails { DaneError, tls.CertRejected } {
+    let bytes = dane_association_bytes(selector,matching_type,der)?
+    std.enc.hex_str(bytes.view_of())
+}

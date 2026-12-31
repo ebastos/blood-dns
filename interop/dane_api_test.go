@@ -1,6 +1,7 @@
 package interop
 
 import (
+	"crypto/x509"
 	"encoding/hex"
 	"math/rand"
 	"strconv"
@@ -228,5 +229,135 @@ func TestDaneNames(t *testing.T) {
 		if row != sWant[j] {
 			t.Errorf("%s\n want %q\n  got %q", sLines[j], sWant[j], row)
 		}
+	}
+}
+
+// Fixed certificates for the certificate-association comparison: the
+// pinned dot test PKI leaf and CA root, plus a leaf-shaped certificate
+// with an unknown critical extension (outside tls.Cert.parse's webpki
+// profile, but accepted by Go's x509.ParseCertificate).
+const (
+	daneLeafDERHex     = "3082017930820120a00302010202131ce706c2d5915f534f075408991be9d9a8d83a300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f742e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa34d304b301c0603551d1104153013820b646f742e6578616d706c6587047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203470030440220771caf1a78400410dc5fed9b32ad26e3371f1e8cf5686dc2a8012d38e06e875b02207ebb7bce77dc958455acdd8e2f3a7010a0e02137edeff87f14c09c9438a58ffd"
+	daneRootDERHex     = "3082017130820116a003020102021401d32790d7bb06dd97edd5e610998596cf43e98d300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f7420746573742063613059301306072a8648ce3d020106082a8648ce3d030107034200040f5305b264fc2c84364cd78dfda055837caf50b1a53d4f4b3c6106f1a5b8989c609f2301bfeb981c0fc84bf3743e3c8b92fb5471bf192a8e58b1fa425a6fa945a3423040301d0603551d0e041604140d4102844b6c40cccd6a1818ac67f107564e14d6300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020349003046022100c296cee8edc6c04afadd5eb87fb8b40fb7e72eac6030e271bb747f763002917a02210091745757b617cce60c3f6079f9609b50193a663bbda8c8ad80a5a51037334e09"
+	daneCriticalDERHex = "308201783082011fa00302010202081234567890abcdef300a06082a8648ce3d040302301d311b301906035504030c1264616e6520637269746963616c2074657374301e170d3236313233303030303030305a170d3436313232353030303030305a301d311b301906035504030c1264616e6520637269746963616c20746573743059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa349304730090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301806042a0304050101ff040d637269746963616c2d74657374300a06082a8648ce3d040302034700304402204a1f1eef1659e6dfb361c1197de6c965bb91e2d0718b88ce97196f2498e24926022014ceec8d3d0e79dd64c8a3c793cc45700cc9872f52d51c4dc0ef0ce4a58a8cc9"
+)
+
+func daneHexBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func daneCertLine(selector, matching uint8, der []byte) string {
+	return "cert\t" + strconv.Itoa(int(selector)) + "\t" + strconv.Itoa(int(matching)) + "\t" + hex.EncodeToString(der)
+}
+
+func daneGoCert(t *testing.T, der []byte) *x509.Certificate {
+	t.Helper()
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("Go x509.ParseCertificate: %v", err)
+	}
+	return c
+}
+
+// TestDaneCertificates compares dns.certificate_to_dane with miekg's
+// CertificateToDANE (given the Go x509.ParseCertificate of the same DER)
+// over fixed certificates for both selectors and all three matching
+// types. Where the two parsers disagree (the webpki profile is stricter
+// than Go's parser) the bucket checks the cause.
+func TestDaneCertificates(t *testing.T) {
+	leafDER := daneHexBytes(t, daneLeafDERHex)
+	rootDER := daneHexBytes(t, daneRootDERHex)
+	// Pin the fixtures and one golden association so a changed fixture
+	// cannot silently weaken the comparison.
+	if got, err := dns.CertificateToDANE(0, 1, daneGoCert(t, leafDER)); err != nil || got != "9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70" {
+		t.Fatalf("leaf SHA-256 association = %q, %v", got, err)
+	}
+	if got, err := dns.CertificateToDANE(1, 1, daneGoCert(t, rootDER)); err != nil || got != "7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec" {
+		t.Fatalf("root SPKI SHA-256 association = %q, %v", got, err)
+	}
+
+	fixed := []struct {
+		name string
+		der  []byte
+	}{{"leaf", leafDER}, {"ca", rootDER}}
+	var lines, want []string
+	for _, fc := range fixed {
+		cert := daneGoCert(t, fc.der)
+		for _, selector := range []uint8{0, 1} {
+			for _, matching := range []uint8{0, 1, 2} {
+				assoc, err := dns.CertificateToDANE(selector, matching, cert)
+				if err != nil {
+					t.Fatalf("%s selector %d matching %d: %v", fc.name, selector, matching, err)
+				}
+				lines = append(lines, daneCertLine(selector, matching, fc.der))
+				want = append(want, "ok\t"+assoc)
+			}
+		}
+	}
+	for j, row := range runDaneAPI(t, lines) {
+		if row != want[j] {
+			t.Errorf("%s\n want %q\n  got %q", lines[j], want[j], row)
+		}
+	}
+
+	// Out-of-range selector or matching type: both refuse with miekg's
+	// error text; Go returns an empty association with the error.
+	leaf := daneGoCert(t, leafDER)
+	var badLines []string
+	for _, selector := range []uint8{2, 3, 255} {
+		assoc, err := dns.CertificateToDANE(selector, 0, leaf)
+		if err == nil || assoc != "" || err.Error() != "dns: bad MatchingType or Selector" {
+			t.Fatalf("Go selector %d = %q, %v", selector, assoc, err)
+		}
+		badLines = append(badLines, daneCertLine(selector, 0, leafDER))
+	}
+	for _, matching := range []uint8{3, 4, 255} {
+		assoc, err := dns.CertificateToDANE(0, matching, leaf)
+		if err == nil || assoc != "" || err.Error() != "dns: bad MatchingType or Selector" {
+			t.Fatalf("Go matching %d = %q, %v", matching, assoc, err)
+		}
+		badLines = append(badLines, daneCertLine(0, matching, leafDER))
+	}
+	for j, row := range runDaneAPI(t, badLines) {
+		if row != daneErr("dns: bad MatchingType or Selector") {
+			t.Errorf("%s: got %q", badLines[j], row)
+		}
+	}
+
+	// Malformed DER is refused by both; Blood reports the typed parse
+	// refusal instead of Go's prose parse error.
+	var malformedLines []string
+	for _, der := range [][]byte{{}, leafDER[:10], []byte("not a certificate")} {
+		if _, err := x509.ParseCertificate(der); err == nil {
+			t.Fatalf("Go accepted malformed DER %x", der)
+		}
+		malformedLines = append(malformedLines, daneCertLine(0, 0, der))
+	}
+	for j, row := range runDaneAPI(t, malformedLines) {
+		if row != "reject\tCertError.BadEncoding\t0" {
+			t.Errorf("%s: got %q", malformedLines[j], row)
+		}
+	}
+
+	// Divergence bucket: a critical extension tls.Cert.parse does not
+	// know is refused as UnknownCriticalExtension, while Go's parser
+	// accepts the certificate and miekg hashes it.
+	criticalDER := daneHexBytes(t, daneCriticalDERHex)
+	critical := daneGoCert(t, criticalDER)
+	if len(critical.UnhandledCriticalExtensions) != 1 {
+		t.Fatalf("fixed critical-extension certificate has %d unhandled critical extensions", len(critical.UnhandledCriticalExtensions))
+	}
+	assoc, err := dns.CertificateToDANE(0, 1, critical)
+	if err != nil {
+		t.Fatalf("Go CertificateToDANE on critical-extension certificate: %v", err)
+	}
+	line := daneCertLine(0, 1, criticalDER)
+	if row := runDaneAPI(t, []string{line})[0]; row != "reject\tCertError.UnknownCriticalExtension\t0" {
+		t.Errorf("critical extension: Go accepted (%s), Blood got %q", assoc, row)
 	}
 }

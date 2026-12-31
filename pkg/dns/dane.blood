@@ -69,7 +69,8 @@ pub fn tlsa_name(name: str, service: str, network: str) -> str fails { DaneError
 
 /// miekg `SMIMEAName`: the first 28 octets of SHA-256 of `email` in
 /// lower-case hex, then `._smimecert.<domain>`. The domain is kept
-/// verbatim, relative or not, and the email is hashed byte for byte.
+/// verbatim, relative or not, and the email is hashed byte for byte;
+/// callers following RFC 8162 pass only the mailbox local-part here.
 pub fn smimea_name(email: str, domain: str) -> str {
     let digest = std.crypto.sha256(email)
     "${std.enc.hex_str(digest[0..28])}._smimecert.${domain}"

@@ -5,8 +5,12 @@ namespace oracle
 //
 //   tlsa\t<hex name>\t<hex service>\t<hex network>
 //   smimea\t<hex email>\t<hex domain>
+//   cert\t<decimal selector>\t<decimal matching type>\t<hex DER>
 //
-// Out: "ok\t<hex result>" or "err\t<DaneError text>".
+// Out: "ok\t<hex result>" (for tlsa/smimea the result text in hex; for
+// cert the association is already lower-case hex), "err\t<DaneError
+// text>", or "reject\t<shown CertError>\t<depth>", e.g.
+// "reject\tCertError.BadEncoding\t0".
 
 priv fn dane_err_text(e: dns.DaneError) -> str { e.to_string() }
 
@@ -16,22 +20,47 @@ priv fn dane_out_text(s: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn dane_case(f: Vec<str>) -> str fails { dns.DaneError, std.Malformed } {
+priv fn dane_u8(s: str) -> u8 fails { std.Malformed, std.Overflow } {
+    let n = num(s)?
+    if n > 255 { fail std.Overflow {} }
+    n.to_u8()
+}
+
+priv fn dane_tlsa_case(f: Vec<str>) -> str fails { dns.DaneError, std.Malformed } {
+    if f.len() < 4 { fail std.Malformed { at: 0 } }
+    let r = dns.tlsa_name(hex_text(f[1])?,hex_text(f[2])?,hex_text(f[3])?)?
+    "ok\t${dane_out_text(r)}"
+}
+
+priv fn dane_smimea_case(f: Vec<str>) -> str fails { std.Malformed } {
+    if f.len() < 3 { fail std.Malformed { at: 0 } }
+    let r = dns.smimea_name(hex_text(f[1])?,hex_text(f[2])?)
+    "ok\t${dane_out_text(r)}"
+}
+
+priv fn dane_cert_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, std.Malformed, std.Overflow } {
+    if f.len() < 4 { fail std.Malformed { at: 0 } }
+    let selector = dane_u8(f[1])?
+    let matching = dane_u8(f[2])?
+    let der = std.enc.hex_decode_vec(f[3])?
+    let r = dns.certificate_to_dane(selector,matching,der.view_of())?
+    "ok\t${r}"
+}
+
+priv fn dane_case(f: Vec<str>) -> str fails { dns.DaneError, tls.CertRejected, std.Malformed, std.Overflow } {
     let cmd = f[0].clone()
     if cmd == "tlsa" {
-        if f.len() < 4 { fail std.Malformed { at: 0 } }
-        let r = dns.tlsa_name(hex_text(f[1])?,hex_text(f[2])?,hex_text(f[3])?)?
-        "ok\t${dane_out_text(r)}"
+        dane_tlsa_case(f)?
     } else if cmd == "smimea" {
-        if f.len() < 3 { fail std.Malformed { at: 0 } }
-        let r = dns.smimea_name(hex_text(f[1])?,hex_text(f[2])?)
-        "ok\t${dane_out_text(r)}"
+        dane_smimea_case(f)?
+    } else if cmd == "cert" {
+        dane_cert_case(f)?
     } else {
         fail std.Malformed { at: 0 }
     }
 }
 
-priv fn dane_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn dane_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(4194304)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
@@ -40,6 +69,7 @@ priv fn dane_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malforme
             dns.DaneError.Port => "err\t${dane_err_text(.Port)}",
             dns.DaneError.Selector => "err\t${dane_err_text(.Selector)}",
             dns.DaneError.Sig => "err\t${dane_err_text(.Sig)}",
+            tls.CertRejected { fault, depth } => "reject\t${fault}\t${depth}",
             e => fail e,
         }
         out.push_str(row)

@@ -571,16 +571,34 @@ declare, or a not-ported row without a reason fails the suite. See
   DNSKEY keys, unsigned fields, the validity period's ends, 257 or more
   records).
 - DANE (RFC 6698, RFC 8162): `dns.tlsa_name(name, service, network)` and
-  `dns.smimea_name(email, domain)` (miekg `TLSAName`, `SMIMEAName`).
-  `tlsa_name` requires a fully qualified `name` (`.Fqdn`) and a decimal
-  port `0`..`65535` (`.Port`), preserving the case of `name` and the
-  `network` string verbatim in `_<port>._<network>.<name>`. Leading
-  `+`, leading zeros, a sign alone and an empty service follow Go's
-  `net.LookupPort` numeric parser. Named services are not looked up and
-  fail `.Port`, where Go reads the system service database; `network` is
-  not validated on the numeric path, as in Go. `smimea_name` is the first
-  28 octets of SHA-256 of `email` in lower-case hex, then
-  `._smimecert.<domain>`, with `domain` kept verbatim and no FQDN check.
+  `dns.smimea_name(email, domain)` (miekg `TLSAName`, `SMIMEAName`), in
+  the `dns` tier. `tlsa_name` requires a fully qualified `name`
+  (`.Fqdn`) and a decimal port `0`..`65535` (`.Port`), preserving the
+  case of `name` and the `network` string verbatim in
+  `_<port>._<network>.<name>`. Leading `+`, leading zeros, a sign alone
+  and an empty service follow Go's `net.LookupPort` numeric parser. Named
+  services are not looked up and fail `.Port`, where Go reads the system
+  service database; `network` is not validated on the numeric path, as
+  in Go. `smimea_name` is the first 28 octets of SHA-256 of `email` in
+  lower-case hex, then `._smimecert.<domain>`, with `domain` kept verbatim
+  and no FQDN check. Callers following RFC 8162 pass only the mailbox
+  local-part as `email`; like miekg's `SMIMEAName`, `smimea_name` hashes
+  the whole supplied argument verbatim.
+  `dns.certificate_to_dane(selector, matching_type, der)` (miekg
+  `CertificateToDANE`, in the `dns.dot` tier) parses the DER certificate
+  with `tls.Cert.parse` and returns the association in lower-case hex:
+  selector 0 is the whole DER certificate and selector 1 its
+  SubjectPublicKeyInfo (`tls.Cert`'s `spki` span); matching type 0 copies
+  the bytes, 1 hashes them with SHA-256 and 2 with SHA-512. Any other
+  selector or matching type fails `dns.DaneError.Selector` with miekg's
+  error text before the DER is parsed. Malformed DER and certificates
+  `tls.Cert.parse` refuses fail `tls.CertRejected`: its webpki profile is
+  stricter than Go's `x509.ParseCertificate`, so (for example) an unknown
+  critical extension, an X.509 v1 certificate or a SHA-1 signature is
+  refused where Go and miekg's `CertificateToDANE` (which takes an
+  already parsed `*x509.Certificate`) accept it; `TestDaneCertificates`
+  pins the unknown-critical-extension case and its cause. No chain
+  validation, validity-period check, key-usage or name check is implied.
   `dns.DaneError` prints miekg's wording, including `ErrFqdn` and
   `ErrSig`.
 - `dns.normalize_name(name)` validates a presentation name and returns its
@@ -1900,9 +1918,9 @@ Certificate associations (RFC 6698, RFC 8162), in the `dns` (names) and
 
 | miekg                          | Blood                                 |
 | ------------------------------ | ------------------------------------- |
-| `TLSA.Sign`, `Verify`,         | blocked: no X.509 access yet          |
-| `SMIMEA.Sign`, `Verify`,       |                                       |
-| `CertificateToDANE`            |                                       |
+| `TLSA.Sign`, `Verify`          | not ported: adapter pending           |
+| `SMIMEA.Sign`, `Verify`        | not ported: adapter pending           |
+| `CertificateToDANE`            | `dns.certificate_to_dane(selector, matching_type, der)` |
 | `TLSAName`                     | `dns.tlsa_name(name, service, network)` |
 | `SMIMEAName`                   | `dns.smimea_name(email, domain)`      |
 

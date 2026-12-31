@@ -1,0 +1,77 @@
+namespace dns
+
+// Golden certificate associations for the pinned dot test PKI (leaf and
+// root) and a certificate with an unknown critical extension. The expected
+// selector 1 bytes are the DER SubjectPublicKeyInfo and the hashes are
+// SHA-256/SHA-512 of the DER and SPKI; interop/dane_api_test.go compares
+// the same certificates with miekg's CertificateToDANE.
+
+priv const DANE_LEAF_DER_HEX: str = "3082017930820120a00302010202131ce706c2d5915f534f075408991be9d9a8d83a300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f742e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa34d304b301c0603551d1104153013820b646f742e6578616d706c6587047f00000130090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203470030440220771caf1a78400410dc5fed9b32ad26e3371f1e8cf5686dc2a8012d38e06e875b02207ebb7bce77dc958455acdd8e2f3a7010a0e02137edeff87f14c09c9438a58ffd"
+priv const DANE_ROOT_DER_HEX: str = "3082017130820116a003020102021401d32790d7bb06dd97edd5e610998596cf43e98d300a06082a8648ce3d04030230163114301206035504030c0b646f742074657374206361301e170d3236313233303231353231365a170d3436313232353231353231365a30163114301206035504030c0b646f7420746573742063613059301306072a8648ce3d020106082a8648ce3d030107034200040f5305b264fc2c84364cd78dfda055837caf50b1a53d4f4b3c6106f1a5b8989c609f2301bfeb981c0fc84bf3743e3c8b92fb5471bf192a8e58b1fa425a6fa945a3423040301d0603551d0e041604140d4102844b6c40cccd6a1818ac67f107564e14d6300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300a06082a8648ce3d0403020349003046022100c296cee8edc6c04afadd5eb87fb8b40fb7e72eac6030e271bb747f763002917a02210091745757b617cce60c3f6079f9609b50193a663bbda8c8ad80a5a51037334e09"
+priv const DANE_CRITICAL_DER_HEX: str = "308201783082011fa00302010202081234567890abcdef300a06082a8648ce3d040302301d311b301906035504030c1264616e6520637269746963616c2074657374301e170d3236313233303030303030305a170d3436313232353030303030305a301d311b301906035504030c1264616e6520637269746963616c20746573743059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055aa349304730090603551d1304023000300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301806042a0304050101ff040d637269746963616c2d74657374300a06082a8648ce3d040302034700304402204a1f1eef1659e6dfb361c1197de6c965bb91e2d0718b88ce97196f2498e24926022014ceec8d3d0e79dd64c8a3c793cc45700cc9872f52d51c4dc0ef0ce4a58a8cc9"
+
+priv fn cert_dane(selector: u8, matching_type: u8, der: [u8]) -> str {
+    try { certificate_to_dane(selector,matching_type,der)? } catch {
+        DaneError.Fqdn => "dns Fqdn",
+        DaneError.Port => "dns Port",
+        DaneError.Selector => "dns Selector",
+        DaneError.Sig => "dns Sig",
+        tls.CertRejected { fault, depth } => "tls ${fault} ${depth}",
+    }
+}
+
+test "certificate_to_dane encodes the full DER and SPKI with each matching type" {
+    let der = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = der.view_of()
+    assert cert_dane(0,0,bytes) == DANE_LEAF_DER_HEX
+    assert cert_dane(0,1,bytes) == "9e5f1b329983db11561c04e2636a35d31a0fb2d7de3bd1112424266fc05bcc70"
+    assert cert_dane(0,2,bytes) == "fad1b46ef57bb3e0cceec5ba02cc214bad53d78eef2ce2d48c5122459ebcc1de0d48cef8aa8ecae48cbafc8959ea537f9ee2fceda248ba35c7818fc099c12e22"
+    // Selector 1 is the DER SubjectPublicKeyInfo of the certificate.
+    assert cert_dane(1,0,bytes) == "3059301306072a8648ce3d020106082a8648ce3d030107034200044d2abe2a6590158f2105da9f8f490dd9b1297fcf3a8ad7300e640f9c2486737d15fe7abfba37e7c31cf5e50daef00aef8be60f7cf56cc936e2cfb0e4124f055a"
+    assert cert_dane(1,1,bytes) == "733582467f8cea23d36564b3c01eaa8491e93d4fd9f66d11f7b2eb5f1fc1786c"
+    assert cert_dane(1,2,bytes) == "d62379aadbafa9458a3611e35f9e2469a1097d2c1aea4d29c7df4ce8b12aa0dbd2058db470753b7ebbe9e37aaca7e4a116d6898e537935f68cbae3dae8ffad6d"
+    // The helper does not change the array it was given.
+    assert std.enc.hex_str(bytes) == DANE_LEAF_DER_HEX
+}
+
+test "certificate_to_dane accepts a self-signed CA certificate" {
+    let der = std.enc.hex_decode_vec(DANE_ROOT_DER_HEX)?
+    let bytes = der.view_of()
+    assert cert_dane(0,1,bytes) == "340ee56d60dcd31e12698c7d8549ab6d285d7ead757992cbd5da561f423d1f9b"
+    assert cert_dane(0,2,bytes) == "4d68a4dedfeacd462d2b809cc81847fbe792b8feddae9806ba134fb65e92f3e59cbfc33133e6167d4137b87637e8b78edf758b91d986d8dc15db7b7c51f62a75"
+    assert cert_dane(1,0,bytes) == "3059301306072a8648ce3d020106082a8648ce3d030107034200040f5305b264fc2c84364cd78dfda055837caf50b1a53d4f4b3c6106f1a5b8989c609f2301bfeb981c0fc84bf3743e3c8b92fb5471bf192a8e58b1fa425a6fa945"
+    assert cert_dane(1,1,bytes) == "7230cce8a5d2d0fe70e99ae5c6cd0f6da6226fb64ca2c34637a16d409aeda2ec"
+    assert cert_dane(1,2,bytes) == "e1eade3d25c18c69389d627835d58899fb098b08e9f16b57eb08423dd9cc3393c845e0ce2e6f014309605b4010af9ecdd0ed0a0c15c9c200c72246adb5528309"
+}
+
+test "certificate_to_dane rejects unknown selectors and matching types first" {
+    let der = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = der.view_of()
+    for sel in [2u8, 3u8, 255u8] {
+        assert cert_dane(sel,0,bytes) == "dns Selector"
+        assert cert_dane(sel,2,bytes) == "dns Selector"
+    }
+    for mt in [3u8, 4u8, 255u8] {
+        assert cert_dane(0,mt,bytes) == "dns Selector"
+        assert cert_dane(1,mt,bytes) == "dns Selector"
+    }
+    // Selector and matching type are checked before the DER is parsed.
+    let empty: [u8] = []
+    assert cert_dane(2,0,empty) == "dns Selector"
+    assert cert_dane(0,3,empty) == "dns Selector"
+    assert cert_dane(9,9,empty) == "dns Selector"
+}
+
+test "certificate_to_dane turns malformed DER into BadEncoding" {
+    let der = std.enc.hex_decode_vec(DANE_LEAF_DER_HEX)?
+    let bytes = der.view_of()
+    let empty: [u8] = []
+    assert cert_dane(0,0,empty) == "tls CertError.BadEncoding 0"
+    assert cert_dane(0,0,bytes[0..10]) == "tls CertError.BadEncoding 0"
+    assert cert_dane(0,0,b"not a certificate") == "tls CertError.BadEncoding 0"
+    // A certificate with an unknown critical extension is outside the
+    // webpki profile tls.Cert.parse enforces; Go's x509 parser accepts it.
+    let crit = std.enc.hex_decode_vec(DANE_CRITICAL_DER_HEX)?
+    assert cert_dane(0,0,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+    assert cert_dane(1,1,crit.view_of()) == "tls CertError.UnknownCriticalExtension 0"
+}
