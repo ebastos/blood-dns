@@ -218,8 +218,8 @@ priv fn attempt(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Result<
 
 priv fn run_one(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
     let opts = parse_cli(args) catch {
-        ParseError.Bad { message } => {
-            std.sys.Stdio.eprintln("dig: $message")
+        e => {
+            std.sys.Stdio.eprintln("dig: ${ParseError.to_string(e)}")
             return 2
         }
     }
@@ -243,8 +243,7 @@ priv fn run_one(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys
             return 1
         }
     }
-    let a = attempt(opts,server,msg)
-    match a {
+    match attempt(opts,server,msg) {
         .Err(text) => {
             std.sys.Stdio.eprintln("dig: $text")
             return 1
@@ -279,20 +278,26 @@ priv fn check_label(c: Check, server: std.sys.SocketAddr) -> str {
     out.to_str() ?? ""
 }
 
-priv fn run_checks(path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+// Validate the entire file before sending any queries.
+priv fn read_checks(path: str) -> Option<Vec<Lined>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
     let lines: Vec<Lined> = []
     let lineno: u64 = 0
     for line in text.lines() {
         lineno += 1
         let parsed = parse_check_line(line) catch {
-            ParseError.Bad { message } => {
-                std.sys.Stdio.eprintln("$path:$lineno: $message")
-                return 2
+            e => {
+                std.sys.Stdio.eprintln("$path:$lineno: ${ParseError.to_string(e)}")
+                return .None
             }
         }
         if parsed is .Some(c) { lines.push(Lined { line: lineno, check: c }) }
     }
+    .Some(lines)
+}
+
+priv fn run_checks(path: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let .Some(lines) = read_checks(path)? else { return 2 }
     let passed: u64 = 0
     let failed: u64 = 0
     let out = std.bytes.Bytes.new()

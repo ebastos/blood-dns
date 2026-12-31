@@ -290,7 +290,7 @@ pub fn Pipeline.next(mut p: Pipeline, until: Option<u64>) -> Option<PipelineEven
         if std.tasks.scope_cancelled() { p.fail_all(.Conn(.Canceled)); continue }
         p.expire_at(std.sys.Clock.now())
         if p.due.len() > 0 { continue }
-        if until is .Some(u) { if std.sys.Clock.now() >= u { return .None } }
+        if (try check_deadline(until)) is .Err(_) { return .None }
         if p.read(earliest_of(until,p.wake)) is .Some(e) { p.fail_all(e) }
     }
 }
@@ -326,8 +326,7 @@ pub fn Pipeline.close(move p: Pipeline) -> Vec<PipelineEvent> needs { std.sys.Ne
 /// due from earlier sends are dropped.
 pub fn Pipeline.exchange_all(mut p: Pipeline, queries: [Msg], deadlines: [Option<u64>]) -> Vec<PipelineOutcome>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider } {
-    let got: Vec<Option<PipelineOutcome>> = []
-    for _ in 0..queries.len() { got.push(.None) }
+    let got: Vec<Option<PipelineOutcome>> = std.Vec.filled(queries.len(),.None)
     // Accepted sends get consecutive tickets; refusals consume none.
     // Earlier sends have tickets below first and are drained but ignored.
     let first = p.tickets
@@ -342,7 +341,9 @@ pub fn Pipeline.exchange_all(mut p: Pipeline, queries: [Msg], deadlines: [Option
             }
             i += 1
         }
-        let .Some(e) = p.next(.None) else { if i < queries.len() { continue }; break }
+        // With no wait limit, None means drained. If queries remained,
+        // the send loop would have stopped with a full, nonempty window.
+        let .Some(e) = p.next(.None) else { break }
         if e.ticket >= first { got.set(index[e.ticket-first],.Some(e.outcome)) ?? () }
     }
     got.map({ o => o.clone() ?? .Conn(.Closed) })

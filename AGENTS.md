@@ -13,6 +13,8 @@ original.
 - Full gate (what CI runs): `make check` — `blood test`, the Go interop
   suite, `blood check`, `blood lint`, `lookup` and `dig` builds
 - Interop only: `make interop` (builds the Go oracle, runs `go test` in `interop/`)
+- Maintainability (Linux CI): `make urubu` with Urubu 0.6.1, after `blood check`.
+  See `docs/TESTING.md` for baseline and metadata review scope.
 - Live resolver checks (needs network, not in `make check`): `make integration`
   (`bin/dig --check tools/dig/checks.txt` against 1.1.1.1 and 8.8.8.8)
 - Longer fuzz: `make fuzz` (`DNS_FUZZ_N`, `DNS_FUZZ_SEED`)

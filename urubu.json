@@ -1,0 +1,5 @@
+{
+  "project": {
+    "exclude": ["**/.cache/blood/**", "**/.blood/pkgs/**"]
+  }
+}

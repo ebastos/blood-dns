@@ -520,7 +520,8 @@ test "pipeline exchange_all skips earlier tickets and leaves rejected inputs in 
         for q in [queries[2].clone(),old,queries[0].clone()] {
             let _ = s.write(pl_answer(q.pack()?.view_of())?.pack()?.view_of())?
         }
-        let got = p.exchange_all(queries[..],[pl_in(1000), pl_in(0), pl_in(1000)][..])
+        // The last query has no corresponding deadline and must still be sent.
+        let got = p.exchange_all(queries[..],[pl_in(1000), pl_in(0)][..])
         let v: Vec<str> = []
         for o in got { v.push(pl_text(o)) }
         std.text.join(v,"|")

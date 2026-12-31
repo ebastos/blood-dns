@@ -1,4 +1,4 @@
-.PHONY: test interop check integration fuzz property-fuzz bench bench-ecdsa bench-pipeline
+.PHONY: test interop check urubu integration fuzz property-fuzz bench bench-ecdsa bench-pipeline
 
 test:
 	blood test
@@ -13,6 +13,13 @@ check: test interop
 	mkdir -p bin
 	blood build lookup.main -o bin/lookup
 	blood build dig.main -o bin/dig
+
+# Urubu 0.6.1 cannot compile historical manifests with source: .Blood.
+# Gate current compiler findings against the baseline and compare metadata in Git.
+URUBU_BASE ?= HEAD
+urubu:
+	urubu check --read-only-store --baseline urubu-baseline.json --fail-on warning --format grouped
+	urubu review --base "$(URUBU_BASE)" --select H021,H022,H024 --fail-on info
 
 # Live resolver checks against 1.1.1.1 and 8.8.8.8 (tools/dig/checks.txt).
 # Not part of make check: needs outbound network.

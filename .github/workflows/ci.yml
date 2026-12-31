@@ -25,6 +25,8 @@ jobs:
         os: ${{ fromJson(inputs.oses || '["ubuntu-24.04", "macos-15"]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Clang
         if: runner.os == 'Linux'
@@ -50,6 +52,25 @@ jobs:
 
       - name: Unit tests, interop suite, check, lint, example build
         run: make check
+
+      - name: Install Urubu 0.6.1
+        if: runner.os == 'Linux'
+        working-directory: ${{ runner.temp }}
+        run: |
+          name=urubu-0.6.1-linux-x86_64
+          curl -fsSL "https://github.com/ebastos/urubu/releases/download/v0.6.1/$name.tar.gz" -o "$name.tar.gz"
+          echo "b80d2978c6dcf70b1d1a803106205e7730a7154510de936fe920249e36b3566e  $name.tar.gz" | sha256sum -c -
+          tar -xzf "$name.tar.gz" "$name/urubu"
+          echo "$PWD/$name" >> "$GITHUB_PATH"
+
+      - name: Check Urubu baseline and metadata regressions
+        if: runner.os == 'Linux'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # New refs (including release tags) have no previous commit.
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then BASE=HEAD; fi
+          make urubu URUBU_BASE="$BASE"
 
       - name: Fuzz suite
         run: make fuzz

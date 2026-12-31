@@ -544,20 +544,6 @@ test "an SRV target is written in full even when its suffix was seen" {
     assert unpack(w.view_of())? == r
 }
 
-// 63,63,63,61 octet labels: a 255-octet name on the wire.
-priv fn longest_name() -> str {
-    let b = std.bytes.Bytes.new()
-    let sizes: Vec<u64> = [63, 63, 63, 61]
-    for n in sizes {
-        for _ in 0..n { b.push_byte('a') }
-        b.push_byte('.')
-    }
-    b.to_str() ?? ""
-}
-
-
-
-
 // Expected strings below are miekg v1.1.57 RR.String() / Msg.String() output.
 
 priv fn text_bytes(s: str) -> Vec<u8> {

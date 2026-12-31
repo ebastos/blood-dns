@@ -2,8 +2,8 @@
 
 How blood-dns is verified: the Blood unit tests, the Go interop suite
 against miekg/dns v1.1.57, fuzz-style comparisons, and the benchmarks.
-The commands live in the Makefile; `make check` is the gate CI enforces,
-and `make fuzz` and `make bench` are the longer, ungated runs.
+CI runs `make check` and `make fuzz` on Linux and macOS, plus `make urubu`
+on Linux. Benchmarks run separately.
 
 ## Verification
 
@@ -11,12 +11,35 @@ and `make fuzz` and `make bench` are the longer, ungated runs.
 make test       # Blood unit tests, no external DNS service
 make interop    # build the Blood peer, run Go loopback tests
 make check      # both suites, type checking, lint, example and dig build
+make urubu      # project baseline and metadata review against HEAD
 make integration # live resolver checks (tools/dig/checks.txt, network)
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
 make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs
 make bench-pipeline # Simulated TCP pipeline windows, not a performance gate
 ```
+
+## Urubu maintainability checks
+
+Use Urubu 0.6.1 on PATH after `blood pkg fetch && blood load .`. Run
+`blood check` first if the compiler store is stale. The scanner uses the
+read-only store and excludes the Blood dependency caches, not project tests.
+
+- `make urubu` fails on new or worsened warnings and errors relative to
+  `urubu-baseline.json`. Run `urubu check --read-only-store --format grouped`
+  to see existing findings as well.
+- `make urubu URUBU_BASE=<commit>` also compares lint exceptions, native
+  configuration and conflicting toolchain pins (H021, H022, H024) with that
+  revision. CI uses the PR base or the previous push tip. On new refs the
+  baseline still runs, but HEAD is compared with itself for metadata.
+- Urubu 0.6.1 refuses historical compiler snapshots with `source: .Blood`.
+  The metadata review does not compare API signatures or reachability across
+  revisions. The current-tree scan still uses the compiler.
+
+Do not regenerate the baseline to clear a failing check. For an intentional
+refresh, run `urubu baseline create . --read-only-store -o /tmp/dns-new.json`
+with a new output path. Compare the findings with the tracked baseline and
+review each addition before replacing it. Keep one finding per line for diffs.
 
 The Go harness needs Go 1.23+ and fetches its pinned dependencies on first
 use. It compares uncompressed wire bytes after round-tripping compressed
@@ -191,6 +214,10 @@ These are host CPU workloads, not live network capacity or latency.
   bytes to include the cost of allocating the entire wire-ID index.
 - `reverse_128`: same as `single_128`, but deliver in reverse ticket order.
 - `batch_128`: queue all replies before collecting the first event.
+- `exchange_1/8/128`: prequeue the simulated peer's replies and call
+  `Pipeline.exchange_all` without per-query deadlines. Check the result
+  count, reply IDs in query order and that the pipeline drained. Unlike
+  `batch_128`, this includes bulk result allocation but no peer reads.
 - `expire_128`: advance virtual time to a shared deadline with no replies.
   Here the rate counts timeouts, not successful answers.
 - `pressure_128`: force each write after the first to block once, read

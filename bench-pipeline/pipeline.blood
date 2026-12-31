@@ -3,7 +3,23 @@ namespace pipeline_bench
 // One iteration is one window of n queries. Prepack the peer's responses
 // outside the timed loop. SimNet and both endpoints are part of the cost.
 @derive(Copy)
-priv enum Mode { Single, Spread, Reverse, Batch, Expire, Pressure }
+priv enum Mode { Single, Spread, Reverse, Batch, Expire, Pressure, Exchange }
+
+// Queue the peer's replies before the blocking call. No peer reads or
+// per-query deadlines: this measures the bulk API, not a manual send loop.
+priv fn exchange(mut p: dns.Pipeline, mut s: dns.Conn, queries: [dns.Msg], replies: [Vec<u8>]) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider }
+    fails { std.sys.IoError, dns.ConnError } {
+    for r in replies { let _ = s.write(r.view_of())? }
+    let got = p.exchange_all(queries,[])
+    assert got.len() == queries.len()
+    for i in 0..queries.len() {
+        let .Reply(r) = got[i] else { fail dns.ConnError.Closed }
+        assert r.message.id == queries[i].id
+    }
+    assert p.outstanding() == 0
+    got.len()
+}
 
 priv fn window(l: std.os.Fd, queries: [dns.Msg], replies: [Vec<u8>], mode: Mode) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider, std.sim.NetCtrl, std.sim.TapeCtrl }
@@ -13,6 +29,7 @@ priv fn window(l: std.os.Fd, queries: [dns.Msg], replies: [Vec<u8>], mode: Mode)
     defer { let _ = p.close() }
     let s = dns.Conn.new(std.sys.Net.accept(l)?,.Tcp)?
     defer s.close_quiet()
+    if mode is .Exchange { return exchange(mut p,mut s,queries,replies)? }
     let deadline = std.sys.Clock.now()+1000000000
     for i in 0..n {
         // Block each write after the first, read the previous reply,
@@ -34,6 +51,13 @@ priv fn window(l: std.os.Fd, queries: [dns.Msg], replies: [Vec<u8>], mode: Mode)
         for r in replies { let _ = s.write(r.view_of())? }
     }
     if mode is .Expire { std.sys.Clock.sleep(std.time.millis(1000)) }
+    collect(mut p,mut s,queries,replies,mode)?
+}
+
+priv fn collect(mut p: dns.Pipeline, mut s: dns.Conn, queries: [dns.Msg], replies: [Vec<u8>], mode: Mode) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider }
+    fails { std.sys.IoError, dns.ConnError } {
+    let n = queries.len()
     let done: u64 = 0
     for i in 0..n {
         let j = if mode is .Reverse { n-1-i } else { i }
@@ -84,3 +108,6 @@ pub fn bench_reverse_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Revers
 pub fn bench_batch_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Batch) }
 pub fn bench_expire_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Expire) }
 pub fn bench_pressure_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Pressure) }
+pub fn bench_exchange_1(mut b: std.perf.Bencher) -> u64 { run(mut b,1,.Exchange) }
+pub fn bench_exchange_8(mut b: std.perf.Bencher) -> u64 { run(mut b,8,.Exchange) }
+pub fn bench_exchange_128(mut b: std.perf.Bencher) -> u64 { run(mut b,128,.Exchange) }
