@@ -2060,6 +2060,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0) ?? "wire"
         if mode == "wire" { round_trip()?; return }
+        if mode == "pack-api" { pack_api()?; return }
         if mode == "names" { names()?; return }
         if mode == "util" { util()?; return }
         if mode == "zone-fuzz" { zone_fuzz()?; return }

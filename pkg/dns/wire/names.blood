@@ -145,6 +145,24 @@ pub fn normalize_name(s: str) -> str fails { Error } {
     read_name(b.view_of(),mut pos)?
 }
 
+/// miekg `PackDomainName` for one name starting at offset zero, without
+/// compression or a caller buffer: returns the uncompressed wire bytes of a
+/// fully-qualified name. The empty name packs as no bytes, as in miekg (for
+/// an UPDATE record with no RDATA). A relative name, bad dots, an escape
+/// above 255 or an incomplete numeric escape, a label over 63 octets or a
+/// name over 255 wire octets is `InvalidName`. miekg rejects the relative
+/// name with `ErrFqdn`, bad dots and labels over 63 with `ErrRdata`, but
+/// accepts incomplete or overflowing decimal escapes (truncating or using
+/// the digits literally) and packs names over 255 wire octets. The returned
+/// length is the next offset.
+pub fn pack_domain_name(name: str) -> Vec<u8> fails { Error } {
+    if name.is_empty() { return [] }
+    if !is_fqdn(name) { fail .InvalidName }
+    let b = std.bytes.Bytes.with_capacity(255)
+    write_name_plain(mut b,name)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// miekg `UnpackDomainName`: decode the name at `offset` in `packet` and
 /// return its presentation form and the offset after it (after its first
 /// pointer, if any). The pointer rules match `unpack`: strictly backward,

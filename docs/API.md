@@ -653,6 +653,15 @@ declare, or a not-ported row without a reason fails the suite. See
   including `u64::MAX`, fails `ShortPacket` before any arithmetic.
   miekg's `UnpackDomainName` also follows forward pointers and returns
   its own error values.
+  `dns.pack_domain_name(name)` returns one uncompressed wire name at
+  offset zero. The empty string produces no bytes; the root produces
+  one zero byte. The next offset is the returned length. Unlike
+  `normalize_name`, this helper requires nonempty names to be absolute.
+  Bad dots, incomplete or overflowing decimal escapes, labels over 63
+  octets and names over 255 wire octets fail `InvalidName`. miekg can
+  take incomplete escapes literally, truncate a decimal escape or pack
+  an overlong name. This helper allocates its own buffer, so it cannot
+  report miekg's short-destination error. See `TestPackDomainName`.
   `dns.unpack_rr(packet, offset)` decodes one resource record at `offset`
   and returns it and the offset after its RDATA, with the same parser as
   `unpack`. Compression pointers are resolved against `packet` at its
@@ -1741,8 +1750,7 @@ rest of an extended rcode, as on the wire.
 |                                | message (`msg.pack`)                  |
 | `UnpackRR`                     | `dns.unpack_rr`                       |
 | `UnpackRRWithHeader`           | `dns.unpack_rr_with_header`           |
-| `PackDomainName`               | not ported: names pack inside a       |
-|                                | message, as records                   |
+| `PackDomainName`               | `dns.pack_domain_name` (uncompressed) |
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |
 | `Len(rr)`                      | not ported: `msg.len` measures the    |
 |                                | message                               |

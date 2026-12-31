@@ -269,6 +269,26 @@ test "unpack_rr_with_header decodes RDATA for a supplied header" {
     assert rr_h_error(ptr,0,NS,2) == .Some(.BadPointer)
 }
 
+priv fn packed_name_hex(name: str) -> str fails { Error } {
+    std.enc.hex_str(pack_domain_name(name)?.view_of())
+}
+
+test "pack_domain_name writes uncompressed wire names and rejects bad lengths" {
+    assert packed_name_hex("")? == ""
+    assert packed_name_hex(".")? == "00"
+    assert packed_name_hex("example.org.")? == "076578616d706c65036f726700"
+    assert packed_name_hex("Example.ORG.")? == "074578616d706c65034f524700"
+    assert packed_name_hex("a\\.b.\\000\\255.example.")? == "03612e620200ff076578616d706c6500"
+    let l63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let max_name = "${l63}.${l63}.${l63}.${l63[0..61]}."
+    assert pack_domain_name(max_name)?.len() == 255
+    assert (try pack_domain_name("${l63}x.example.")).is_err()
+    assert (try pack_domain_name("${l63}.${l63}.${l63}.${l63}.")).is_err()
+    for bad in ["example.org", "a\\.", "..", ".a.", "a..b.", "a\\999.", "a\\1a."] {
+        assert (try pack_domain_name(bad)).is_err()
+    }
+}
+
 test "RDLENGTH cannot borrow a byte from the following record" {
     let m = Msg.query(1,".",A)
     m.answer.push(RR { name: ".", data: .A(std.sys.Ipv4Addr.LOCALHOST) })

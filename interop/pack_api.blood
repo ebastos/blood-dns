@@ -1,0 +1,48 @@
+namespace oracle
+
+// Standalone pack API cases, one tab-separated line in and one line out:
+// - "n <name hex>": pack_domain_name, as "ok <wire hex> <next>" or
+//   "err <kind>".
+// - "ns <name hex>...": each name packed in turn and appended to one
+//   buffer, as "ok <wire hex> <offset>,..." or "err <kind>".
+priv fn name_line(f: Vec<str>) -> str fails { std.Malformed } {
+    let name = hex_text(f[1])?
+    match try dns.pack_domain_name(name) {
+        .Ok(wire) => return "ok\t${std.enc.hex_str(wire.view_of())}\t${wire.len()}",
+        .Err(e) => return "err\t${error_kind(e)}",
+    }
+}
+
+priv fn names_line(f: Vec<str>) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let offs: Vec<str> = []
+    for i in 1..f.len() {
+        let name = hex_text(f[i])?
+        match try dns.pack_domain_name(name) {
+            .Ok(wire) => {
+                out.push_bytes(wire.view_of())
+                offs.push("${out.len()}")
+            }
+            .Err(e) => return "err\t${error_kind(e)}",
+        }
+    }
+    "ok\t${std.enc.hex_str(out.view_of())}\t${std.text.join(offs,",")}"
+}
+
+priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed } {
+    let op = f[0]
+    if op == "n" { return name_line(f)? }
+    if op == "ns" { return names_line(f)? }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn pack_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = pack_api_case(line.split("\t"))?
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
