@@ -1043,6 +1043,8 @@ declare, or a not-ported row without a reason fails the suite. See
   TLS-only is not sufficient. `TestTransferDotAXFR` compares 200 random
   signed and unsigned AXFRs over TLS against miekg with narrow buckets for
   Blood's stricter ALPN, required-signature, key-pin and bound behavior;
+  `TestTransferDotIXFR` compares 120 random signed and unsigned IXFRs
+  (incremental, AXFR-form and up-to-date) the same way;
   `TestTransferDotFailures` checks bad names, wrong SNI, missing ALPN and
   dial timeouts.
 - Zone transfers out (miekg's `Transfer.Out`): in a handler,

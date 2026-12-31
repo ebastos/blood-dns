@@ -339,10 +339,46 @@ test "AXFR over TLS coalesced frames and close_quiet" {
     assert out == "S5 a|a|a S5 #true/3/none 1"
 }
 
+priv fn xd_ixfr(serial: u32) -> Msg {
+    let held = Soa { ns: "ns.example.", mbox: "admin.example.", serial, refresh: 0, retry: 0, expire: 0, minimum: 0 }
+    let q = Msg {
+        id: 7,
+        question: [Question { name: "example.", qtype: IXFR }],
+        authority: [RR { name: "example.", class: IN, ttl: 3600, data: .Soa(held) }],
+    }
+    q
+}
+
 priv fn xd_signed_axfr() -> Msg needs { std.sys.Clock } {
     let q = xd_axfr()
     q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
     q
+}
+
+test "IXFR over TLS matches incremental, AXFR-form and up-to-date endings" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let inc = xd_case(move roots,Transfer {},xd_ixfr(5),"7/0:S10 S5 a S7|7/0:a S7 a|7/0:S10 a S10",XdOpts { coalesce: true })
+        let roots2 = dot_roots()?
+        let full = xd_case(move roots2,Transfer {},xd_ixfr(5),"7/0:S10 a|7/0:a|7/0:S10")
+        let roots3 = dot_roots()?
+        let same = xd_case(move roots3,Transfer {},xd_ixfr(10),"7/0:S10")
+        "$inc;$full;$same"
+    }
+    assert out == "S10 S5 a S7|a S7 a|S10 a S10 #true/3/none 1;S10 a|a|S10 #true/3/none 1;S10 #true/1/none 1"
+}
+
+test "IXFR over TLS enforces bounds and timeouts" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.None } {
+        let roots = dot_roots()?
+        let many = xd_case(move roots,Transfer { max_messages: 2 },xd_ixfr(5),"7/0:S10 S5 a S7|7/0:a S7 a|7/0:S10 a S10")
+        let roots2 = dot_roots()?
+        let recs = xd_case(move roots2,Transfer { max_records: 5 },xd_ixfr(5),"7/0:S10 S5 a S7|7/0:a S7 a|7/0:S10 a S10")
+        let roots3 = dot_roots()?
+        let timed = xd_case(move roots3,Transfer { read_timeout_ms: 50 },xd_ixfr(5),"7/0:S10 S5 a S7",XdOpts { hold: true })
+        "$many;$recs;$timed"
+    }
+    assert out == "S10 S5 a S7|a S7 a|!dns: too many messages in transfer #true/2/none 1;S10 S5 a S7|!dns: too many records in transfer #true/2/none 1;S10 S5 a S7|!i/o timeout #true/1/none 1"
 }
 
 test "signed AXFR over TLS verifies the TSIG chain" {
@@ -353,6 +389,27 @@ test "signed AXFR over TLS verifies the TSIG chain" {
         xd_case(move roots,Transfer {},xd_signed_axfr(),"7/0:S5 a|7/0:a|7/0:a S5")
     }
     assert out == "S5 a|a|a S5 #true/3/none 1"
+}
+
+priv fn xd_signed_ixfr(serial: u32) -> Msg needs { std.sys.Clock } {
+    let q = xd_ixfr(serial)
+    q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    q
+}
+
+test "signed IXFR over TLS verifies the TSIG chain and rejects unsigned or tampered messages" {
+    let key = TsigKey.from_base64(XD_SECRET)?
+    defer key.wipe()
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, dns.TsigProvider.Hmac(key) } {
+        let roots = dot_roots()?
+        let ok = xd_case(move roots,Transfer {},xd_signed_ixfr(5),"7/0:S10 S5 a S7|7/0:a S7 a|7/0:S10 a S10")
+        let roots2 = dot_roots()?
+        let u = xd_case(move roots2,Transfer {},xd_signed_ixfr(5),"7/0:S10 S5 a S7|u7/0:a S7 a|7/0:S10 a S10")
+        let roots3 = dot_roots()?
+        let t = xd_case(move roots3,Transfer {},xd_signed_ixfr(5),"7/0:S10 S5 a S7|t7/0:a S7 a|7/0:S10 a S10")
+        "$ok;$u;$t"
+    }
+    assert out == "S10 S5 a S7|a S7 a|S10 a S10 #true/3/none 1;S10 S5 a S7|!dns: no signature found #true/2/none 1;S10 S5 a S7|!dns: bad signature #true/1/none 1"
 }
 
 test "a signed AXFR over TLS rejects an unsigned message after the signed query" {

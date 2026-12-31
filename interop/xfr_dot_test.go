@@ -1,14 +1,14 @@
 package interop
 
-// AXFR over TLS (RFC 9103): Blood's transfer_dot (the oracle's xfr-dot)
+// AXFR and IXFR over TLS (RFC 9103): Blood's transfer_dot (the oracle's xfr-dot)
 // and miekg's Transfer.In driven over a Go crypto/tls connection against
 // the same miekg scripted server, with the pinned dot test PKI.
 
 import (
 	"crypto/tls"
-	"errors"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -200,6 +200,69 @@ func TestTransferDotAXFR(t *testing.T) {
 		t.Error("no signed case")
 	}
 	t.Logf("signed %d, buckets %v", signed, buckets)
+}
+
+// TestTransferDotIXFR compares Blood's transfer_dot with miekg's
+// Transfer.In over TLS on random IXFRs (incremental, AXFR-form and
+// up-to-date answers, split, faulted, signed or not), with the same
+// narrow buckets as TestTransferDotAXFR.
+func TestTransferDotIXFR(t *testing.T) {
+	s := startXfrDotServer(t, true)
+	r := rand.New(rand.NewSource(9104))
+	var cases []*xfrCase
+	for len(cases) < 120 {
+		for _, c := range xfrCorpus(r, 50) {
+			if len(cases) >= 120 {
+				break
+			}
+			if c.query.Question[0].Qtype == dns.TypeIXFR {
+				cases = append(cases, c)
+			}
+		}
+	}
+	caPath := xfrDotCA(t)
+	var lines []string
+	signed := 0
+	kinds := map[string]int{}
+	for i, c := range cases {
+		c.query.Id = uint16(i + 1)
+		if ts := c.query.IsTsig(); ts != nil {
+			ts.OrigId = c.query.Id
+		}
+		s.scripts[c.query.Id] = c
+		stampNow(c.query)
+		if c.alg != "" {
+			signed++
+		}
+		base := strings.TrimSuffix(c.kind, " no soa")
+		kinds[base]++
+		lines = append(lines, c.dotLine(0))
+	}
+	got := bloodDotIn(t, s.addr, "dot.example", caPath, lines)
+	buckets := map[string]int{}
+	for i, c := range cases {
+		want, bucket := xfrWant(c, miekgDotIn(c.query, s.addr, c.alg, c.readMs))
+		if bucket != "" {
+			buckets[bucket]++
+		}
+		if got[i] != want {
+			t.Errorf("case %d id %d (%s, fault %q at %d, raw %v, alg %q):\n got %s\nwant %s", i, c.query.Id, c.kind, c.fault, c.at, c.raw, c.alg, got[i], want)
+		}
+	}
+	for _, k := range []string{"ixfr incremental", "ixfr axfr-form", "ixfr up to date"} {
+		if kinds[k] == 0 {
+			t.Errorf("kind %q not hit", k)
+		}
+	}
+	for _, b := range []string{"unsigned", "otherkey", "max messages", "max records"} {
+		if buckets[b] == 0 {
+			t.Errorf("bucket %q not hit", b)
+		}
+	}
+	if signed == 0 {
+		t.Error("no signed case")
+	}
+	t.Logf("signed %d, kinds %v, buckets %v", signed, kinds, buckets)
 }
 
 // TestTransferDotFailures pins the setup checks: a query that is not a
