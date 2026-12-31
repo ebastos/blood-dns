@@ -80,19 +80,21 @@ priv fn dot_srv_arg(i: u64, fallback: u64) -> u64 needs { std.sys.Env } {
     }
 }
 
-// Whether arg 7 selects the metadata-aware handler variant.
-priv fn dot_srv_meta() -> bool needs { std.sys.Env } {
-    (std.sys.Env.arg(7) ?? "") == "meta"
+// How arg 7 selects the handler variant.
+@derive(Copy)
+priv enum DotSrvMode {
+    Normal,
+    Meta,
+    Payload(u64),
 }
 
-// Benchmark-only controlled reply sizes selected by arg 7; 0 selects the
-// normal handler.
-priv fn dot_srv_payload_size() -> u64 needs { std.sys.Env } {
+priv fn dot_srv_mode() -> DotSrvMode needs { std.sys.Env } {
     let mode = std.sys.Env.arg(7) ?? ""
-    if mode == "bench512" { return 512 }
-    if mode == "bench4096" { return 4096 }
-    if mode == "bench32768" { return 32768 }
-    0
+    if mode == "meta" { return .Meta }
+    if mode == "bench512" { return .Payload(512) }
+    if mode == "bench4096" { return .Payload(4096) }
+    if mode == "bench32768" { return .Payload(32768) }
+    .Normal
 }
 
 // The count, timeout_ms and max_queries arguments with defaults.
@@ -135,17 +137,14 @@ priv fn dot_srv_serve(
     count: u64,
     timeout_ms: u32,
     max_queries: u64,
-    meta: bool,
-    payload: u64,
+    mode: DotSrvMode,
 ) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { std.sys.IoError } {
     for _ in 0..count {
-        let attempt = if payload > 0 {
-            try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_payload_answer(q,payload) },max_queries)
-        } else if meta {
-            try dns.accept_dot_connection_with_meta(listener,server_tls,timeout_ms,{ info, q => dot_srv_meta_answer(info,q) },max_queries)
-        } else {
-            try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)
+        let attempt = match mode {
+            .Payload(payload) => try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_payload_answer(q,payload) },max_queries)
+            .Meta => try dns.accept_dot_connection_with_meta(listener,server_tls,timeout_ms,{ info, q => dot_srv_meta_answer(info,q) },max_queries)
+            .Normal => try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)
         }
         let outcome = match attempt {
             .Ok(n) => "ok $n"
@@ -167,7 +166,7 @@ priv fn dot_srv_serve(
 pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { std.sys.IoError } {
     let (count, timeout_ms, max_queries) = dot_srv_args()
-    let payload = dot_srv_payload_size()
+    let mode = dot_srv_mode()
     let server_tls = match dot_srv_tls_context() {
         .Ok(s) => s
         .Err(line) => {
@@ -186,5 +185,5 @@ pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sy
         }
     }
     std.sys.Stdio.write_out("$port\n")?
-    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries,dot_srv_meta(),payload)?
+    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries,mode)?
 }
