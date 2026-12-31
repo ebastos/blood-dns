@@ -108,7 +108,7 @@ The full reference, including every divergence from miekg/dns, is in
 
 ## Try a query
 
-With Blood 0.0.27 and a native Clang toolchain, `bdig` is a dig-like
+With Blood 0.0.28 and a native Clang toolchain, `bdig` is a dig-like
 CLI built on the client (the design is in
 [docs/plans/](docs/plans/)):
 

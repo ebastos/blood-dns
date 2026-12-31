@@ -1,7 +1,7 @@
 # blood-dns
 
 DNS message library, stub client and server for the Blood language
-(toolchain: Blood 0.0.27, Clang 16+). The API follows miekg/dns v1.1.57
+(toolchain: Blood 0.0.28, Clang 16+). The API follows miekg/dns v1.1.57
 where practical, and the interop suite verifies every part against the
 original.
 

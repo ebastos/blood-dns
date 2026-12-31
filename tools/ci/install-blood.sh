@@ -5,20 +5,20 @@
 # manual install in Blood's documentation.
 set -eu
 
-version=0.0.27
+version=0.0.28
 
 case "$(uname -sm)" in
     "Darwin arm64")
         host=macos-arm64
-        sha256=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+        sha256=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
         ;;
     "Linux x86_64")
         host=linux-x86_64
-        sha256=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+        sha256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
         ;;
     "Linux aarch64")
         host=linux-arm64
-        sha256=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+        sha256=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
         ;;
     *)
         echo "install-blood: no prebuilt blood $version for $(uname -sm)" >&2

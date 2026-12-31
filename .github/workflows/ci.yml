@@ -39,7 +39,7 @@ jobs:
           go-version: '1.26'
           cache-dependency-path: interop/go.sum
 
-      - name: Install Blood 0.0.27
+      - name: Install Blood 0.0.28
         run: sh tools/ci/install-blood.sh
 
       - name: Fetch locked Blood dependencies
