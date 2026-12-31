@@ -234,6 +234,8 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
 ## Verification
 
 ```sh
+blood pkg fetch  # Fetch locked dependencies on a fresh checkout
+blood load .     # Bind the workspace to the Blood store
 make test        # Blood unit tests, no external DNS service
 make interop     # build the Blood peer, run Go loopback tests
 make check       # both suites, type checking, lint, lookup and dig builds

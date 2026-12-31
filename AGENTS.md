@@ -7,7 +7,7 @@ original.
 
 ## Commands
 
-- Bind a fresh checkout to the Blood store (once per clone): `blood load .`
+- Fetch and bind a fresh checkout (once per clone): `blood pkg fetch && blood load .`
   (after touching the fetched deps: `blood pkg lock`)
 - Fast loop: `blood test` (or `blood test path_tests.blood`)
 - Full gate (what CI runs): `make check` — `blood test`, the Go interop
@@ -126,7 +126,7 @@ let _ = dns.serve_udp_once(fd,{ q => mux.serve(q,{ z, m => match z {
 - **The API map is enforced from two sides.** `TestApiMap` reads the
   `docs/API.md` tables and the `.blood` declarations; renaming an export or
   dropping a table row fails the suite. Change both together.
-- **A fresh clone needs `blood load .`** before the store-backed compiler
+- **A fresh clone needs `blood pkg fetch && blood load .`** before the store-backed compiler
   can build it (and `blood pkg lock` after changing the tls/http deps of
   `dot/`, `doh/`, `tools/dig` or `interop/`).
 - **The four packages share `namespace dns`, but each symbol belongs to
