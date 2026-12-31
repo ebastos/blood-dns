@@ -1,0 +1,250 @@
+namespace dns_bench
+
+// Shared standalone wire-codec fixtures. interop/bench_wire_test.go reads
+// these constants so both sides benchmark and check identical inputs.
+//
+// Allocation labels for the comparative baselines: Blood's pack helpers
+// allocate a fresh Vec on every call (pack_domain_name returns a Vec and
+// RR.pack(false) builds a new packet), and to_rfc3597 returns a fresh RR.
+// The Go side reuses a caller-owned buffer for PackDomainName/PackRR and a
+// reusable RFC3597 receiver for ToRFC3597; unpack and Len allocation follows
+// each library's public API on both sides.
+
+pub const WIRE_DOMAIN_SHORT: str = "example.org."
+pub const WIRE_DOMAIN_LONG: str = "api-gateway-v2.production-cluster-01.eu-central-1.platform-services.internal.example.org."
+pub const WIRE_DOMAIN_ESCAPED: str = r#"a\.b.\000\255.example."#
+pub const WIRE_DOMAIN_MAX: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa."
+
+// example.org. at offset 0, www.example.org. using a pointer to it at
+// offset 13, and api.www.example.org. using a pointer to offset 13 at
+// offset 19: a pointer chain over 25 octets.
+pub const WIRE_COMPRESSED_NAME_HEX: str = "076578616d706c65036f72670003777777c00003617069c00d"
+pub const WIRE_COMPRESSED_NAME_OFFSET: u64 = 19
+
+pub const WIRE_RR_A: str = "www.example.org. 300 IN A 192.0.2.1"
+pub const WIRE_RR_AAAA: str = "www.example.org. 300 IN AAAA 2001:db8::1"
+pub const WIRE_RR_MX: str = "example.org. 300 IN MX 10 mail.example.org."
+pub const WIRE_RR_TXT: str = r#"example.org. 300 IN TXT "v=spf1 mx -all" "second chunk""#
+pub const WIRE_RR_SOA: str = "example.org. 300 IN SOA ns1.example.org. hostmaster.example.org. 2026123101 7200 3600 1209600 300"
+pub const WIRE_RR_DNSKEY: str = "example.org. 3600 IN DNSKEY 256 3 13 HG1JhjgRly3CmfhFl+THh0jM2fkIQKqmRExzJ3dYFPLQguWOu1zrhRRVFk7rCpvQy5f8Rh1A1u7f377kt6NyjA=="
+pub const WIRE_RR_HTTPS: str = "www.example.org. 300 IN HTTPS 1 . alpn=h2 port=443 ipv4hint=192.0.2.1"
+
+priv fn wire_compressed_packet() -> Vec<u8> {
+    std.enc.hex_decode_vec(WIRE_COMPRESSED_NAME_HEX) ?? []
+}
+
+priv fn wire_pack_domain_loop(mut b: std.perf.Bencher, name: str) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let w = dns.pack_domain_name(name) ?? { assert false; return 0u64 }
+        acc = acc.wrapping_add(w.len())
+    }
+    acc
+}
+
+priv fn wire_rr_packed(text: str) -> Vec<u8> {
+    let rr = record(text)
+    rr.pack(false) ?? []
+}
+
+priv fn wire_pack_rr_loop(mut b: std.perf.Bencher, rr: dns.RR) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let w = rr.pack(false) ?? { assert false; return 0u64 }
+        acc = acc.wrapping_add(w.len())
+    }
+    acc
+}
+
+priv fn wire_unpack_rr_loop(mut b: std.perf.Bencher, wire: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        match try dns.unpack_rr(wire, 0) {
+            .Ok((rr, next)) => acc = acc.wrapping_add(rr.ttl.to_u64().wrapping_add(next)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}
+
+priv fn wire_rdata_offset(wire: [u8]) -> u64 fails { dns.Error } {
+    let (_, owner_end) = dns.unpack_domain_name(wire, 0)?
+    owner_end + 10
+}
+
+priv fn wire_header_for(rr: dns.RR, wire_len: u64, rdata_off: u64) -> dns.RRHeader {
+    dns.RRHeader {
+        name: rr.name.clone(),
+        rtype: rr.rtype(),
+        class: rr.class,
+        ttl: rr.ttl,
+        rdlength: (wire_len - rdata_off).to_u16(),
+    }
+}
+
+/// `PackDomainName`, uncompressed, of a short name.
+pub fn bench_wire_pack_domain_short(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_domain_loop(mut b, WIRE_DOMAIN_SHORT)
+}
+
+/// `PackDomainName`, uncompressed, of a longer multi-label name.
+pub fn bench_wire_pack_domain_long(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_domain_loop(mut b, WIRE_DOMAIN_LONG)
+}
+
+/// `PackDomainName`, uncompressed, of a name with escaped octets.
+pub fn bench_wire_pack_domain_escaped(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_domain_loop(mut b, WIRE_DOMAIN_ESCAPED)
+}
+
+/// `PackDomainName`, uncompressed, of a maximum-length 255-octet name.
+pub fn bench_wire_pack_domain_max(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_domain_loop(mut b, WIRE_DOMAIN_MAX)
+}
+
+priv fn wire_unpack_domain_loop(mut b: std.perf.Bencher, wire: [u8], offset: u64) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        match try dns.unpack_domain_name(wire, offset) {
+            .Ok((name, next)) => acc = acc.wrapping_add(name.len().wrapping_add(next)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}
+
+/// `UnpackDomainName` of a plain uncompressed short domain at offset 0.
+pub fn bench_wire_unpack_domain_plain(mut b: std.perf.Bencher) -> u64 {
+    let wire = dns.pack_domain_name(WIRE_DOMAIN_SHORT) ?? { assert false; return 0u64 }
+    wire_unpack_domain_loop(mut b, wire.view_of(), 0u64)
+}
+
+/// `UnpackDomainName` through a single pointer to example.org. at offset 0.
+pub fn bench_wire_unpack_domain_simple_pointer(mut b: std.perf.Bencher) -> u64 {
+    let packet = wire_compressed_packet()
+    wire_unpack_domain_loop(mut b, packet.view_of(), 13u64)
+}
+
+/// `UnpackDomainName` through a two-step pointer chain at offset 19.
+pub fn bench_wire_unpack_domain_nested_pointer(mut b: std.perf.Bencher) -> u64 {
+    let packet = wire_compressed_packet()
+    wire_unpack_domain_loop(mut b, packet.view_of(), WIRE_COMPRESSED_NAME_OFFSET)
+}
+
+/// `RR.pack(false)` of an A record.
+pub fn bench_wire_pack_rr_a(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_A))
+}
+
+/// `UnpackRR` of a packed A record.
+pub fn bench_wire_unpack_rr_a(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_A)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of an AAAA record.
+pub fn bench_wire_pack_rr_aaaa(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_AAAA))
+}
+
+/// `UnpackRR` of a packed AAAA record.
+pub fn bench_wire_unpack_rr_aaaa(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_AAAA)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of an MX record.
+pub fn bench_wire_pack_rr_mx(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_MX))
+}
+
+/// `UnpackRR` of a packed MX record.
+pub fn bench_wire_unpack_rr_mx(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_MX)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of a multi-chunk TXT record.
+pub fn bench_wire_pack_rr_txt(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_TXT))
+}
+
+/// `UnpackRR` of a packed multi-chunk TXT record.
+pub fn bench_wire_unpack_rr_txt(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_TXT)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of an SOA record.
+pub fn bench_wire_pack_rr_soa(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_SOA))
+}
+
+/// `UnpackRR` of a packed SOA record.
+pub fn bench_wire_unpack_rr_soa(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_SOA)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of a DNSKEY record.
+pub fn bench_wire_pack_rr_dnskey(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_DNSKEY))
+}
+
+/// `UnpackRR` of a packed DNSKEY record.
+pub fn bench_wire_unpack_rr_dnskey(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_DNSKEY)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `RR.pack(false)` of an HTTPS record with SvcParams.
+pub fn bench_wire_pack_rr_https(mut b: std.perf.Bencher) -> u64 {
+    wire_pack_rr_loop(mut b, record(WIRE_RR_HTTPS))
+}
+
+/// `UnpackRR` of a packed HTTPS record.
+pub fn bench_wire_unpack_rr_https(mut b: std.perf.Bencher) -> u64 {
+    let wire = wire_rr_packed(WIRE_RR_HTTPS)
+    wire_unpack_rr_loop(mut b, wire.view_of())
+}
+
+/// `unpack_rr_with_header` supplying the SOA header and decoding its RDATA.
+pub fn bench_wire_unpack_rr_with_header(mut b: std.perf.Bencher) -> u64 {
+    let rr = record(WIRE_RR_SOA)
+    let wire = rr.pack(false) ?? { assert false; return 0u64 }
+    let off = wire_rdata_offset(wire.view_of()) ?? { assert false; return 0u64 }
+    let header = wire_header_for(rr, wire.len(), off)
+    let acc: u64 = 0u64
+    while b.step() {
+        match try dns.unpack_rr_with_header(wire.view_of(), off, header) {
+            .Ok((back, next)) => acc = acc.wrapping_add(back.ttl.to_u64().wrapping_add(next)),
+            .Err(_) => assert false,
+        }
+    }
+    acc
+}
+
+/// `RR.len` of the HTTPS fixture.
+pub fn bench_wire_rr_len(mut b: std.perf.Bencher) -> u64 {
+    let rr = record(WIRE_RR_HTTPS)
+    let acc: u64 = 0u64
+    while b.step() {
+        let n = rr.len() ?? { assert false; return 0u64 }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+/// `RR.to_rfc3597` of the MX fixture.
+pub fn bench_wire_rr_to_rfc3597(mut b: std.perf.Bencher) -> u64 {
+    let rr = record(WIRE_RR_MX)
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = rr.to_rfc3597() ?? { assert false; return 0u64 }
+        match out.data {
+            .Unknown { bytes, .. } => acc = acc.wrapping_add(bytes.len()),
+            _ => assert false,
+        }
+    }
+    acc
+}

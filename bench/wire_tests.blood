@@ -1,0 +1,94 @@
+namespace dns_bench
+
+// Correctness checks for the shared wire benchmark fixtures. The benchmark
+// functions cannot fail, so every fixture must parse and round-trip here.
+
+priv fn wire_test_record(text: str) -> dns.RR {
+    match try dns.new_rr(text) {
+        .Ok(.Some(rr)) => rr,
+        .Ok(.None) => { assert false; dns.RR { name: ".", data: .Ns(".") } }
+        .Err(_) => { assert false; dns.RR { name: ".", data: .Ns(".") } }
+    }
+}
+
+test "domain fixtures pack and unpack against their wire sizes" {
+    let short = dns.pack_domain_name(WIRE_DOMAIN_SHORT)?
+    assert short.len() == 13
+    let long = dns.pack_domain_name(WIRE_DOMAIN_LONG)?
+    assert long.len() == 90
+    let escaped = dns.pack_domain_name(WIRE_DOMAIN_ESCAPED)?
+    assert escaped.len() == 16
+    assert std.enc.hex_str(escaped.view_of()) == "03612e620200ff076578616d706c6500"
+    assert WIRE_DOMAIN_MAX.len() == 254
+    let max = dns.pack_domain_name(WIRE_DOMAIN_MAX)?
+    assert max.len() == 255
+    for name in [WIRE_DOMAIN_SHORT, WIRE_DOMAIN_LONG, WIRE_DOMAIN_ESCAPED, WIRE_DOMAIN_MAX] {
+        let wire = dns.pack_domain_name(name)?
+        let (back, next) = dns.unpack_domain_name(wire.view_of(), 0)?
+        assert next == wire.len()
+        assert back == name
+        assert dns.pack_domain_name(back)? == wire
+    }
+}
+
+test "domain unpack covers plain, simple pointer and pointer chain" {
+    // A plain, uncompressed standalone domain.
+    let short = dns.pack_domain_name(WIRE_DOMAIN_SHORT)?
+    let (plain, plain_next) = dns.unpack_domain_name(short.view_of(), 0)?
+    assert plain == WIRE_DOMAIN_SHORT && plain_next == short.len()
+
+    // A shared packet with the plain fixture at offset 0, a simple pointer
+    // at offset 13, and a two-step pointer chain at offset 19.
+    let packet = wire_compressed_packet()
+    assert packet.len() == 25
+    let (base, base_next) = dns.unpack_domain_name(packet.view_of(), 0)?
+    assert base == "example.org." && base_next == 13
+    let (www, www_next) = dns.unpack_domain_name(packet.view_of(), 13)?
+    assert www == "www.example.org." && www_next == 19
+    let (api, api_next) = dns.unpack_domain_name(packet.view_of(), WIRE_COMPRESSED_NAME_OFFSET)?
+    assert api == "api.www.example.org." && api_next == 25
+}
+
+priv fn check_wire_record(text: str, want_type: u16) fails { dns.Error } {
+    let rr = wire_test_record(text)
+    assert rr.rtype() == want_type
+    let wire = rr.pack(false)?
+    assert wire.len() == rr.len()?
+    let (back, next) = dns.unpack_rr(wire.view_of(), 0)?
+    assert next == wire.len()
+    assert back == rr
+}
+
+test "RR fixtures parse, pack, unpack and match Len" {
+    check_wire_record(WIRE_RR_A, dns.A)?
+    check_wire_record(WIRE_RR_AAAA, dns.AAAA)?
+    check_wire_record(WIRE_RR_MX, dns.MX)?
+    check_wire_record(WIRE_RR_TXT, dns.TXT)?
+    check_wire_record(WIRE_RR_SOA, dns.SOA)?
+    check_wire_record(WIRE_RR_DNSKEY, dns.DNSKEY)?
+    check_wire_record(WIRE_RR_HTTPS, dns.HTTPS)?
+}
+
+test "unpack_rr_with_header decodes the SOA fixture" {
+    let rr = wire_test_record(WIRE_RR_SOA)
+    let wire = rr.pack(false)?
+    let off = wire_rdata_offset(wire.view_of())?
+    let header = wire_header_for(rr, wire.len(), off)
+    let (back, next) = dns.unpack_rr_with_header(wire.view_of(), off, header)?
+    assert next == wire.len()
+    assert back == rr
+}
+
+test "to_rfc3597 converts the MX fixture to generic RDATA" {
+    let rr = wire_test_record(WIRE_RR_MX)
+    let out = rr.to_rfc3597()?
+    assert out.name == rr.name && out.class == rr.class && out.ttl == rr.ttl && out.rtype() == dns.MX
+    let again = out.to_rfc3597()?
+    assert again == out
+    let bytes: Vec<u8> = match out.data {
+        .Unknown { code, bytes } => { assert code == dns.MX; bytes }
+        _ => { assert false; Vec.new() }
+    }
+    assert bytes.len() == 20
+    assert std.enc.hex_str(bytes.view_of()) == "000a046d61696c076578616d706c65036f726700"
+}
