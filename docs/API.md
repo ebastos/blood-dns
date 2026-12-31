@@ -886,7 +886,13 @@ declare, or a not-ported row without a reason fails the suite. See
   for byte.
 - `msg.set_edns(1232, true)` advertises a UDP payload size and sets DO; the
   defaults are 1232 and false. DO requests records; it does not validate
-  DNSSEC. `msg.rcode()` includes the extended RCODE.
+  DNSSEC. `msg.rcode()` includes the extended RCODE. An OPT record's
+  `rr.opt_version()` and `rr.set_opt_version(v)` read and write bits 16 to 23
+  of its TTL, and `rr.opt_z()` and `rr.set_opt_z(z)` read and write its 15-bit
+  Z field (bits 0 to 14; bit 15 is DO). They access `rr.ttl` directly and
+  assume `rr` is an OPT record without checking its kind. Each setter preserves
+  every other TTL bit, and `set_opt_z` masks `z` to 15 bits, as miekg's
+  `OPT.SetZ` does; `msg.set_edns` changes only the class and DO bit.
 - OPT options are `dns.EdnsOption` values, typed as in miekg's edns.go:
   `Llq`, `Ul`, `Nsid`, `Esu`, `Dau`, `Dhu`, `N3u`, `Subnet` (a `dns.Subnet`),
   `Expire`, `Cookie`, `TcpKeepalive`, `Padding`, `Ede`, and
@@ -1772,8 +1778,9 @@ The OPT record and its options:
 |                                | `msg.set_edns(size, true)`            |
 | `OPT.ExtendedRcode`,           | `msg.rcode()`, `msg.set_rcode(rcode)` |
 | `SetExtendedRcode`             |                                       |
-| `OPT.Version`, `SetVersion`,   | bits of the OPT record's `ttl` (no    |
-| `Z`, `SetZ`                    | accessor)                             |
+| `OPT.Version`, `SetVersion`,   | `rr.opt_version()`,                   |
+| `Z`, `SetZ`                    | `rr.set_opt_version(version)`,        |
+|                                | `rr.opt_z()`, `rr.set_opt_z(z)`       |
 | `ExtendedErrorCodeToString`    | `dns.extended_error_code_to_string`   |
 | `StringToExtendedErrorCode`    | `dns.string_to_extended_error_code`   |
 | `ExtendedErrorCodeOther`, `ExtendedErrorCodeUnsupportedDNSKEYAlgorithm`, `ExtendedErrorCodeUnsupportedDSDigestType`, | `dns.EDE_OTHER`, `dns.EDE_UNSUPPORTED_DNSKEY_ALGORITHM`, `dns.EDE_UNSUPPORTED_DS_DIGEST_TYPE`, |

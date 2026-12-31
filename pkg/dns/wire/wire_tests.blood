@@ -1610,6 +1610,38 @@ priv fn option_wire(options: Vec<EdnsOption>) -> Vec<u8> fails { Error } {
     w[23..w.len()].to_vec()
 }
 
+test "OPT version and Z accessors preserve adjacent TTL bits" {
+    let rr = RR { name: ".", class: 1232, ttl: 0xab12cdef, data: .Opt([]) }
+    assert rr.opt_version() == 0x12
+    assert rr.opt_z() == 0x4def
+    rr.set_opt_version(0x34)
+    assert rr.ttl == 0xab34cdef && rr.opt_version() == 0x34
+    rr.set_opt_z(0x1234)
+    // DO (bit 15) stayed set; extended rcode, version and the other Z bits
+    // are what the setters left.
+    assert rr.ttl == 0xab349234 && rr.opt_z() == 0x1234
+    rr.set_opt_z(0xffff)
+    assert rr.ttl == 0xab34ffff && rr.opt_z() == 0x7fff
+    rr.set_opt_version(0xff)
+    assert rr.ttl == 0xabffffff && rr.opt_version() == 0xff
+    rr.set_opt_version(0x5a)
+    assert rr.ttl == 0xab5affff
+    // Msg.set_edns only toggles DO and changes the class, keeping a nonzero
+    // version and Z.
+    let m = Msg { id: 1, additional: [rr] }
+    m.set_edns(4096,false)
+    match m.opt_index() {
+        .Some(i) => assert m.additional[i].class == 4096 && m.additional[i].ttl == 0xab5a7fff,
+        .None => assert false
+    }
+    m.set_edns(1400,true)
+    match m.opt_index() {
+        .Some(i) => assert m.additional[i].class == 1400 && m.additional[i].ttl == 0xab5affff &&
+            m.additional[i].opt_version() == 0x5a && m.additional[i].opt_z() == 0x7fff,
+        .None => assert false
+    }
+}
+
 test "typed EDNS options pack and print as miekg does" {
     let options: Vec<EdnsOption> = [
         .Llq { version: 1, opcode: 2, error: 3, id: 0x0102030405060708, lease_life: 3600 },

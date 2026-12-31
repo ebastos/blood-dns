@@ -2068,6 +2068,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "rr-api" { rr_api()?; return }
         if mode == "present" { present()?; return }
         if mode == "options" { options()?; return }
+        if mode == "edns-api" { edns_api()?; return }
         if mode == "newrr" { new_rr()?; return }
         if mode == "helper-api" { helper_api()?; return }
         if mode == "zone" { zone()?; return }

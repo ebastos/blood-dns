@@ -402,6 +402,34 @@ priv fn push_typed_option(mut out: std.bytes.Bytes, opt: EdnsOption) {
     }
 }
 
+// --- OPT record accessors ---
+
+// These read and write an OPT record's `ttl`; they assume `rr` is OPT and do
+// not check its record kind.
+
+/// The EDNS version of an OPT record: bits 16 to 23 of its `ttl`.
+pub fn RR.opt_version(rr: RR) -> u8 {
+    ((rr.ttl >> 16) & 0xff).to_u8()
+}
+
+/// Set the EDNS version (bits 16 to 23 of `ttl`), keeping the extended
+/// rcode, DO and Z bits.
+pub fn RR.set_opt_version(mut rr: RR, version: u8) {
+    rr.ttl = (rr.ttl & 0xff00ffff) | (version.to_u32() << 16)
+}
+
+/// The EDNS Z field of an OPT record: the 15 least significant bits of its
+/// `ttl` (bit 15 is DO).
+pub fn RR.opt_z(rr: RR) -> u16 {
+    (rr.ttl & 0x7fff).to_u16()
+}
+
+/// Set the 15-bit Z field of `ttl`, keeping the extended rcode, version and
+/// DO bit; bits above bit 14 of `z` are ignored.
+pub fn RR.set_opt_z(mut rr: RR, z: u16) {
+    rr.ttl = (rr.ttl & 0xffff8000) | (z & 0x7fff).to_u32()
+}
+
 // --- Msg helpers ---
 
 /// The options of the OPT record, or none without one.

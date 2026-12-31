@@ -1,0 +1,58 @@
+namespace oracle
+
+priv fn eapi_num(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
+
+priv fn eapi_u8(s: str) -> u8 fails { std.Malformed, std.Overflow } {
+    let n = eapi_num(s)?
+    if n > 0xff { fail std.Overflow {} }
+    n.to_u8()
+}
+
+priv fn eapi_u16(s: str) -> u16 fails { std.Malformed, std.Overflow } {
+    let n = eapi_num(s)?
+    if n > 0xffff { fail std.Overflow {} }
+    n.to_u16()
+}
+
+priv fn eapi_u32(s: str) -> u32 fails { std.Malformed, std.Overflow } {
+    let n = eapi_num(s)?
+    if n > 0xffffffff { fail std.Overflow {} }
+    n.to_u32()
+}
+
+priv fn eapi_opt_version(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    if f.len() != 3 { fail std.Malformed { at: 0 } }
+    let rr = dns.RR { name: ".", class: 512, ttl: eapi_u32(f[1])?, data: .Opt([]) }
+    let before = rr.opt_version()
+    rr.set_opt_version(eapi_u8(f[2])?)
+    "${before}\t${rr.opt_version()}\t${rr.ttl}"
+}
+
+priv fn eapi_opt_z(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    if f.len() != 3 { fail std.Malformed { at: 0 } }
+    let rr = dns.RR { name: ".", class: 512, ttl: eapi_u32(f[1])?, data: .Opt([]) }
+    let before = rr.opt_z()
+    rr.set_opt_z(eapi_u16(f[2])?)
+    "${before}\t${rr.opt_z()}\t${rr.ttl}"
+}
+
+priv fn eapi_result(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    if f[0] == "version" { return eapi_opt_version(f)? }
+    if f[0] == "z" { return eapi_opt_z(f)? }
+    fail std.Malformed { at: 0 }
+}
+
+// Direct comparison cases for the EDNS API. One command per line,
+// tab-separated:
+//   version <ttl> <new version>  -> old version, new version, new ttl
+//   z <ttl> <new z>              -> old z, new z, new ttl
+priv fn edns_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let res = eapi_result(line.split("\t"))?
+        out.push_str(res)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
