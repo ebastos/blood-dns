@@ -436,3 +436,141 @@ func TestDotOutIdleTimeout(t *testing.T) {
 	}
 	s.wait(t)
 }
+
+func dotOutWriteWireFrame(conn net.Conn, wire []byte) error {
+	frame := make([]byte, 2+len(wire))
+	frame[0] = byte(len(wire) >> 8)
+	frame[1] = byte(len(wire))
+	copy(frame[2:], wire)
+	_, err := conn.Write(frame)
+	return err
+}
+
+func dotOutReadWireFrame(conn net.Conn) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return nil, err
+	}
+	wire := make([]byte, int(hdr[0])<<8|int(hdr[1]))
+	if _, err := io.ReadFull(conn, wire); err != nil {
+		return nil, err
+	}
+	return wire, nil
+}
+
+func dotOutNotifyQuery(id uint16) *dns.Msg {
+	q := new(dns.Msg)
+	q.SetAxfr("example.")
+	q.Id = id
+	q.Opcode = dns.OpcodeNotify
+	q.SetTsig("key.", dns.HmacSHA256, dotOutTransferTTL, time.Now().Unix())
+	return q
+}
+
+// dotOutMiekgNotifyServer is the comparison side: miekg's default
+// server accepts NOTIFY (defaultMsgAcceptFunc permits Query and
+// Notify), and Transfer.Out answers without checking RFC 5936's request
+// opcode shape.
+func dotOutMiekgNotifyServer(t *testing.T) (string, <-chan bool) {
+	t.Helper()
+	soa, err := dns.NewRR("example. 300 IN SOA ns.example. admin.example. 5 0 0 0 0")
+	if err != nil {
+		t.Fatalf("build SOA: %v", err)
+	}
+	handled := make(chan bool, 1)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &dns.Server{
+		Listener: ln,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			select {
+			case handled <- (w.TsigStatus() == nil):
+			default:
+			}
+			ch := make(chan *dns.Envelope, 1)
+			ch <- &dns.Envelope{RR: []dns.RR{soa}}
+			close(ch)
+			_ = new(dns.Transfer).Out(w, r, ch)
+		}),
+		TsigSecret: map[string]string{"key.": dotOutSecret},
+	}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return ln.Addr().String(), handled
+}
+
+// TestDotOutSignedNotifyRejectedBeforeHandler pins the narrow
+// cause-checked divergence: RFC 5936 section 2.1.1 requires the QUERY
+// opcode (0) for AXFR/IXFR, so Blood closes a signed NOTIFY request
+// with TransportError.Protocol before the handler. miekg's default
+// accept function allows NOTIFY and Transfer.Out does not check the
+// request shape, so the same signed request reaches the handler and is
+// answered; other non-QUERY opcodes are rejected NOTIMP by miekg's
+// accept function.
+func TestDotOutSignedNotifyRejectedBeforeHandler(t *testing.T) {
+	s := startDotOutBlood(t, 1, 5000, 0, 0, 0, "normal")
+	roots := dotSrvRoots(t)
+	wire, _, err := dns.TsigGenerate(dotOutNotifyQuery(701), dotOutSecret, "", false)
+	if err != nil {
+		t.Fatalf("sign NOTIFY: %v", err)
+	}
+	conn := dotSrvDial(t, s.addr, roots)
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := dotOutWriteWireFrame(conn, wire); err != nil {
+		t.Fatalf("write NOTIFY: %v", err)
+	}
+	var hdr [2]byte
+	n, readErr := io.ReadFull(conn, hdr[:])
+	if readErr == nil {
+		t.Fatalf("Blood answered signed NOTIFY with frame length %d, want Protocol close", int(hdr[0])<<8|int(hdr[1]))
+	}
+	if n != 0 {
+		t.Fatalf("Blood closed after partial frame (%d bytes): %v", n, readErr)
+	}
+	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("Blood timed out instead of rejecting signed NOTIFY: %v", readErr)
+	}
+	_ = conn.Close()
+	if got := s.outcome(t); got != "err protocol" {
+		t.Fatalf("Blood signed NOTIFY outcome = %q, want err protocol", got)
+	}
+	s.wait(t)
+
+	addr, handled := dotOutMiekgNotifyServer(t)
+	conn2, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial miekg: %v", err)
+	}
+	defer conn2.Close()
+	_ = conn2.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := dotOutWriteWireFrame(conn2, wire); err != nil {
+		t.Fatalf("write miekg NOTIFY: %v", err)
+	}
+	resp, err := dotOutReadWireFrame(conn2)
+	if err != nil {
+		t.Fatalf("miekg Transfer.Out did not answer signed NOTIFY: %v", err)
+	}
+	m := new(dns.Msg)
+	if err := m.Unpack(resp); err != nil {
+		t.Fatalf("unpack miekg NOTIFY reply: %v", err)
+	}
+	if len(m.Answer) != 1 {
+		t.Fatalf("miekg NOTIFY reply answers = %d, want 1", len(m.Answer))
+	}
+	select {
+	case tsigOK := <-handled:
+		if !tsigOK {
+			t.Fatal("miekg handler saw non-nil TsigStatus for signed NOTIFY")
+		}
+	default:
+		t.Fatal("miekg handler was not reached for signed NOTIFY")
+	}
+	if got := dns.DefaultMsgAcceptFunc(dns.Header{Id: 701, Bits: dns.OpcodeNotify << 11, Qdcount: 1, Arcount: 1}); got != dns.MsgAccept {
+		t.Fatalf("miekg DefaultMsgAcceptFunc(NOTIFY) = %v, want MsgAccept", got)
+	}
+}

@@ -1852,23 +1852,35 @@ declare, or a not-ported row without a reason fails the suite. See
   handshake the negotiated ALPN must be exactly `dot` (missing or other
   ALPN closes and fails `TransportError.Protocol` before any query is
   read or handler runs). One RFC 7858 framed AXFR or IXFR request is
-  read; `dns.TransferState.check` requires the question type and IXFR
-  authority SOA. This API requires TSIG: the original request wire must
-  carry a last TSIG record that verifies with the caller's provider, has
-  a zero TSIG error and a valid time before the handler is called; the
-  verified record supplies the response key, pin and MAC. An unsigned
-  request never reaches the
-  handler and gets an unsigned REFUSED; a malformed, misordered or
-  invalid TSIG (including a nonzero TSIG error) closes the connection
-  and fails the typed `Error` or `TsigError` without calling the
-  handler. `handler(query, index)` returns one bounded `dns.Envelope`
-  per call, or `.None`: at index 0 `.None` answers with a REFUSED
-  signed under the verified request key and ends the connection, while
-  `.None` after any envelope ends the transfer cleanly. Each envelope
-  is sent as one uncompressed, signed reply chained from the verified
-  request MAC (timers-only after the first message), with no unsigned
-  downgrade after a signed request. One envelope may carry at most
-  5956 records and its packed reply must fit 65535 octets
+  read. After TSIG verification succeeds, and before the handler runs,
+  the request must use opcode QUERY, have RCODE 0 and an empty answer
+  section, carry an empty authority section for AXFR ([RFC 5936 section
+  2.1.1](https://www.rfc-editor.org/rfc/rfc5936.html#section-2.1.1)),
+  and, for IXFR, put its SOA first in the authority section ([RFC 1995
+  section 3](https://www.rfc-editor.org/rfc/rfc1995.html#section-3));
+  a shape-invalid request closes the connection with
+  `TransportError.Protocol` before the handler runs (a signed NOTAUTH
+  can still fail `TsigError.Auth` first during TSIG verification). A
+  signed NOTIFY request is the narrow documented divergence: miekg's
+  default server accepts NOTIFY and `Transfer.Out` does not enforce RFC
+  5936's request shape (miekg's accept function rejects other non-QUERY
+  opcodes). `dns.TransferState.check` is unchanged for ordinary
+  transfers and still requires an AXFR or IXFR question. This API
+  requires TSIG: the original request wire must carry a last TSIG
+  record that verifies with the caller's provider, has a zero TSIG
+  error and a valid time before the handler is called; the verified
+  record supplies the response key, pin and MAC. An unsigned request
+  never reaches the handler and gets an unsigned REFUSED; a malformed,
+  misordered or invalid TSIG (including a nonzero TSIG error) closes
+  the connection and fails the typed `Error` or `TsigError` without
+  calling the handler. `handler(query, index)` returns one bounded
+  `dns.Envelope` per call, or `.None`: at index 0 `.None` answers with a
+  REFUSED signed under the verified request key and ends the connection,
+  while `.None` after any envelope ends the transfer cleanly. Each
+  envelope is sent as one uncompressed, signed reply chained from the
+  verified request MAC (timers-only after the first message), with no
+  unsigned downgrade after a signed request. One envelope may carry at
+  most 5956 records and its packed reply must fit 65535 octets
   (`dns.Error.TooLarge` otherwise); `transfer.max_messages`,
   `transfer.max_records` and the whole-transfer `transfer.timeout_ms`
   bound the stream (`TransferError.TooManyMessages`,
@@ -2438,6 +2450,9 @@ docs/PLAN.md item 7, miekg server names and their Blood names:
 |                                | (dns.dot; Blood extra): one caller     |
 |                                | peer-IP-ACL-authorized accepted fd,    |
 |                                | AXFR/IXFR, verified TSIG required,     |
+|                                | RFC 5936 request shape rejected with   |
+|                                | `TransportError.Protocol` after TSIG   |
+|                                | checks and before the handler,         |
 |                                | caller-owned TLS/TSIG policy and       |
 |                                | handler; no accept loop or default     |
 |                                | transfer path                          |

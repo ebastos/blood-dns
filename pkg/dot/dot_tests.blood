@@ -1243,6 +1243,70 @@ test "serve_dot_xfr_connection rejects bad signatures and nonzero TSIG errors" {
     assert out == "0 tls 0 tls tsig,tsig"
 }
 
+priv fn dot_xfr_reject_status(addr: std.sys.SocketAddr, q: Msg) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let (reply, _) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_SECRET,5000)?
+    "${reply.frames.len()} ${reply.status}"
+}
+
+priv fn dot_xfr_test_invalid(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { TransportError, TsigError, Error, tls.Error } {
+    let ax = Question { name: "example.", qtype: AXFR }
+    let ix = Question { name: "example.", qtype: IXFR }
+    let bad_op = Msg { id: 301, question: [ax.clone()] }
+    bad_op.set_opcode(NOTIFY)
+    bad_op.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let bad_rcode = Msg { id: 302, question: [ax.clone()] }
+    bad_rcode.set_rcode(FORMERR)
+    bad_rcode.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let bad_answer = Msg {
+        id: 303,
+        question: [ax.clone()],
+        answer: [dot_xfr_a("answer.example.")],
+    }
+    bad_answer.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let bad_axfr_auth = Msg {
+        id: 304,
+        question: [ax.clone()],
+        authority: [dot_xfr_soa(1)],
+    }
+    bad_axfr_auth.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let bad_ixfr_empty = Msg { id: 305, question: [ix.clone()] }
+    bad_ixfr_empty.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let bad_ixfr_type = Msg {
+        id: 306,
+        question: [ix.clone()],
+        authority: [dot_xfr_a("ns.example.")],
+    }
+    bad_ixfr_type.set_tsig("key.",HMAC_SHA256,300,now_seconds())
+    let out: Vec<str> = []
+    out.push(dot_xfr_reject_status(addr,bad_op)?)
+    out.push(dot_xfr_reject_status(addr,bad_rcode)?)
+    out.push(dot_xfr_reject_status(addr,bad_answer)?)
+    out.push(dot_xfr_reject_status(addr,bad_axfr_auth)?)
+    out.push(dot_xfr_reject_status(addr,bad_ixfr_empty)?)
+    out.push(dot_xfr_reject_status(addr,bad_ixfr_type)?)
+    std.text.join(out,",")
+}
+
+test "serve_dot_xfr_connection rejects invalid request shapes before the handler" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let result = ""
+        scope {
+            let t = fork { dot_xfr_server(started,6) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got: str = dot_xfr_test_invalid(addr) catch { e => { dbg(e); "err" } }
+            result = "$got ${t.join_ok()}"
+        }
+        started.close_drain({ move _x => () })
+        result
+    }
+    assert out == "0 tls,0 tls,0 tls,0 tls,0 tls,0 tls protocol,protocol,protocol,protocol,protocol,protocol"
+}
+
 priv fn dot_xfr_test_no_alpn(addr: std.sys.SocketAddr) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { TransportError, tls.Error } {

@@ -494,7 +494,7 @@ priv fn dot_xfr_verify(
     wire: [u8],
     q: Msg,
 ) -> (tls.io.Stream, Option<DotXfrOut>) needs { std.sys.Net, tls.Tls, dns.TsigProvider, std.sys.Clock }
-    fails { TransportError, Error, TsigError } {
+    fails { Error, TsigError } {
     let any_tsig = false
     for i in 0..q.additional.len() {
         if q.additional[i].rtype() == TSIG { any_tsig = true }
@@ -521,6 +521,72 @@ priv fn dot_xfr_verify(
     }
 }
 
+// Header fields an XFR request must have (RFC 5936 section 2.1.1):
+// standard QUERY opcode, RCODE 0 and an empty answer section.
+priv fn dot_xfr_header_error(q: Msg) -> Option<str> {
+    if q.opcode() != QUERY { return .Some("DoT XFR request must use opcode QUERY") }
+    if q.rcode() != 0 { return .Some("DoT XFR request must have RCODE 0") }
+    if q.answer.len() != 0 { return .Some("DoT XFR request must have an empty answer section") }
+    .None
+}
+
+priv fn dot_xfr_authority_soa(q: Msg) -> bool {
+    if q.authority.len() == 0 { return false }
+    match q.authority[0].data {
+        .Soa(_) => true,
+        _ => false,
+    }
+}
+
+// Section rules: AXFR carries no authority records (RFC 5936 section
+// 2.1.1); IXFR's authority section begins with its SOA (RFC 1995
+// section 3).
+priv fn dot_xfr_section_error(q: Msg) -> Option<str> {
+    let qtype = q.question[0].qtype
+    if qtype == AXFR && q.authority.len() != 0 {
+        return .Some("DoT AXFR request must have an empty authority section")
+    }
+    if qtype == IXFR && !dot_xfr_authority_soa(q) {
+        return .Some("DoT IXFR request must start its authority section with its SOA")
+    }
+    .None
+}
+
+priv fn dot_xfr_request_error(q: Msg) -> Option<str> {
+    match dot_xfr_header_error(q) {
+        .Some(detail) => .Some(detail),
+        .None => dot_xfr_section_error(q),
+    }
+}
+
+// Enforce XFR request admission before the handler runs; return a typed
+// Protocol failure after closing the stream when the request is invalid.
+priv fn dot_xfr_check_request(
+    move stream: tls.io.Stream,
+    q: Msg,
+) -> tls.io.Stream needs { std.sys.Net, tls.Tls } fails { TransportError } {
+    let err = dot_xfr_request_error(q)
+    if err is .Some(detail) {
+        stream.close()
+        fail .Protocol { detail: detail }
+    }
+    stream
+}
+
+// Verify the request TSIG, then enforce the XFR request shape before the
+// handler runs.
+priv fn dot_xfr_admit(
+    move stream: tls.io.Stream,
+    wire: [u8],
+    q: Msg,
+) -> (tls.io.Stream, Option<DotXfrOut>)
+    needs { std.sys.Net, tls.Tls, dns.TsigProvider, std.sys.Clock }
+    fails { TransportError, Error, TsigError } {
+    let (verified, out) = dot_xfr_verify(stream,wire,q)?
+    let checked = dot_xfr_check_request(verified,q)?
+    (checked,out)
+}
+
 // Sign one reply message (or pack it unsigned when there was no TSIG;
 // an unsigned reply is only ever the REFUSED to an unsigned request) and
 // return its wire. On failure closes the stream.
@@ -529,7 +595,7 @@ priv fn dot_xfr_sign(
     move o: Option<DotXfrOut>,
     mut m: Msg,
 ) -> (tls.io.Stream, Option<DotXfrOut>, Vec<u8>) needs { std.sys.Net, tls.Tls, dns.TsigProvider, std.sys.Clock }
-    fails { TransportError, Error, TsigError } {
+    fails { Error, TsigError } {
     match move o {
         .Some(found) => {
             let out = move found
@@ -564,7 +630,7 @@ priv fn dot_xfr_write(
     move o: Option<DotXfrOut>,
     mut m: Msg,
 ) -> (tls.io.Stream, Option<DotXfrOut>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
-    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    fails { TransportError, Error, TsigError } {
     let (signed, next_out, wire) = dot_xfr_sign(stream,move o,mut m)?
     if wire.len() > 65535 { signed.close(); fail Error.TooLarge }
     let frame = std.bytes.Bytes.with_capacity(wire.len()+2)
@@ -731,8 +797,8 @@ priv fn dot_xfr_refuse(
     move out: Option<DotXfrOut>,
 ) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
-    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
-    let refused = Msg.reply(st.query.clone(),REFUSED)
+    fails { TransportError, Error, TsigError } {
+    let refused = Msg.reply(st.query,REFUSED)
     let write_deadline = dot_xfr_deadline(st.idle_ms,st.transfer_deadline)
     let (answered, _) = dot_xfr_write(stream,mut poller,write_deadline,move out,mut refused)?
     dot_xfr_close(move answered,mut poller,st.idle_ms,st.transfer_deadline)
@@ -749,12 +815,12 @@ priv fn dot_xfr_one(
     move out: Option<DotXfrOut>,
 ) -> (tls.io.Stream, Option<DotXfrOut>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, dns.TsigProvider }
-    fails { TransportError, std.sys.IoError, ConnError, Error, TsigError, TransferError } {
+    fails { TransportError, Error, TsigError, TransferError } {
     if st.sent >= st.max_messages { stream.close(); fail TransferError.TooManyMessages }
     if env.rr.len() > DOT_XFR_MAX_RECORDS { stream.close(); fail Error.TooLarge }
     let total = std.u64.saturating_add(st.records,env.rr.len())
     if total > st.max_records { stream.close(); fail TransferError.TooManyRecords }
-    let reply = dot_xfr_reply(st.query.clone(),env.rr.clone())
+    let reply = dot_xfr_reply(st.query,env.rr)
     let write_deadline = dot_xfr_deadline(st.idle_ms,st.transfer_deadline)
     let (flushed, next_out) = dot_xfr_write(stream,mut poller,write_deadline,move out,mut reply)?
     st.sent = st.sent + 1
@@ -829,8 +895,16 @@ priv fn dot_xfr_stream(
 /// negotiated ALPN is required to be exactly `dot` before any query is
 /// read or handler runs (missing or other ALPN closes the connection and
 /// fails `Protocol`). After the TLS 1.3 handshake one RFC 7858 framed
-/// AXFR or IXFR request is read; `TransferState.check` requires the
-/// question type and IXFR authority SOA. This API requires TSIG: the
+/// AXFR or IXFR request is read. After TSIG verification succeeds, and
+/// before `handler` runs, the request must use opcode QUERY, have RCODE
+/// 0 and an empty answer section, carry an empty authority section for
+/// AXFR (RFC 5936 section 2.1.1), and, for IXFR, put its SOA first in
+/// the authority section (RFC 1995 section 3); a shape-invalid request
+/// closes the connection with `TransportError.Protocol` without a
+/// handler call (a signed NOTAUTH can still fail `TsigError.Auth` first
+/// during TSIG verification). `TransferState.check` remains unchanged for
+/// ordinary transfers and still rejects other question types with
+/// `TransferError.UnsupportedType`. This API requires TSIG: the
 /// original request wire must carry a last TSIG record that verifies
 /// with the caller's `dns.TsigProvider`, has a zero TSIG error and a
 /// valid time, before `handler` is called; the verified record
@@ -879,7 +953,7 @@ pub fn serve_dot_xfr_connection(
         return 0
     }
     let (ready, query) = dot_server_query(after_read,plain.view_of()[2..total])?
-    let (verified, out) = dot_xfr_verify(ready,plain.view_of()[2..total],query.clone())?
+    let (verified, out) = dot_xfr_admit(ready,plain.view_of()[2..total],query.clone())?
     let live = dot_stream_live(verified,deadline_ns)?
     plain.consume(total)
     TransferState.check(query) catch { e => { live.close(); fail e } }
