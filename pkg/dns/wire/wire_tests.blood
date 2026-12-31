@@ -1645,6 +1645,45 @@ test "Msg EDNS helpers set, replace, read and remove options" {
     assert string_to_extended_error_code("Stale NXDOMAIN Answer") == .Some(19u16)
 }
 
+test "EDE numeric constants match miekg and their names round-trip" {
+    let codes: [(u16, str); 25] = [
+        (EDE_OTHER, "Other"),
+        (EDE_UNSUPPORTED_DNSKEY_ALGORITHM, "Unsupported DNSKEY Algorithm"),
+        (EDE_UNSUPPORTED_DS_DIGEST_TYPE, "Unsupported DS Digest Type"),
+        (EDE_STALE_ANSWER, "Stale Answer"),
+        (EDE_FORGED_ANSWER, "Forged Answer"),
+        (EDE_DNSSEC_INDETERMINATE, "DNSSEC Indeterminate"),
+        (EDE_DNSSEC_BOGUS, "DNSSEC Bogus"),
+        (EDE_SIGNATURE_EXPIRED, "Signature Expired"),
+        (EDE_SIGNATURE_NOT_YET_VALID, "Signature Not Yet Valid"),
+        (EDE_DNSKEY_MISSING, "DNSKEY Missing"),
+        (EDE_RRSIGS_MISSING, "RRSIGs Missing"),
+        (EDE_NO_ZONE_KEY_BIT_SET, "No Zone Key Bit Set"),
+        (EDE_NSEC_MISSING, "NSEC Missing"),
+        (EDE_CACHED_ERROR, "Cached Error"),
+        (EDE_NOT_READY, "Not Ready"),
+        (EDE_BLOCKED, "Blocked"),
+        (EDE_CENSORED, "Censored"),
+        (EDE_FILTERED, "Filtered"),
+        (EDE_PROHIBITED, "Prohibited"),
+        (EDE_STALE_NXDOMAIN_ANSWER, "Stale NXDOMAIN Answer"),
+        (EDE_NOT_AUTHORITATIVE, "Not Authoritative"),
+        (EDE_NOT_SUPPORTED, "Not Supported"),
+        (EDE_NO_REACHABLE_AUTHORITY, "No Reachable Authority"),
+        (EDE_NETWORK_ERROR, "Network Error"),
+        (EDE_INVALID_DATA, "Invalid Data"),
+    ]
+    for i in 0..25u64 {
+        let (code, name) = codes[i]
+        assert code.to_u64() == i
+        assert extended_error_code_to_string(code) == .Some(name.clone())
+        assert string_to_extended_error_code(name.clone()) == .Some(code)
+    }
+    assert extended_error_code_to_string(25) == .None
+    assert string_to_extended_error_code("other").is_none()
+    assert string_to_extended_error_code("DNSSEC Bogus ").is_none()
+}
+
 test "client_subnet reads a Local subnet as miekg does, host bits and all" {
     let extra = unpack(one_option(EDNS0SUBNET,[0u8, 1u8, 24u8, 0u8, 192u8, 0u8, 2u8, 1u8]).view_of())?
     assert extra.edns_options()[0] is .Local

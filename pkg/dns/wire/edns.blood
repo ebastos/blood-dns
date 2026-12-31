@@ -21,6 +21,34 @@ pub const EDNS0EDE: u16 = 0xf
 pub const EDNS0LOCALSTART: u16 = 0xfde9
 pub const EDNS0LOCALEND: u16 = 0xfffe
 
+/// Extended DNS error info codes (RFC 8914), miekg's ExtendedErrorCode*
+/// constants. miekg's descriptions are the names in `EDE_NAMES`.
+pub const EDE_OTHER: u16 = 0
+pub const EDE_UNSUPPORTED_DNSKEY_ALGORITHM: u16 = 1
+pub const EDE_UNSUPPORTED_DS_DIGEST_TYPE: u16 = 2
+pub const EDE_STALE_ANSWER: u16 = 3
+pub const EDE_FORGED_ANSWER: u16 = 4
+pub const EDE_DNSSEC_INDETERMINATE: u16 = 5
+pub const EDE_DNSSEC_BOGUS: u16 = 6
+pub const EDE_SIGNATURE_EXPIRED: u16 = 7
+pub const EDE_SIGNATURE_NOT_YET_VALID: u16 = 8
+pub const EDE_DNSKEY_MISSING: u16 = 9
+pub const EDE_RRSIGS_MISSING: u16 = 10
+pub const EDE_NO_ZONE_KEY_BIT_SET: u16 = 11
+pub const EDE_NSEC_MISSING: u16 = 12
+pub const EDE_CACHED_ERROR: u16 = 13
+pub const EDE_NOT_READY: u16 = 14
+pub const EDE_BLOCKED: u16 = 15
+pub const EDE_CENSORED: u16 = 16
+pub const EDE_FILTERED: u16 = 17
+pub const EDE_PROHIBITED: u16 = 18
+pub const EDE_STALE_NXDOMAIN_ANSWER: u16 = 19
+pub const EDE_NOT_AUTHORITATIVE: u16 = 20
+pub const EDE_NOT_SUPPORTED: u16 = 21
+pub const EDE_NO_REACHABLE_AUTHORITY: u16 = 22
+pub const EDE_NETWORK_ERROR: u16 = 23
+pub const EDE_INVALID_DATA: u16 = 24
+
 /// EDNS client subnet (RFC 7871). `family` is 0 (no address, as dig sends
 /// with a zero netmask), 1 or 2. Pack masks `address` to `source_netmask`
 /// and writes only the (netmask+7)/8 octets that covers, as miekg does.

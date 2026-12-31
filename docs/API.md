@@ -47,9 +47,10 @@ declare, or a not-ported row without a reason fails the suite. See
   counts the text and 1 octet), and TXT, SPF, HINFO, NAPTR, X25, UINFO, GPOS,
   AVC and NINFO strings and CAA tags with escapes (it counts the escaped
   text), so its `Truncate` can drop a record Blood keeps. `msg.clone()` is a
-  deep copy (miekg `Msg.Copy`). `dns.MIN_MSG_SIZE`, `dns.DEFAULT_MSG_SIZE`
-  and `dns.MAX_MSG_SIZE` are `MinMsgSize` (512), `DefaultMsgSize` (4096)
-  and `MaxMsgSize` (65535). The codec checks bounds, RDLENGTH and the
+  deep copy (miekg `Msg.Copy`). `dns.MIN_MSG_SIZE` (in `dns.net`, 512),
+  `dns.DEFAULT_MSG_SIZE` (4096) and `dns.MAX_MSG_SIZE` (65535) are
+  `MinMsgSize`, `DefaultMsgSize` and `MaxMsgSize`. The codec checks bounds,
+  RDLENGTH and the
   63-octet label and 255-octet name limits, and rejects reserved label types.
   Bytes after the last record are ignored, as in miekg's `Unpack`. A
   message that ends before its header counts do keeps what is there, as
@@ -884,6 +885,9 @@ declare, or a not-ported row without a reason fails the suite. See
   are not checked, as in miekg. `dns.extended_error_code_to_string` and
   `dns.string_to_extended_error_code` use miekg's EDE names, and
   `dns.EDNS0NSID` and the like are miekg's option codes.
+  `dns.EDE_OTHER` through `dns.EDE_INVALID_DATA` are miekg's
+  `ExtendedErrorCodeOther` through `ExtendedErrorCodeInvalidData`, codes
+  0 to 24.
 - `dns.Client` is miekg's `Client`. `dns.parse_net(net)` gives the
   `transport` and `family` of miekg's `Net`: `""` or `"udp"`, `"udp4"`,
   `"udp6"`, `"tcp"`, `"tcp4"` or `"tcp6"`; other names fail
@@ -1738,8 +1742,15 @@ The OPT record and its options:
 | `Z`, `SetZ`                    | accessor)                             |
 | `ExtendedErrorCodeToString`    | `dns.extended_error_code_to_string`   |
 | `StringToExtendedErrorCode`    | `dns.string_to_extended_error_code`   |
-| `ExtendedErrorCode*`           | not ported: EDE codes 0 to 24 are     |
-|                                | plain `u16` values                    |
+| `ExtendedErrorCodeOther`, `ExtendedErrorCodeUnsupportedDNSKEYAlgorithm`, `ExtendedErrorCodeUnsupportedDSDigestType`, | `dns.EDE_OTHER`, `dns.EDE_UNSUPPORTED_DNSKEY_ALGORITHM`, `dns.EDE_UNSUPPORTED_DS_DIGEST_TYPE`, |
+| `ExtendedErrorCodeStaleAnswer`, `ExtendedErrorCodeForgedAnswer`, `ExtendedErrorCodeDNSSECIndeterminate`, | `dns.EDE_STALE_ANSWER`, `dns.EDE_FORGED_ANSWER`, `dns.EDE_DNSSEC_INDETERMINATE`, |
+| `ExtendedErrorCodeDNSBogus`, `ExtendedErrorCodeSignatureExpired`, `ExtendedErrorCodeSignatureNotYetValid`, | `dns.EDE_DNSSEC_BOGUS`, `dns.EDE_SIGNATURE_EXPIRED`, `dns.EDE_SIGNATURE_NOT_YET_VALID`, |
+| `ExtendedErrorCodeDNSKEYMissing`, `ExtendedErrorCodeRRSIGsMissing`, `ExtendedErrorCodeNoZoneKeyBitSet`, | `dns.EDE_DNSKEY_MISSING`, `dns.EDE_RRSIGS_MISSING`, `dns.EDE_NO_ZONE_KEY_BIT_SET`, |
+| `ExtendedErrorCodeNSECMissing`, `ExtendedErrorCodeCachedError`, `ExtendedErrorCodeNotReady`, | `dns.EDE_NSEC_MISSING`, `dns.EDE_CACHED_ERROR`, `dns.EDE_NOT_READY`, |
+| `ExtendedErrorCodeBlocked`, `ExtendedErrorCodeCensored`, `ExtendedErrorCodeFiltered`, | `dns.EDE_BLOCKED`, `dns.EDE_CENSORED`, `dns.EDE_FILTERED`, |
+| `ExtendedErrorCodeProhibited`, `ExtendedErrorCodeStaleNXDOMAINAnswer`, `ExtendedErrorCodeNotAuthoritative`, | `dns.EDE_PROHIBITED`, `dns.EDE_STALE_NXDOMAIN_ANSWER`, `dns.EDE_NOT_AUTHORITATIVE`, |
+| `ExtendedErrorCodeNotSupported`, `ExtendedErrorCodeNoReachableAuthority`, `ExtendedErrorCodeNetworkError`, | `dns.EDE_NOT_SUPPORTED`, `dns.EDE_NO_REACHABLE_AUTHORITY`, `dns.EDE_NETWORK_ERROR`, |
+| `ExtendedErrorCodeInvalidData` | `dns.EDE_INVALID_DATA` |
 
 ### SVCB API map
 
