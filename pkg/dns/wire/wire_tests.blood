@@ -749,6 +749,112 @@ test "RR.pack and RR.len agree on standalone uncompressed records" {
     assert max.len()? == 1+10+65535 && max.pack(false)?.len() == max.len()?
 }
 
+test "PacketWriter appends names and records with shared compression" {
+    let w = PacketWriter.new([],true)?
+    assert w.pack_domain_name("example.org.")? == 13
+    assert w.pack_domain_name("www.example.org.")? == 19
+    assert w.pack_domain_name("org.")? == 21
+    assert w.pack_domain_name("")? == 21
+    assert w.pack_domain_name(".")? == 22
+    assert std.enc.hex_str(w.into_vec().view_of()) == "076578616d706c65036f72670003777777c000c00800"
+    let plain = PacketWriter.new([0xaa,0xbb],false)?
+    assert plain.pack_domain_name("example.org.")? == 15
+    assert std.enc.hex_str(plain.into_vec().view_of()) == "aabb076578616d706c65036f726700"
+    let header: [u8; 12] = [0,1,0,0,0,0,0,1,0,0,0,0]
+    let rw = PacketWriter.new(header,true)?
+    let rr = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
+    assert rw.pack_rr(rr.clone())? == 39
+    let v = rw.into_vec()
+    assert unpack(v.view_of())?.answer == [rr]
+    let nw = PacketWriter.new([],true)?
+    let ns = RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") }
+    assert nw.pack_rr(ns)? == 28
+    assert std.enc.hex_str(nw.into_vec().view_of()) == "076578616d706c65036f72670000020001000000000005026e73c000"
+}
+
+test "PacketWriter rollback keeps bytes, length and compression state" {
+    let prefix: [u8; 2] = [0xaa,0xbb]
+    let w = PacketWriter.new(prefix,true)?
+    let chunks: Vec<Vec<u8>> = []
+    let chunk: Vec<u8> = Vec.filled(255,65)
+    for _ in 0..256 { chunks.push(chunk.clone()) }
+    let huge = RR { name: "example.org.", data: .Txt(chunks) }
+    match try w.pack_rr(huge) {
+        .Err(.TooLarge) => {}
+        _ => assert false,
+    }
+    assert w.len() == 2
+    assert w.pack_domain_name("org.")? == 7
+    assert std.enc.hex_str(w.into_vec().view_of()) == "aabb036f726700"
+    let w2 = PacketWriter.new([],true)?
+    match try w2.pack_domain_name("relative") {
+        .Err(.InvalidName) => {}
+        _ => assert false,
+    }
+    match try w2.pack_domain_name("a..b.") {
+        .Err(.InvalidName) => {}
+        _ => assert false,
+    }
+    assert w2.len() == 0
+    let near: Vec<u8> = Vec.filled(65530,0)
+    let w3 = PacketWriter.new(near.view_of(),true)?
+    let a = RR { name: "example.org.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    match try w3.pack_rr(a) {
+        .Err(.TooLarge) => {}
+        _ => assert false,
+    }
+    assert w3.len() == 65530 && w3.pack_domain_name("org.")? == 65535
+    let big: Vec<u8> = Vec.filled(65536,0)
+    match try PacketWriter.new(big.view_of(),true) {
+        .Err(.TooLarge) => {}
+        _ => assert false,
+    }
+}
+
+test "PacketWriter slow path compresses offset zero and pointer limit boundaries" {
+    let sw = PacketWriter.new([],true)?
+    assert sw.pack_domain_name("a\\.b.example.")? == 13
+    assert sw.pack_domain_name("a\\.b.example.")? == 15
+    assert std.enc.hex_str(sw.into_vec().view_of()) == "03612e62076578616d706c6500c000"
+    let p83: Vec<u8> = Vec.filled(16383,0)
+    let w83 = PacketWriter.new(p83.view_of(),true)?
+    assert w83.pack_domain_name("a.")? == 16386
+    assert w83.pack_domain_name("a.")? == 16388
+    assert w83.pack_domain_name("b.a.")? == 16392
+    let v83 = w83.into_vec()
+    assert v83.len() == 16392
+    assert std.enc.hex_str(v83.view_of()[16383..16392]) == "016100ffff0162ffff"
+    let p84: Vec<u8> = Vec.filled(16384,0)
+    let w84 = PacketWriter.new(p84.view_of(),true)?
+    assert w84.pack_domain_name("a.")? == 16387
+    assert w84.pack_domain_name("a.")? == 16390
+    let v84 = w84.into_vec()
+    assert v84.len() == 16390
+    assert std.enc.hex_str(v84.view_of()[16384..16390]) == "016100016100"
+}
+
+test "PacketWriter rolls back spill compression entries on a failed record" {
+    let w = PacketWriter.new([],true)?
+    let before: u64 = 0
+    for i in 0..46 {
+        let want = before + (if i < 10 { 4 } else { 5 })
+        assert w.pack_domain_name("n$i.")? == want
+        before = want
+    }
+    let count_before = w.e.count
+    assert count_before == 46
+    let bad = RR { name: "badnew.", data: .Ns("x..y.") }
+    match try w.pack_rr(bad) {
+        .Err(.InvalidName) => {}
+        _ => assert false,
+    }
+    assert w.len() == before && w.e.count == count_before
+    assert w.pack_domain_name("n0.")? == before + 2
+    assert w.pack_domain_name("badnew.")? == before + 10
+    let v = w.into_vec()
+    assert std.enc.hex_str(v.view_of()[before..before+10]) == "c000066261646e657700"
+}
+
 test "names after an SRV target may point into it, as in miekg" {
     let r = Msg { id: 1 }
     r.answer.push(RR { name: ".", data: .Srv { priority: 0, weight: 0, port: 0, target: "sip.example.org." } })

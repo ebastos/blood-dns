@@ -700,6 +700,99 @@ pub fn RR.to_rfc3597(rr: RR) -> RR fails { Error } {
     }
 }
 
+priv struct TableMark {
+    table: [u64; 64],
+    spill: Vec<u64>,
+    count: u64,
+}
+
+priv fn table_mark(e: Encoder) -> TableMark {
+    TableMark { table: e.table, spill: e.spill.clone(), count: e.count }
+}
+
+priv fn table_restore(mut e: Encoder, mark: TableMark) {
+    e.table = mark.table
+    e.spill = mark.spill.clone()
+    e.count = mark.count
+}
+
+priv fn writer_rollback(mut e: Encoder, old_len: u64, mark: Option<TableMark>) {
+    e.buf.truncate(old_len)
+    match mark {
+        .Some(m) => table_restore(mut e,m),
+        .None => {}
+    }
+}
+
+/// An owned DNS wire buffer that names and records are appended to: start
+/// with a header or caller prefix (copied; its bytes are not parsed and the
+/// compression table starts empty), then pack names or records at the
+/// current length. The new length is the next offset. The buffer is capped
+/// at 65535 octets, the DNS message limit. Every append is atomic: on error
+/// the bytes, length and compression state are unchanged. With consistent
+/// presentation spelling compressed bytes match miekg sharing a map at the
+/// same offset; compression keys decoded label bytes, not literal text.
+pub struct PacketWriter {
+    priv e: Encoder
+}
+
+pub fn PacketWriter.new(prefix: [u8], compress: bool = true) -> PacketWriter fails { Error } {
+    if prefix.len() > 65535 { fail .TooLarge }
+    let cap = std.num.max(prefix.len() + 64,128)
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_bytes(prefix)
+    PacketWriter { e: Encoder { buf: b, compress } }
+}
+
+/// The next offset: the number of bytes written so far.
+pub fn PacketWriter.len(w: PacketWriter) -> u64 { w.e.buf.len() }
+
+/// Take the bytes written so far.
+pub fn PacketWriter.into_vec(move w: PacketWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.e.buf)
+}
+
+priv fn writer_name(mut e: Encoder, name: str) -> u64 fails { Error } {
+    write_name(mut e,name,.Allowed)?
+    if e.buf.len() > 65535 { fail .TooLarge }
+    e.buf.len()
+}
+
+/// Append one absolute domain name with the writer's compression setting;
+/// returns the new offset. The empty name appends nothing (as miekg), and a
+/// relative name fails `InvalidName`.
+pub fn PacketWriter.pack_domain_name(mut w: PacketWriter, name: str) -> u64 fails { Error } {
+    if name.is_empty() { return w.e.buf.len() }
+    if !is_fqdn(name) { fail .InvalidName }
+    let old_len = w.e.buf.len()
+    match try writer_name(mut w.e,name) {
+        .Ok(n) => n,
+        .Err(e) => { w.e.buf.truncate(old_len); fail e }
+    }
+}
+
+priv fn writer_rr(mut e: Encoder, rr: RR) -> u64 fails { Error } {
+    put_record(mut e,rr)?
+    if e.buf.len() > 65535 { fail .TooLarge }
+    e.buf.len()
+}
+
+/// Append one record with the writer's compression setting; returns the new
+/// offset. Compression may point into earlier names in the prefix-written
+/// stream. A relative owner packs as absolute, as `RR.pack` does.
+pub fn PacketWriter.pack_rr(mut w: PacketWriter, rr: RR) -> u64 fails { Error } {
+    let old_len = w.e.buf.len()
+    let mark: Option<TableMark> = if w.e.compress && old_len < 16384 {
+        .Some(table_mark(w.e))
+    } else {
+        .None
+    }
+    match try writer_rr(mut w.e,rr) {
+        .Ok(n) => n,
+        .Err(e) => { writer_rollback(mut w.e,old_len,mark); fail e }
+    }
+}
+
 /// Exact length of `m.pack(compress)`, like miekg `Msg.Len`. It fails where
 /// packing fails on the contents, including a single RDATA over 65535
 /// octets; only the total message size is not capped at 64 KiB.

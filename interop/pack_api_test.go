@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -284,6 +285,66 @@ func TestRRPackCompressedOffsetZero(t *testing.T) {
 	}
 }
 
+type writerOp struct {
+	name string
+	rr   dns.RR
+	wire string
+}
+
+type writerResult struct {
+	wireHex string
+	offs    []string
+	err     error
+}
+
+func simulateWriter(compress bool, prefix []byte, ops []writerOp) writerResult {
+	return simulateWriterMode(compress, prefix, ops, false)
+}
+
+func simulateWriterMode(compress bool, prefix []byte, ops []writerOp, keepGoing bool) writerResult {
+	buf := make([]byte, 65535)
+	copy(buf, prefix)
+	off := len(prefix)
+	var comp map[string]int
+	if compress {
+		comp = map[string]int{}
+	}
+	var offs []string
+	var firstErr error
+	for _, op := range ops {
+		snapshot := append([]byte(nil), buf[:off]...)
+		var mapSnapshot map[string]int
+		if comp != nil {
+			mapSnapshot = make(map[string]int, len(comp))
+			for k, v := range comp {
+				mapSnapshot[k] = v
+			}
+		}
+		var next int
+		var err error
+		if op.rr != nil {
+			next, err = dns.PackRR(op.rr, buf, off, comp, compress)
+		} else {
+			next, err = dns.PackDomainName(op.name, buf, off, comp, compress)
+		}
+		if err != nil {
+			if comp != nil {
+				comp = mapSnapshot
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			if !keepGoing {
+				return writerResult{wireHex: hex.EncodeToString(snapshot), offs: offs, err: err}
+			}
+			continue
+		}
+		off = next
+		offs = append(offs, strconv.Itoa(off))
+	}
+	return writerResult{wireHex: hex.EncodeToString(buf[:off]), offs: offs, err: firstErr}
+}
+
 func rrWire(t *testing.T, rr dns.RR) string {
 	t.Helper()
 	buf := make([]byte, 131072)
@@ -292,4 +353,207 @@ func rrWire(t *testing.T, rr dns.RR) string {
 		t.Fatalf("PackRR(%s): %v", rr.String(), err)
 	}
 	return hex.EncodeToString(buf[:n])
+}
+
+func rrOp(t *testing.T, rr dns.RR) writerOp {
+	t.Helper()
+	return writerOp{rr: rr, wire: rrWire(t, rr)}
+}
+
+func writerLine(compress bool, prefix []byte, ops []writerOp) string {
+	fields := []string{"w", "0", hex.EncodeToString(prefix)}
+	if compress {
+		fields[1] = "1"
+	}
+	for _, op := range ops {
+		if op.rr != nil {
+			fields = append(fields, "r:"+op.wire)
+		} else {
+			fields = append(fields, "n:"+hex.EncodeToString([]byte(op.name)))
+		}
+	}
+	return strings.Join(fields, "\t")
+}
+
+func TestPacketWriterMatchesMiekg(t *testing.T) {
+	mustRR := func(text string) dns.RR {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("NewRR(%q): %v", text, err)
+		}
+		return rr
+	}
+	names := func(names ...string) []writerOp {
+		ops := make([]writerOp, len(names))
+		for i, name := range names {
+			ops[i] = writerOp{name: name}
+		}
+		return ops
+	}
+	header := []byte{0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0}
+	prefix12 := []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0xff, 0x10, 0x20}
+	records := []dns.RR{
+		mustRR("example.org. 60 IN NS ns.example.org."),
+		mustRR("www.example.org. 60 IN CNAME example.org."),
+		mustRR("example.org. 60 IN MX 10 mail.example.org."),
+		mustRR("example.org. 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5"),
+		mustRR("_sip._tcp.example.org. 60 IN SRV 1 2 443 sip.example.org."),
+		mustRR("old.example.org. 60 IN DNAME new.example.org."),
+		mustRR("example.org. 60 IN A 127.0.0.1"),
+		mustRR(`example.org. 60 IN TXT "alpha"`),
+		mustRR("1.example.org. 60 IN PTR example.org."),
+	}
+	var rrOps []writerOp
+	for _, rr := range records {
+		rrOps = append(rrOps, rrOp(t, rr))
+	}
+	type writerCase struct {
+		label    string
+		compress bool
+		prefix   []byte
+		ops      []writerOp
+	}
+	cases := []writerCase{
+		{
+			label: "names compressed empty prefix", compress: true, prefix: []byte{},
+			ops: names("example.org.", "www.example.org.", "org.", "", ".", `a\.b.example.`, "b.example."),
+		},
+		{
+			label: "names uncompressed prefix", compress: false, prefix: []byte{0xaa, 0xbb},
+			ops: names("example.org.", "example.org.", "www.example.org.", ".", ""),
+		},
+		{
+			label: "names compressed header prefix", compress: true, prefix: header,
+			ops: names("example.org.", "www.example.org.", "org."),
+		},
+		{
+			label: "names compressed arbitrary prefix", compress: true, prefix: prefix12,
+			ops: names("example.org.", "www.example.org.", "org."),
+		},
+		{
+			label: "records compressed header prefix", compress: true, prefix: header,
+			ops: rrOps,
+		},
+		{
+			label: "records uncompressed header prefix", compress: false, prefix: header,
+			ops: rrOps[:6],
+		},
+		{
+			label: "NS compressed at offset zero", compress: true, prefix: []byte{},
+			ops: rrOps[:1],
+		},
+		{
+			label: "escaped repeated name compresses offset zero", compress: true, prefix: []byte{},
+			ops: names(`a\.b.example.`, `a\.b.example.`),
+		},
+		{
+			label: "pointer target at 16383", compress: true, prefix: make([]byte, 16383),
+			ops: names("a.", "a.", "b.a."),
+		},
+		{
+			label: "no compression inserts at 16384", compress: true, prefix: make([]byte, 16384),
+			ops: names("a.", "a."),
+		},
+	}
+	var lines, want []string
+	for _, c := range cases {
+		lines = append(lines, writerLine(c.compress, c.prefix, c.ops))
+		sim := simulateWriter(c.compress, c.prefix, c.ops)
+		if sim.err != nil {
+			t.Fatalf("%s: Go simulator failed: %v", c.label, sim.err)
+		}
+		want = append(want, "ok\t"+sim.wireHex+"\t"+strings.Join(sim.offs, ","))
+	}
+	if want[6] != "ok\t076578616d706c65036f726700000200010000003c0005026e73c000\t28" {
+		t.Fatalf("offset-zero writer expectation drift: %q", want[6])
+	}
+	got := runPackAPI(t, lines)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s:\n want %q\n  got %q", cases[i].label, want[i], got[i])
+		}
+	}
+}
+
+func TestPacketWriterDivergences(t *testing.T) {
+	// A relative name fails in both, but Blood returns InvalidName and keeps
+	// the prefix intact; miekg reports ErrFqdn.
+	relHex := hex.EncodeToString([]byte("relative"))
+	got := runPackAPI(t, []string{"w\t1\taabb\tn:" + relHex})
+	if got[0] != "err\tInvalidName\taabb\t" {
+		t.Fatalf("relative writer name: got %q", got[0])
+	}
+	buf := make([]byte, 512)
+	buf[0], buf[1] = 0xaa, 0xbb
+	if _, err := dns.PackDomainName("relative", buf, 2, map[string]int{}, true); err != dns.ErrFqdn {
+		t.Fatalf("miekg relative writer name: got %v, want ErrFqdn", err)
+	}
+
+	// An append that would pass 65535 bytes fails TooLarge and rolls back,
+	// where miekg reports ErrBuf and may leave partial bytes behind.
+	prefix := make([]byte, 65530)
+	a := rrOp(t, &dns.A{
+		Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   []byte{127, 0, 0, 1},
+	})
+	line := writerLine(true, prefix, []writerOp{a})
+	got = runPackAPI(t, []string{line})
+	wantPrefixHex := hex.EncodeToString(prefix)
+	if got[0] != "err\tTooLarge\t"+wantPrefixHex+"\t" {
+		head := got[0]
+		if len(head) > 80 {
+			head = head[:80]
+		}
+		t.Fatalf("overflow writer append: got %.80q", head)
+	}
+	if _, err := dns.PackRR(a.rr, make([]byte, 65535), 65530, map[string]int{}, true); err != dns.ErrBuf {
+		t.Fatalf("miekg overflow append: got %v, want ErrBuf", err)
+	}
+
+	// A failed oversized RR after one good name must roll back the bytes and
+	// the compression entries the failure touched, while keeping the earlier
+	// entries so www.example.org compresses to example.org at offset 12.
+	got = runPackAPI(t, []string{"wa"})
+	header := make([]byte, 12)
+	header[1] = 1
+	chunk := strings.Repeat("A", 255)
+	txt := make([]string, 256)
+	for i := range txt {
+		txt[i] = chunk
+	}
+	huge := &dns.TXT{
+		Hdr: dns.RR_Header{Name: "new.example.org.", Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+		Txt: txt,
+	}
+	sim := simulateWriterMode(true, header, []writerOp{
+		{name: "example.org."},
+		{rr: huge},
+		{name: "www.example.org."},
+	}, true)
+	if sim.err != dns.ErrBuf {
+		t.Fatalf("miekg oversized TXT after name: got %v, want ErrBuf", sim.err)
+	}
+	wantAtomic := "ok\t" + sim.wireHex + "\t" + strings.Join(sim.offs, ",")
+	if got[0] != wantAtomic {
+		t.Fatalf("atomic writer rollback:\n want %q\n  got %q", wantAtomic, got[0])
+	}
+
+	// Both encode the same second name, but Blood keys compression by decoded
+	// label bytes while miekg keys the literal presentation spelling. After
+	// "a.", "\\097." is a pointer to offset zero in Blood and a literal in miekg.
+	got = runPackAPI(t, []string{writerLine(true, nil, []writerOp{
+		{name: "a."},
+		{name: `\097.`},
+	})})
+	if got[0] != "ok\t016100c000\t3,5" {
+		t.Fatalf("spelling mismatch writer: got %q, want Blood pointer to offset zero", got[0])
+	}
+	spell := simulateWriter(true, nil, []writerOp{{name: "a."}, {name: `\097.`}})
+	if spell.err != nil || spell.wireHex != "016100016100" || strings.Join(spell.offs, ",") != "3,6" {
+		t.Fatalf("miekg spelling mismatch writer: got %+v, want literal second name", spell)
+	}
+	decoded, next, err := dns.UnpackDomainName([]byte{0x01, 'a', 0x00, 0xc0, 0x00}, 3)
+	if err != nil || decoded != "a." || next != 5 {
+		t.Fatalf("Blood compressed bytes decode to %q at %d (err %v), want a. at 5", decoded, next, err)
+	}
 }

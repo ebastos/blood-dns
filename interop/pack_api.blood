@@ -11,6 +11,10 @@ namespace oracle
 // - "rel": pack a relative owner, as for "r".
 // - "bigtxt <chunks>": pack and measure 255-byte TXT chunks, as
 //   "big <pack kind or ok> <len kind or ok>".
+// - "w <compress> <prefix hex> <n:name hex | r:rr hex>...": append to a
+//   PacketWriter, returning "ok <bytes hex> <offset>,..." or, on error,
+//   "err <kind> <rolled-back bytes hex> <successful offsets>".
+// - "wa": failed oversized append then a valid append after rollback.
 priv fn name_line(f: Vec<str>) -> str fails { std.Malformed } {
     let name = hex_text(f[1])?
     match try dns.pack_domain_name(name) {
@@ -99,6 +103,113 @@ priv fn big_text_line(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } 
     "big\t$pk\t$ln"
 }
 
+priv fn writer_error(move w: dns.PacketWriter, e: dns.Error, offs: Vec<str>) -> str {
+    "err\t${error_kind(e)}\t${std.enc.hex_str(w.into_vec().view_of())}\t${std.text.join(offs,",")}"
+}
+
+priv enum WriterStep {
+    Next(u64),
+    Fail(dns.Error),
+    Bad,
+}
+
+priv fn writer_name_item(mut w: dns.PacketWriter, item: str) -> WriterStep {
+    let name = match try hex_text(item[2..item.len()]) {
+        .Ok(n) => n,
+        .Err(_) => return .Bad,
+    }
+    match try w.pack_domain_name(name) {
+        .Ok(n) => .Next(n),
+        .Err(e) => .Fail(e),
+    }
+}
+
+priv enum RrDecode {
+    Ready(dns.RR),
+    Fail(dns.Error),
+    Bad,
+}
+
+priv fn writer_rr_decode(item: str) -> RrDecode {
+    let wire = match try std.enc.hex_decode_vec(item[2..item.len()]) {
+        .Ok(w) => w,
+        .Err(_) => return .Bad,
+    }
+    match try rr_from_wire(wire) {
+        .Ok(r) => .Ready(r),
+        .Err(e) => .Fail(e),
+    }
+}
+
+priv fn writer_rr_item(mut w: dns.PacketWriter, item: str) -> WriterStep {
+    let decoded = writer_rr_decode(item)
+    let rr = match decoded {
+        .Ready(r) => r,
+        .Fail(e) => return .Fail(e),
+        .Bad => return .Bad,
+    }
+    match try w.pack_rr(rr) {
+        .Ok(n) => .Next(n),
+        .Err(e) => .Fail(e),
+    }
+}
+
+priv fn writer_item_step(mut w: dns.PacketWriter, item: str) -> WriterStep {
+    if item.starts_with("n:") { return writer_name_item(mut w,item) }
+    if item.starts_with("r:") { return writer_rr_item(mut w,item) }
+    .Bad
+}
+
+priv fn writer_line(f: Vec<str>) -> str fails { std.Malformed } {
+    let compress = f[1] == "1"
+    let prefix = std.enc.hex_decode_vec(f[2])?
+    let w = match try dns.PacketWriter.new(prefix,compress) {
+        .Ok(w) => w,
+        .Err(e) => return "err\t${error_kind(e)}\t\t",
+    }
+    let offs: Vec<str> = []
+    for i in 3..f.len() {
+        match writer_item_step(mut w,f[i]) {
+            .Next(n) => offs.push("$n"),
+            .Fail(e) => return writer_error(move w,e,offs),
+            .Bad => fail std.Malformed { at: i },
+        }
+    }
+    "ok\t${std.enc.hex_str(w.into_vec().view_of())}\t${std.text.join(offs,",")}"
+}
+
+priv fn huge_txt_rr() -> dns.RR {
+    let chunk: Vec<u8> = Vec.filled(255,65)
+    let chunks: Vec<Vec<u8>> = []
+    for _ in 0..256 { chunks.push(chunk.clone()) }
+    dns.RR { name: "new.example.org.", data: .Txt(chunks) }
+}
+
+priv fn atomic_build() -> (dns.PacketWriter, u64) fails { dns.Error } {
+    let header: [u8; 12] = [0,1,0,0,0,0,0,0,0,0,0,0]
+    let w = dns.PacketWriter.new(header,true)?
+    let first = w.pack_domain_name("example.org.")?
+    match try w.pack_rr(huge_txt_rr()) {
+        .Ok(_) => fail .InvalidMessage,
+        .Err(e) => {
+            if e != .TooLarge { fail e }
+        }
+    }
+    (w,first)
+}
+
+priv fn writer_atomic_line() -> str {
+    let built = match try atomic_build() {
+        .Ok(v) => v,
+        .Err(e) => return "err\t${error_kind(e)}",
+    }
+    let (w, first) = built
+    match try w.pack_domain_name("www.example.org.") {
+        .Ok(n) => "ok\t${std.enc.hex_str(w.into_vec().view_of())}\t$first,$n",
+        .Err(e) => "err\t${error_kind(e)}",
+    }
+}
+
 priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
     let op = f[0]
     if op == "n" { return name_line(f)? }
@@ -107,6 +218,8 @@ priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } 
     if op == "rc" { return rr_compressed_line(f)? }
     if op == "rel" { return rel_line() }
     if op == "bigtxt" { return big_text_line(f)? }
+    if op == "w" { return writer_line(f)? }
+    if op == "wa" { return writer_atomic_line() }
     fail std.Malformed { at: 0 }
 }
 

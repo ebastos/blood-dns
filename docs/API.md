@@ -685,6 +685,17 @@ declare, or a not-ported row without a reason fails the suite. See
   errors, including `TooLarge` for RDATA over 65535 octets. miekg's
   `Len(rr)` can return a size for unencodable records and overestimate
   NSEC3. See `TestRRPackAndLen` and `TestRRPackDivergences`.
+- `dns.PacketWriter.new(prefix, compress = true)` (Blood extra) copies
+  the prefix without parsing it. Its length sets the starting offset;
+  the compression table starts empty. `writer.pack_domain_name(name)`
+  and `writer.pack_rr(rr)` share compression across appends and return
+  the new absolute offset, also available as `writer.len()`. Consume
+  the writer with `writer.into_vec()` to take the packet bytes.
+  A failed append restores the bytes, length and compression state,
+  unlike miekg's potentially partial writes to caller-owned buffers.
+  The writer returns `TooLarge` above 65535 octets. The same spelling
+  and relative-name rules as the standalone helpers apply. See
+  `TestPacketWriterMatchesMiekg` and `TestPacketWriterDivergences`.
   `dns.unpack_rr(packet, offset)` decodes one resource record at `offset`
   and returns it and the offset after its RDATA, with the same parser as
   `unpack`. Compression pointers are resolved against `packet` at its
@@ -1801,10 +1812,12 @@ rest of an extended rcode, as on the wire.
 | `RR_Header.Name`, `Rrtype`,    | `header.name`, `rtype`, `class`,      |
 | `Class`, `Ttl`, `Rdlength`     | `ttl`, `rdlength`                     |
 | `RR_Header.String`             | `rr.header_string()`                  |
-| `PackRR`                       | `dns.RR.pack` (standalone)            |
+| `PackRR`                       | `dns.RR.pack`,                        |
+|                                | `dns.PacketWriter.pack_rr`            |
 | `UnpackRR`                     | `dns.unpack_rr`                       |
 | `UnpackRRWithHeader`           | `dns.unpack_rr_with_header`           |
-| `PackDomainName`               | `dns.pack_domain_name` (uncompressed) |
+| `PackDomainName`               | `dns.pack_domain_name`,               |
+|                                | `dns.PacketWriter.pack_domain_name`   |
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |
 | `Len(rr)`                      | `dns.RR.len` (uncompressed)           |
 | `IsMsg`                        | `dns.is_msg(packet)`                  |
