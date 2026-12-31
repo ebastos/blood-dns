@@ -1,6 +1,7 @@
 package interop
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"math/rand"
@@ -364,6 +365,87 @@ func TestUtilCodes(t *testing.T) {
 			if bad++; bad <= 30 {
 				t.Errorf("%s\n want %q\n  got %q", lines[i], want[i], got[i])
 			}
+		}
+	}
+}
+
+// UnpackDomainName on valid names, pointers, truncation, loops, reserved
+// tags, length boundaries and extreme offsets. The only divergence is the
+// forward pointer: miekg follows it, Blood rejects it as BadPointer.
+func TestUnpackDomainName(t *testing.T) {
+	label := func(bs ...byte) []byte { return append([]byte{byte(len(bs))}, bs...) }
+	l63 := bytes.Repeat([]byte{'a'}, 63)
+	long := func(last int) []byte {
+		var b []byte
+		for i := 0; i < 3; i++ {
+			b = append(b, label(l63...)...)
+		}
+		return append(append(b, label(l63[:last]...)...), 0)
+	}
+	type nameCase struct {
+		packet  []byte
+		off     int
+		blood   string
+		forward bool
+	}
+	maxInt := int(^uint(0) >> 1)
+	cases := []nameCase{
+		{packet: []byte{0}, off: 0},
+		{packet: []byte{0xaa, 0, 0xbb}, off: 1},
+		{packet: []byte{0xaa, 0xbb, 1, 'a', 0, 0xcc}, off: 2},
+		{packet: []byte{1, 'a', 0, 0xde, 0xad}, off: 0},
+		{packet: []byte{5, 46, 32, 0, 255, 65, 0, 0xde, 0xad}, off: 0},
+		{packet: []byte{1, 'x', 0, 1, 'a', 0xc0, 0, 0xde, 0xad}, off: 3},
+		{packet: []byte{1, 'x', 0, 1, 'a', 0xc0, 0, 0xc0, 3, 0xde}, off: 7},
+		{packet: []byte{0, 0xc0, 0}, off: 1},
+		{packet: long(61), off: 0},
+		{packet: []byte{}, off: 0, blood: "err\tShortPacket"},
+		{packet: []byte{3, 'a'}, off: 0, blood: "err\tShortPacket"},
+		{packet: []byte{1, 'a', 0xc0}, off: 0, blood: "err\tShortPacket"},
+		{packet: []byte{0xc0}, off: 0, blood: "err\tShortPacket"},
+		{packet: []byte{0}, off: 1, blood: "err\tShortPacket"},
+		{packet: []byte{0}, off: 2, blood: "err\tShortPacket"},
+		{packet: []byte{0}, off: maxInt, blood: "err\tShortPacket"},
+		{packet: []byte{0xc0, 0}, off: 0, blood: "err\tBadPointer"},
+		{packet: []byte{0xc0, 2, 0}, off: 0, forward: true},
+		{packet: []byte{1, 'a', 0xc0, 4, 0}, off: 0, forward: true},
+		{packet: []byte{0x40, 0}, off: 0, blood: "err\tInvalidName"},
+		{packet: []byte{0x80, 0}, off: 0, blood: "err\tInvalidName"},
+		{packet: long(62), off: 0, blood: "err\tInvalidName"},
+	}
+	var lines, want []string
+	for i, c := range cases {
+		lines = append(lines, fmt.Sprintf("u\t%x\t%d", c.packet, c.off))
+		name, next, err := dns.UnpackDomainName(c.packet, c.off)
+		switch {
+		case c.forward:
+			if err != nil {
+				t.Fatalf("case %d: miekg rejected forward pointer: %v", i, err)
+			}
+			if next < 2 || c.packet[next-2]&0xc0 != 0xc0 {
+				t.Fatalf("case %d: miekg did not stop after a pointer: %q at %d", i, name, next)
+			}
+			target := int(c.packet[next-2]&0x3f)<<8 | int(c.packet[next-1])
+			if target < next-2 {
+				t.Fatalf("case %d: pointer target %d is not forward of %d", i, target, next-2)
+			}
+			want = append(want, "err\tBadPointer")
+		case c.blood != "":
+			if err == nil {
+				t.Fatalf("case %d: miekg accepted %q at %d, want error", i, name, next)
+			}
+			want = append(want, c.blood)
+		default:
+			if err != nil {
+				t.Fatalf("case %d: miekg error %v", i, err)
+			}
+			want = append(want, fmt.Sprintf("ok\t%s\t%d", name, next))
+		}
+	}
+	got := runUtil(t, lines)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s\n want %q\n  got %q", lines[i], want[i], got[i])
 		}
 	}
 }

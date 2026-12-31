@@ -109,6 +109,48 @@ test "escaped labels retain octets and presentation dots are not label boundarie
     assert (try normalize_name("$label.$label.$label.$label.")).is_err()
 }
 
+priv fn assert_name(p: [u8], off: u64, want: str, next: u64) fails { Error } {
+    let (name, end) = unpack_domain_name(p,off)?
+    assert name == want && end == next
+}
+
+priv fn name_error(p: [u8], off: u64) -> Option<Error> {
+    match try unpack_domain_name(p,off) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "unpack_domain_name reads at an offset and reports typed errors" {
+    let root: [u8] = [0]
+    assert_name(root,0,".",1)?
+    let prefixed: [u8] = [0xaa,0,0xbb]
+    assert_name(prefixed,1,".",2)?
+    let at: [u8] = [0xaa,0xbb,2,'h','i',0,0xcc]
+    assert_name(at,2,"hi.",6)?
+    let escaped: [u8] = [5,46,32,0,255,65,0,0xde,0xad]
+    assert_name(escaped,0,"\\.\\ \\000\\255A.",7)?
+    // A pointer resumes after its own two octets; its target may end in one.
+    let pointer: [u8] = [1,'x',0, 1,'a',0xc0,0, 0xde,0xad]
+    assert_name(pointer,3,"a.x.",7)?
+    let chain: [u8] = [1,'x',0, 1,'a',0xc0,0, 0xc0,3, 0xde]
+    assert_name(chain,7,"a.x.",9)?
+
+    let cut: [u8] = [3,'a']
+    let cut_pointer: [u8] = [1,'a',0xc0]
+    let self_loop: [u8] = [0xc0,0]
+    let forward: [u8] = [0xc0,2,0]
+    let reserved: [u8] = [0x40,0]
+    assert name_error(cut,0) == .Some(.ShortPacket)
+    assert name_error(cut_pointer,0) == .Some(.ShortPacket)
+    assert name_error(self_loop,0) == .Some(.BadPointer)
+    assert name_error(forward,0) == .Some(.BadPointer)
+    assert name_error(reserved,0) == .Some(.InvalidName)
+    assert name_error(root,1) == .Some(.ShortPacket)
+    assert name_error(root,2) == .Some(.ShortPacket)
+    assert name_error(root,0xffffffffffffffff) == .Some(.ShortPacket)
+}
+
 test "RDLENGTH cannot borrow a byte from the following record" {
     let m = Msg.query(1,".",A)
     m.answer.push(RR { name: ".", data: .A(std.sys.Ipv4Addr.LOCALHOST) })

@@ -145,6 +145,19 @@ pub fn normalize_name(s: str) -> str fails { Error } {
     read_name(b.view_of(),mut pos)?
 }
 
+/// miekg `UnpackDomainName`: decode the name at `offset` in `packet` and
+/// return its presentation form and the offset after it (after its first
+/// pointer, if any). The pointer rules match `unpack`: strictly backward,
+/// at most 126 pointers, and no reading past the packet. An offset at or
+/// past the packet, including an extreme one, fails `ShortPacket` before
+/// any arithmetic.
+pub fn unpack_domain_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
+    if offset >= packet.len() { fail .ShortPacket }
+    let pos: u64 = offset
+    let name = read_name(packet,mut pos)?
+    (name, pos)
+}
+
 priv fn reverse_v4(b: [u8; 4]) -> str { "${b[3]}.${b[2]}.${b[1]}.${b[0]}.in-addr.arpa." }
 
 // Go's To4 treats ::ffff:a.b.c.d as IPv4.

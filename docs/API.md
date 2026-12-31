@@ -558,6 +558,14 @@ declare, or a not-ported row without a reason fails the suite. See
   canonical escaped absolute form without changing case. Use ASCII or
   preconverted IDNA names for ordinary hostnames. `dns.reverse_addr(ip)`
   accepts a `std.sys.IpAddr` and returns the corresponding PTR owner name.
+  `dns.unpack_domain_name(packet, offset)` decodes one wire name at
+  `offset` and returns its presentation form and the offset after it
+  (after its first pointer, if any), using the same parser as `unpack`.
+  A pointer must lead strictly backwards, a name is at most 255 octets
+  with at most 126 pointers, and an offset at or past the packet,
+  including `u64::MAX`, fails `ShortPacket` before any arithmetic.
+  miekg's `UnpackDomainName` also follows forward pointers and returns
+  its own error values.
 - Name helpers follow miekg on presentation text: `is_fqdn`, `fqdn` (adds
   a dot, no validation), `split_domain_name`, `count_label`,
   `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
@@ -1586,8 +1594,9 @@ rest of an extended rcode, as on the wire.
 | `PackRR`, `UnpackRR`,          | not ported: records pack and unpack   |
 | `UnpackRRWithHeader`           | inside a message (`msg.pack`,         |
 |                                | `dns.unpack`)                         |
-| `PackDomainName`,              | not ported: names pack inside a       |
-| `UnpackDomainName`             | message, as records                   |
+| `PackDomainName`               | not ported: names pack inside a       |
+|                                | message, as records                   |
+| `UnpackDomainName`             | `dns.unpack_domain_name`              |
 | `Len(rr)`                      | not ported: `msg.len` measures the    |
 |                                | message                               |
 | `IsMsg`                        | not ported: `dns.unpack` checks the   |

@@ -763,11 +763,26 @@ priv fn util_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow, dns.E
     match got { .Some(c) => "$c", .None => "-" }
 }
 
+// Unpack one "u <packet hex> <offset>" util case: unpack_domain_name at
+// offset, as "ok <name> <next>" or "err <kind>".
+priv fn util_unpack_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    let packet = std.enc.hex_decode_vec(f[1])?
+    let offset = num(f[2])?
+    match try dns.unpack_domain_name(packet.view_of(),offset) {
+        .Ok(v) => {
+            let (name, next) = v
+            "ok\t$name\t$next"
+        }
+        .Err(e) => "err\t${error_kind(e)}",
+    }
+}
+
 priv fn util() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, dns.Error } {
     let input = std.sys.Stdio.read_all_bytes(67108864)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
-        let res = util_case(line.split("\t"))?
+        let f = line.split("\t")
+        let res = if f[0] == "u" { util_unpack_case(f)? } else { util_case(f)? }
         out.push_str(res)
         out.push_byte('\n')
     }
