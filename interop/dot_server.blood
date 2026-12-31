@@ -29,6 +29,30 @@ priv fn dot_srv_answer(request: dns.Msg) -> dns.Msg {
     dot_srv_answer_ttl(request,42)
 }
 
+// Benchmark-only controlled response: one TXT answer sized so the packed,
+// compressed reply for the baseline's example.org. question is exactly
+// `target` octets (12 header + 17 question + 12 compressed answer header +
+// TXT RDATA). Each full character-string occupies 256 wire octets; the
+// target sizes leave a 214-octet final string.
+priv fn dot_srv_payload_answer(request: dns.Msg, target: u64) -> dns.Msg {
+    let m = dns.Msg.reply(request,dns.NOERROR)
+    m.flags = m.flags | dns.AA
+    if request.question.len() == 1 {
+        let rdata = target - 41
+        let full = rdata / 256
+        let rem = rdata % 256
+        let chunks: Vec<Vec<u8>> = []
+        for _ in 0..full {
+            chunks.push(Vec.filled(255,0x61u8))
+        }
+        if rem > 0 {
+            chunks.push(Vec.filled(rem-1,0x62u8))
+        }
+        m.answer.push(dns.RR { name: request.question[0].name.clone(), ttl: 42, data: .Txt(chunks) })
+    }
+    m
+}
+
 // The metadata-aware handler exposes the negotiated ALPN through the
 // answer TTL: 42 for "dot", 43 for no ALPN, 44 for any other protocol.
 priv fn dot_srv_meta_answer(meta: dns.DotConnectionMeta, request: dns.Msg) -> dns.Msg {
@@ -59,6 +83,16 @@ priv fn dot_srv_arg(i: u64, fallback: u64) -> u64 needs { std.sys.Env } {
 // Whether arg 7 selects the metadata-aware handler variant.
 priv fn dot_srv_meta() -> bool needs { std.sys.Env } {
     (std.sys.Env.arg(7) ?? "") == "meta"
+}
+
+// Benchmark-only controlled reply sizes selected by arg 7; 0 selects the
+// normal handler.
+priv fn dot_srv_payload_size() -> u64 needs { std.sys.Env } {
+    let mode = std.sys.Env.arg(7) ?? ""
+    if mode == "bench512" { return 512 }
+    if mode == "bench4096" { return 4096 }
+    if mode == "bench32768" { return 32768 }
+    0
 }
 
 // The count, timeout_ms and max_queries arguments with defaults.
@@ -102,10 +136,13 @@ priv fn dot_srv_serve(
     timeout_ms: u32,
     max_queries: u64,
     meta: bool,
+    payload: u64,
 ) -> () needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { std.sys.IoError } {
     for _ in 0..count {
-        let attempt = if meta {
+        let attempt = if payload > 0 {
+            try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_payload_answer(q,payload) },max_queries)
+        } else if meta {
             try dns.accept_dot_connection_with_meta(listener,server_tls,timeout_ms,{ info, q => dot_srv_meta_answer(info,q) },max_queries)
         } else {
             try dns.accept_dot_connection(listener,server_tls,timeout_ms,{ q => dot_srv_answer(q) },max_queries)
@@ -119,15 +156,18 @@ priv fn dot_srv_serve(
 }
 
 // dot-server <cert.pem> <key.pem> <count> <timeout_ms> <max_queries>
-// [server_name] [meta]: listen on loopback, print the port on a line,
+// [server_name] [mode]: listen on loopback, print the port on a line,
 // then accept `count` connections through dns.accept_dot_connection (or
-// its metadata-aware variant when arg 7 is "meta") whose caller-owned
+// its metadata-aware variant when arg 7 is "meta"; benchmark-only modes
+// "bench512", "bench4096" and "bench32768" return controlled-size TXT
+// replies for the baseline's example.org. question) whose caller-owned
 // TLS server context is built here from the PEM files. Prints one
 // outcome line per connection, "ok <replies>" or "err <TransportError
 // label>". A setup failure prints "!setup ...".
 pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { std.sys.IoError } {
     let (count, timeout_ms, max_queries) = dot_srv_args()
+    let payload = dot_srv_payload_size()
     let server_tls = match dot_srv_tls_context() {
         .Ok(s) => s
         .Err(line) => {
@@ -146,5 +186,5 @@ pub fn dot_server_case() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sy
         }
     }
     std.sys.Stdio.write_out("$port\n")?
-    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries,dot_srv_meta())?
+    dot_srv_serve(listener,server_tls,count,timeout_ms,max_queries,dot_srv_meta(),payload)?
 }
