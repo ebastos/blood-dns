@@ -143,3 +143,122 @@ func TestPackDomainName(t *testing.T) {
 		}
 	}
 }
+
+func TestRRPackAndLen(t *testing.T) {
+	texts := []string{
+		"example.org. 60 IN A 127.0.0.1",
+		"example.org. 60 IN AAAA 2001:db8::1",
+		"example.org. 60 IN NS ns.example.org.",
+		"example.org. 60 IN CNAME target.example.org.",
+		"example.org. 60 IN DNAME target.example.org.",
+		"example.org. 60 IN PTR host.example.org.",
+		"example.org. 60 IN MX 10 mail.example.org.",
+		"example.org. 60 IN SOA ns.example.org. hostmaster.example.org. 4294967295 2 3 4 5",
+		`example.org. 60 IN TXT "alpha" "" "two words"`,
+		`example.org. 60 IN SPF "v=spf1 -all"`,
+		"example.org. 60 IN SRV 1 2 443 sip.example.org.",
+		`example.org. 60 IN CAA 0 issue "example.org"`,
+		"example.org. 60 IN NAPTR 100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.org!\" .",
+		`example.org. 60 IN RP admin.example.org. txt.example.org.`,
+		"example.org. 60 IN AFSDB 1 afs.example.org.",
+		`example.org. 60 IN HINFO "cpu" "os"`,
+		`example.org. 60 IN URI 10 1 "https://example.org/"`,
+		"example.org. 60 IN TLSA 3 1 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"example.org. 60 IN SSHFP 4 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"example.org. 60 IN DS 12345 13 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"example.org. 60 IN NSEC next.example.org. A NS SOA MX TXT AAAA RRSIG NSEC DNSKEY",
+		"example.org. 60 IN NSEC3 1 1 12 abcdef 0123456789abcdef0123456789abcdef A RRSIG",
+		"example.org. 60 IN LOC 37 46 29.000 N 122 25 9.000 W 10.00m 1m 10000m 10m",
+		"example.org. 60 IN SVCB 1 target.example.org. alpn=h2 port=443",
+		"example.org. 60 IN HTTPS 1 . alpn=h3",
+		"example.org. 60 IN CERT 1 1 1 0123456789abcdef0123456789abcdef",
+		`example.org. 60 IN OPENPGPKEY 0123456789abcdef0123456789abcdef`,
+		`a\.b.example.org. 60 IN A 127.0.0.1`,
+		"example.org. 60 IN TYPE65400 \\# 4 C00C0001",
+	}
+	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT, Class: 1232, Ttl: 32768}}
+	opt.Option = append(opt.Option, &dns.EDNS0_LOCAL{Code: 65001, Data: []byte{1, 2}})
+	records := []dns.RR{opt}
+	for _, text := range texts {
+		rr, err := dns.NewRR(text)
+		if err != nil {
+			t.Fatalf("NewRR(%q): %v", text, err)
+		}
+		records = append(records, rr)
+	}
+	lines := make([]string, 0, len(records))
+	want := make([]string, 0, len(records))
+	nsec3Mismatch := 0
+	for _, rr := range records {
+		buf := make([]byte, 131072)
+		n, err := dns.PackRR(rr, buf, 0, nil, false)
+		if err != nil {
+			t.Fatalf("PackRR(%s): %v", rr.String(), err)
+		}
+		wire := buf[:n]
+		// Uncompressed bytes do not depend on the destination offset.
+		prefixed := make([]byte, 131072)
+		off, err := dns.PackRR(rr, prefixed, 13, nil, false)
+		if err != nil {
+			t.Fatalf("PackRR at 13 (%s): %v", rr.String(), err)
+		}
+		if off-13 != n || !bytes.Equal(prefixed[13:off], wire) {
+			t.Errorf("PackRR at 13 (%s): offset %d bytes differ from standalone", rr.String(), off)
+		}
+		ln := dns.Len(rr)
+		if rr.Header().Rrtype == dns.TypeNSEC3 {
+			// miekg Len disagrees with its own PackRR for NSEC3.
+			if ln == n || n != 60 || ln != 74 {
+				t.Fatalf("NSEC3 Len/PackRR: Len %d PackRR %d, want 74/60", ln, n)
+			}
+			nsec3Mismatch++
+		} else if ln != n {
+			t.Fatalf("Len(%s) = %d, PackRR length %d", rr.String(), ln, n)
+		}
+		lines = append(lines, "r\t"+hex.EncodeToString(wire))
+		want = append(want, fmt.Sprintf("ok\t%x\t%d", wire, n))
+	}
+	if nsec3Mismatch != 1 {
+		t.Fatalf("NSEC3 mismatch count = %d, want 1", nsec3Mismatch)
+	}
+	got := runPackAPI(t, lines)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("record %d:\n want %q\n  got %q", i, want[i], got[i])
+		}
+	}
+}
+
+func TestRRPackDivergences(t *testing.T) {
+	got := runPackAPI(t, []string{"rel", "bigtxt\t255", "bigtxt\t256"})
+	// Blood packs a relative owner as absolute; miekg refuses it.
+	relWant := "ok\t0872656c617469766500000100010000003c00047f000001\t24"
+	if got[0] != relWant {
+		t.Errorf("relative owner:\n want %q\n  got %q", relWant, got[0])
+	}
+	rel := &dns.A{Hdr: dns.RR_Header{Name: "relative", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: []byte{127, 0, 0, 1}}
+	relBuf := make([]byte, 512)
+	if _, err := dns.PackRR(rel, relBuf, 0, nil, false); err != dns.ErrFqdn {
+		t.Fatalf("miekg relative owner: got %v, want ErrFqdn", err)
+	}
+	if got[1] != "big\tok\tok" {
+		t.Errorf("255 TXT chunks: got %q, want ok/ok", got[1])
+	}
+	if got[2] != "big\tTooLarge\tTooLarge" {
+		t.Errorf("256 TXT chunks: got %q, want TooLarge/TooLarge", got[2])
+	}
+	chunk := strings.Repeat("A", 255)
+	txt := make([]string, 256)
+	for i := range txt {
+		txt[i] = chunk
+	}
+	big := &dns.TXT{Hdr: dns.RR_Header{Name: "example.org.", Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: txt}
+	bigBuf := make([]byte, 131072)
+	if _, err := dns.PackRR(big, bigBuf, 0, nil, false); err != dns.ErrRdata {
+		t.Fatalf("miekg oversized TXT: got %v, want ErrRdata", err)
+	}
+	// miekg Len does not apply the 16-bit RDLENGTH bound.
+	if ln := dns.Len(big); ln != 13+10+256*256 {
+		t.Errorf("miekg oversized TXT Len: got %d, want %d", ln, 13+10+256*256)
+	}
+}

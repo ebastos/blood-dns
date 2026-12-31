@@ -728,6 +728,26 @@ test "len is the exact packed size and does not stop at 64 KiB" {
     assert (try big.pack()).is_err()
 }
 
+test "RR.pack and RR.len agree on standalone uncompressed records" {
+    let a = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
+    assert std.enc.hex_str(a.pack(false)?.view_of()) == "076578616d706c65036f726700000100010000003c00047f000001"
+    assert a.pack()? == a.pack(false)? && a.len()? == a.pack(false)?.len()
+    let ns = RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") }
+    assert std.enc.hex_str(ns.pack(false)?.view_of()) == "076578616d706c65036f72670000020001000000000010026e73076578616d706c65036f726700"
+    assert ns.len()? == ns.pack(false)?.len()
+    let relative = RR { name: "relative", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    let absolute = RR { name: "relative.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    assert relative.pack(false)? == absolute.pack(false)? && relative.len()? == absolute.len()?
+    let bad = RR { name: "a..b.", data: .A(std.sys.Ipv4Addr.LOCALHOST) }
+    assert (try bad.pack(false)).is_err() && (try bad.len()).is_err()
+    let huge_bytes: Vec<u8> = Vec.filled(65536,0u8)
+    let huge = RR { name: ".", data: .Unknown { code: 65400, bytes: huge_bytes } }
+    assert (try huge.pack(false)).is_err() && (try huge.len()).is_err()
+    let max_bytes: Vec<u8> = Vec.filled(65535,1u8)
+    let max = RR { name: ".", data: .Unknown { code: 65400, bytes: max_bytes } }
+    assert max.len()? == 1+10+65535 && max.pack(false)?.len() == max.len()?
+}
+
 test "names after an SRV target may point into it, as in miekg" {
     let r = Msg { id: 1 }
     r.answer.push(RR { name: ".", data: .Srv { priority: 0, weight: 0, port: 0, target: "sip.example.org." } })

@@ -662,6 +662,14 @@ declare, or a not-ported row without a reason fails the suite. See
   take incomplete escapes literally, truncate a decimal escape or pack
   an overlong name. This helper allocates its own buffer, so it cannot
   report miekg's short-destination error. See `TestPackDomainName`.
+  `rr.pack(false)` returns one record at offset zero without compression.
+  Unlike miekg's `PackRR` it allocates its own buffer and accepts a
+  relative owner as absolute, like `msg.pack`. The optional compressed
+  form does not yet use offset zero as a pointer target. `rr.len()`
+  returns exactly the size of `rr.pack(false)`, with the same validation
+  errors, including `TooLarge` for RDATA over 65535 octets. miekg's
+  `Len(rr)` can return a size for unencodable records and overestimate
+  NSEC3. See `TestRRPackAndLen` and `TestRRPackDivergences`.
   `dns.unpack_rr(packet, offset)` decodes one resource record at `offset`
   and returns it and the offset after its RDATA, with the same parser as
   `unpack`. Compression pointers are resolved against `packet` at its
@@ -1665,7 +1673,7 @@ declare, or a not-ported row without a reason fails the suite. See
   file): `dns.exchange_upstreams(config, query, attempt)` (the res_send
   failover loop every transport layer shares),
   `dns.response_matches(request, response)` (the ID, QR, opcode and
-  question check), `RR.pack(rr, compress)` (one record as wire bytes),
+  question check),
   `dns.unpack_into(w, question)` (`unpack` reading the questions into a
   reused vector — the server's fast path), `dns.checked16(n)` (the
   16-bit wire field bound), `RR.tsig(rr)` and `dns.zero_tsig()` (the
@@ -1746,14 +1754,12 @@ rest of an extended rcode, as on the wire.
 | `RR_Header.Name`, `Rrtype`,    | `header.name`, `rtype`, `class`,      |
 | `Class`, `Ttl`, `Rdlength`     | `ttl`, `rdlength`                     |
 | `RR_Header.String`             | `rr.header_string()`                  |
-| `PackRR`                       | not ported: records pack inside a     |
-|                                | message (`msg.pack`)                  |
+| `PackRR`                       | `dns.RR.pack` (standalone)            |
 | `UnpackRR`                     | `dns.unpack_rr`                       |
 | `UnpackRRWithHeader`           | `dns.unpack_rr_with_header`           |
 | `PackDomainName`               | `dns.pack_domain_name` (uncompressed) |
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |
-| `Len(rr)`                      | not ported: `msg.len` measures the    |
-|                                | message                               |
+| `Len(rr)`                      | `dns.RR.len` (uncompressed)           |
 | `IsMsg`                        | `dns.is_msg(packet)`                  |
 | `MinMsgSize`                   | `dns.MIN_MSG_SIZE`                    |
 | `DefaultMsgSize`, `MaxMsgSize` | `dns.DEFAULT_MSG_SIZE`,               |
@@ -2102,7 +2108,7 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `doh_decode_dns_param`,               |
 |                                | `DOH_MEDIA_TYPE`,                     |
 |                                | `DOH_MAX_RESPONSE_BYTES` (dns.doh)    |
-| (none)                         | `dns.RR.pack`, `dns.unpack_into`,     |
+| (none)                         | `dns.unpack_into`,                    |
 |                                | `dns.checked16`, `RR.tsig`,           |
 |                                | `dns.zero_tsig`, `dns.now_seconds`,   |
 |                                | `dns.tsig_generate_packed`,           |

@@ -545,15 +545,30 @@ pub fn Msg.pack(m: Msg, compress: bool = true) -> Vec<u8> fails { Error } {
     std.bytes.Bytes.into_vec(move e.buf)
 }
 
-/// One resource record as wire bytes: its owner, type, class, TTL and
-/// RDATA, with `compress` as `Msg.pack` has it (a lone record has no
-/// earlier names to point at, so only names that may never be compressed
-/// are affected). A Blood extra: the server's TSIG writer encodes the
-/// record apart from its MAC, and the length that takes, this way.
+/// One resource record as standalone wire bytes at offset zero: its owner,
+/// type, class, TTL and RDATA. `compress = false` matches miekg `PackRR`
+/// into an empty buffer with no compression map (no caller prefix or
+/// offset, and no short-buffer error). With `compress = true` the owner at
+/// offset zero is not stored as a pointer target, so an RDATA name sharing
+/// the owner suffix can take more bytes than miekg's compressed form. A
+/// Blood extra: the server's TSIG writer encodes the record apart from its
+/// MAC, and the length that takes, this way.
 pub fn RR.pack(rr: RR, compress: bool = false) -> Vec<u8> fails { Error } {
     let e = encoder_new(128,compress)
     put_record(mut e,rr)?
     std.bytes.Bytes.into_vec(move e.buf)
+}
+
+/// Uncompressed wire length of one record: the same bytes as
+/// `RR.pack(false)` without keeping them, and miekg `Len(rr)` for most valid
+/// records. It fails where packing fails: an invalid owner or RDATA name, or
+/// RDATA over 65535 octets (`TooLarge`). miekg's `Len` does not validate
+/// names, returns a length for RDATA over 65535 octets, and disagrees with
+/// its own `PackRR` for records such as NSEC3.
+pub fn RR.len(rr: RR) -> u64 fails { Error } {
+    let e = encoder_new(128,false)
+    put_record(mut e,rr)?
+    e.buf.len()
 }
 
 /// miekg `RFC3597.ToRFC3597`: return `rr` as its RFC 3597 form, keeping

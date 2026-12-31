@@ -5,6 +5,11 @@ namespace oracle
 //   "err <kind>".
 // - "ns <name hex>...": each name packed in turn and appended to one
 //   buffer, as "ok <wire hex> <offset>,..." or "err <kind>".
+// - "r <rr wire hex>": unpack one record and pack it standalone with
+//   RR.pack(false), as "ok <wire hex> <RR.len>" or "err <kind>".
+// - "rel": pack a relative owner, as for "r".
+// - "bigtxt <chunks>": pack and measure 255-byte TXT chunks, as
+//   "big <pack kind or ok> <len kind or ok>".
 priv fn name_line(f: Vec<str>) -> str fails { std.Malformed } {
     let name = hex_text(f[1])?
     match try dns.pack_domain_name(name) {
@@ -29,14 +34,60 @@ priv fn names_line(f: Vec<str>) -> str fails { std.Malformed } {
     "ok\t${std.enc.hex_str(out.view_of())}\t${std.text.join(offs,",")}"
 }
 
-priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed } {
+priv fn rr_pack_case(rr: dns.RR) -> str {
+    let wire = match try rr.pack(false) {
+        .Ok(w) => w,
+        .Err(e) => return "err\t${error_kind(e)}",
+    }
+    match try rr.len() {
+        .Ok(n) => "ok\t${std.enc.hex_str(wire.view_of())}\t$n",
+        .Err(e) => "err\t${error_kind(e)}",
+    }
+}
+
+priv fn rr_line(f: Vec<str>) -> str fails { std.Malformed } {
+    let rrwire = std.enc.hex_decode_vec(f[1])?
+    let (rr, next) = match try dns.unpack_rr(rrwire.view_of(),0) {
+        .Ok(v) => v,
+        .Err(e) => return "err\t${error_kind(e)}",
+    }
+    if next != rrwire.len() { return "err\tInvalidMessage" }
+    rr_pack_case(rr)
+}
+
+priv fn rel_line() -> str {
+    let rr = dns.RR { name: "relative", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
+    rr_pack_case(rr)
+}
+
+priv fn big_text_line(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
+    let count = num(f[1])?
+    let chunk: Vec<u8> = Vec.filled(255,65)
+    let chunks: Vec<Vec<u8>> = []
+    for _ in 0..count { chunks.push(chunk.clone()) }
+    let rr = dns.RR { name: "example.org.", ttl: 0, data: .Txt(chunks) }
+    let pk = match try rr.pack(false) {
+        .Ok(_) => "ok",
+        .Err(e) => error_kind(e),
+    }
+    let ln = match try rr.len() {
+        .Ok(_) => "ok",
+        .Err(e) => error_kind(e),
+    }
+    "big\t$pk\t$ln"
+}
+
+priv fn pack_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
     let op = f[0]
     if op == "n" { return name_line(f)? }
     if op == "ns" { return names_line(f)? }
+    if op == "r" { return rr_line(f)? }
+    if op == "rel" { return rel_line() }
+    if op == "bigtxt" { return big_text_line(f)? }
     fail std.Malformed { at: 0 }
 }
 
-priv fn pack_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn pack_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
