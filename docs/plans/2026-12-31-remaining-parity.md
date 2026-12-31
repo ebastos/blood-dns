@@ -80,6 +80,21 @@ Record missing primitives and the version checked before deferring a
 blocked item. Do not widen package caps, add external runtime dependencies
 or relax the unaudited TLS/crypto warnings to unblock work.
 
+### Signing decision (2026-12-31)
+
+Keep the existing typed refusal for RSA and ECDSA private operations.
+Blood 0.0.28 (#43475fb3) exposes Ed25519 but no corresponding RSA or
+ECDSA generation and signing API in std.crypto. The locked tls package
+(c3b7430d) provides deterministic P-256 and P-384 signing in DER, not
+the DNSSEC fixed-width format. It is explicitly unaudited and is not
+a dependency of the pure tier. Its RSA-PSS signer is not the PKCS#1
+v1.5 signer needed here. A PEM reader is not BIND key support.
+
+Reopen per algorithm when a vetted provider can supply key generation,
+validated private-key import and signing without exposing key material
+to ordinary arithmetic or requiring a network dependency. Require the
+same explicit wipe lifecycle as Ed25519. Keep verification independent.
+
 ## Upstream audit and exclusions
 
 Compare a newer tagged upstream release in an isolated Go module. List
