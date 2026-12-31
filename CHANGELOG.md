@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 — 2026-12-30
+## 0.4.0 — 2026-12-31
 
 The capability split, the resolver core, and the encrypted transports.
 
@@ -29,6 +29,11 @@ The capability split, the resolver core, and the encrypted transports.
   weighted selection a pure function of explicit draws; typed lookups;
   concurrent batches deduplicated by canonical name and type.
 - `dns.net`: `SystemTransport` and `exchange_system`/`exchange_plain`.
+- TCP pipelining: complete replies read before their deadlines survive
+  later sends, cancellation and shutdown. Blocked writes now respect
+  earlier queries' deadlines. Larger windows use a paged wire-ID index,
+  swap removal and a cached deadline. `make bench-pipeline` measures
+  ten simulated TCP workloads, including 1,024 outstanding queries.
 - `dns.dot`: `exchange_dot` (TLS 1.3, SNI, ALPN "dot", RFC 7858
   framing, certificate path checked against the caller's trust store)
   and `DotTransport` with failover across DoT upstreams. Tested against

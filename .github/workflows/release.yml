@@ -25,21 +25,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check package version matches the tag
+      - name: Check all four package versions match the tag
         run: |
           version="${GITHUB_REF_NAME#v}"
-          grep -q "version: \"$version\"" package.blood || {
-            echo "package.blood version does not match tag $GITHUB_REF_NAME" >&2
-            exit 1
-          }
+          for manifest in pkg/{dns,net,dot,doh}/package.blood; do
+            grep -Fxq "    version: \"$version\"" "$manifest" || {
+              echo "$manifest version does not match tag $GITHUB_REF_NAME" >&2
+              exit 1
+            }
+          done
 
       - name: Build library tarball
         run: |
           version="${GITHUB_REF_NAME#v}"
+          # The development workspace also names tools, tests and benchmarks.
           git archive --format=tar.gz --prefix=dns/ \
+            --add-virtual-file='dns/workspace.blood:Workspace { members: ["pkg/dns", "pkg/net", "pkg/dot", "pkg/doh"] }' \
             -o "dns-$version.tar.gz" HEAD \
-            workspace.blood package.lock pkg \
-            LICENSE NOTICE docs README.md
+            package.lock pkg LICENSE NOTICE SECURITY.md docs README.md
           sha256sum "dns-$version.tar.gz" > "dns-$version.tar.gz.sha256"
 
       - name: Extract release notes
