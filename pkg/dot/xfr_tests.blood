@@ -70,7 +70,7 @@ priv fn xd_text(e: Envelope) -> str {
 }
 
 // The signed query's key and MAC (empty when unsigned).
-priv fn xd_request_mac(qwire: [u8]) -> (Option<RR>, Vec<u8>) needs { std.sys.Clock, dns.TsigProvider } fails { std.Malformed, std.Overflow, TsigError, Error } {
+priv fn xd_request_mac(qwire: [u8]) -> (Option<RR>, Vec<u8>) needs { std.sys.Clock, dns.TsigProvider } fails { TsigError, Error } {
     let q = unpack(qwire)?
     let signed = q.tsig()
     let mac: Vec<u8> = []
@@ -222,7 +222,10 @@ priv fn xd_serve(started: std.sync.Channel<std.sys.SocketAddr>, spec: str, alpn:
     let (listener, _) = xd_listener(started)?
     defer std.sys.Net.close_quiet(move listener)
     let conn = std.sys.Net.accept(listener)?
-    let (poller, stream, _, _) = dot_server_begin(server_tls,move conn,10000,0) catch { _ => return 1 }
+    let (poller, stream, _, _) = dot_server_begin(server_tls,move conn,10000,0) catch {
+        TransportError.Tls { .. } => return 1,
+        e => fail e,
+    }
     defer std.sys.Poll.close(mut poller) ?? ()
     let deadline_ns = dot_deadline(10000)
     let got = match xd_read_script_query(stream,mut poller,deadline_ns) {

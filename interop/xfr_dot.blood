@@ -13,7 +13,7 @@ priv struct XfrDotInput {
 }
 
 priv fn xfr_dot_parse(f: Vec<str>) -> XfrDotInput
-    needs { std.sys.Clock } fails { std.sys.IoError, dns.Error, dns.TsigError, std.Malformed, std.Overflow } {
+    fails { dns.Error, std.Malformed, std.Overflow } {
     if f.len() < 7 { fail std.Malformed { at: 0 } }
     let query = dns.unpack(std.enc.hex_decode_vec(f[0])?.view_of())?
     let t = dns.Transfer {

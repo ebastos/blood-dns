@@ -166,7 +166,7 @@ pub linear struct DotTransferIn {
 }
 
 // Stores a stream back into the transfer after taking it out to read.
-priv fn xd_put_stream(mut x: DotTransferIn, move s: tls.io.Stream) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+priv fn xd_put_stream(mut x: DotTransferIn, move s: tls.io.Stream) needs { tls.Tls, std.sys.Net } {
     let old = std.mem.replace<Option<tls.io.Stream>>(mut x.stream,.Some(move s))
     match move old {
         .Some(prev) => prev.close()
@@ -175,8 +175,7 @@ priv fn xd_put_stream(mut x: DotTransferIn, move s: tls.io.Stream) needs { tls.T
 }
 
 // Takes the stream out of the transfer to read on it.
-priv fn xd_take_stream(mut x: DotTransferIn) -> Result<tls.io.Stream, TransferFailure>
-    needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+priv fn xd_take_stream(mut x: DotTransferIn) -> Result<tls.io.Stream, TransferFailure> {
     let taken = std.mem.replace<Option<tls.io.Stream>>(mut x.stream,.None)
     match move taken {
         .Some(s) => .Ok(s)
