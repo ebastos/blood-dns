@@ -1,5 +1,8 @@
 # Feature-parity plan: blood-dns vs miekg/dns v1.1.57
 
+For work after 0.4.1 see the [remaining parity backlog](plans/2026-12-31-remaining-parity.md).
+The original milestones below are retained as history.
+
 ## Where we are (about 1,000 lines)
 
 - Message pack/unpack with name compression, header flags, EDNS OPT and the DO bit.
