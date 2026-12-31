@@ -912,7 +912,17 @@ declare, or a not-ported row without a reason fails the suite. See
   `TestTransferInEdges` adds fixed cases (MX, SOA and A queries, later AXFR
   rcodes, exactly `max_records`). `TestTransferInBloodServer` reads signed
   and unsigned AXFRs of 1 to 40 messages from Blood's server and from miekg's
-  running the same handler, with both clients.
+  running the same handler, with both clients. The endings, bounds and TSIG
+  chain live in `dns.TransferState` (a Blood extra in dns.net), which
+  `TransferIn` uses: `check(q)` validates an AXFR or IXFR query without
+  opening anything, `new(t, q, pin, request_mac)` starts the deadlines and
+  bounds, `begin()` is called before a message read (`TooManyMessages` when
+  the message bound is reached without reading), `read_deadline()` is the
+  next read's deadline, and `accept_wire(wire, now)` decodes and verifies one
+  message, enforces the required signature and applies the rules; `is_done()`
+  and `messages()` report its state. A transport supplies only dialing,
+  reading and writing, so another transport shares the same AXFR and IXFR
+  behavior.
 - Zone transfers out (miekg's `Transfer.Out`): in a handler,
   `t.out(mut w, q, ch)` answers the query `q` with a message per
   `dns.Envelope` taken from a `std.sync.Channel` until it is closed and empty
@@ -2263,6 +2273,10 @@ docs/PLAN.md item 8, miekg names and their Blood names:
 | `Envelope`, `Envelope.RR`      | `dns.Envelope`, from `next()`, `rr`   |
 | `Envelope.Error`               | `dns.TransferFailure`                 |
 | `ErrSoa`, `errXFR`             | `dns.TransferError.Soa`, `.Rcode`     |
+| (none)                         | `dns.TransferState` (dns.net): the    |
+|                                | shared transfer state (`check`,       |
+|                                | `new`, `begin`, `read_deadline`,      |
+|                                | `accept_wire`, `is_done`, `messages`) |
 | `Transfer.Out(w, q, ch)`       | `t.out(mut w, q, ch)`, `out_all`      |
 | `Msg.SetNotify(z)`             | `msg.set_notify(zone)` (ID kept)      |
 | `Client.Exchange` of a NOTIFY  | `c.notify(addr, zone, soa, key)`      |

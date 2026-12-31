@@ -313,3 +313,120 @@ test "a signed transfer verifies every message, timers-only after the first" {
         "S5 a S5",
     ]
 }
+
+// The wire messages of `specs` for an answer to `q`.
+priv fn xs_wires(q: Msg, specs: [str]) -> Vec<Vec<u8>> needs { std.sys.Clock, dns.TsigProvider } fails { ParseError, std.Malformed, std.Overflow, TsigError, Error } {
+    let qwire = q.pack(false)?
+    xt_wires(qwire.view_of(),specs)?
+}
+
+priv fn xs_check_text(q: Msg) -> str {
+    try { TransferState.check(q)?; "ok" } catch { e => e.to_string() }
+}
+
+priv fn xs_new_text(t: Transfer, q: Msg) -> str needs { std.sys.Clock } {
+    try { let _ = TransferState.new(t,q,.None,[])?; "ok" } catch { e => e.to_string() }
+}
+
+priv fn xs_go_text(o: Option<Envelope>) -> str {
+    match o {
+        .Some(e) => xt_text(e)
+        .None => "go"
+    }
+}
+
+priv fn xs_wire_text(o: Option<Envelope>) -> str {
+    match o {
+        .Some(e) => xt_text(e)
+        .None => "done"
+    }
+}
+
+test "TransferState validates queries and applies the transfer endings to wire messages" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let a = xt_axfr()
+        let i = xt_ixfr(5)
+        let bad = Msg.query(7,"example.",SOA)
+        let no_soa = Msg { id: 7, question: [Question { name: "example.", qtype: IXFR }] }
+        let check: Vec<str> = [xs_check_text(a), xs_check_text(i), xs_check_text(bad), xs_check_text(no_soa), xs_new_text(Transfer {},no_soa)]
+        let t = Transfer { max_messages: 100, max_records: 100, read_timeout_ms: 25, timeout_ms: 100000 }
+        let s = TransferState.new(t,a,.None,[])?
+        assert !s.is_done() && s.messages() == 0 && s.read_deadline() > 0
+        let w = xs_wires(a,["7/0:S5 a","7/0:a S5","7/0:a"])?
+        let steps: Vec<str> = []
+        steps.push(xs_go_text(s.begin()))
+        steps.push(xs_wire_text(s.accept_wire(w[0].view_of(),100)))
+        steps.push("${s.is_done()}/${s.messages()}")
+        steps.push(xs_go_text(s.begin()))
+        steps.push(xs_wire_text(s.accept_wire(w[1].view_of(),100)))
+        steps.push("${s.is_done()}/${s.messages()}")
+        steps.push(xs_wire_text(s.accept_wire(w[2].view_of(),100)))
+        steps.push("${s.is_done()}/${s.messages()}")
+        let m1 = TransferState.new(Transfer { max_messages: 1 },a,.None,[])?
+        let m1a = xs_wire_text(m1.accept_wire(w[0].view_of(),100))
+        let m1b = xs_wire_text(m1.accept_wire(w[1].view_of(),100))
+        let mr = TransferState.new(Transfer { max_records: 1 },a,.None,[])?
+        let er = xs_wire_text(mr.accept_wire(w[0].view_of(),100))
+        let fail: Vec<str> = []
+        for spec in ["7/0:a", "8/0:S5 a", "7/5:S5 a"] {
+            let fw = xs_wires(a,[spec.clone()])?
+            let f = TransferState.new(Transfer {},a,.None,[])?
+            let _ = xs_go_text(f.begin())
+            fail.push(xs_wire_text(f.accept_wire(fw[0].view_of(),100)))
+            fail.push("${f.is_done()}/${f.messages()}")
+        }
+        let badw = TransferState.new(Transfer {},a,.None,[])?
+        let _ = xs_go_text(badw.begin())
+        let obad = xs_wire_text(badw.accept_wire([1,2,3],100))
+        let oresume = xs_wire_text(badw.accept_wire(w[0].view_of(),100))
+        let ix = TransferState.new(Transfer { max_messages: 100 },xt_ixfr(5),.None,[])?
+        let iw = xs_wires(xt_ixfr(5),["7/0:S10 S5 a S7","7/0:a S7 a","7/0:S10 a S10","7/0:a"])?
+        let isteps: Vec<str> = []
+        let _ = xs_go_text(ix.begin())
+        isteps.push(xs_wire_text(ix.accept_wire(iw[0].view_of(),100)))
+        isteps.push("${ix.is_done()}")
+        isteps.push(xs_wire_text(ix.accept_wire(iw[1].view_of(),100)))
+        isteps.push("${ix.is_done()}")
+        isteps.push(xs_wire_text(ix.accept_wire(iw[2].view_of(),100)))
+        isteps.push("${ix.is_done()}")
+        let up = TransferState.new(Transfer {},xt_ixfr(10),.None,[])?
+        let uw = xs_wires(xt_ixfr(10),["7/0:S10"])?
+        let _ = xs_go_text(up.begin())
+        let u = xs_wire_text(up.accept_wire(uw[0].view_of(),100))
+        std.text.join([
+            std.text.join(check,";"),
+            std.text.join(steps,";"),
+            "$m1a;$m1b;${m1.is_done()}/${m1.messages()};$er;${mr.is_done()}/${mr.messages()}",
+            std.text.join(fail,";"),
+            "$obad;$oresume;${badw.is_done()}/${badw.messages()}",
+            std.text.join(isteps,";"),
+            "$u/${up.is_done()}/${up.messages()}",
+        ],"|")
+    }
+    assert out == "ok;ok;dns: unsupported question type;dns: ixfr query has no SOA in the authority section;dns: ixfr query has no SOA in the authority section|go;S5 a;false/1;go;a S5;true/2;done;true/2|S5 a;!dns: too many messages in transfer;true/1;!dns: too many records in transfer;true/1|a!dns: no SOA;true/1;S5 a!dns: id mismatch;true/1;S5 a!dns: bad xfr rcode: 5;true/1|!unpack Error.ShortPacket;done;true/0|S10 S5 a S7;false;a S7 a;false;S10 a S10;true|S10/true/1"
+}
+
+test "TransferState accepts a signed wire chain and rejects an unsigned message after a signed query" {
+    let key = TsigKey.from_base64(TSIG_TEST_SECRET)?
+    defer key.wipe()
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        provide { dns.TsigProvider.Hmac(key) } {
+            let q = xt_signed_axfr()
+            let (qwire, qmac) = tsig_generate_packed(q,[],false,now_seconds(),false)?
+            let pin = TsigPin.new("key.",HMAC_SHA256)
+            let w = xt_wires(qwire.view_of(),["7/0:S5 a","7/0:a","7/0:a S5"])?
+            let s = TransferState.new(Transfer {},q,.Some(pin.clone()),qmac.view_of())?
+            let _ = xs_go_text(s.begin())
+            let a = xs_wire_text(s.accept_wire(w[0].view_of(),now_seconds()))
+            let b = xs_wire_text(s.accept_wire(w[1].view_of(),now_seconds()))
+            let c = xs_wire_text(s.accept_wire(w[2].view_of(),now_seconds()))
+            let uw = xt_wires(qwire.view_of(),["u7/0:S5 a","7/0:a S5"])?
+            let u = TransferState.new(Transfer {},q,.Some(pin.clone()),qmac.view_of())?
+            let _ = xs_go_text(u.begin())
+            let ua = xs_wire_text(u.accept_wire(uw[0].view_of(),now_seconds()))
+            let ub = xs_wire_text(u.accept_wire(uw[1].view_of(),now_seconds()))
+            "$a;$b;$c;${s.is_done()}/${s.messages()}|$ua;$ub;${u.is_done()}/${u.messages()}"
+        }
+    }
+    assert out == "S5 a;a;a S5;true/3|!dns: no signature found;done;true/1"
+}
