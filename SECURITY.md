@@ -28,10 +28,22 @@ within a few days.
 - **Transport security is pre-alpha.** DNS over TLS (RFC 7858, the
   `dns.dot` tier) and DNS over HTTPS (RFC 8484, `dns.doh`) run on
   Blood's own `tls`, `tls.io` and `http` packages, which are pre-alpha
-  and unaudited like `std.crypto`: certificate paths are checked, but
-  do not rely on them for production security decisions. Plain DNS
+  and unaudited like `std.crypto`. DoT clients use the caller's trust
+  store. DoH delegates TLS policy to the supplied `http.Client`.
+  Do not rely on them for production security decisions.
+  DoT query handlers receive decoded messages, not the original signed
+  bytes. They do not authenticate TSIG. A query handler cannot infer
+  client identity from the negotiated ALPN protocol. Plain DNS
   (the `dns` and `dns.net` tiers) is unauthenticated; use a trusted
   resolver.
+- **DANE.** TLSA and SMIMEA helpers compare certificate association
+  bytes only. They do not authenticate the DNS record, enforce the
+  usage field, or check a certificate's name, time or trust chain.
+  Those checks belong to the caller's validation policy.
+- **Private records.** A registered codec is trusted application code.
+  The registry bounds inputs and checks outputs, but it cannot limit
+  allocation or computation inside a callback. Keep callbacks bounded
+  and return errors on malformed data.
 - **DNSSEC.** The library verifies RRSIGs (Ed25519, ECDSA P-256/P-384 and
   RSA) and validates NSEC/NSEC3 denial of existence, but chain validation
   and trust-anchor policy are the caller's responsibility. Signing and key

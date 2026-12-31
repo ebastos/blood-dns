@@ -26,7 +26,7 @@ consumer grants only what it uses:
 | --- | --- | --- | --- |
 | `dns` | `pkg/dns` | `[.Clock, .Fs, .Random, .Scheduler]` | the pure library: wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig` (resolv.conf), and the resolver core — the `QueryTransport` service, `Config`, the RFC 2308-aware TTL cache, RFC 2782 SRV discovery, CNAME chasing and batch resolution. It opens no socket, runs no process: the clock, a random source, a file reader (zone `$INCLUDE`, resolv.conf) and a task pool (`resolve_many`) are caller-provided services, injectable in tests (`Clock.Test`, `MemFs`, a sim random) |
 | `dns.net` | `pkg/net` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | `Conn`, `Client`, TCP pipelining, the stub resolver, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
-| `dns.dot` | `pkg/dot` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 (RFC 7858) over Blood's `tls`/`tls.io` |
+| `dns.dot` | `pkg/dot` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 client and server adapters (RFC 7858), and DANE certificate associations over Blood's `tls`/`tls.io` |
 | `dns.doh` | `pkg/doh` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over Blood's `http` |
 
 Blood resolves symbols across packages by dependency, not by namespace,
@@ -153,6 +153,23 @@ blood build lookup.main -o bin/lookup
 bin/lookup 1.1.1.1:53 example.org
 ```
 
+## Standalone wire APIs
+
+On the development branch after 0.4.1, use `dns.unpack_domain_name`,
+`dns.unpack_rr` or `dns.unpack_rr_with_header` with the original packet
+and a byte offset. For `unpack_rr_with_header`, also supply an
+`RRHeader` and start at the RDATA, not the record owner. Each helper
+returns the decoded value and the next offset.
+Passing the complete packet keeps earlier compression targets available.
+Use `dns.is_msg` only to check for a 12-byte header, not to validate input.
+
+For standalone bytes, use `dns.pack_domain_name` and `rr.pack(false)`.
+For multiple names and records, `dns.PacketWriter` owns the output and
+shares compression state. A failed append leaves both unchanged.
+Private RR codecs are opt-in via `dns.PrivateRegistry`; normal decoding
+still preserves unknown RDATA as opaque octets. See the
+[API reference](docs/API.md) for limits and differences from Go.
+
 ## Use from another Blood application
 
 Fetch the pure library with `blood pkg add` as above; the tiers are
@@ -193,6 +210,16 @@ provide { std.sys.Host, tls.Unaudited } {
     }
 }
 ```
+
+For serving, `dns.accept_dot_connection` accepts one connection on a
+caller-owned listener and `dns.serve_dot_connection` takes an already
+accepted socket. The caller supplies the TLS server context and owns
+the accept loop. The `_with_meta` variants expose negotiated ALPN.
+These adapters are not a TLS mode for `dns.Server`.
+
+The pure tier builds TLSA and SMIMEA owner names. The `dns.dot` tier
+creates and checks certificate associations from DER. These checks do
+not validate a certificate chain or establish DNSSEC trust.
 
 DNS over HTTPS (RFC 8484):
 
@@ -248,7 +275,7 @@ make bench-pipeline # TCP pipeline workloads on a simulated network
 
 `make check` is the gate: Blood unit tests, the Go interop suite against
 miekg/dns v1.1.57 (round-trips, client and server behavior over UDP and
-TCP, DNS over TLS against a Go TLS server, fuzz-style comparisons, and
+TCP, DNS over TLS in both directions, fuzz-style comparisons, and
 the API map held to the source), type checking, lint and the example
 and dig builds. The Go harness needs Go 1.23+. `make integration` is not
 part of `make check` because it needs outbound network; what each suite
