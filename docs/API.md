@@ -572,6 +572,20 @@ declare, or a not-ported row without a reason fails the suite. See
   including `u64::MAX`, fails `ShortPacket` before any arithmetic.
   miekg's `UnpackDomainName` also follows forward pointers and returns
   its own error values.
+  `dns.unpack_rr(packet, offset)` decodes one resource record at `offset`
+  and returns it and the offset after its RDATA, with the same parser as
+  `unpack`. Compression pointers are resolved against `packet` at its
+  original offsets, and RDATA is bounded by RDLENGTH: a pointer target
+  must end before the RDATA end. Unknown types decode as `Unknown`,
+  RDLENGTH 0 as the empty form above, RDATA that leaves octets before
+  RDLENGTH fails `InvalidRecord`, and a too-short RDATA can fail
+  `ShortPacket`. An offset at or past the packet fails `ShortPacket`
+  before any arithmetic; miekg's `UnpackRR` returns a zero-header RFC 3597
+  record for an offset equal to the packet length. It keeps the other
+  divergences above: a forward owner pointer is `BadPointer` where miekg
+  follows it, and RDATA cut between fields fails where miekg keeps the
+  fields read so far. Interop: `TestUnpackRR` compares parsed text, next
+  offsets and those buckets with miekg.
 - Name helpers follow miekg on presentation text: `is_fqdn`, `fqdn` (adds
   a dot, no validation), `split_domain_name`, `count_label`,
   `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
@@ -1603,9 +1617,11 @@ rest of an extended rcode, as on the wire.
 | `RR_Header.Rdlength`           | not applicable: `pack` computes it    |
 | `RR_Header.String`             | not ported: `rr.to_string()` prints   |
 |                                | the whole record                      |
-| `PackRR`, `UnpackRR`,          | not ported: records pack and unpack   |
-| `UnpackRRWithHeader`           | inside a message (`msg.pack`,         |
-|                                | `dns.unpack`)                         |
+| `PackRR`                       | not ported: records pack inside a     |
+|                                | message (`msg.pack`)                  |
+| `UnpackRR`                     | `dns.unpack_rr`                       |
+| `UnpackRRWithHeader`           | not ported: records unpack inside a   |
+|                                | message (`dns.unpack`)                |
 | `PackDomainName`               | not ported: names pack inside a       |
 |                                | message, as records                   |
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |

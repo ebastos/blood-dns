@@ -2065,6 +2065,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "zone-fuzz" { zone_fuzz()?; return }
         if mode == "names-wire" { names_wire()?; return }
         if mode == "truncate" { truncate()?; return }
+        if mode == "rr-api" { rr_api()?; return }
         if mode == "present" { present()?; return }
         if mode == "options" { options()?; return }
         if mode == "newrr" { new_rr()?; return }

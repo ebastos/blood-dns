@@ -151,6 +151,72 @@ test "unpack_domain_name reads at an offset and reports typed errors" {
     assert name_error(root,0xffffffffffffffff) == .Some(.ShortPacket)
 }
 
+priv fn rr_error(p: [u8], off: u64) -> Option<Error> {
+    match try unpack_rr(p,off) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "unpack_rr decodes one record at an offset and keeps packet pointers" {
+    let a: [u8] = [0, 0,1, 0,1, 0,0,0,60, 0,4, 1,2,3,4]
+    let (rr, next) = unpack_rr(a,0)?
+    assert rr == RR { name: ".", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) }
+    assert next == 15
+    let pre: [u8] = [0xaa,0xbb, 0, 0,1, 0,1, 0,0,0,60, 0,4, 1,2,3,4]
+    let (at, end) = unpack_rr(pre,2)?
+    assert at == rr && end == 17
+    // A compressed owner and a compressed RDATA name resume at the
+    // original packet offsets.
+    let comp: [u8] = [1,'x',0, 0xc0,0, 0,1, 0,1, 0,0,0,60, 0,4, 1,2,3,4]
+    let (c, cnext) = unpack_rr(comp,3)?
+    assert c.name == "x." && c.ttl == 60 && cnext == 19
+    let ns: [u8] = [1,'n',0, 0, 0,2, 0,1, 0,0,0,7, 0,2, 0xc0,0]
+    let (n, nnext) = unpack_rr(ns,3)?
+    assert n == RR { name: ".", ttl: 7, data: .Ns("n.") } && nnext == 16
+    // Unknown types, and RDLENGTH 0 in UPDATE delete form.
+    let unk: [u8] = [0, 0xea,0x60, 0,1, 0,0,0,1, 0,3, 0xaa,0xbb,0xcc]
+    let (u, unext) = unpack_rr(unk,0)?
+    assert u.data == .Unknown { code: 60000, bytes: [0xaa,0xbb,0xcc] } && unext == 14
+    let a0: [u8] = [0, 0,1, 0,1, 0,0,0,1, 0,0]
+    assert (unpack_rr(a0,0)?).0.data == .Empty { code: A }
+    let delete: [u8] = [0, 0,1, 0,255, 0,0,0,0, 0,0]
+    let (d, dnext) = unpack_rr(delete,0)?
+    assert d == RR { name: ".", class: ANY, ttl: 0, data: .Empty { code: A } } && dnext == 11
+    let t0: [u8] = [0, 0,16, 0,1, 0,0,0,1, 0,0]
+    assert (unpack_rr(t0,0)?).0.data == .Txt([])
+    let u0: [u8] = [0, 0xea,0x60, 0,1, 0,0,0,1, 0,0]
+    assert (unpack_rr(u0,0)?).0.data == .Unknown { code: 60000, bytes: [] }
+
+    let empty: [u8] = []
+    assert rr_error(empty,0) == .Some(.ShortPacket)
+    assert rr_error(a,15) == .Some(.ShortPacket)
+    assert rr_error(a,16) == .Some(.ShortPacket)
+    assert rr_error(a,0xffffffffffffffff) == .Some(.ShortPacket)
+    let cut: [u8] = [3,'a']
+    let name_only: [u8] = [0]
+    let cut_type: [u8] = [0,0,1,0,1,0,0,0,60,0]
+    let cut_rdata: [u8] = [0,0,1,0,1,0,0,0,60,0,4,1,2]
+    assert rr_error(cut,0) == .Some(.ShortPacket)
+    assert rr_error(name_only,0) == .Some(.ShortPacket)
+    assert rr_error(cut_type,0) == .Some(.ShortPacket)
+    assert rr_error(cut_rdata,0) == .Some(.ShortPacket)
+    // RDATA must consume exactly RDLENGTH.
+    let extra: [u8] = [0,0,1,0,1,0,0,0,60,0,5,1,2,3,4,5]
+    let short: [u8] = [0,0,1,0,1,0,0,0,60,0,3,1,2,3]
+    assert rr_error(extra,0) == .Some(.InvalidRecord)
+    assert rr_error(short,0) == .Some(.ShortPacket)
+    // Owner pointer rules and a pointer from RDATA past the RDATA end.
+    let self_loop: [u8] = [0xc0,0]
+    let forward: [u8] = [0xc0,2,0]
+    let reserved: [u8] = [0x40,0]
+    let beyond: [u8] = [0,0,2,0,1,0,0,0,1,0,2,0xc0,13,1,'x',0]
+    assert rr_error(self_loop,0) == .Some(.BadPointer)
+    assert rr_error(forward,0) == .Some(.BadPointer)
+    assert rr_error(reserved,0) == .Some(.InvalidName)
+    assert rr_error(beyond,0) == .Some(.BadPointer)
+}
+
 test "RDLENGTH cannot borrow a byte from the following record" {
     let m = Msg.query(1,".",A)
     m.answer.push(RR { name: ".", data: .A(std.sys.Ipv4Addr.LOCALHOST) })

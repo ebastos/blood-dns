@@ -6,7 +6,7 @@ namespace dns
 priv struct Reader { w: [u8], pos: u64 }
 
 priv fn Reader.need(r: Reader, n: u64) fails { Error } {
-    if r.pos+n > r.w.len() { fail .ShortPacket }
+    if r.pos > r.w.len() || n > r.w.len()-r.pos { fail .ShortPacket }
 }
 
 priv fn Reader.u8(mut r: Reader) -> u8 fails { Error } {
@@ -494,21 +494,48 @@ priv fn parse_flat(mut r: Reader, code: u16) -> Data fails { Error } {
     }
 }
 
+// Parse `size` RDATA octets for `code` at `start` in `packet`, returning
+// the data and the offset after it. The reader stops at the RDATA end, so
+// a name pointer cannot reach past it (as in miekg, where `unpackHeader`
+// truncates the message to RDLENGTH). A type with no RDATA keeps miekg's
+// empty form (`noRdata`).
+priv fn unpack_rdata(code: u16, packet: [u8], start: u64, size: u64) -> (Data, u64) fails { Error } {
+    if start > packet.len() || size > packet.len()-start { fail .ShortPacket }
+    let end = start+size
+    // Keep earlier bytes addressable by pointers without borrowing the next RR.
+    let rdata = Reader { w: packet[0..end], pos: start }
+    let data: Data = if size == 0 && has_empty_form(code) { .Empty { code } } else { parse_data(mut rdata,code)? }
+    if rdata.pos != end { fail .InvalidRecord }
+    (data, end)
+}
+
 priv fn parse_rr(mut r: Reader) -> RR fails { Error } {
     let name = r.name()?
     let code = r.u16()?
     let class = r.u16()?
     let ttl = r.u32()?
     let size = r.u16()?.to_u64()
-    r.need(size)?
-    let end = r.pos+size
-    // Keep earlier bytes addressable by pointers without borrowing the next RR.
-    let rdata = Reader { w: r.w[0..end], pos: r.pos }
-    // miekg accepts RDLENGTH 0 for every type (noRdata).
-    let data: Data = if size == 0 && has_empty_form(code) { .Empty { code } } else { parse_data(mut rdata,code)? }
-    if rdata.pos != end { fail .InvalidRecord }
+    let (data, end) = unpack_rdata(code,r.w,r.pos,size)?
     r.pos = end
     RR { name, class, ttl, data }
+}
+
+/// miekg `UnpackRR`: decode one resource record at `offset` in `packet`
+/// and return it with the offset after its RDATA. A compressed owner or
+/// name in RDATA is resolved against `packet` at its original offsets,
+/// and a pointer target must lie before the record's RDATA end (miekg
+/// truncates the message to RDLENGTH in `unpackHeader`). Unknown types
+/// decode as `.Unknown`, RDLENGTH 0 as the same empty form `unpack` gives,
+/// and a record whose RDATA leaves octets before RDLENGTH fails
+/// `InvalidRecord` (a too-short RDATA can fail `ShortPacket`). An offset
+/// at or past the packet fails `ShortPacket`
+/// before any arithmetic; miekg returns a zero-header RFC 3597 record for
+/// an offset equal to the packet length.
+pub fn unpack_rr(packet: [u8], offset: u64) -> (RR, u64) fails { Error } {
+    if offset >= packet.len() { fail .ShortPacket }
+    let r = Reader { w: packet, pos: offset }
+    let rr = parse_rr(mut r)?
+    (rr, r.pos)
 }
 
 // Up to `count` records. As miekg's `unpackRRslice` does, it stops at
