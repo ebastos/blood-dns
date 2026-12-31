@@ -2073,6 +2073,7 @@ pub fn main() fails { std.sys.IoError, dns.Error, dns.ConnError, dns.ServerError
         if mode == "newrr" { new_rr()?; return }
         if mode == "helper-api" { helper_api()?; return }
         if mode == "zone" { zone()?; return }
+        if mode == "private" { private_api()?; return }
         if mode == "dnssec" { dnssec()?; return }
         if mode == "table_api" { table_api()?; return }
         if mode == "verify" { verify()?; return }

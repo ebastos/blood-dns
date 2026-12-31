@@ -1,0 +1,259 @@
+namespace oracle
+
+// Private-use RR codec callbacks. They are top-level so they fit
+// PrivateCodec's plain function fields; they capture nothing.
+
+priv fn pv_id_wire(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn pv_upper_vec(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pv_alt_wire(b: [u8]) -> Result<Vec<u8>, str> { .Ok(pv_upper_vec(b)) }
+
+priv fn pv_fail_wire(_b: [u8]) -> Result<Vec<u8>, str> { .Err("private codec failed") }
+
+priv fn pv_expand_wire(_b: [u8]) -> Result<Vec<u8>, str> { .Ok([1u8, 2u8, 3u8, 4u8, 5u8, 6u8]) }
+
+priv fn pv_bomb_wire(_b: [u8]) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.filled(255, 0x42u8)
+    .Ok(out)
+}
+
+// miekg's ISBN.Parse: join the tokens with a space and trim.
+priv fn pv_isbn_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let list = tokens.to_vec()
+    let joined = std.text.join(list," ")
+    let s = std.text.trim(joined)
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn pv_alt_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let list = tokens.to_vec()
+    let joined = std.text.join(list," ")
+    let s = std.text.trim(joined)
+    let b: [u8] = s
+    .Ok(pv_upper_vec(b))
+}
+
+priv fn pv_show(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("private RDATA is not text"),
+    }
+}
+
+priv fn pv_make_codec(name: str, max_rdata: u16, from_wire: fn([u8]) -> Result<Vec<u8>, str>, from_text: fn([str]) -> Result<Vec<u8>, str>, to_text: fn([u8]) -> Result<str, str>) -> dns.PrivateCodec {
+    dns.PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text: 255,
+        max_tokens: 16,
+        from_wire,
+        from_text,
+        to_text,
+    }
+}
+
+priv fn pv_isbn_codec() -> dns.PrivateCodec {
+    pv_make_codec("ISBN",64,pv_id_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_tiny_codec() -> dns.PrivateCodec {
+    pv_make_codec("ISBN",4,pv_id_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_version_codec() -> dns.PrivateCodec {
+    pv_make_codec("VERSION",64,pv_id_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_alt_codec() -> dns.PrivateCodec {
+    pv_make_codec("ALT",64,pv_alt_wire,pv_alt_text,pv_show)
+}
+
+priv fn pv_fail_codec() -> dns.PrivateCodec {
+    pv_make_codec("FAIL",4,pv_fail_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_expand_codec() -> dns.PrivateCodec {
+    pv_make_codec("EXPAND",4,pv_expand_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_bomb_codec() -> dns.PrivateCodec {
+    pv_make_codec("BOMB",65535,pv_bomb_wire,pv_isbn_text,pv_show)
+}
+
+priv fn pv_add(mut reg: dns.PrivateRegistry, code: u16, move codec: dns.PrivateCodec) fails { std.Malformed } {
+    match try reg.add(code, move codec) {
+        .Ok(true) => (),
+        .Ok(false) => fail std.Malformed { at: 0 },
+        .Err(_) => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn pv_add_rejected(mut reg: dns.PrivateRegistry, code: u16, move codec: dns.PrivateCodec) fails { std.Malformed } {
+    match try reg.add(code, move codec) {
+        .Ok(false) => (),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn pv_single_codec(code: u16, move codec: dns.PrivateCodec) -> dns.PrivateRegistry fails { std.Malformed } {
+    let reg = dns.PrivateRegistry.new()
+    pv_add(mut reg, code, move codec)?
+    reg
+}
+
+priv fn pv_name_registry(profile: str) -> Option<dns.PrivateRegistry> fails { std.Malformed } {
+    if profile == "isbn" { return .Some(pv_single_codec(65280, pv_isbn_codec())?) }
+    if profile == "version" { return .Some(pv_single_codec(65281, pv_version_codec())?) }
+    if profile == "alt" { return .Some(pv_single_codec(65280, pv_alt_codec())?) }
+    if profile == "tiny" { return .Some(pv_single_codec(65280, pv_tiny_codec())?) }
+    .None
+}
+
+priv fn pv_fault_registry(profile: str) -> Option<dns.PrivateRegistry> fails { std.Malformed } {
+    if profile == "fail" { return .Some(pv_single_codec(65280, pv_fail_codec())?) }
+    if profile == "expand" { return .Some(pv_single_codec(65280, pv_expand_codec())?) }
+    if profile == "bomb" { return .Some(pv_single_codec(65280, pv_bomb_codec())?) }
+    .None
+}
+
+priv fn pv_special_registry(profile: str) -> Option<dns.PrivateRegistry> fails { std.Malformed } {
+    if profile == "replace" {
+        let reg = dns.PrivateRegistry.new(.Replace)
+        pv_add(mut reg, 65280, pv_isbn_codec())?
+        pv_add(mut reg, 65280, pv_alt_codec())?
+        return .Some(reg)
+    }
+    if profile == "reject" {
+        let reg = dns.PrivateRegistry.new()
+        pv_add(mut reg, 65280, pv_isbn_codec())?
+        pv_add_rejected(mut reg, 65280, pv_alt_codec())?
+        return .Some(reg)
+    }
+    if profile == "removed" {
+        let reg = dns.PrivateRegistry.new()
+        pv_add(mut reg, 65280, pv_isbn_codec())?
+        if !reg.remove(65280) { fail std.Malformed { at: 0 } }
+        return .Some(reg)
+    }
+    .None
+}
+
+priv fn pv_registry(profile: str) -> dns.PrivateRegistry fails { std.Malformed } {
+    if profile == "empty" { return dns.PrivateRegistry.new() }
+    if pv_name_registry(profile)? is .Some(reg) { return reg }
+    if pv_fault_registry(profile)? is .Some(reg) { return reg }
+    if pv_special_registry(profile)? is .Some(reg) { return reg }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn pv_push_rdata_hex(mut out: std.bytes.Bytes, rr: dns.RR) {
+    if rr.data is .Unknown { bytes, .. } {
+        for x in bytes { out.push_hex(x.to_u64(),2,.Lower) }
+    } else {
+        out.push_str("other")
+    }
+}
+
+priv fn pv_msg_row(m: dns.Msg) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ok\t")
+    if m.answer.is_empty() {
+        out.push_str("-\t-\t-\t")
+    } else {
+        let rr = m.answer[0].clone()
+        out.push_str("${rr.rtype()}\t")
+        pv_push_rdata_hex(mut out, rr.clone())
+        out.push_byte('\t')
+        let text = rr.to_string()
+        push_text_hex(mut out, text)
+        out.push_byte('\t')
+    }
+    match try m.pack(false) {
+        .Ok(wire) => for b in wire { out.push_hex(b.to_u64(),2,.Lower) },
+        .Err(e) => { out.push_str("packerr:"); out.push_str(error_kind(e)) }
+    }
+    out.into_str_lossy()
+}
+
+// One row per unpack: "ok", type, canonical RDATA hex, RFC 3597 text hex
+// (Blood's no-registry presentation), and the uncompressed repack hex; or
+// "err" and the typed error name.
+priv fn pv_result_row(res: Result<dns.Msg, dns.Error>) -> str {
+    match res {
+        .Err(e) => "err\t${error_kind(e)}",
+        .Ok(m) => pv_msg_row(m),
+    }
+}
+
+priv fn pv_unpack_row(profile: str, w: [u8]) -> str fails { std.Malformed } {
+    if profile == "none" { return pv_result_row(try dns.unpack(w)) }
+    let reg = pv_registry(profile)?
+    pv_result_row(try dns.unpack_with(w, reg))
+}
+
+priv fn pv_first_hex(m: dns.Msg) -> str {
+    if m.answer.is_empty() { return "-" }
+    if m.answer[0].data is .Unknown { bytes, .. } {
+        let out = std.bytes.Bytes.new()
+        for x in bytes { out.push_hex(x.to_u64(),2,.Lower) }
+        return out.into_str_lossy()
+    }
+    "other"
+}
+
+// Two registries in one process, same code and same wire: ISBN keeps the
+// octets and ALT upper-cases them.
+priv fn pv_iso_row(w: [u8]) -> str fails { std.Malformed } {
+    let isbn = dns.PrivateRegistry.new()
+    pv_add(mut isbn, 65280, pv_isbn_codec())?
+    let alt = dns.PrivateRegistry.new()
+    pv_add(mut alt, 65280, pv_alt_codec())?
+    let a = try dns.unpack_with(w, isbn)
+    let b = try dns.unpack_with(w, alt)
+    match a {
+        .Err(e) => return "err\t${error_kind(e)}",
+        .Ok(ma) => match b {
+            .Err(e) => return "err\t${error_kind(e)}",
+            .Ok(mb) => {
+                if ma.answer.is_empty() || mb.answer.is_empty() { return "err\tempty" }
+                return "ok\t${pv_first_hex(ma)}\t${pv_first_hex(mb)}"
+            }
+        }
+    }
+}
+
+// Stdin lines, tab-separated:
+//   unpack<TAB>profile<TAB>message-hex
+//   iso<TAB>message-hex
+// One output row per input line.
+priv fn private_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { fail std.Malformed { at: 0 } }
+        let op = f[0].clone()
+        let row = if op == "unpack" {
+            if f.len() < 3 { fail std.Malformed { at: 0 } }
+            let profile = f[1].clone()
+            let w = std.enc.hex_decode_vec(f[2])?
+            pv_unpack_row(profile, w)?
+        } else if op == "iso" {
+            let w = std.enc.hex_decode_vec(f[1])?
+            pv_iso_row(w)?
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+        out.push_str(row)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

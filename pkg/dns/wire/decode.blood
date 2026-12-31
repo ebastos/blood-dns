@@ -620,3 +620,74 @@ pub fn unpack_into(w: [u8], mut question: Vec<Question>) -> Msg fails { Error } 
     validate_edns(m)?
     m
 }
+
+// Apply `reg`'s codecs to one already-decoded section. `unpack_into` kept
+// each private-use record as bounded `Unknown` octets; a registered codec
+// receives exactly those RDLENGTH octets, never a pointer target outside
+// them, and its canonical bytes replace the `Unknown` bytes. RDLENGTH 0 is
+// skipped without calling the codec, as miekg's `noRdata` does, so dynamic
+// UPDATE deletes and prerequisites keep their empty record. The result is
+// bounded by `max_rdata`, and `budget` caps the cumulative canonical output
+// across the whole message at one DNS message's worth (65535 octets), so
+// many one-byte records cannot expand past that bound. A codec failure is
+// `.InvalidRecord`; unregistered codes stay untouched.
+priv fn apply_private(mut rows: Vec<RR>, reg: PrivateRegistry, mut budget: u64) fails { Error } {
+    for i in 0..rows.len() {
+        let replacement: Option<(u16, Vec<u8>)> = if rows[i].data is .Unknown { code, bytes } {
+            private_replacement(code, bytes.view_of(), reg, mut budget)?
+        } else {
+            .None
+        }
+        if replacement is .Some((code, canon)) {
+            rows[i].data = .Unknown { code, bytes: canon }
+        }
+    }
+}
+
+priv fn private_replacement(code: u16, bytes: [u8], reg: PrivateRegistry, mut budget: u64) -> Option<(u16, Vec<u8>)> fails { Error } {
+    if bytes.is_empty() { return .None }
+    if reg.codec(code) is .Some(c) {
+        let canon = private_canonical(c, bytes, mut budget)?
+        return .Some((code, canon))
+    }
+    .None
+}
+
+priv fn private_canonical(c: PrivateCodec, bytes: [u8], mut budget: u64) -> Vec<u8> fails { Error } {
+    if bytes.len() > c.max_rdata.to_u64() { fail .InvalidRecord }
+    // The callback result borrows from its input view until copied;
+    // check both bounds before cloning it out (Blood rejects moving it).
+    let result = (c.from_wire)(bytes)
+    match result {
+        .Ok(b) => {
+            let canon_len = b.len()
+            if canon_len > c.max_rdata.to_u64() { fail .InvalidRecord }
+            if canon_len > budget { fail .InvalidRecord }
+            budget -= canon_len
+            b.clone()
+        }
+        .Err(_) => fail .InvalidRecord,
+    }
+}
+
+/// `unpack` with `reg`'s private codecs applied to registered private-use
+/// records. The record still has its `Unknown` shape, with the codec's
+/// canonical RDATA in `bytes`; packing it needs no registry. Unregistered
+/// private codes and every other unknown code keep their ordinary `Unknown`
+/// bytes, and ordinary `unpack` never consults a registry. The registry is a
+/// caller value, not package state.
+pub fn unpack_with(w: [u8], reg: PrivateRegistry) -> Msg fails { Error } {
+    let question: Vec<Question> = []
+    unpack_into_with(w,mut question,reg)?
+}
+
+/// `unpack_with`, with the questions read into `question` as they come, as
+/// `unpack_into` does. A Blood extra alongside `unpack_with`.
+pub fn unpack_into_with(w: [u8], mut question: Vec<Question>, reg: PrivateRegistry) -> Msg fails { Error } {
+    let m = unpack_into(w,mut question)?
+    let budget: u64 = 65535
+    apply_private(mut m.answer,reg,mut budget)?
+    apply_private(mut m.authority,reg,mut budget)?
+    apply_private(mut m.additional,reg,mut budget)?
+    m
+}

@@ -2202,6 +2202,207 @@ test "Subnet.new masks the address so set_client_subnet round-trips" {
     }
 }
 
+// --- Private-use codec registries (wire side) ---
+
+priv fn pw_text(_tokens: [str]) -> Result<Vec<u8>, str> { .Err("wire tests do not parse text") }
+
+priv fn pw_present(_b: [u8]) -> Result<str, str> { .Err("wire tests do not print text") }
+
+// Empty RDATA gets a sentinel, and ASCII letters become upper case, so a
+// test can see both that the codec ran and which bytes it received.
+priv fn pw_transform_wire(b: [u8]) -> Result<Vec<u8>, str> {
+    if b.is_empty() { return .Ok([69u8]) }
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn pw_upper_wire_id(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn pw_fail_wire(_b: [u8]) -> Result<Vec<u8>, str> { .Err("bad private RDATA") }
+
+priv fn pw_expand_wire(_b: [u8]) -> Result<Vec<u8>, str> { .Ok([1u8, 2u8, 3u8, 4u8, 5u8, 6u8]) }
+
+priv fn pw_bomb_wire(_b: [u8]) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.filled(255, 0x42u8)
+    .Ok(out)
+}
+
+priv fn pw_codec(name: str, max_rdata: u16, from_wire: fn([u8]) -> Result<Vec<u8>, str>) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text: 64,
+        max_tokens: 8,
+        from_wire,
+        from_text: pw_text,
+        to_text: pw_present,
+    }
+}
+
+priv fn pw_unpack_error(w: [u8], reg: PrivateRegistry) -> str {
+    match try unpack_with(w,reg) {
+        .Ok(_) => "ok",
+        .Err(.InvalidRecord) => "InvalidRecord",
+        .Err(.ShortPacket) => "ShortPacket",
+        .Err(.TooLarge) => "TooLarge",
+        .Err(_) => "other",
+    }
+}
+
+// The header plus `count` root-owner, IN, TTL 0 records of `code` with no
+// RDATA (11 octets each).
+priv fn empty_answers(code: u16, count: u16) -> Vec<u8> {
+    empty_sections(code,count,0,0)
+}
+
+// The header plus root-owner, IN, TTL 0 records of `code` with no RDATA,
+// split across the three sections.
+priv fn empty_sections(code: u16, an: u16, ns: u16, ar: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    b.push_u16_be(0)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+    for _ in 0..an.to_u64()+ns.to_u64()+ar.to_u64() {
+        b.push_byte(0)
+        b.push_u16_be(code)
+        b.push_u16_be(IN)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// The header plus root-owner, IN, TTL 0 records of `code`, each with the one
+// RDATA octet `value`, split across the three sections.
+priv fn one_byte_sections(code: u16, value: u8, an: u16, ns: u16, ar: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    b.push_u16_be(0)
+    b.push_u16_be(an)
+    b.push_u16_be(ns)
+    b.push_u16_be(ar)
+    for _ in 0..an.to_u64()+ns.to_u64()+ar.to_u64() {
+        b.push_byte(0)
+        b.push_u16_be(code)
+        b.push_u16_be(IN)
+        b.push_u32_be(0)
+        b.push_u16_be(1)
+        b.push_byte(value)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn one_byte_answers(code: u16, value: u8, count: u16) -> Vec<u8> {
+    one_byte_sections(code,value,count,0,0)
+}
+
+test "unpack_with applies codecs to registered private records and leaves fallback alone" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pw_codec("PRIV",8,pw_transform_wire))?
+
+    // Nonempty RDLENGTH octets reach the codec as-is, including
+    // pointer-looking bytes that must not be followed. RDLENGTH 0 bypasses
+    // the codec (miekg's noRdata), so UPDATE deletes keep an empty record.
+    let got = unpack_with(one_answer(65280,[97u8, 98u8]).view_of(),reg)?
+    assert got.answer[0].data == .Unknown { code: 65280, bytes: [65u8, 66u8] }
+    assert got.answer[0].rtype() == 65280
+    // Packing needs no registry and writes the codec's canonical RDATA.
+    assert got.pack(false)? == one_answer(65280,[65u8, 66u8])
+    // The canonical record round-trips through the same registry.
+    assert unpack_with(got.pack(false)?.view_of(),reg)? == got
+    assert unpack_with(one_answer(65280,[]).view_of(),reg)?.answer[0].data == .Unknown { code: 65280, bytes: [] }
+    let ptr = unpack_with(one_answer(65280,[0xc0u8, 12u8]).view_of(),reg)?
+    assert ptr.answer[0].data == .Unknown { code: 65280, bytes: [0xc0u8, 12u8] }
+
+    // Ordinary unpack never consults the registry; unregistered private
+    // codes keep their raw octets even when a registry is passed.
+    assert unpack(one_answer(65280,[97u8, 98u8]).view_of())?.answer[0].data == .Unknown { code: 65280, bytes: [97u8, 98u8] }
+    let unlisted = unpack_with(one_answer(65281,[97u8]).view_of(),reg)?
+    assert unlisted.answer[0].data == .Unknown { code: 65281, bytes: [97u8] }
+    let other = unpack_with(one_answer(65400,[97u8]).view_of(),reg)?
+    assert other.answer[0].data == .Unknown { code: 65400, bytes: [97u8] }
+
+    // Standard records and questions are unchanged.
+    let query = Msg.query(7,"example.org.",A)
+    let qwire = query.pack()?
+    assert unpack_with(qwire.view_of(),reg)? == unpack(qwire.view_of())?
+    // A truncated RDLENGTH is still a ShortPacket, before any codec runs.
+    let cut = one_answer(65280,[1u8, 2u8, 3u8, 4u8])
+    assert pw_unpack_error(cut.view_of()[0..cut.len()-2],reg) == "ShortPacket"
+}
+
+test "unpack_with codecs run on all three sections and reuse the question vector" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pw_codec("PRIV",8,pw_transform_wire))?
+    let m = Msg {
+        id: 9,
+        flags: 0,
+        question: [Question { name: "example.org.", qtype: A }],
+        answer: [RR { name: ".", data: .Unknown { code: 65280, bytes: [97u8] } }],
+        authority: [RR { name: ".", data: .Unknown { code: 65280, bytes: [98u8] } }],
+        additional: [RR { name: ".", data: .Unknown { code: 65280, bytes: [99u8] } }],
+    }
+    let wire = m.pack(false)?
+    let reused: Vec<Question> = []
+    let got = unpack_into_with(wire.view_of(),mut reused,reg)?
+    assert got.question == [Question { name: "example.org.", qtype: A }]
+    assert reused == got.question
+    assert got.answer[0].data == .Unknown { code: 65280, bytes: [65u8] }
+    assert got.authority[0].data == .Unknown { code: 65280, bytes: [66u8] }
+    assert got.additional[0].data == .Unknown { code: 65280, bytes: [67u8] }
+}
+
+test "two private registries decode the same code independently" {
+    let upper = PrivateRegistry.new()
+    let ident = PrivateRegistry.new()
+    assert upper.add(65280, pw_codec("UPPER",8,pw_transform_wire))?
+    assert ident.add(65280, pw_codec("IDENT",8,pw_upper_wire_id))?
+    let wire = one_answer(65280,[97u8, 98u8])
+    assert unpack_with(wire.view_of(),upper)?.answer[0].data == .Unknown { code: 65280, bytes: [65u8, 66u8] }
+    assert unpack_with(wire.view_of(),ident)?.answer[0].data == .Unknown { code: 65280, bytes: [97u8, 98u8] }
+    let empty = PrivateRegistry.new()
+    assert unpack_with(wire.view_of(),empty)?.answer[0].data == .Unknown { code: 65280, bytes: [97u8, 98u8] }
+}
+
+test "unpack_with bounds codec input, output, failures and cumulative expansion" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, pw_codec("UPPER",4,pw_transform_wire))?
+    assert reg.add(65281, pw_codec("FAIL",4,pw_fail_wire))?
+    assert reg.add(65282, pw_codec("EXPAND",4,pw_expand_wire))?
+    assert reg.add(65283, pw_codec("BOMB",65535,pw_bomb_wire))?
+
+    // RDLENGTH 0 skips even a codec that rejects every input, in all three
+    // sections, leaving the empty record as miekg's noRdata does.
+    let bypass = unpack_with(empty_sections(65281,2,1,1).view_of(),reg)?
+    assert bypass.answer.len() == 2 && bypass.authority.len() == 1 && bypass.additional.len() == 1
+    assert bypass.answer[0].data == .Unknown { code: 65281, bytes: [] }
+    assert bypass.authority[0].data == .Unknown { code: 65281, bytes: [] }
+    assert bypass.additional[0].data == .Unknown { code: 65281, bytes: [] }
+    assert unpack(empty_answers(65281,1).view_of())?.answer[0].data == .Unknown { code: 65281, bytes: [] }
+
+    // Input over max_rdata, codec error, and output over max_rdata.
+    assert pw_unpack_error(one_answer(65280,[97u8, 98u8, 99u8, 100u8, 101u8]).view_of(),reg) == "InvalidRecord"
+    assert pw_unpack_error(one_answer(65281,[1u8]).view_of(),reg) == "InvalidRecord"
+    assert pw_unpack_error(one_answer(65282,[1u8]).view_of(),reg) == "InvalidRecord"
+
+    // Cumulative canonical output is capped at 65535 octets per message:
+    // 257 one-byte records expanding to 255 octets each fit, 258 do not,
+    // and the cap is shared across answer, authority and additional.
+    let fits = unpack_with(one_byte_answers(65283,0x61u8,257).view_of(),reg)?
+    assert fits.answer.len() == 257
+    assert fits.answer[256].data == .Unknown { code: 65283, bytes: Vec.filled(255,0x42u8) }
+    assert pw_unpack_error(one_byte_answers(65283,0x61u8,258).view_of(),reg) == "InvalidRecord"
+    let split = unpack_with(one_byte_sections(65283,0x61u8,200,57,0).view_of(),reg)?
+    assert split.answer.len() == 200 && split.authority.len() == 57
+    assert split.authority[56].data == .Unknown { code: 65283, bytes: Vec.filled(255,0x42u8) }
+    assert pw_unpack_error(one_byte_sections(65283,0x61u8,200,57,1).view_of(),reg) == "InvalidRecord"
+}
+
 test "is_msg checks only the 12-octet header length" {
     assert !is_msg([])
     let short: [u8; 11] = [0; 11]

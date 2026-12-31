@@ -1,0 +1,104 @@
+namespace dns
+
+priv fn id_wire(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn id_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let list = tokens.to_vec()
+    let joined = std.text.join(list," ")
+    let s = std.text.trim(joined)
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn id_present(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("rdata is not text"),
+    }
+}
+
+priv fn test_codec(name: str, max_rdata: u16) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text: 64,
+        max_tokens: 8,
+        from_wire: id_wire,
+        from_text: id_text,
+        to_text: id_present,
+    }
+}
+
+test "private registry validates codes names bounds and removes entries" {
+    let reg = PrivateRegistry.new()
+    assert reg.len() == 0 && !reg.contains(65280) && reg.duplicate == .Reject
+    assert (try reg.add(0, test_codec("ZERO",4))).is_err()
+    assert (try reg.add(1, test_codec("A",4))).is_err()
+    assert (try reg.add(65279, test_codec("LOW",4))).is_err()
+    assert (try reg.add(65535, test_codec("HIGH",4))).is_err()
+    assert (try reg.add(65280, test_codec("BAD NAME",4))).is_err()
+    assert (try reg.add(65280, test_codec("1BAD",4))).is_err()
+    assert (try reg.add(65280, test_codec("A_B",4))).is_err()
+    let long_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKA"
+    assert long_name.len() == 64
+    assert (try reg.add(65280, test_codec(long_name,4))).is_err()
+    assert reg.code_for_name(long_name).is_none()
+    assert (try reg.add(65280, test_codec("TYPE1",4))).is_err()
+    assert (try reg.add(65280, test_codec("CLASS1",4))).is_err()
+    for reserved in ["IN", "CH", "CS", "HS", "NONE", "ANY", "MX"] {
+        assert (try reg.add(65280, test_codec(reserved,4))).is_err()
+    }
+    assert (try reg.add(65280, test_codec("A",0))).is_err()
+    assert (try reg.add(65280, PrivateCodec { name: "A", max_rdata: 4, max_text: 0, max_tokens: 8, from_wire: id_wire, from_text: id_text, to_text: id_present })).is_err()
+    assert (try reg.add(65280, PrivateCodec { name: "A", max_rdata: 4, max_text: 64, max_tokens: 0, from_wire: id_wire, from_text: id_text, to_text: id_present })).is_err()
+    assert reg.len() == 0
+    assert reg.add(65280, test_codec("isbn",4))?
+    assert reg.len() == 1 && reg.contains(65280)
+    assert reg.code_for_name("isbn") == .Some(65280u16)
+    assert reg.code_for_name("ISBN") == .Some(65280u16)
+    assert reg.code_for_name("other").is_none()
+    assert reg.codec(65280) is .Some(c) && c.name == "ISBN" && c.max_rdata == 4
+    assert reg.codec(65281).is_none()
+    // A standard type name is never shadowed, and names are unique within a registry.
+    assert (try reg.add(65281, test_codec("A",4))).is_err()
+    assert (try reg.add(65281, test_codec("isbn",4))).is_err()
+    assert reg.add(65281, test_codec("version",8))?
+    assert reg.code_for_name("VERSION") == .Some(65281u16)
+    assert reg.remove(65280)
+    assert !reg.remove(65280)
+    assert !reg.contains(65280) && reg.contains(65281) && reg.len() == 1
+}
+
+test "private registry duplicate policies reject or replace without touching other registries" {
+    let reject = PrivateRegistry.new()
+    assert reject.add(65280, test_codec("FIRST",4))?
+    assert reject.add(65280, test_codec("SECOND",8))? == false
+    assert reject.len() == 1 && reject.code_for_name("FIRST") == .Some(65280u16)
+    assert reject.code_for_name("SECOND").is_none()
+    assert reject.codec(65280) is .Some(c) && c.max_rdata == 4
+
+    let replace = PrivateRegistry.new(.Replace)
+    assert replace.duplicate == .Replace
+    assert replace.add(65280, test_codec("FIRST",4))?
+    assert replace.add(65280, test_codec("SECOND",8))?
+    assert replace.len() == 1 && replace.code_for_name("FIRST").is_none()
+    assert replace.code_for_name("SECOND") == .Some(65280u16)
+    assert replace.codec(65280) is .Some(c) && c.max_rdata == 8
+
+    // Rejecting a duplicate leaves the first codec, not just the code.
+    assert reject.code_for_name("SECOND").is_none()
+    assert (try replace.add(65281, test_codec("SECOND",9))).is_err()
+    assert replace.code_for_name("SECOND") == .Some(65280u16)
+
+    // Two registries are independent values: same code, different codecs.
+    let a = PrivateRegistry.new()
+    let b = PrivateRegistry.new()
+    assert a.add(65400, test_codec("AAA",4))?
+    assert b.add(65400, test_codec("BBB",8))?
+    assert a.code_for_name("AAA") == .Some(65400u16) && a.code_for_name("BBB").is_none()
+    assert b.code_for_name("BBB") == .Some(65400u16) && b.code_for_name("AAA").is_none()
+    assert a.codec(65400) is .Some(ca) && ca.name == "AAA"
+    assert b.codec(65400) is .Some(cb) && cb.name == "BBB"
+    assert a.remove(65400)
+    assert b.contains(65400) && b.len() == 1
+}

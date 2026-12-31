@@ -1,0 +1,163 @@
+namespace dns
+
+// Caller-owned private-use RR codecs (RFC 6895 codes 65280-65534). A
+// registry is a plain value with no global tables: two registries never see
+// each other's codecs, and the ordinary codec functions without a registry
+// keep treating every private code as `Unknown`.
+
+/// What `PrivateRegistry.add` does when `code` is already registered.
+/// `.Reject` is the default and leaves the first codec in place; `.Replace`
+/// swaps in the new one, matching miekg's overwrite of its global
+/// `PrivateHandle` table.
+@derive(Eq)
+pub enum PrivateDuplicate {
+    Reject,
+    Replace,
+}
+
+/// One private RR codec. RDATA is kept as canonical wire octets, so packing
+/// needs no registry and cannot fail on a codec callback. `max_rdata` bounds
+/// the RDATA accepted from wire and returned by either parser; `max_text`
+/// bounds the presentation text produced by `to_text`; `max_tokens` bounds
+/// how many text tokens `from_text` may receive. A codec that fails returns
+/// `.Err` with a message; it is never allowed to trap on input. Callbacks are
+/// plain functions and capture nothing.
+pub struct PrivateCodec {
+    pub name: str,
+    pub max_rdata: u16,
+    pub max_text: u32,
+    pub max_tokens: u32,
+    pub from_wire: fn([u8]) -> Result<Vec<u8>, str>,
+    pub from_text: fn([str]) -> Result<Vec<u8>, str>,
+    pub to_text: fn([u8]) -> Result<str, str>,
+}
+
+/// A caller-owned registry of private-use RR codecs, keyed by type code.
+/// The type name is stored upper-case, as miekg's `PrivateHandle` stores it;
+/// names are unique within one registry and cannot shadow a standard type
+/// mnemonic. Registries are independent values, not package state.
+pub struct PrivateRegistry {
+    // Keys are caller-supplied u16 codes already checked against the private
+    // range, not untrusted wire bytes or text; std.Map is intentional here.
+    entries: std.Map<u16, PrivateCodec>,
+    pub duplicate: PrivateDuplicate,
+}
+
+/// An empty registry with `duplicate` as its policy for a repeated code.
+pub fn PrivateRegistry.new(duplicate: PrivateDuplicate = .Reject) -> PrivateRegistry {
+    PrivateRegistry { entries: std.Map.new(), duplicate: duplicate.clone() }
+}
+
+// The RFC 6895 private-use range; 0 and 65535 are not private-use codes.
+priv fn is_private_use(code: u16) -> bool { code >= 65280 && code <= 65534 }
+
+// Upper-case ASCII, the spelling miekg's PrivateHandle uses.
+priv fn private_upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+// A non-empty upper-case type mnemonic: ASCII letter first, then letters,
+// digits or hyphens, at most 63 octets.
+priv fn private_name_head(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+priv fn private_name_char(c: u8) -> bool {
+    private_name_head(c) || (c >= '0' && c <= '9') || c == '-'
+}
+
+priv fn valid_private_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 { return false }
+    if !private_name_head(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        if !private_name_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn private_bounds_ok(code: u16, codec: PrivateCodec) -> bool {
+    is_private_use(code) &&
+        codec.max_rdata != 0 && codec.max_text != 0 && codec.max_tokens != 0
+}
+
+priv fn private_reserved_name(name: str) -> bool {
+    string_to_type(name) is .Some(_) || string_to_class(name) is .Some(_) ||
+        name.starts_with("TYPE") || name.starts_with("CLASS")
+}
+
+priv fn private_name_taken(reg: PrivateRegistry, code: u16, name: str) -> bool {
+    for e in reg.entries.entries() {
+        if e.0 != code && e.1.name == name { return true }
+    }
+    false
+}
+
+priv fn private_insert(mut reg: PrivateRegistry, code: u16, move stored: PrivateCodec) -> bool {
+    if reg.entries.contains(code) {
+        match reg.duplicate {
+            .Reject => return false,
+            .Replace => {
+                reg.entries.insert(code, move stored)
+                return true
+            }
+        }
+    }
+    reg.entries.insert(code, move stored)
+    true
+}
+
+/// Register `codec` for `code` in this registry. Returns false when `code`
+/// is already registered and the policy is `.Reject`, leaving the first
+/// codec in place; `.Replace` returns true. A code outside the private-use
+/// range, a malformed type name, a standard type or class mnemonic, a
+/// `TYPE` or `CLASS` prefix, a name already used for another code, or a
+/// zero bound fails `.InvalidRecord`. The codec's `name` is stored
+/// upper-case.
+pub fn PrivateRegistry.add(mut reg: PrivateRegistry, code: u16, move codec: PrivateCodec) -> bool fails { Error } {
+    if !private_bounds_ok(code, codec) { fail .InvalidRecord }
+    // Bound the caller's name before uppercasing it.
+    if codec.name.is_empty() || codec.name.len() > 63 { fail .InvalidRecord }
+    let name = private_upper(codec.name)
+    if !valid_private_name(name) || private_reserved_name(name) ||
+        private_name_taken(reg, code, name) { fail .InvalidRecord }
+    let stored = PrivateCodec {
+        name,
+        max_rdata: codec.max_rdata,
+        max_text: codec.max_text,
+        max_tokens: codec.max_tokens,
+        from_wire: codec.from_wire,
+        from_text: codec.from_text,
+        to_text: codec.to_text,
+    }
+    private_insert(mut reg, code, move stored)
+}
+
+/// Remove the codec for `code`, returning whether one was registered.
+pub fn PrivateRegistry.remove(mut reg: PrivateRegistry, code: u16) -> bool {
+    if reg.entries.remove(code) is .Some(_) { return true }
+    false
+}
+
+/// Whether `code` is registered in this registry.
+pub fn PrivateRegistry.contains(reg: PrivateRegistry, code: u16) -> bool {
+    reg.entries.contains(code)
+}
+
+/// The number of registered codecs.
+pub fn PrivateRegistry.len(reg: PrivateRegistry) -> u64 {
+    reg.entries.len()
+}
+
+/// The codec registered for `code`, if any.
+pub fn PrivateRegistry.codec(reg: PrivateRegistry, code: u16) -> Option<PrivateCodec> {
+    reg.entries.lookup(code)
+}
+
+/// The code registered under `name`, ignoring ASCII case; `.None` when no
+/// codec has that name.
+pub fn PrivateRegistry.code_for_name(reg: PrivateRegistry, name: str) -> Option<u16> {
+    if name.is_empty() || name.len() > 63 { return .None }
+    let up = private_upper(name)
+    for e in reg.entries.entries() {
+        if e.1.name == up { return .Some(e.0) }
+    }
+    .None
+}

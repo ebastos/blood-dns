@@ -72,6 +72,39 @@ declare, or a not-ported row without a reason fails the suite. See
   it is true exactly when `packet` is at least the 12-octet header, even
   when the message is malformed or over 65535 octets; use `dns.unpack` to
   decode the message.
+- Private RR codecs are an opt-in, caller-owned `dns.PrivateRegistry`
+  (Blood extra): there is no package-global type table, and two registries
+  decode the same type code independently. A `dns.PrivateCodec` has a
+  `name`, nonzero bounds `max_rdata` (u16), `max_text` (u32) and
+  `max_tokens` (u32), and the callbacks `from_wire`, `from_text` and
+  `to_text`. `PrivateRegistry.new(duplicate)` defaults to `.Reject`;
+  `add(code, codec)` accepts only the RFC 6895 private-use range 65280
+  through 65534 and a canonical upper-case name of at most 63 octets that
+  is not a standard type or class mnemonic or any `TYPE` or `CLASS`
+  prefix, rejects zero bounds and invalid names with `.InvalidRecord`,
+  and returns false on a
+  duplicate code under `.Reject` (keeping the first codec) or replaces it
+  under `.Replace`. `remove`, `contains`, `len`, `codec` and
+  `code_for_name` inspect the registry. `dns.unpack_with(wire, reg)` and
+  `dns.unpack_into_with(wire, question, reg)` (Blood extras) apply a
+  registry to answer, authority and additional records; they keep each
+  registered record as `dns.Data.Unknown` (the canonical RDATA codec
+  output, no new `Data` variant) and leave unregistered private codes and
+  unknown non-private types as `Unknown`; ordinary modeled types keep
+  their typed variants, and the no-registry `dns.unpack`/`dns.unpack_into`
+  paths never consult codecs. Packing needs no registry because the
+  canonical bytes are already in the record. The wire path bounds each
+  input and output by `max_rdata` and rejects a codec error or oversize
+  value with `.InvalidRecord`, and caps cumulative canonical output across
+  all three sections at 65535 octets (the 257th 255-octet record fits; a
+  258th or the same total split across sections fails). It skips codecs
+  for RDLENGTH 0, as miekg's `noRdata` does, so dynamic UPDATE deletes and
+  prerequisites keep their empty record; miekg's global
+  `PrivateHandle`/`PrivateHandleRemove` overwrite by default, skip the
+  private-range and name checks and have no cumulative output cap. Blood's
+  range/name validation is covered by unit tests, and its stricter wire
+  behavior is pinned in interop. `from_text` and `to_text` are carried for
+  zone text; wire decoding calls only `from_wire`.
 - `msg.truncate(size)` ports miekg `Msg.Truncate`. It works per record, not
   per RRset, with a 512-octet floor, and returns whether to pack compressed:
   false if the message already fits uncompressed, which leaves it unchanged.
@@ -1840,10 +1873,15 @@ Record types and their codes. A record is `dns.RR` with its RDATA in
 |                                | `dns.empty_data(dns.ANY)`             |
 | `RFC3597`, `RFC3597.*`         | `dns.Data.Unknown` (code and octets)  |
 | `RFC3597.ToRFC3597`            | `rr.to_rfc3597()`                     |
-| `PrivateRR.*`,                 | not ported: no type registry, no      |
-| `PrivateRdata.*`,              | mutable package state; private types  |
-| `PrivateHandle`,               | come back as `dns.Data.Unknown`       |
-| `PrivateHandleRemove`          |                                       |
+| `PrivateRR.*`,                 | Blood extra: `dns.PrivateRegistry`    |
+| `PrivateRdata.*`,              | (`add`, `remove`, `codec`),           |
+| `PrivateHandle`,               | `dns.PrivateCodec`,                   |
+| `PrivateHandleRemove`          | `dns.PrivateDuplicate.Reject` and     |
+|                                | `.Replace`, applied by                |
+|                                | `dns.unpack_with` and                 |
+|                                | `dns.unpack_into_with`; no global     |
+|                                | state, and canonical RDATA stays in   |
+|                                | `dns.Data.Unknown`                    |
 | `APLPrefix`,                   | `dns.AplPrefix` (`negation`,          |
 | `APLPrefix.Negation`,          | `prefix`, `address`)                  |
 | `Network`                      |                                       |
