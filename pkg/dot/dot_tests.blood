@@ -60,7 +60,7 @@ priv fn dot_roots() -> tls.TrustStore fails { tls.Error } {
 // The forkable DoT server: wakes a test waiting on `started` with an
 // unusable address when the server cannot start, then re-raises.
 priv fn dot_server(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     dot_serve(started,count) catch { e => {
         // Wake a test waiting for the address, report, and fold.
         let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
@@ -74,8 +74,8 @@ priv fn dot_server(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) ->
 // query with an A record (a CNAME first for www.example.org., as the
 // resolver helpers chase one). Reports its port on `started`.
 priv fn dot_serve(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError } {
     let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
     let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
     defer tls.Tls.close_server(move server_tls)
@@ -87,7 +87,7 @@ priv fn dot_serve(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> 
     for _ in 0..count {
         let conn = std.sys.Net.accept(listener)?
         std.sys.Net.set_nonblocking(conn,true) catch { e => { std.sys.Net.close_quiet(move conn); fail e } }
-        let answered = dot_answer(server_tls,move conn)?
+        let answered = dot_answer(server_tls,move conn)
         served += answered
     }
     served
@@ -96,8 +96,7 @@ priv fn dot_serve(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> 
 // One connection: handshake, one framed query in, one framed reply out.
 // Returns 1.
 priv fn dot_answer(server_tls: tls.Server, move conn: std.os.Fd) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, tls.Error, Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let seed = [7u8; 32]
     let deadline_ns = dot_deadline(10000)
     let poller = match (try std.sys.Poll.open()) {
@@ -261,7 +260,7 @@ priv fn dot_adapter_serve(
     timeout_ms: u32,
     meta: bool = false,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError } {
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError } {
     let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
     let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
     defer tls.Tls.close_server(move server_tls)
@@ -775,8 +774,8 @@ priv fn dot_xfr_keyring() -> TsigKeyring fails { TsigError, Error } {
     ]
     for spec in specs {
         let (name, secret) = spec
-        let key = TsigKey.from_base64(secret.clone()) catch { e => { ring.wipe(); fail e } }
-        ring.add(name.clone(),HMAC_SHA256,move key) catch { e => { ring.wipe(); fail e } }
+        let key = TsigKey.from_base64(secret) catch { e => { ring.wipe(); fail e } }
+        ring.add(name,HMAC_SHA256,move key) catch { e => { ring.wipe(); fail e } }
     }
     ring
 }
@@ -861,7 +860,11 @@ priv fn dot_xfr_attempt(
     t: Transfer,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let ring = dot_xfr_keyring() catch {
-        _ => { std.sys.Net.close_quiet(move conn); return "ring" }
+        e => {
+            std.sys.Net.close_quiet(move conn)
+            dbg(e)
+            return "ring"
+        }
     }
     defer ring.wipe()
     provide { TsigProvider.Keyring(ring) } {
@@ -874,7 +877,7 @@ priv fn dot_xfr_attempt(
             TransferError.UnsupportedType => return "UnsupportedType",
             Error.TooLarge => return "TooLarge",
             TsigError.Sig | TsigError.Time | TsigError.KeyAlg | TsigError.NoSig | TsigError.Auth | TsigError.NotLast | TsigError.Secret | TsigError.BadKey => return "tsig",
-            _ => return "other",
+            e => { dbg(e); return "other" },
         }
         "ok $served"
     }
@@ -895,6 +898,22 @@ priv fn dot_xfr_server(
     } }
 }
 
+// Accept one XFR test connection, bounded by `timeout_ms` so a failed
+// client cannot leave the server fork blocked in accept forever.
+priv fn dot_xfr_accept(listener: std.os.Fd, timeout_ms: u32) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, TransportError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller,listener.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => fail .Io(e)
+    }
+    match (try dot_wait(mut poller,listener.borrow(),std.sys.Interest.of(.Readable),dot_deadline(timeout_ms))) {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+    std.sys.Net.accept(listener)?
+}
+
 priv fn dot_xfr_serve(
     started: std.sync.Channel<std.sys.SocketAddr>,
     count: u64,
@@ -903,18 +922,19 @@ priv fn dot_xfr_serve(
     max_records: u64,
     transfer_timeout_ms: u64,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
-    fails { std.sys.IoError, tls.Error, tls.ServerConfigError } {
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError } {
     let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
     let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
     defer tls.Tls.close_server(move server_tls)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
     defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true) catch { e => fail e }
     let port = match (try std.sys.Net.local_port(listener)) { .Ok(p) => p, .Err(e) => fail e }
     let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
     let t = Transfer { max_messages, max_records, timeout_ms: transfer_timeout_ms }
     let outcomes: Vec<str> = []
     for _ in 0..count {
-        let conn = std.sys.Net.accept(listener)?
+        let conn = dot_xfr_accept(listener,timeout_ms)?
         outcomes.push(dot_xfr_attempt(server_tls,move conn,timeout_ms,t))
     }
     std.text.join(outcomes,",")
@@ -1081,7 +1101,7 @@ priv fn dot_xfr_verify_reply(
         return provide { TsigProvider.None } { dot_xfr_state_run(t,q,frames,request_mac) }
     }
     let key = TsigKey.from_base64(verify_secret) catch {
-        _ => return "key"
+        e => { dbg(e); return "key ${e.to_string()}" }
     }
     defer key.wipe()
     provide { TsigProvider.Hmac(key) } { dot_xfr_state_run(t,q,frames,request_mac) }
@@ -1093,7 +1113,7 @@ priv fn dot_xfr_test_axfr_ixfr(addr: std.sys.SocketAddr) -> str
     let q = Msg { id: 101, question: [Question { name: "example.", qtype: AXFR }] }
     q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
     let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_SECRET,5000)?
-    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let summary = dot_xfr_frame_summary(reply.frames)?
     let axfr = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_SECRET,mac)
     let qi = Msg {
         id: 102,
@@ -1102,7 +1122,7 @@ priv fn dot_xfr_test_axfr_ixfr(addr: std.sys.SocketAddr) -> str
     }
     qi.set_tsig("key.",HMAC_SHA256,300,now_seconds())
     let (ireply, imac) = dot_xfr_send(addr,"dot.example",dot_roots()?,qi,DOT_XFR_SECRET,5000)?
-    let isummary = dot_xfr_frame_summary(ireply.frames.clone())?
+    let isummary = dot_xfr_frame_summary(ireply.frames)?
     let ixfr = dot_xfr_verify_reply(Transfer {},qi,ireply.frames,DOT_XFR_SECRET,imac)
     "$summary $axfr | $isummary $ixfr"
 }
@@ -1114,7 +1134,9 @@ test "serve_dot_xfr_connection streams signed AXFR and IXFR with chained TSIG" {
         scope {
             let t = fork { dot_xfr_server(started,2) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_axfr_ixfr(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_axfr_ixfr(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
@@ -1128,7 +1150,7 @@ priv fn dot_xfr_test_unsigned(addr: std.sys.SocketAddr) -> str
     fails { TransportError, TsigError, Error, tls.Error } {
     let q = Msg { id: 201, question: [Question { name: "example.", qtype: AXFR }] }
     let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,"",5000)?
-    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let summary = dot_xfr_frame_summary(reply.frames)?
     let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,"",mac)
     "$summary $verdict"
 }
@@ -1140,7 +1162,9 @@ test "serve_dot_xfr_connection refuses unsigned requests without calling the han
         scope {
             let t = fork { dot_xfr_server(started,1) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_unsigned(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_unsigned(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
@@ -1155,7 +1179,7 @@ priv fn dot_xfr_test_refused_key2(addr: std.sys.SocketAddr) -> str
     let q = Msg { id: 202, question: [Question { name: "example.", qtype: AXFR }] }
     q.set_tsig("key2.",HMAC_SHA256,300,now_seconds())
     let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_KEY2_SECRET,5000)?
-    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let summary = dot_xfr_frame_summary(reply.frames)?
     let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_KEY2_SECRET,mac)
     "$summary $verdict"
 }
@@ -1167,7 +1191,9 @@ test "serve_dot_xfr_connection signs REFUSED for a valid but unauthorized key" {
         scope {
             let t = fork { dot_xfr_server(started,1) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_refused_key2(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_refused_key2(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
@@ -1206,7 +1232,9 @@ test "serve_dot_xfr_connection rejects bad signatures and nonzero TSIG errors" {
         scope {
             let t = fork { dot_xfr_server(started,2) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_bad(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_bad(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
@@ -1233,7 +1261,9 @@ test "serve_dot_xfr_connection requires negotiated ALPN dot before reading" {
         scope {
             let t = fork { dot_xfr_server(started,1) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_no_alpn(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_no_alpn(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
@@ -1248,7 +1278,7 @@ priv fn dot_xfr_test_max(addr: std.sys.SocketAddr) -> str
     let q = Msg { id: 205, question: [Question { name: "example.", qtype: AXFR }] }
     q.set_tsig("key.",HMAC_SHA256,300,now_seconds())
     let (reply, mac) = dot_xfr_send(addr,"dot.example",dot_roots()?,q,DOT_XFR_SECRET,5000)?
-    let summary = dot_xfr_frame_summary(reply.frames.clone())?
+    let summary = dot_xfr_frame_summary(reply.frames)?
     let verdict = dot_xfr_verify_reply(Transfer {},q,reply.frames,DOT_XFR_SECRET,mac)
     "$summary $verdict"
 }
@@ -1260,7 +1290,9 @@ test "serve_dot_xfr_connection enforces max_messages on a signed stream" {
         scope {
             let t = fork { dot_xfr_server(started,1,5000,1,0) }
             let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
-            let got: str = dot_xfr_test_max(addr) catch { _ => "err" }
+            let got: str = dot_xfr_test_max(addr) catch {
+                e => { dbg(e); "err" }
+            }
             result = "$got ${t.join_ok()}"
         }
         started.close_drain({ move _x => () })
