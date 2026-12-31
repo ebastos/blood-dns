@@ -1813,11 +1813,14 @@ declare, or a not-ported row without a reason fails the suite. See
   identity, ALPN "dot"): up to `max_queries` (0 is 128) framed queries
   are read in order, each must be a query with one question, the
   handler's reply is checked by `dns.response_matches`, and the server
-  frames the pack. `timeout_ms` bounds the handshake, each query's
-  read, handler plus write, and graceful close; reaching the limit or
-  the peer's `close_notify` queues a best-effort close, other failures
-  close abruptly. `dns.accept_dot_connection` adds one `accept` on a
-  caller-owned listener; the caller owns the listener loop, shutdown
+  frames the reply. `timeout_ms` sets a handshake deadline, a shared
+  read/handler/write deadline per query, and a graceful-close deadline.
+  The synchronous handler cannot be preempted; its deadline is checked
+  on return. Reaching the limit or receiving `close_notify` triggers a
+  best-effort close. Other failures close abruptly.
+  `dns.accept_dot_connection` first accepts one connection using the
+  listener's own settings. A blocking accept can wait indefinitely
+  before `timeout_ms` starts. The caller owns the listener loop, shutdown
   and concurrency. The adapter does not apply `default_msg_accept`
   opcode or record-count screening, or synthesize FORMERR/NOTIMP
   replies; the handler owns those policy checks. TSIG is unsupported:
@@ -2518,7 +2521,7 @@ unnamed rcode or opcode is `RCODEn` or `OPCODEn`, where miekg gives "".
 | `Name`, `Name.String`          | `str`                                 |
 | `Copy(rr)`, `Msg.Copy`,        | `.clone()`                            |
 | `Msg.CopyTo`                   |                                       |
-| `Version`                      | `version` in package.blood ("0.3.0")  |
+| `Version`                      | `version` in `pkg/dns/package.blood`  |
 | `Field`, `NumField`            | not applicable: Go reflection over    |
 |                                | record structs; match on `rr.data`    |
 | `Fuzz`, `FuzzNewRR`            | not applicable: go-fuzz entry points; |

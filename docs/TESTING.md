@@ -134,6 +134,8 @@ blood build oracle.main -o interop/oracle
   handlers, including empty RDATA, replacement, callback failure and
   output limits. Keep the Go registration cases serial and unregister
   test types so other tests see the normal type table.
+  `TestPrivateAPIZoneText` and `TestPrivateAPIPresentation` compare
+  registry-aware parsing and formatting, including fallback to RFC 3597.
 
 ## Resolver core, encrypted transports
 
@@ -191,6 +193,13 @@ The transports are tested against real peers:
   matching types, mismatched certificates and data, malformed DER,
   the stricter TLS certificate profile and hex case. These tests do not
   establish chain or usage policy.
+- `interop/xfr_dot_test.go` runs the same scripted TLS peer against
+  Blood and miekg for 200 AXFR and 120 IXFR cases. Include incremental,
+  full and up-to-date results, authentication failures, timeouts,
+  missing ALPN, TSIG chains and message/record limits.
+  `interop/dot_out_test.go` reverses the roles. `pkg/dot/dot_tests.blood`
+  verifies the signed REFUSED reply for an unauthorized key and the
+  response chain. All sockets are loopback; these cases need no public DNS.
 
 ## Live resolver checks (`bdig`)
 

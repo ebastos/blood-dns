@@ -7,6 +7,29 @@ even though only Ed25519 can sign. Keep the oracle pinned while closing
 gaps. Use git history for delivery status and docs/API.md for current
 contracts; this is the implementation order, not a claim of support.
 
+## Implementation review (2026-12-31)
+
+The development branch maps 1,149 of 1,182 pinned exports. Of the
+remaining 33, 27 are deliberately unported and 6 are not applicable.
+The map counts alternatives such as the explicit registry and scoped
+TLS listener. It does not measure how much of each operation is supported.
+Use [the API reference](../API.md) for the exact contracts.
+
+| Work | Outcome and decision |
+| --- | --- |
+| W1 through W5 | Implemented. Readers take the whole packet. Standalone writers allocate their result; PacketWriter owns the prefix and suffix table, with rollback on failure. Offset keys store offset + 1 so zero is usable on the wire. |
+| Convenience APIs | Implemented against v1.1.57, including 15-bit Z. Keep MIN_MSG_SIZE in dns.net for existing consumers and omit the obsolete DS digest 5 alias. |
+| DANE | Implemented using numeric services and explicit DER input. Do not depend on the host service database. Certificate parsing stays in dns.dot and is subject to the locked TLS package's certificate profile. |
+| DoT | Implemented per accepted connection, with an optional listener adapter. Expose negotiated ALPN only, not a fabricated Go connection state. The application owns concurrency, listener shutdown and query policy. |
+| Encrypted transfers | Implemented single-transfer AXFR and IXFR clients and a separate signed server entrypoint. Reuse dns.net transfer state via a workspace dependency without widening caps. Use TLS 1.3, negotiated dot ALPN and no automatic fallback. The server requires a caller-enforced peer-IP ACL and verified TSIG. |
+| Private records | Implemented wire, zone and presentation adapters. Keep Data.Unknown for canonical bytes rather than breaking exhaustive Data matches. Default to rejecting duplicate registrations; make replacement explicit. |
+| Private-key operations | Deferred for RSA and ECDSA under the signing decision below. Ed25519 support is unchanged. |
+| Newer upstream | Reviewed v1.1.75 separately. Do not change the test oracle or the module's Go directive in a parity patch. |
+
+Raw socket decorators and UDP sessions remain deferred. The exclusion
+of global state, Go-only wrappers, recursive resolution and trust-chain
+validation is unchanged. No version or release tag is implied.
+
 ## Wire APIs first
 
 Each item is independently releasable. Reuse pkg/dns/wire internals,

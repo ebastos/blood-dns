@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- Encode and decode standalone names and resource records. New APIs
+  include `PacketWriter` for shared compression and rollback, `RRHeader`
+  for decoding RDATA at an offset, record lengths, header text and
+  generic RFC 3597 conversion. Compression now handles offset zero.
+- Add OPT version and Z accessors, DNS timestamp parsing, message size,
+  record type, LOC, CERT, ZONEMD and EDE constants, and certificate,
+  algorithm and digest name lookups.
+- Register bounded private RR codecs explicitly for wire decoding,
+  zone parsing and presentation. No global registration is required.
+- Build TLSA and SMIMEA owner names in `dns`. Create and compare
+  certificate associations in `dns.dot`. Matching is not trust validation.
+- Serve bounded DoT sessions with optional ALPN metadata. Transfer AXFR
+  and IXFR over authenticated TLS using shared transfer state. The
+  dedicated transfer server requires a caller-enforced peer-IP ACL and
+  verified TSIG. See [SECURITY.md](SECURITY.md) for the caller's role.
+- Workspace change: `dns.dot` now depends on `dns.net`. Capability lists,
+  external dependencies and the v1.1.57 Go reference are unchanged.
+  RSA and ECDSA signing are still unsupported.
+
 ## 0.4.1 (2026-12-31)
 
 This patch updates the toolchain and adds direct TCP bulk-query benchmarks.
