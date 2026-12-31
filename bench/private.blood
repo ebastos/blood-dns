@@ -1,0 +1,302 @@
+namespace dns_bench
+
+// Comparative private-use RR benchmarks. interop/bench_private_test.go
+// runs miekg v1.1.57 on the same inputs: a registered ISBN codec that keeps
+// the wire octets, joins text tokens with spaces and prints them as UTF-8.
+// The 16, 256 and 4096-octet payloads are all 'a' octets.
+
+pub const PRIVATE_BENCH_CODE: u16 = 65280
+pub const PRIVATE_BENCH_NAME: str = "ISBN"
+pub const PRIVATE_BENCH_OWNER: str = "p.example."
+pub const PRIVATE_BENCH_SIZE_16: u64 = 16
+pub const PRIVATE_BENCH_SIZE_256: u64 = 256
+pub const PRIVATE_BENCH_SIZE_4096: u64 = 4096
+
+priv fn pvbench_id_wire(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn pvbench_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let list = tokens.to_vec()
+    let joined = std.text.join(list," ")
+    let s = std.text.trim(joined)
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn pvbench_show(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("private RDATA is not text"),
+    }
+}
+
+priv fn pvbench_named_codec(name: str) -> dns.PrivateCodec {
+    dns.PrivateCodec {
+        name: name.clone(),
+        max_rdata: 4096,
+        max_text: 4096,
+        max_tokens: 16,
+        from_wire: pvbench_id_wire,
+        from_text: pvbench_text,
+        to_text: pvbench_show,
+    }
+}
+
+priv fn pvbench_codec() -> dns.PrivateCodec {
+    pvbench_named_codec(PRIVATE_BENCH_NAME)
+}
+
+priv fn pvbench_registry() -> dns.PrivateRegistry {
+    let reg = dns.PrivateRegistry.new()
+    let _ = reg.add(PRIVATE_BENCH_CODE, pvbench_codec()) ?? false
+    reg
+}
+
+// A registry with `count` codecs, coded 65280.. and named PV0..; the
+// private-use range allows at most 255 of them.
+priv fn pvbench_registry_n(count: u64) -> dns.PrivateRegistry {
+    let reg = dns.PrivateRegistry.new()
+    let i: u64 = 0
+    while i < count {
+        let code = (PRIVATE_BENCH_CODE.to_u64() + i).to_u16()
+        let name = "PV${i}"
+        let _ = reg.add(code, pvbench_named_codec(name)) ?? false
+        i = i + 1
+    }
+    reg
+}
+
+priv fn pvbench_payload(n: u64) -> str { "a".repeat(n) }
+
+priv fn pvbench_bytes(n: u64) -> Vec<u8> {
+    let s = pvbench_payload(n)
+    let b: [u8] = s
+    b.to_vec()
+}
+
+// One single-answer message: ID 7, root owner, IN, TTL 0, TYPE65280, and
+// `n` 'a' octets of RDATA.
+priv fn pvbench_wire(n: u64) -> Vec<u8> {
+    let w: Vec<u8> = []
+    w.push(0); w.push(7)
+    w.push(0); w.push(0)
+    w.push(0); w.push(0)
+    w.push(0); w.push(1)
+    w.push(0); w.push(0)
+    w.push(0); w.push(0)
+    w.push(0)
+    let code = PRIVATE_BENCH_CODE
+    w.push((code >> 8).to_u8())
+    w.push((code & 0xff).to_u8())
+    w.push(0); w.push(1)
+    w.push(0); w.push(0); w.push(0); w.push(0)
+    w.push((n >> 8).to_u8())
+    w.push((n & 0xff).to_u8())
+    let i: u64 = 0
+    while i < n {
+        w.push(0x61)
+        i = i + 1
+    }
+    w
+}
+
+priv fn pvbench_zone_text(n: u64) -> str {
+    let payload = pvbench_payload(n)
+    "${PRIVATE_BENCH_OWNER} 3600 IN ${PRIVATE_BENCH_NAME} ${payload}\n"
+}
+
+// A zone of `count` private records with distinct owners and 16-octet
+// RDATA, for scaling the parser across 100, 1000 and 10000 records.
+priv fn pvbench_zone_records_text(count: u64) -> str {
+    let payload = pvbench_payload(PRIVATE_BENCH_SIZE_16)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < count {
+        out.push_str("h${i}.example. 3600 IN ${PRIVATE_BENCH_NAME} ${payload}\n")
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn pvbench_rr(n: u64) -> dns.RR {
+    dns.RR {
+        name: PRIVATE_BENCH_OWNER.clone(),
+        ttl: 3600,
+        data: .Unknown { code: PRIVATE_BENCH_CODE, bytes: pvbench_bytes(n) },
+    }
+}
+
+priv fn pvbench_unpack(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let wire = pvbench_wire(n)
+    let reg = pvbench_registry()
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = dns.unpack_with(wire.view_of(),reg) ?? dns.Msg { id: 0 }
+        acc = acc.wrapping_add(m.answer.len())
+    }
+    acc
+}
+
+/// `unpack_with` of a single private record with 16 RDATA octets.
+pub fn bench_private_unpack_16(mut b: std.perf.Bencher) -> u64 { pvbench_unpack(mut b,PRIVATE_BENCH_SIZE_16) }
+
+/// `unpack_with` of a single private record with 256 RDATA octets.
+pub fn bench_private_unpack_256(mut b: std.perf.Bencher) -> u64 { pvbench_unpack(mut b,PRIVATE_BENCH_SIZE_256) }
+
+/// `unpack_with` of a single private record with 4096 RDATA octets.
+pub fn bench_private_unpack_4096(mut b: std.perf.Bencher) -> u64 { pvbench_unpack(mut b,PRIVATE_BENCH_SIZE_4096) }
+
+priv fn pvbench_pack(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let wire = pvbench_wire(n)
+    let reg = pvbench_registry()
+    let m = dns.unpack_with(wire.view_of(),reg) ?? dns.Msg { id: 0 }
+    let acc: u64 = 0u64
+    while b.step() {
+        let packed = m.pack(false) ?? []
+        acc = acc.wrapping_add(packed.len())
+    }
+    acc
+}
+
+/// `Msg.pack` of an unpacked private record with 16 RDATA octets.
+pub fn bench_private_pack_16(mut b: std.perf.Bencher) -> u64 { pvbench_pack(mut b,PRIVATE_BENCH_SIZE_16) }
+
+/// `Msg.pack` of an unpacked private record with 256 RDATA octets.
+pub fn bench_private_pack_256(mut b: std.perf.Bencher) -> u64 { pvbench_pack(mut b,PRIVATE_BENCH_SIZE_256) }
+
+/// `Msg.pack` of an unpacked private record with 4096 RDATA octets.
+pub fn bench_private_pack_4096(mut b: std.perf.Bencher) -> u64 { pvbench_pack(mut b,PRIVATE_BENCH_SIZE_4096) }
+
+priv fn pvbench_zone_parse(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let text = pvbench_zone_text(n)
+    let reg = pvbench_registry()
+    let acc: u64 = 0u64
+    while b.step() {
+        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
+        let more = true
+        while more {
+            match try zp.next() {
+                .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
+                .Ok(.None) => more = false,
+                .Err(_) => more = false,
+            }
+        }
+    }
+    acc
+}
+
+/// Parse a private zone record with a 16-octet text RDATA.
+pub fn bench_private_zone_parse_16(mut b: std.perf.Bencher) -> u64 { pvbench_zone_parse(mut b,PRIVATE_BENCH_SIZE_16) }
+
+/// Parse a private zone record with a 256-octet text RDATA.
+pub fn bench_private_zone_parse_256(mut b: std.perf.Bencher) -> u64 { pvbench_zone_parse(mut b,PRIVATE_BENCH_SIZE_256) }
+
+/// Parse a private zone record with a 4096-octet text RDATA.
+pub fn bench_private_zone_parse_4096(mut b: std.perf.Bencher) -> u64 { pvbench_zone_parse(mut b,PRIVATE_BENCH_SIZE_4096) }
+
+priv fn pvbench_zone_scale(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let text = pvbench_zone_records_text(count)
+    let reg = pvbench_registry()
+    let acc: u64 = 0u64
+    while b.step() {
+        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
+        let more = true
+        while more {
+            match try zp.next() {
+                .Ok(.Some(rr)) => acc = acc.wrapping_add(rr.ttl.to_u64()),
+                .Ok(.None) => more = false,
+                .Err(_) => more = false,
+            }
+        }
+    }
+    acc
+}
+
+/// Parse a 100-record private zone.
+pub fn bench_private_zone_scale_100(mut b: std.perf.Bencher) -> u64 { pvbench_zone_scale(mut b,100) }
+
+/// Parse a 1000-record private zone.
+pub fn bench_private_zone_scale_1000(mut b: std.perf.Bencher) -> u64 { pvbench_zone_scale(mut b,1000) }
+
+/// Parse a 10000-record private zone.
+pub fn bench_private_zone_scale_10000(mut b: std.perf.Bencher) -> u64 { pvbench_zone_scale(mut b,10000) }
+
+priv fn pvbench_present(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let rr = pvbench_rr(n)
+    let reg = pvbench_registry()
+    let acc: u64 = 0u64
+    while b.step() {
+        let text = rr.to_string_with(reg)
+        acc = acc.wrapping_add(text.len())
+    }
+    acc
+}
+
+/// `RR.to_string_with` of a private record with 16 RDATA octets.
+pub fn bench_private_present_16(mut b: std.perf.Bencher) -> u64 { pvbench_present(mut b,PRIVATE_BENCH_SIZE_16) }
+
+/// `RR.to_string_with` of a private record with 256 RDATA octets.
+pub fn bench_private_present_256(mut b: std.perf.Bencher) -> u64 { pvbench_present(mut b,PRIVATE_BENCH_SIZE_256) }
+
+/// `RR.to_string_with` of a private record with 4096 RDATA octets.
+pub fn bench_private_present_4096(mut b: std.perf.Bencher) -> u64 { pvbench_present(mut b,PRIVATE_BENCH_SIZE_4096) }
+
+/// `PrivateRegistry.add` replacing the same code and codec.
+pub fn bench_private_register(mut b: std.perf.Bencher) -> u64 {
+    let reg = dns.PrivateRegistry.new(.Replace)
+    let acc: u64 = 0u64
+    while b.step() {
+        let added = reg.add(PRIVATE_BENCH_CODE, pvbench_codec()) ?? false
+        if added { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+priv fn pvbench_lookup_n(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let reg = pvbench_registry_n(count)
+    let target = (PRIVATE_BENCH_CODE.to_u64() + count - 1).to_u16()
+    let acc: u64 = 0u64
+    while b.step() {
+        match reg.codec(target) {
+            .Some(_) => acc = acc.wrapping_add(1),
+            .None => {}
+        }
+    }
+    acc
+}
+
+/// `PrivateRegistry.codec` lookup in a 1-entry registry.
+pub fn bench_private_lookup_1(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_n(mut b,1) }
+
+/// `PrivateRegistry.codec` lookup in a 10-entry registry.
+pub fn bench_private_lookup_10(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_n(mut b,10) }
+
+/// `PrivateRegistry.codec` lookup in a 100-entry registry.
+pub fn bench_private_lookup_100(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_n(mut b,100) }
+
+/// `PrivateRegistry.codec` lookup in a full 255-entry registry.
+pub fn bench_private_lookup_255(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_n(mut b,255) }
+
+priv fn pvbench_lookup_name_n(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let reg = pvbench_registry_n(count)
+    let target = "PV${count - 1}"
+    let acc: u64 = 0u64
+    while b.step() {
+        match reg.code_for_name(target) {
+            .Some(_) => acc = acc.wrapping_add(1),
+            .None => {}
+        }
+    }
+    acc
+}
+
+/// `PrivateRegistry.code_for_name` lookup in a 1-entry registry.
+pub fn bench_private_lookup_name_1(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_name_n(mut b,1) }
+
+/// `PrivateRegistry.code_for_name` lookup in a 10-entry registry.
+pub fn bench_private_lookup_name_10(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_name_n(mut b,10) }
+
+/// `PrivateRegistry.code_for_name` lookup in a 100-entry registry.
+pub fn bench_private_lookup_name_100(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_name_n(mut b,100) }
+
+/// `PrivateRegistry.code_for_name` lookup in a full 255-entry registry.
+pub fn bench_private_lookup_name_255(mut b: std.perf.Bencher) -> u64 { pvbench_lookup_name_n(mut b,255) }

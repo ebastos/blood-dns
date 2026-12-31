@@ -1,0 +1,105 @@
+namespace dns_bench
+
+priv fn pvbench_test_hex(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { out.push_hex(b.to_u64(),2,.Lower) }
+    out.into_str_lossy()
+}
+
+// The private benchmark fixtures round-trip in Blood and exercise the same
+// payload sizes and codec as interop/bench_private_test.go.
+
+test "private benchmark fixtures round-trip at 16 256 and 4096 octets" {
+    let sizes: [u64; 3] = [PRIVATE_BENCH_SIZE_16, PRIVATE_BENCH_SIZE_256, PRIVATE_BENCH_SIZE_4096]
+    for n in sizes {
+        let wire = pvbench_wire(n)
+        assert wire.len() == 23 + n
+        let payload = pvbench_payload(n)
+        let reg = pvbench_registry()
+        assert reg.len() == 1
+        assert reg.contains(PRIVATE_BENCH_CODE)
+        assert reg.codec(PRIVATE_BENCH_CODE) is .Some(codec) && codec.name == "ISBN"
+        assert reg.code_for_name("isbn") == .Some(PRIVATE_BENCH_CODE)
+
+        let m = dns.unpack_with(wire.view_of(),reg)?
+        assert m.answer.len() == 1
+        let rr = m.answer[0]
+        assert rr.data == .Unknown { code: PRIVATE_BENCH_CODE, bytes: pvbench_bytes(n) }
+        assert rr.to_string() == ".\t0\tCLASS1\tTYPE65280\t\\# ${n} ${pvbench_test_hex(payload)}"
+        assert rr.to_string_with(reg) == ".\t0\tIN\tISBN\t${payload}"
+        assert m.pack(false)? == wire
+
+        let text = pvbench_zone_text(n)
+        let direct = dns.new_rr_with_registry(text,reg)? ?? fail std.Malformed { at: 0 }
+        assert direct.name == PRIVATE_BENCH_OWNER && direct.ttl == 3600
+        assert direct.data == rr.data
+        assert direct.to_string_with(reg) == "${PRIVATE_BENCH_OWNER}\t3600\tIN\tISBN\t${payload}"
+
+        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
+        let parsed = zp.next()? ?? fail std.Malformed { at: 0 }
+        assert parsed.data == rr.data
+        assert parsed.to_string_with(reg) == direct.to_string_with(reg)
+        assert zp.next()?.is_none()
+    }
+}
+
+test "private benchmark registration fixture uses Replace without global state" {
+    let reg = dns.PrivateRegistry.new(.Replace)
+    assert reg.add(PRIVATE_BENCH_CODE, pvbench_codec())?
+    assert reg.add(PRIVATE_BENCH_CODE, pvbench_codec())?
+    assert reg.len() == 1
+    assert reg.codec(PRIVATE_BENCH_CODE) is .Some(codec) && codec.name == "ISBN"
+    assert reg.code_for_name("ISBN") == .Some(PRIVATE_BENCH_CODE)
+    let other = dns.PrivateRegistry.new()
+    assert other.len() == 0 && !other.contains(PRIVATE_BENCH_CODE)
+    assert other.code_for_name("ISBN").is_none()
+}
+
+test "private benchmark cardinality fixtures scale to the private-use cap" {
+    let counts: [u64; 4] = [1, 10, 100, 255]
+    for count in counts {
+        let reg = pvbench_registry_n(count)
+        assert reg.len() == count
+        let last_code = (PRIVATE_BENCH_CODE.to_u64() + count - 1).to_u16()
+        assert reg.contains(PRIVATE_BENCH_CODE)
+        assert reg.contains(last_code)
+        assert reg.codec(last_code) is .Some(codec) && codec.name == "PV${count - 1}"
+        assert reg.code_for_name("PV0") == .Some(PRIVATE_BENCH_CODE)
+        assert reg.code_for_name("PV${count - 1}") == .Some(last_code)
+        assert reg.code_for_name("PV${count}").is_none()
+    }
+    let full = pvbench_registry_n(255)
+    assert full.code_for_name("PV254") == .Some(65534)
+    assert !full.contains(65535)
+}
+
+test "private benchmark zone scaling fixtures parse 100 1000 and 10000 records" {
+    let counts: [u64; 3] = [100, 1000, 10000]
+    let reg = pvbench_registry()
+    let expected = pvbench_bytes(PRIVATE_BENCH_SIZE_16)
+    for count in counts {
+        let text = pvbench_zone_records_text(count)
+        let zp = dns.ZoneParser.new_with_registry(text, ".", "bench.zone", reg)
+        let got: u64 = 0
+        let more = true
+        while more {
+            match zp.next()? {
+                .Some(rr) => {
+                    got = got + 1
+                    if got == 1 {
+                        assert rr.name == "h0.example."
+                        assert rr.ttl == 3600
+                        assert rr.data == .Unknown { code: PRIVATE_BENCH_CODE, bytes: expected.clone() }
+                    }
+                    if got == count {
+                        assert rr.name == "h${count - 1}.example."
+                        assert rr.ttl == 3600
+                        assert rr.data == .Unknown { code: PRIVATE_BENCH_CODE, bytes: expected.clone() }
+                    }
+                },
+                .None => more = false,
+            }
+        }
+        assert got == count
+    }
+}
