@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1 (2026-12-31)
+
+This patch updates the toolchain and adds direct TCP bulk-query benchmarks.
+The public DNS API is unchanged.
+
+- Build with Blood 0.0.28 and refresh the five locked Blood dependencies.
+  On a fresh checkout, run `blood pkg fetch` before `blood load .`.
+- Simplify deadline checks in `Pipeline.next` and result allocation in
+  `Pipeline.exchange_all`. Test queries beyond the supplied deadline list.
+- Add `exchange_1`, `exchange_8` and `exchange_128` to `make bench-pipeline`.
+  These simulated TCP workloads check reply order and pipeline draining.
+- Separate check-file parsing from execution in `dig` and reuse its parse
+  error formatter.
+- Add `make urubu` and a Linux CI gate for new or worsened maintainability
+  findings and selected metadata changes. Urubu is not a runtime dependency.
+
 ## 0.4.0 — 2026-12-31
 
 The capability split, the resolver core, and the encrypted transports.
