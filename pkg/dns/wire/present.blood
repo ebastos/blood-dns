@@ -424,6 +424,15 @@ priv fn push_generic(mut out: std.bytes.Bytes, bytes: [u8]) {
     push_lower_hex(mut out,bytes)
 }
 
+/// miekg `RR_Header.String`: the owner, TTL, class and type with a
+/// trailing tab, and a leading `;` for OPT. The RDATA is not printed.
+pub fn RR.header_string(rr: RR) -> str {
+    let out = std.bytes.Bytes.new()
+    if rr.rtype() == OPT { out.push_byte(';') }
+    push_header(mut out,rr,class_to_string(rr.class),type_to_string(rr.rtype()))
+    out.to_str() ?? ""
+}
+
 /// miekg `RR.String`: "name\tttl\tclass\ttype\t" and the RDATA. OPT gives
 /// miekg's pseudo-section text instead, and Unknown the RFC 3597 form with
 /// numeric class and type ("CLASS1\tTYPE65280\t\\# 2 abcd").

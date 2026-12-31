@@ -7,19 +7,51 @@ priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
     std.enc.hex_decode_vec(s)?
 }
 
-pub fn helper_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn helper_u16(s: str) -> u16 fails { std.Malformed, std.Overflow } {
+    let n = helper_u32(s)?
+    if n > 0xffff { fail std.Overflow {} }
+    n.to_u16()
+}
+
+priv fn helper_u32(s: str) -> u32 fails { std.Malformed, std.Overflow } {
+    let n = num(s)?
+    if n > 0xffffffff { fail std.Overflow {} }
+    n.to_u32()
+}
+
+priv fn helper_is_msg(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed } {
+    if f.len() != 2 { fail std.Malformed { at: 0 } }
+    let w = unhex(f[1])?
+    out.push_str(if dns.is_msg(w.view_of()) { "true" } else { "false" })
+}
+
+priv fn helper_header(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+    if f.len() != 5 { fail std.Malformed { at: 0 } }
+    let rr = dns.RR {
+        name: hex_text(f[1])?,
+        class: helper_u16(f[2])?,
+        ttl: helper_u32(f[3])?,
+        data: .Unknown { code: helper_u16(f[4])?, bytes: [] },
+    }
+    push_text_hex(mut out,rr.header_string())
+}
+
+priv fn helper_op(f: Vec<str>, mut out: std.bytes.Bytes) fails { std.Malformed, std.Overflow } {
+    let op = f[0].clone()
+    if op == "is-msg" {
+        helper_is_msg(f,mut out)?
+    } else if op == "header" {
+        helper_header(f,mut out)?
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+pub fn helper_api() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let input = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
-        let f = line.split("\t")
-        let op = f[0].clone()
-        if op == "is-msg" {
-            if f.len() != 2 { fail std.Malformed { at: 0 } }
-            let w = unhex(f[1])?
-            out.push_str(if dns.is_msg(w.view_of()) { "true" } else { "false" })
-        } else {
-            fail std.Malformed { at: 0 }
-        }
+        helper_op(line.split("\t"),mut out)?
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(out.view_of())?

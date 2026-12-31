@@ -92,6 +92,11 @@ declare, or a not-ported row without a reason fails the suite. See
   because `unpack` rejects messages miekg accepts and prints: more than one
   OPT, OPT outside the additional section, OPT with an owner other than the
   root (see the server notes below), and a CAA tag that is not UTF-8.
+- `rr.header_string()` ports miekg `RR_Header.String`: the owner, TTL,
+  class and type with a trailing tab, using miekg's class and type text
+  (`CLASS<n>` and `TYPE<n>` for unnamed values), and a leading `;` for
+  OPT. It does not print the RDATA; `rr.to_string()` prints the whole
+  record.
 - `dns.new_rr(text)` ports miekg `NewRR` for one record: owner, TTL and
   class in either order (`TYPEnnn`, `CLASSnnn`, TTL units such as `1h30m`),
   comments, parentheses and quoted strings, with origin `.` and a default
@@ -1696,8 +1701,7 @@ rest of an extended rcode, as on the wire.
 | `RR_Header.Header`             | the header itself                     |
 | `RR_Header.Name`, `Rrtype`,    | `header.name`, `rtype`, `class`,      |
 | `Class`, `Ttl`, `Rdlength`     | `ttl`, `rdlength`                     |
-| `RR_Header.String`             | not ported: `rr.to_string()` prints   |
-|                                | the whole record                      |
+| `RR_Header.String`             | `rr.header_string()`                  |
 | `PackRR`                       | not ported: records pack inside a     |
 |                                | message (`msg.pack`)                  |
 | `UnpackRR`                     | `dns.unpack_rr`                       |

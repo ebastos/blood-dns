@@ -2,6 +2,8 @@ package interop
 
 import (
 	"encoding/hex"
+	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -52,5 +54,48 @@ func TestHelperIsMsg(t *testing.T) {
 	}
 	if err := dns.IsMsg(make([]byte, 11)); err == nil || err.Error() != "dns: bad message header" {
 		t.Fatalf("IsMsg short error = %v", err)
+	}
+}
+
+func TestHelperHeaderString(t *testing.T) {
+	type hdrCase struct {
+		name  string
+		class uint16
+		ttl   uint32
+		typ   uint16
+	}
+	cases := []hdrCase{
+		{"example.org.", dns.ClassINET, 60, dns.TypeA},
+		{".", 1232, 0x8010, dns.TypeOPT},
+		{".", 1, 4294967295, dns.TypeTXT},
+		{"u.", 77, 1, 65281},
+		{"h.", dns.ClassANY, 0, dns.TypeANY},
+		{"key.example.", dns.ClassANY, 0, dns.TypeTSIG},
+		{"a b.\\065.", dns.ClassCHAOS, 7, dns.TypeCAA},
+		{"a\\.b.example.", dns.ClassHESIOD, 8, 65535},
+	}
+	r := rand.New(rand.NewSource(5))
+	for i := 0; i < 300; i++ {
+		cases = append(cases, hdrCase{
+			name:  randName(r),
+			class: uint16(r.Intn(65536)),
+			ttl:   r.Uint32(),
+			typ:   uint16(r.Intn(65536)),
+		})
+	}
+	lines := make([]string, len(cases))
+	for i, c := range cases {
+		lines[i] = fmt.Sprintf("header\t%s\t%d\t%d\t%d",
+			hex.EncodeToString([]byte(c.name)), c.class, c.ttl, c.typ)
+	}
+	got := runHelperAPI(t, lines)
+	for i, c := range cases {
+		h := &dns.RR_Header{Name: c.name, Rrtype: c.typ, Class: c.class, Ttl: c.ttl}
+		want := hex.EncodeToString([]byte(h.String()))
+		if got[i] != want {
+			wantText, _ := hex.DecodeString(want)
+			gotText, _ := hex.DecodeString(got[i])
+			t.Fatalf("case %d %+v: got %q want %q", i, c, gotText, wantText)
+		}
 	}
 }
