@@ -538,6 +538,25 @@ pub fn unpack_rr(packet: [u8], offset: u64) -> (RR, u64) fails { Error } {
     (rr, r.pos)
 }
 
+/// miekg `UnpackRRWithHeader`: decode the RDATA at `offset` in `packet`
+/// for an already-read `header` and return the record with the offset
+/// after its RDATA. The name, class and TTL are copied verbatim;
+/// `header.name` is not validated or resolved against `packet`. RDATA is
+/// bounded by `header.rdlength` (which only bounds parsing and is not stored
+/// in the record), so it uses the same parse and error rules as
+/// `unpack_rr`: unknown types decode as `.Unknown`, RDLENGTH 0 as the
+/// same empty form `unpack` gives, leftover RDATA octets fail
+/// `InvalidRecord`, and a too-short field can fail `ShortPacket`. An
+/// offset past the packet or RDATA past the packet fails `ShortPacket`
+/// before any arithmetic; an offset at the packet end is accepted when
+/// `header.rdlength` is 0. An RDATA name pointer that reaches past the
+/// RDATA end fails `BadPointer`, where miekg's `UnpackRRWithHeader`
+/// passes the whole message and follows it.
+pub fn unpack_rr_with_header(packet: [u8], offset: u64, header: RRHeader) -> (RR, u64) fails { Error } {
+    let (data, end) = unpack_rdata(header.rtype, packet, offset, header.rdlength.to_u64())?
+    (RR { name: header.name.clone(), class: header.class, ttl: header.ttl, data }, end)
+}
+
 // Up to `count` records. As miekg's `unpackRRslice` does, it stops at
 // the end of the message: a count over the records present is not an
 // error (a record cut short still is).

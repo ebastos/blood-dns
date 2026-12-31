@@ -157,6 +157,18 @@ pub struct RR {
     pub data: Data,
 }
 
+/// Header fields of a resource record, for `unpack_rr_with_header`.
+/// `name` is carried as given and `rdlength` is the size of the RDATA
+/// to decode.
+@derive(Eq)
+pub struct RRHeader {
+    pub name: str,
+    pub rtype: u16,
+    pub class: u16 = IN,
+    pub ttl: u32 = 0,
+    pub rdlength: u16 = 0,
+}
+
 pub fn RR.rtype(rr: RR) -> u16 {
     match rr.data {
         .Ns(_) | .Cname(_) | .Ptr(_) | .Dname(_) => name_type(rr.data)

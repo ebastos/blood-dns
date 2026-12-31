@@ -586,6 +586,24 @@ declare, or a not-ported row without a reason fails the suite. See
   follows it, and RDATA cut between fields fails where miekg keeps the
   fields read so far. Interop: `TestUnpackRR` compares parsed text, next
   offsets and those buckets with miekg.
+  `dns.unpack_rr_with_header(packet, offset, header)` decodes RDATA at
+  `offset` for an already-read `dns.RRHeader` (`name`, `rtype`, `class`,
+  `ttl`, `rdlength`) and returns the record and offset after its RDATA.
+  The name, class and TTL are copied verbatim; `header.name` is not
+  validated or resolved. RDATA is bounded by `header.rdlength` (which only
+  bounds parsing and is not stored in the record) with the same parse and
+  error rules as `unpack_rr`: unknown types decode as `Unknown`,
+  RDLENGTH 0 as the empty form above, an offset past the packet or RDATA
+  past the packet fails `ShortPacket`, and an offset at the packet end
+  is accepted when `header.rdlength` is 0. Because the RDATA reader ends
+  at RDLENGTH, an RDATA
+  name pointer past the RDATA end fails `BadPointer` where miekg's
+  `UnpackRRWithHeader` passes the whole message and follows it, a record
+  cut between fields fails `ShortPacket` where miekg can keep zeroed
+  trailing fields at the message end, and RDATA that leaves octets
+  before RDLENGTH fails `InvalidRecord` where miekg reports bad rdlength.
+  Interop: `TestUnpackRRWithHeader` compares parsed text, next offsets
+  and those buckets with miekg.
 - Name helpers follow miekg on presentation text: `is_fqdn`, `fqdn` (adds
   a dot, no validation), `split_domain_name`, `count_label`,
   `compare_domain_name`, `is_sub_domain` (ASCII case-insensitive) and
@@ -1610,18 +1628,16 @@ rest of an extended rcode, as on the wire.
 | `Question.String`              | `q.to_string()`                       |
 | `RR`, `RR.String`              | `dns.RR`, `rr.to_string()`            |
 | `RR.Header()`                  | `rr.name`, `class`, `ttl`, `rtype()`  |
-| `RR_Header`,                   | the `name`, `class` and `ttl` of      |
-| `RR_Header.Header`             | `dns.RR`                              |
-| `RR_Header.Name`, `Rrtype`,    | `rr.name`, `rr.rtype()`, `class`,     |
-| `Class`, `Ttl`                 | `ttl`                                 |
-| `RR_Header.Rdlength`           | not applicable: `pack` computes it    |
+| `RR_Header`                    | `dns.RRHeader`                        |
+| `RR_Header.Header`             | the header itself                     |
+| `RR_Header.Name`, `Rrtype`,    | `header.name`, `rtype`, `class`,      |
+| `Class`, `Ttl`, `Rdlength`     | `ttl`, `rdlength`                     |
 | `RR_Header.String`             | not ported: `rr.to_string()` prints   |
 |                                | the whole record                      |
 | `PackRR`                       | not ported: records pack inside a     |
 |                                | message (`msg.pack`)                  |
 | `UnpackRR`                     | `dns.unpack_rr`                       |
-| `UnpackRRWithHeader`           | not ported: records unpack inside a   |
-|                                | message (`dns.unpack`)                |
+| `UnpackRRWithHeader`           | `dns.unpack_rr_with_header`           |
 | `PackDomainName`               | not ported: names pack inside a       |
 |                                | message, as records                   |
 | `UnpackDomainName`             | `dns.unpack_domain_name`              |

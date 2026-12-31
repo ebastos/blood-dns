@@ -1,17 +1,34 @@
 namespace oracle
 
-// rr-api: one line per case, tab-separated, out one line each.
-// - "u <packet hex> <offset>": dns.unpack_rr at offset, as
-//   "ok <next> <rr.to_string hex>" or "err <kind>". The RR's presentation
-//   text is lower-case hex, so tabs and newlines in it cannot split the row.
+priv fn rr_api_ok(v: (dns.RR, u64)) -> str {
+    let (rr, next) = v
+    "ok\t$next\t${std.enc.hex_str(std.bytes.of_str(rr.to_string()))}"
+}
+
+// rr-api: one line per case, tab-separated, out one line each, as
+// "ok <next> <rr.to_string hex>" or "err <kind>". The RR's presentation
+// text is lower-case hex, so tabs and newlines in it cannot split the row.
+// - "u <packet hex> <offset>": dns.unpack_rr at offset.
+// - "h <packet hex> <offset> <name hex> <rtype> <class> <ttl> <rdlength>":
+//   dns.unpack_rr_with_header.
 priv fn rr_api_case(f: Vec<str>) -> str fails { std.Malformed, std.Overflow } {
     let packet = std.enc.hex_decode_vec(f[1])?
     let offset = num(f[2])?
-    match try dns.unpack_rr(packet.view_of(),offset) {
-        .Ok(v) => {
-            let (rr, next) = v
-            "ok\t$next\t${std.enc.hex_str(std.bytes.of_str(rr.to_string()))}"
+    if f[0] == "h" {
+        let header = dns.RRHeader {
+            name: hex_text(f[3])?,
+            rtype: num(f[4])?.to_u16(),
+            class: num(f[5])?.to_u16(),
+            ttl: num(f[6])?.to_u32(),
+            rdlength: num(f[7])?.to_u16(),
         }
+        return match try dns.unpack_rr_with_header(packet.view_of(),offset,header) {
+            .Ok(v) => rr_api_ok(v),
+            .Err(e) => "err\t${error_kind(e)}",
+        }
+    }
+    match try dns.unpack_rr(packet.view_of(),offset) {
+        .Ok(v) => rr_api_ok(v),
         .Err(e) => "err\t${error_kind(e)}",
     }
 }

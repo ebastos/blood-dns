@@ -217,6 +217,58 @@ test "unpack_rr decodes one record at an offset and keeps packet pointers" {
     assert rr_error(beyond,0) == .Some(.BadPointer)
 }
 
+priv fn rr_h_error(p: [u8], off: u64, rtype: u16, rdlength: u16) -> Option<Error> {
+    let header = RRHeader { name: "h.example.", rtype, ttl: 60, rdlength }
+    match try unpack_rr_with_header(p,off,header) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "unpack_rr_with_header decodes RDATA for a supplied header" {
+    let a: [u8] = [1,2,3,4]
+    let (rr, next) = unpack_rr_with_header(a,0,RRHeader { name: "h.example.", rtype: A, ttl: 60, rdlength: 4 })?
+    assert rr == RR { name: "h.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) } && next == 4
+    // Name, class and TTL are copied verbatim; bytes before offset are ignored.
+    let pre: [u8] = [0xc0,0, 1,2,3,4]
+    let (p, pnext) = unpack_rr_with_header(pre,2,RRHeader { name: "MiXeD.example", rtype: A, class: 3, ttl: 0xffffffff, rdlength: 4 })?
+    assert p == RR { name: "MiXeD.example", class: 3, ttl: 0xffffffff, data: .A(std.sys.Ipv4Addr.from_bits(0x01020304)) } && pnext == 6
+    // An exchange name compressed to an earlier packet offset.
+    let mx: [u8] = [1,'n',0, 0,10, 0xc0,0]
+    let (m, mnext) = unpack_rr_with_header(mx,3,RRHeader { name: "mx.example.", rtype: MX, ttl: 300, rdlength: 4 })?
+    assert m == RR { name: "mx.example.", ttl: 300, data: .Mx { preference: 10, exchange: "n." } } && mnext == 7
+    // Unknown types and RDLENGTH 0 forms, including an ANY delete.
+    let unk: [u8] = [0xaa,0xbb,0xcc]
+    let (u, unext) = unpack_rr_with_header(unk,0,RRHeader { name: "u.example.", rtype: 60000, class: 3, ttl: 7, rdlength: 3 })?
+    assert u == RR { name: "u.example.", class: 3, ttl: 7, data: .Unknown { code: 60000, bytes: [0xaa,0xbb,0xcc] } } && unext == 3
+    let ignored: [u8] = [0xaa,0xbb,0xcc]
+    let (del, dnext) = unpack_rr_with_header(ignored,1,RRHeader { name: "h.example.", rtype: A, class: ANY, rdlength: 0 })?
+    assert del == RR { name: "h.example.", class: ANY, ttl: 0, data: .Empty { code: A } } && dnext == 1
+    let (t0, tnext) = unpack_rr_with_header(ignored,1,RRHeader { name: "h.example.", rtype: TXT, ttl: 60, rdlength: 0 })?
+    assert t0.data == .Txt([]) && tnext == 1
+    let (u0, unext0) = unpack_rr_with_header(ignored,0,RRHeader { name: "h.example.", rtype: 60000, ttl: 60, rdlength: 0 })?
+    assert u0.data == .Unknown { code: 60000, bytes: [] } && unext0 == 0
+    let empty: [u8] = []
+    let (e, enext) = unpack_rr_with_header(empty,0,RRHeader { name: ".", rtype: A, ttl: 60, rdlength: 0 })?
+    assert e == RR { name: ".", ttl: 60, data: .Empty { code: A } } && enext == 0
+    // Bounds and parse errors, and a pointer inside RDATA past its end.
+    assert rr_h_error(empty,1,A,0) == .Some(.ShortPacket)
+    assert rr_h_error(empty,0,A,1) == .Some(.ShortPacket)
+    assert rr_h_error(a,5,A,0) == .Some(.ShortPacket)
+    assert rr_h_error(a,0,A,5) == .Some(.ShortPacket)
+    assert rr_h_error(a,0xffffffffffffffff,A,0) == .Some(.ShortPacket)
+    let extra: [u8] = [1,2,3,4,5]
+    assert rr_h_error(extra,0,A,5) == .Some(.InvalidRecord)
+    let short: [u8] = [1,2,3]
+    assert rr_h_error(short,0,A,2) == .Some(.ShortPacket)
+    let mx2: [u8] = [0,10]
+    assert rr_h_error(mx2,0,MX,2) == .Some(.ShortPacket)
+    let any1: [u8] = [7]
+    assert rr_h_error(any1,0,ANY,1) == .Some(.InvalidRecord)
+    let ptr: [u8] = [0xc0,3,1,'x',0]
+    assert rr_h_error(ptr,0,NS,2) == .Some(.BadPointer)
+}
+
 test "RDLENGTH cannot borrow a byte from the following record" {
     let m = Msg.query(1,".",A)
     m.answer.push(RR { name: ".", data: .A(std.sys.Ipv4Addr.LOCALHOST) })
