@@ -1551,6 +1551,42 @@ test "RRSIG times print as UTC YYYYMMDDHHMMSS, as miekg TimeToString does" {
     assert time_to_string(0xffffffff) == "21060207062815"
 }
 
+test "StringToTime parses UTC dates, leap years and RFC 1982 rollover" {
+    assert string_to_time("19700101000000") == .Some(0u32)
+    assert string_to_time("20240101000000") == .Some(1704067200u32)
+    assert string_to_time("20231231235959") == .Some(1704067199u32)
+    assert string_to_time("20240229000000") == .Some(1709164800u32)
+    assert string_to_time("20000229000000") == .Some(951782400u32)
+    // A fractional second is ignored, with either separator.
+    assert string_to_time("20240101000000.5") == .Some(1704067200u32)
+    assert string_to_time("20240101000000,1234567890123") == .Some(1704067200u32)
+    // RFC 1982 year-68 adjustment and the low 32 bits, as miekg.
+    assert string_to_time("00000101000000") == .Some(2257290240u32)
+    assert string_to_time("19691231235959") == .Some(0xffffffff)
+    assert string_to_time("21060207062815") == .Some(0xffffffff)
+    assert string_to_time("21060207062816") == .Some(0x80000000)
+    assert string_to_time("22680119031408") == .Some(2963064704u32)
+    assert string_to_time("19010101121212") == .Some(2117558428u32)
+    assert string_to_time("29210101121212") == .Some(4240934556u32)
+    assert string_to_time("99991231235959") == .Some(4294197631u32)
+    // Invalid dates, times, length and trailing text are rejected.
+    assert string_to_time("19000229000000").is_none()
+    assert string_to_time("20230229000000").is_none()
+    assert string_to_time("20240431000000").is_none()
+    assert string_to_time("20241301000000").is_none()
+    assert string_to_time("20240001000000").is_none()
+    assert string_to_time("20240101240000").is_none()
+    assert string_to_time("20240101006000").is_none()
+    assert string_to_time("20240101000060").is_none()
+    assert string_to_time("2024010100000").is_none()
+    assert string_to_time("20240101000000.").is_none()
+    assert string_to_time("20240101000000.0a").is_none()
+    assert string_to_time("202401010000001").is_none()
+    assert string_to_time("20240101000000x").is_none()
+    // Unlike the zone parser's RRSIG time, StringToTime takes no seconds.
+    assert string_to_time("1704067200").is_none()
+}
+
 priv fn nsec_rdata(bitmap: str) -> Vec<u8> {
     // Next name ".", then `bitmap` in hex.
     std.enc.hex_decode_vec("00$bitmap") ?? []

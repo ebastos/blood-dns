@@ -682,7 +682,15 @@ declare, or a not-ported row without a reason fails the suite. See
   an NSEC3 next hashed owner are each at most 255 octets. RRSIG times print
   with `dns.time_to_string` as plain UTC `YYYYMMDDHHMMSS` (miekg's RFC 1982
   adjustment is always zero for a 32-bit time), so `0xffffffff` prints as
-  `21060207062815`, not a 1970s date. DS, CDS, DLV and TA digests print in
+  `21060207062815`, not a 1970s date. `dns.string_to_time(s)` is miekg's
+  `StringToTime`: it parses UTC `YYYYMMDDHHMMSS` (exactly fourteen digits,
+  then an optional `.` or `,` and fractional digits, which are ignored),
+  validates the calendar date and time including leap years, applies the RFC
+  1982 year-68 adjustment and returns the low 32 bits, so
+  `"21060207062816"` returns `0x80000000` and `"19691231235959"` returns
+  `0xffffffff`. It does not accept a bare epoch-seconds number; the zone
+  parser's RRSIG fields fall back to seconds after it returns `.None`. DS,
+  CDS, DLV and TA digests print in
   upper-case hex and ZONEMD digests in lower case, as in miekg. Known
   divergence: miekg's repack reads escapes in a CAA value or URI target (so
   `\065` becomes `A`); Blood repacks the octets as received. Unknown RDATA is
@@ -1754,8 +1762,7 @@ Presentation format, records from text and zone files:
 | `ParseError`                   | `dns.ParseError` (`file`, `message`,  |
 |                                | `token`, `line`, `column`)            |
 | `TimeToString`                 | `dns.time_to_string(t)`               |
-| `StringToTime`                 | not ported: RRSIG text reads times    |
-|                                | itself                                |
+| `StringToTime`                 | `dns.string_to_time(s)`               |
 
 ### EDNS0 API map
 

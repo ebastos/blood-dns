@@ -80,12 +80,14 @@ priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era*146097 + doe - 719468
 }
 
-// miekg StringToTime: Go time.Parse with layout "20060102150405", which
-// takes exactly fourteen digits for a valid UTC date and time, then
-// optionally a fraction of a second (`.` or `,` and digits) that it
-// ignores. RFC 1982 serial arithmetic keeps the result within 2^31 of a
-// multiple of 2^31; the value is that time's low 32 bits.
-priv fn string_to_time(s: str) -> Option<u32> {
+/// miekg `StringToTime`: Go `time.Parse` with layout `"20060102150405"`.
+/// It takes exactly fourteen digits for a UTC date and time, then optionally
+/// a `.` or `,` and one or more fractional digits, which are ignored. The
+/// calendar date and time are validated (year 0000 to 9999, including leap
+/// years), then reduced to a `u32` with miekg's RFC 1982 year-68 adjustment.
+/// A bare epoch-seconds number is not accepted; the zone parser's RRSIG
+/// fields fall back to that separately.
+pub fn string_to_time(s: str) -> Option<u32> {
     if s.len() < 14 { return .None }
     let year = digits_at(s,0,4)?
     let month = digits_at(s,4,2)?
