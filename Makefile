@@ -1,4 +1,4 @@
-.PHONY: test interop check urubu integration fuzz property-fuzz bench bench-ecdsa bench-pipeline
+.PHONY: test interop check urubu integration fuzz property-fuzz bench bench-ecdsa bench-pipeline bench-oracle bench-wire bench-private bench-reject bench-dane bench-dot bench-xfr bench-all bench-report
 
 test:
 	blood test
@@ -42,11 +42,50 @@ fuzz:
 property-fuzz:
 	blood test pkg/dns/property_tests.blood --fuzz $${PROP_FUZZ_N:-100}
 
-# Benchmarks, reported and never gated: Blood's (bench/bench.blood),
+# Benchmarks, reported and never gated: Blood's core set (bench/bench.blood),
 # then miekg v1.1.57's on the same inputs (interop/bench_test.go).
+# Keep this core target to the original core pairs only; new families use
+# the baseline targets below.
 bench:
-	blood bench bench
-	cd interop && go test -count=1 -run '^$$' -bench . -benchmem .
+	blood bench bench/bench.blood
+	cd interop && go test -count=1 -run '^$$' -bench '^(BenchmarkPack|BenchmarkPackUncompressed|BenchmarkUnpack|BenchmarkZoneParse|BenchmarkSignEd25519|BenchmarkVerifyEd25519|BenchmarkVerifyECDSAP256|BenchmarkVerifyECDSAP384|BenchmarkVerifyRSA2048)$$' -benchmem .
+
+# Paired baseline targets emit BASELINE TSV rows (suite, benchmark, unit,
+# Blood, miekg). The micro targets run Blood and Go benchmarks; dot and xfr
+# use the Go tests that print BASELINE rows directly.
+bench-wire:
+	@sh bench/baseline.sh micro wire
+
+bench-private:
+	@sh bench/baseline.sh micro private
+
+bench-reject:
+	@sh bench/baseline.sh micro reject
+
+bench-dane:
+	@sh bench/baseline.sh micro dane
+
+# Shared phony prerequisite so make -j bench-dot bench-xfr builds the Go
+# oracle once.
+bench-oracle:
+	@blood build oracle.main -o interop/oracle
+
+bench-dot: bench-oracle
+	@sh bench/baseline.sh go dot
+
+bench-xfr: bench-oracle
+	@sh bench/baseline.sh go xfr
+
+# Run every baseline family (including the core pairs) and emit a pasteable
+# Markdown report. baseline.sh checks the Blood and Go fixture tests first.
+# No speedup ratios or thresholds are included.
+bench-all:
+	@tmp=$$(mktemp) || exit 1; \
+	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	LC_ALL=C sh bench/baseline.sh all > "$$tmp" || exit $$?; \
+	LC_ALL=C awk -f bench/report.awk "$$tmp"
+
+bench-report: bench-all
 
 # Simulated TCP, one window per iteration. Keep the benchmark's exit status.
 bench-pipeline:
