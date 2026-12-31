@@ -16,6 +16,7 @@ make integration # live resolver checks (tools/dig/checks.txt, network)
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
 make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs
+make bench-report # Validate fixtures, then print the complete paired Markdown report
 make bench-pipeline # Simulated TCP pipeline windows, not a performance gate
 ```
 
@@ -244,6 +245,34 @@ live half. The CLI and check mode are described in `README.md`.
 
 ## Benchmarks
 
+### Comparative baseline
+
+Run `make bench-report` (alias: `make bench-all`) from the repository
+root. It builds the oracle, checks Blood's benchmark fixtures and Go's
+`TestBench*` tests, then runs each family in sequence. Redirect stdout
+to a new Markdown file to keep a snapshot. Record the revision, hardware,
+OS and compiler versions alongside it. Use an idle machine and avoid
+parallel builds or tests during measurement.
+
+For a focused rerun, use `make bench-wire`, `make bench-private`,
+`make bench-dane`, `make bench-reject`, `make bench-dot` or
+`make bench-xfr`. These print tab-separated `BASELINE` rows: family,
+workload, unit, Blood, miekg. The single-family targets do not run the
+full fixture preflight. The loopback tests require `DNS_BASELINE=1`,
+which the runner sets; normal interop tests skip those measurements.
+
+The microbenchmarks use the Blood median of 30 samples after a 200 ms
+warmup, and the median of three Go runs with `-benchtime=200ms`. Go
+reads fixtures from the Blood sources or recreates deterministic inputs
+checked by both suites. Pairing ignores case and underscores. The runner
+rejects missing counterparts, ambiguous names and incomplete samples.
+Network rows have their own units and statistics, not the microbenchmark
+sampling policy. No baseline target uses a performance threshold.
+
+See [the recorded baseline](BENCHMARKS.md) for the fixture sizes,
+measurement boundaries and results. The existing pipeline and ECDSA
+targets are separate and are not run by `make bench-report`.
+
 ### TCP pipeline
 
 `make bench-pipeline` runs `blood bench bench-pipeline --warmup-ms 1500 --samples 60`.
@@ -275,7 +304,7 @@ three window times. This suite is separate from the pure-library benchmarks.
 
 ### Pure library
 
-`make bench` runs bench/bench.blood (`blood bench bench`), then miekg
+`make bench` runs the core file (`blood bench bench/bench.blood`), then miekg
 v1.1.57 on the same inputs (interop/bench_test.go reads them from the
 Blood source; bench_tests.blood and `TestBenchInputs`, both run by
 `make check`, check that they parse and verify in each and that both
@@ -287,19 +316,6 @@ time, on the medians of three runs of each in turn. The inputs: a
 OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
 Ed25519 only, and verifies Ed25519, ECDSA and RSA.
 
-Medians of three interleaved runs on an Apple M4 (macOS, arm64), blood 0.0.27
-(`-O3`, `--warmup-ms 1500`) and Go 1.26.1. Blood's column is the median,
-miekg's `ns/op`; individual runs can still vary if macOS schedules a short run
-onto an efficiency core:
-
-| Operation             | Blood (ns) | miekg (ns), same machine | vs miekg    |
-| --------------------- | ---------: | -----------------------: | ----------: |
-| pack, compressed      |        468 |                      920 | 49% faster  |
-| pack, uncompressed    |        380 |                      745 | 49% faster  |
-| unpack                |        842 |                     1585 | 47% faster  |
-| zone parse, 86 RRs    |      19300 |                    42700 | 55% faster  |
-| sign, Ed25519         |       9350 |                    15000 | 38% faster  |
-| verify, Ed25519       |      18100 |                    31200 | 42% faster  |
-| verify, ECDSA P-256   |      26000 |                    38600 | 33% faster  |
-| verify, ECDSA P-384   |      91400 |                   341600 | 73% faster  |
-| verify, RSA 2048      |      15000 |                    24400 | 39% faster  |
+For current measurements use [the baseline tables](BENCHMARKS.md).
+The older Blood 0.0.27 measurements used a different warmup and run
+order, so they are not a like-for-like regression comparison.

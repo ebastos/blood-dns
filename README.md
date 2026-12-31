@@ -297,22 +297,87 @@ covers is described in [docs/TESTING.md](docs/TESTING.md).
 
 ## Benchmarks
 
-Medians of three interleaved runs on an Apple M4 (macOS, arm64), blood 0.0.27
-(`-O3`, `--warmup-ms 1500`) and Go 1.26.1. Blood's column is the median,
-miekg's `ns/op`; individual runs can still vary if macOS schedules a short run
-onto an efficiency core.
+Run `make bench-report` to check the fixtures and print a Markdown
+comparison against miekg/dns v1.1.57. The [complete baseline](docs/BENCHMARKS.md)
+contains all 277 paired measurements, including tail latencies, transfer
+rates, CPU time and peak RSS. These are observations, not performance
+targets. No benchmark in this report gates a build.
 
-| Operation             | Blood (ns) | miekg (ns), same machine | vs miekg    |
-| --------------------- | ---------: | -----------------------: | ----------: |
-| pack, compressed      |        468 |                      920 | 49% faster  |
-| pack, uncompressed    |        380 |                      745 | 49% faster  |
-| unpack                |        842 |                     1585 | 47% faster  |
-| zone parse, 86 RRs    |       19300 |                    42700 | 55% faster  |
-| sign, Ed25519         |       9350 |                     15000 | 38% faster  |
-| verify, Ed25519       |      18100 |                    31200 | 42% faster  |
-| verify, ECDSA P-256   |      26000 |                    38600 | 33% faster  |
-| verify, ECDSA P-384   |      91400 |                   341600 | 73% faster  |
-| verify, RSA 2048      |      15000 |                    24400 | 39% faster  |
+The snapshot below was collected on 2026-12-31 at `fe7cffe` on an Apple
+M4, macOS arm64, with Blood 0.0.28 and Go 1.26.1. Microbenchmarks use
+the median of 30 Blood samples and three Go runs. Network measurements
+use loopback, not a public DNS server.
+
+### Messages, records and certificates
+
+| Operation | Unit | Blood | miekg |
+| :--- | --- | ---: | ---: |
+| Pack compressed response | ns | 462.3 | 908.9 |
+| Pack uncompressed response | ns | 332.7 | 726.6 |
+| Unpack response | ns | 737.7 | 1,575 |
+| Parse 86-record zone | µs | 19.56 | 41.82 |
+| Decode name through two pointers | ns | 38.42 | 47.35 |
+| Unpack SOA with header supplied | ns | 86.05 | 133.5 |
+| Get HTTPS record length | ns | 96.07 | 7.71 |
+| Write 100 compressed records | µs | 5.19 | 5.10 |
+| Write 1,000 compressed records | µs | 73.34 | 48.43 |
+| Lookup by code, 255 private types | ns | 3.69 | 4.97 |
+| Lookup by name, 255 private types | ns | 1,583.81 | 5.47 |
+| Format private record, 4 KiB | µs | 1.47 | 0.43 |
+| Parse 10,000 private records | ms | 2.56 | 5.54 |
+| Create TLSA association, SPKI SHA-256 | ns | 649.85 | 1,826 |
+| Verify matching TLSA, SPKI SHA-256 | ns | 653.81 | 1,823 |
+| Reject truncated record | ns | 21.48 | 42.03 |
+| Reject wrong TSIG key | ns | 554.05 | 819.2 |
+
+- **Wire operations:** The compressed writers were close at 100 records
+  but separated at 1,000. Blood grows its output while Go starts with a
+  sized buffer. Blood's `RR.len` also encodes and validates the HTTPS
+  record; miekg estimates its length.
+- **Private types:** Blood's numeric lookup stayed near 3.7 ns. Its name
+  lookup grew from 20.8 ns with one entry to 1,584 ns with 255. It folds
+  case and scans the registry; Go reads an uppercase key from a global map.
+- **DANE and errors:** Both sides parse DER for each association. Matching
+  and mismatching a given association took similar times. The six failure
+  cases measure rejection of fixed inputs, not worst-case behavior.
+
+### TLS and zone transfers
+
+| Operation | Unit | Blood | miekg |
+| :--- | --- | ---: | ---: |
+| TLS 1.3 handshake, p50 | µs | 293.29 | 309.38 |
+| Established DoT, 45-byte reply, p50 | µs | 14.42 | 13.13 |
+| Established DoT, 512-byte reply, p50 | µs | 16.92 | 16.88 |
+| Established DoT, 32 KiB reply, p50 | µs | 37.75 | 59.58 |
+| Established DoT, 32 KiB reply, p99 | µs | 61.00 | 142.75 |
+| AXFR client, 100k A records, TCP | ms | 5.957 | 11.421 |
+| Same transfer, TLS | ms | 6.736 | 12.526 |
+| Same transfer, TLS with TSIG | ms | 12.689 | 23.300 |
+| Signed TLS AXFR, first nonempty envelope | ms | 0.590 | 0.781 |
+| Signed TLS AXFR, client process CPU | ms | 150.813 | 1,560.178 |
+| Signed TLS AXFR, client process peak RSS | MiB | 4.156 | 21.922 |
+| Signed TLS IXFR, 1,000 changes | ms | 0.608 | 0.821 |
+| Signed TLS AXFR server, one small transfer, mean | ms | 0.386 | 0.367 |
+| Signed TLS AXFR server, four-client batch, mean | ms | 1.183 | 0.594 |
+
+- **DoT:** The short A answer had a lower median on miekg; 512-byte
+  replies were nearly tied. The 4 KiB and 32 KiB TXT replies had lower
+  medians on Blood. Handshakes exclude TCP connect and are measured
+  separately from established exchanges.
+- **Transfer clients:** Times are medians of 11 complete transfers,
+  including dial and any TLS handshake. The 100k signed case delivered
+  about 7.88 million records/s on Blood and 4.29 million on miekg.
+  CPU and RSS cover a whole client process including startup, one
+  warmup and all 11 transfers, not a single request.
+- **Transfer servers:** The small signed transfer uses three envelopes.
+  Blood's harness accepts connections serially and Go's runs concurrent
+  handlers. The four-client row measures how those setups drain a queue,
+  not the maximum concurrency of either library.
+
+For individual workloads use `make bench-wire`, `make bench-private`,
+`make bench-dane`, `make bench-reject`, `make bench-dot` or `make bench-xfr`.
+The original `make bench` still runs the nine core comparisons. See
+[testing instructions](docs/TESTING.md#comparative-baseline) for details.
 
 ## Scope
 
