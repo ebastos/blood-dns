@@ -3,7 +3,7 @@
 ## Supported versions
 
 blood-dns is pre-1.0. Security fixes go into the latest release only
-(currently 0.1.x).
+(currently 0.5.x).
 
 ## Reporting a vulnerability
 

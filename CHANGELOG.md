@@ -1,15 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2027-01-01)
 
+Standalone wire codecs, opt-in private records, DANE certificate
+associations, DoT server adapters, encrypted zone transfers, Blood 0.0.30
+support, and a full comparative benchmark baseline against miekg/dns.
+
+- Build with Blood 0.0.30 (`#76630ce8`) and refresh the five locked Blood
+  dependencies (`html`, `http`, `schedule`, `tls`, `tls.io`). Non-Windows
+  arm64 toolchains now require Clang 18+ or Apple Clang 17+.
 - Encode and decode standalone names and resource records. New APIs
   include `PacketWriter` for shared compression and rollback, `RRHeader`
   for decoding RDATA at an offset, record lengths, header text and
   generic RFC 3597 conversion. Compression now handles offset zero.
-- Compute `RR.len` and uncompressed `Msg.len` without allocating: the
-  encoder sizes through the same packing and validation paths, so a
-  length fails identically and costs about half as much. SVCB parameters
-  and EDNS options pack without a temporary buffer per item.
+- Compute `RR.len` and uncompressed `Msg.len` directly without
+  allocating or constructing an `Encoder`: a leaf SWAR name-length fast
+  path and bitmask-checked SVCB/HTTPS sizer validate identically to
+  `RR.pack(false)` at ~4.5 ns vs miekg's ~8.2 ns. Removing the per-write
+  sizing flag from `Encoder` and fast-pathing already-sorted SVCB
+  parameters also speeds up record and message packing.
 - Index private registry names in an open-addressed slot table: lookup
   folds case while hashing, keeps mnemonics of up to six octets in the
   slot word itself, and holds long names by a 47-bit tag before the
@@ -27,6 +36,10 @@
   and IXFR over authenticated TLS using shared transfer state. The
   dedicated transfer server requires a caller-enforced peer-IP ACL and
   verified TSIG. See [SECURITY.md](SECURITY.md) for the caller's role.
+- Publish the 280-row comparative benchmark baseline (`docs/BENCHMARKS.md`,
+  `make bench-report`) covering core codecs, wire codecs, private
+  records, DANE, rejected inputs, DoT servers and AXFR/IXFR transfers,
+  plus the opt-in private name-lookup gate (`make bench-private-name`).
 - Workspace change: `dns.dot` now depends on `dns.net`. Capability lists,
   external dependencies and the v1.1.57 Go reference are unchanged.
   RSA and ECDSA signing are still unsupported.

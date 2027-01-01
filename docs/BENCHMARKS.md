@@ -1,17 +1,15 @@
 # blood-dns and miekg/dns: comparative baseline
 
 This is a snapshot of the public APIs, not a performance requirement.
-It contains 277 paired measurements: 87 microbenchmarks, 24 DNS over
+It contains 280 paired measurements: 90 microbenchmarks, 24 DNS over
 TLS metrics and 166 transfer metrics. Several rows describe the same
 workload. Do not average the rows or count them as independent trials.
 
 ## Reproduce the run
 
-- Date and revision: 2026-12-31, `c947d0f` (private-registry rows re-measured
-  after the name-index rework; wire and message-pack rows re-measured after
-  the sizing encoder).
+- Date and release: 2027-01-01, `v0.5.0`.
 - Host: Apple M4, 10 CPU cores, 16 GiB, macOS 26.7.3, arm64.
-- Toolchains: Blood 0.0.28 (`43475fb3`, optimized microbenchmarks),
+- Toolchains: Blood 0.0.30 (`#76630ce8`, optimized microbenchmarks),
   Go 1.26.1, miekg/dns v1.1.57 as pinned in `interop/go.mod`.
 - Command: `make bench-report`. See [the testing guide](TESTING.md#comparative-baseline)
   for individual targets and fixture checks. Run sequentially with no
@@ -39,9 +37,9 @@ uses MX.
 
 These are native API costs. Blood returns new buffers for standalone
 packing; Go reuses caller-owned buffers and an RFC 3597 receiver.
-Blood's `RR.len` validates the record and counts its bytes without
-storing them, while miekg estimates the length. They are not identical
-validation contracts.
+Blood's `RR.len` validates and sizes the record directly without
+allocating or building an `Encoder`, while miekg estimates the length.
+They are not identical validation contracts.
 
 The writer cases measure a **whole batch**, not one record. Each batch
 starts with fresh output and a shared compression table. Blood grows
@@ -66,7 +64,10 @@ lookup folds case while hashing into an open-addressed index whose slot
 holds the whole key for mnemonics of up to six octets. Go reads global
 maps using an already uppercase key. The fixture restores those maps
 after use.
-Presentation also includes UTF-8 validation in the Blood callback.
+The `mix_hit`, `mix_fold` and `mix_miss` rows exercise 255 rotating
+heterogeneous mnemonics (3 to 21 octets, uppercase hits, mixed-case
+hits and misses) rather than a single repeated target. Presentation
+also includes UTF-8 validation in the Blood callback.
 
 ### DANE and rejection paths
 
@@ -145,150 +146,153 @@ not a scaling limit of the Blood library.
 
 Each entry below comes from the same run. Time and RSS columns report costs;
 rate columns report throughput. For example, the 100k signed TLS AXFR took
-12.689 ms for Blood and 23.300 ms for miekg, but the first batch arrived in
-0.590 and 0.781 ms respectively. The much smaller first-batch times matter
+11.861 ms for Blood and 23.496 ms for miekg, but the first batch arrived in
+0.565 and 0.750 ms respectively. The much smaller first-batch times matter
 when processing can overlap the rest of the transfer.
 
 ### Core messages and DNSSEC
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `pack` | 565.231 | 906.5 |
-| `pack_uncompressed` | 355.621 | 735.8 |
-| `sign_ed25519` | 9280.109 | 14562 |
-| `unpack` | 737.702 | 1575 |
-| `verify_ecdsa_p256` | 25339.195 | 37547 |
-| `verify_ecdsa_p384` | 88958.984 | 331806 |
-| `verify_ed25519` | 17666.18 | 30080 |
-| `verify_rsa_2048` | 13572.266 | 23345 |
-| `zone_parse` | 19557.617 | 41823 |
+| `pack` | 484.495 | 901.8 |
+| `pack_uncompressed` | 324.771 | 730.8 |
+| `sign_ed25519` | 9252.438 | 14632 |
+| `unpack` | 670.639 | 1542 |
+| `verify_ecdsa_p256` | 25306.312 | 37504 |
+| `verify_ecdsa_p384` | 89291.016 | 332966 |
+| `verify_ed25519` | 17660.359 | 30165 |
+| `verify_rsa_2048` | 13842.001 | 23449 |
+| `zone_parse` | 19583.82 | 42305 |
 
 ### Wire codecs and shared compression
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `pack_domain_escaped` | 28.114 | 40.32 |
-| `pack_domain_long` | 63.43 | 112.5 |
-| `pack_domain_max` | 128.281 | 287.9 |
-| `pack_domain_short` | 19.644 | 20.55 |
-| `pack_rr_a` | 35.894 | 40.82 |
-| `pack_rr_aaaa` | 35.785 | 36.11 |
-| `pack_rr_dnskey` | 34.976 | 69.09 |
-| `pack_rr_https` | 68.501 | 154.4 |
-| `pack_rr_mx` | 50.692 | 58.09 |
-| `pack_rr_soa` | 72.498 | 94.53 |
-| `pack_rr_txt` | 38.326 | 48.37 |
-| `rr_len` | 47.546 | 9.771 |
-| `rr_to_rfc3597` | 86.146 | 112.4 |
-| `unpack_domain_nested_pointer` | 38.421 | 47.35 |
-| `unpack_domain_plain` | 25.78 | 31.68 |
-| `unpack_domain_simple_pointer` | 29.851 | 39.12 |
-| `unpack_rr_a` | 46.994 | 87.4 |
-| `unpack_rr_aaaa` | 52.78 | 87.39 |
-| `unpack_rr_dnskey` | 62.221 | 124.4 |
-| `unpack_rr_https` | 126.999 | 207 |
-| `unpack_rr_mx` | 72.152 | 110 |
-| `unpack_rr_soa` | 114.788 | 173.2 |
-| `unpack_rr_txt` | 77.259 | 123.3 |
-| `unpack_rr_with_header` | 86.046 | 133.5 |
-| `writer_1` | 57.806 | 143.7 |
-| `writer_10` | 533.524 | 525.7 |
-| `writer_100` | 5338.664 | 5146 |
-| `writer_1000` | 75354.656 | 50018 |
+| `pack_domain_escaped` | 26.15 | 41.23 |
+| `pack_domain_long` | 62.09 | 113.6 |
+| `pack_domain_max` | 127.048 | 288.2 |
+| `pack_domain_short` | 19.274 | 21.43 |
+| `pack_rr_a` | 27.856 | 40.78 |
+| `pack_rr_aaaa` | 28.12 | 36.57 |
+| `pack_rr_dnskey` | 27.376 | 78.4 |
+| `pack_rr_https` | 45.196 | 154.4 |
+| `pack_rr_mx` | 41.134 | 58.69 |
+| `pack_rr_soa` | 61.659 | 95.54 |
+| `pack_rr_txt` | 31.468 | 48.31 |
+| `rr_len` | 4.488 | 8.198 |
+| `rr_to_rfc3597` | 74.908 | 112.5 |
+| `unpack_domain_nested_pointer` | 34.833 | 46.88 |
+| `unpack_domain_plain` | 22.932 | 31.08 |
+| `unpack_domain_simple_pointer` | 28.767 | 39.53 |
+| `unpack_rr_a` | 42.25 | 86.91 |
+| `unpack_rr_aaaa` | 42.485 | 85.65 |
+| `unpack_rr_dnskey` | 51.953 | 126.4 |
+| `unpack_rr_https` | 112.301 | 211.1 |
+| `unpack_rr_mx` | 66.943 | 108.6 |
+| `unpack_rr_soa` | 104.485 | 171.7 |
+| `unpack_rr_txt` | 65.675 | 117.7 |
+| `unpack_rr_with_header` | 81.553 | 137.5 |
+| `writer_1` | 41.658 | 141.1 |
+| `writer_10` | 502.293 | 532.3 |
+| `writer_100` | 5117.757 | 5139 |
+| `writer_1000` | 73063.969 | 49324 |
 
 ### Private record registry and codecs
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `lookup_1` | 3.691 | 4.982 |
-| `lookup_10` | 3.682 | 4.78 |
-| `lookup_100` | 3.71 | 4.971 |
-| `lookup_255` | 3.692 | 4.972 |
-| `lookup_name_1` | 3.476 | 4.921 |
-| `lookup_name_10` | 3.973 | 4.863 |
-| `lookup_name_100` | 3.469 | 5.945 |
-| `lookup_name_255` | 3.108 | 4.876 |
-| `pack_16` | 31.062 | 37.16 |
-| `pack_256` | 35.219 | 54.04 |
-| `pack_4096` | 136.23 | 359 |
-| `present_16` | 93.561 | 137.5 |
-| `present_256` | 219.516 | 148.8 |
-| `present_4096` | 1471.624 | 430.4 |
-| `register` | 20.372 | 31.93 |
-| `unpack_16` | 102.589 | 103.3 |
-| `unpack_256` | 114.773 | 121 |
-| `unpack_4096` | 220.638 | 430.7 |
-| `zone_parse_16` | 403.024 | 610.8 |
-| `zone_parse_256` | 645.164 | 1678 |
-| `zone_parse_4096` | 2534.037 | 19840 |
-| `zone_scale_100` | 25279.459 | 53761 |
-| `zone_scale_1000` | 256138.672 | 545602 |
-| `zone_scale_10000` | 2556781.25 | 5543183 |
+| `lookup_1` | 3.78 | 4.82 |
+| `lookup_10` | 3.74 | 4.733 |
+| `lookup_100` | 3.766 | 4.84 |
+| `lookup_255` | 3.728 | 4.739 |
+| `lookup_name_1` | 3.48 | 4.996 |
+| `lookup_name_10` | 3.633 | 5.016 |
+| `lookup_name_100` | 3.477 | 4.99 |
+| `lookup_name_255` | 3.482 | 4.906 |
+| `mix_fold` | 9.889 | 40.16 |
+| `mix_hit` | 10.046 | 7.328 |
+| `mix_miss` | 5.798 | 5.221 |
+| `pack_16` | 21.517 | 37.31 |
+| `pack_256` | 23.652 | 54.92 |
+| `pack_4096` | 122.45 | 371.7 |
+| `present_16` | 102.354 | 136.4 |
+| `present_256` | 216.594 | 148.7 |
+| `present_4096` | 1449.28 | 435.2 |
+| `register` | 20.392 | 31.82 |
+| `unpack_16` | 98.719 | 102.7 |
+| `unpack_256` | 113.112 | 120 |
+| `unpack_4096` | 227.001 | 427.5 |
+| `zone_parse_16` | 426.273 | 646 |
+| `zone_parse_256` | 638.321 | 1705 |
+| `zone_parse_4096` | 2543.569 | 20214 |
+| `zone_scale_100` | 23615.805 | 54290 |
+| `zone_scale_1000` | 235017.578 | 549846 |
+| `zone_scale_10000` | 2368484.5 | 5545484 |
 
 ### DANE associations and names
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `smimea_name` | 52.933 | 99.41 |
-| `tlsa_name` | 20.14 | 41.1 |
-| `tlsa_sign_full_exact` | 612.005 | 2036 |
-| `tlsa_sign_full_sha256` | 772.766 | 1925 |
-| `tlsa_sign_full_sha512` | 908.056 | 2112 |
-| `tlsa_sign_spki_exact` | 609.21 | 1826 |
-| `tlsa_sign_spki_sha256` | 649.852 | 1826 |
-| `tlsa_sign_spki_sha512` | 687.551 | 1902 |
-| `tlsa_verify_full_exact_match` | 618.368 | 2053 |
-| `tlsa_verify_full_exact_mismatch` | 618.833 | 2048 |
-| `tlsa_verify_full_sha256_match` | 775.523 | 1922 |
-| `tlsa_verify_full_sha256_mismatch` | 775.935 | 1925 |
-| `tlsa_verify_full_sha512_match` | 908.269 | 2114 |
-| `tlsa_verify_full_sha512_mismatch` | 912.17 | 2111 |
-| `tlsa_verify_spki_exact_match` | 618.286 | 1813 |
-| `tlsa_verify_spki_exact_mismatch` | 617.991 | 1814 |
-| `tlsa_verify_spki_sha256_match` | 653.814 | 1823 |
-| `tlsa_verify_spki_sha256_mismatch` | 653.577 | 1819 |
-| `tlsa_verify_spki_sha512_match` | 685.089 | 1902 |
-| `tlsa_verify_spki_sha512_mismatch` | 684.697 | 1902 |
+| `smimea_name` | 53.304 | 99.65 |
+| `tlsa_name` | 20.344 | 41.86 |
+| `tlsa_sign_full_exact` | 630.32 | 2039 |
+| `tlsa_sign_full_sha256` | 789.35 | 1924 |
+| `tlsa_sign_full_sha512` | 923.78 | 2119 |
+| `tlsa_sign_spki_exact` | 625.521 | 1811 |
+| `tlsa_sign_spki_sha256` | 664.457 | 1823 |
+| `tlsa_sign_spki_sha512` | 714.111 | 1898 |
+| `tlsa_verify_full_exact_match` | 646.764 | 2052 |
+| `tlsa_verify_full_exact_mismatch` | 647.631 | 2069 |
+| `tlsa_verify_full_sha256_match` | 801.12 | 1933 |
+| `tlsa_verify_full_sha256_mismatch` | 804.657 | 1935 |
+| `tlsa_verify_full_sha512_match` | 940.905 | 2124 |
+| `tlsa_verify_full_sha512_mismatch` | 934.26 | 2122 |
+| `tlsa_verify_spki_exact_match` | 649.394 | 1822 |
+| `tlsa_verify_spki_exact_mismatch` | 647.397 | 1814 |
+| `tlsa_verify_spki_sha256_match` | 679.339 | 1831 |
+| `tlsa_verify_spki_sha256_mismatch` | 682.383 | 1938 |
+| `tlsa_verify_spki_sha512_match` | 713.432 | 1916 |
+| `tlsa_verify_spki_sha512_mismatch` | 712.774 | 1903 |
 
 ### Rejected inputs
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `incorrect_tsig` | 554.047 | 819.2 |
-| `invalid_der` | 2.981 | 154.7 |
-| `invalid_pointer` | 12.407 | 25.88 |
-| `malformed_zone` | 131.962 | 400.9 |
-| `overlong_name` | 219.107 | 284.7 |
-| `truncated_rr` | 21.482 | 42.03 |
+| `incorrect_tsig` | 532.389 | 825.8 |
+| `invalid_der` | 3.028 | 154.4 |
+| `invalid_pointer` | 12.862 | 25.96 |
+| `malformed_zone` | 126.34 | 401.5 |
+| `overlong_name` | 232.009 | 290.5 |
+| `truncated_rr` | 21.668 | 42.3 |
 
 ### DNS over TLS
 
 | Operation | Unit | Blood | miekg |
 | :--- | --- | ---: | ---: |
-| `handshake_p50` | us | 293.292 | 309.375 |
-| `handshake_p95` | us | 317.917 | 327.334 |
-| `handshake_p99` | us | 343.167 | 446.75 |
-| `handshake_rate` | conn/s | 3356.81 | 3221.677 |
-| `established_short_p50` | us | 14.416 | 13.125 |
-| `established_short_p95` | us | 19.042 | 19.125 |
-| `established_short_p99` | us | 22 | 21.541 |
-| `established_short_rate` | queries/s | 66993.654 | 74738.656 |
-| `established_long_p50` | us | 19.083 | 17.416 |
-| `established_long_p95` | us | 22.208 | 21.166 |
-| `established_long_p99` | us | 24.458 | 23.625 |
-| `established_long_rate` | queries/s | 52548.295 | 57509.105 |
-| `established_payload_512_p50` | us | 16.917 | 16.875 |
-| `established_payload_512_p95` | us | 21.167 | 21.125 |
-| `established_payload_512_p99` | us | 22.708 | 23.75 |
-| `established_payload_512_rate` | queries/s | 58516.832 | 60038.821 |
-| `established_payload_4096_p50` | us | 20.375 | 23.667 |
-| `established_payload_4096_p95` | us | 24.042 | 28.75 |
-| `established_payload_4096_p99` | us | 26.916 | 53.458 |
-| `established_payload_4096_rate` | queries/s | 48875.253 | 41067.133 |
-| `established_payload_32768_p50` | us | 37.75 | 59.583 |
-| `established_payload_32768_p95` | us | 44.041 | 101.25 |
-| `established_payload_32768_p99` | us | 61 | 142.75 |
-| `established_payload_32768_rate` | queries/s | 25927.302 | 15490.068 |
+| `handshake_p50` | us | 273.459 | 286.542 |
+| `handshake_p95` | us | 295.125 | 315.583 |
+| `handshake_p99` | us | 326.25 | 452.334 |
+| `handshake_rate` | conn/s | 3633.267 | 3404.205 |
+| `established_short_p50` | us | 15 | 13.625 |
+| `established_short_p95` | us | 19.333 | 20.167 |
+| `established_short_p99` | us | 22.292 | 23.125 |
+| `established_short_rate` | queries/s | 64771.664 | 71237.01 |
+| `established_long_p50` | us | 19.958 | 17.375 |
+| `established_long_p95` | us | 24.125 | 24.334 |
+| `established_long_p99` | us | 28.625 | 65.292 |
+| `established_long_rate` | queries/s | 49461.033 | 53894.085 |
+| `established_payload_512_p50` | us | 14.959 | 13.125 |
+| `established_payload_512_p95` | us | 18.709 | 20.625 |
+| `established_payload_512_p99` | us | 24.917 | 23.167 |
+| `established_payload_512_rate` | queries/s | 64928.104 | 70822.332 |
+| `established_payload_4096_p50` | us | 15.917 | 15.792 |
+| `established_payload_4096_p95` | us | 20.708 | 23.458 |
+| `established_payload_4096_p99` | us | 45.917 | 47.458 |
+| `established_payload_4096_rate` | queries/s | 58341.284 | 56054.082 |
+| `established_payload_32768_p50` | us | 35.958 | 61 |
+| `established_payload_32768_p95` | us | 42.75 | 106.208 |
+| `established_payload_32768_p99` | us | 62.917 | 147.583 |
+| `established_payload_32768_rate` | queries/s | 27136.043 | 15275.311 |
 
 ### Transfers
 
@@ -296,103 +300,103 @@ when processing can overlap the rest of the transfer.
 
 | Workload | Blood total ms | miekg total ms | Blood first ms | miekg first ms |
 | :--- | ---: | ---: | ---: | ---: |
-| `axfr_tcp_100` | 0.179 | 0.195 | 0.179 | 0.195 |
-| `axfr_tcp_1k` | 0.208 | 0.248 | 0.176 | 0.198 |
-| `axfr_tcp_10k` | 0.808 | 1.281 | 0.152 | 0.195 |
-| `axfr_tcp_100k` | 5.957 | 11.421 | 0.137 | 0.234 |
-| `ixfr_incremental_tcp_10` | 0.153 | 0.134 | 0.153 | 0.134 |
-| `ixfr_incremental_tcp_100` | 0.139 | 0.176 | 0.139 | 0.176 |
-| `ixfr_incremental_tcp_1k` | 0.243 | 0.312 | 0.209 | 0.259 |
-| `ixfr_full_tcp_1k` | 0.238 | 0.282 | 0.207 | 0.236 |
-| `ixfr_current_tcp` | 0.155 | 0.185 | 0.155 | 0.185 |
-| `axfr_tls_100` | 0.433 | 0.588 | 0.433 | 0.588 |
-| `axfr_tls_1k` | 0.557 | 0.639 | 0.497 | 0.581 |
-| `axfr_tls_10k` | 1.16 | 1.682 | 0.467 | 0.539 |
-| `axfr_tls_100k` | 6.736 | 12.526 | 0.41 | 0.685 |
-| `ixfr_incremental_tls_10` | 0.43 | 0.584 | 0.43 | 0.584 |
-| `ixfr_incremental_tls_100` | 0.453 | 0.543 | 0.452 | 0.543 |
-| `ixfr_incremental_tls_1k` | 0.566 | 0.699 | 0.506 | 0.635 |
-| `ixfr_full_tls_1k` | 0.565 | 0.609 | 0.498 | 0.56 |
-| `ixfr_current_tls` | 0.427 | 0.54 | 0.427 | 0.54 |
-| `axfr_tls_signed_100` | 0.41 | 0.613 | 0.41 | 0.613 |
-| `axfr_tls_signed_1k` | 0.615 | 0.845 | 0.548 | 0.74 |
-| `axfr_tls_signed_10k` | 1.703 | 2.869 | 0.543 | 0.696 |
-| `axfr_tls_signed_100k` | 12.689 | 23.3 | 0.59 | 0.781 |
-| `ixfr_incremental_tls_signed_10` | 0.441 | 0.49 | 0.441 | 0.49 |
-| `ixfr_incremental_tls_signed_100` | 0.338 | 0.625 | 0.337 | 0.625 |
-| `ixfr_incremental_tls_signed_1k` | 0.608 | 0.821 | 0.544 | 0.719 |
-| `ixfr_full_tls_signed_1k` | 0.608 | 0.742 | 0.54 | 0.635 |
-| `ixfr_current_tls_signed` | 0.409 | 0.502 | 0.409 | 0.502 |
+| `axfr_tcp_100` | 0.167 | 0.139 | 0.166 | 0.139 |
+| `axfr_tcp_1k` | 0.216 | 0.251 | 0.19 | 0.204 |
+| `axfr_tcp_10k` | 0.87 | 1.911 | 0.187 | 0.287 |
+| `axfr_tcp_100k` | 6.582 | 11.311 | 0.174 | 0.265 |
+| `ixfr_incremental_tcp_10` | 0.168 | 0.167 | 0.168 | 0.167 |
+| `ixfr_incremental_tcp_100` | 0.163 | 0.153 | 0.162 | 0.153 |
+| `ixfr_incremental_tcp_1k` | 0.19 | 0.27 | 0.158 | 0.223 |
+| `ixfr_full_tcp_1k` | 0.205 | 0.254 | 0.176 | 0.204 |
+| `ixfr_current_tcp` | 0.145 | 0.157 | 0.145 | 0.157 |
+| `axfr_tls_100` | 0.43 | 0.56 | 0.43 | 0.56 |
+| `axfr_tls_1k` | 0.539 | 0.637 | 0.481 | 0.572 |
+| `axfr_tls_10k` | 1.223 | 1.693 | 0.513 | 0.565 |
+| `axfr_tls_100k` | 6.968 | 12.338 | 0.389 | 0.677 |
+| `ixfr_incremental_tls_10` | 0.431 | 0.532 | 0.431 | 0.532 |
+| `ixfr_incremental_tls_100` | 0.443 | 0.593 | 0.443 | 0.593 |
+| `ixfr_incremental_tls_1k` | 0.558 | 0.719 | 0.49 | 0.659 |
+| `ixfr_full_tls_1k` | 0.488 | 0.733 | 0.446 | 0.658 |
+| `ixfr_current_tls` | 0.433 | 0.475 | 0.433 | 0.475 |
+| `axfr_tls_signed_100` | 0.417 | 0.57 | 0.416 | 0.57 |
+| `axfr_tls_signed_1k` | 0.603 | 0.784 | 0.542 | 0.659 |
+| `axfr_tls_signed_10k` | 1.591 | 2.887 | 0.516 | 0.704 |
+| `axfr_tls_signed_100k` | 11.861 | 23.496 | 0.565 | 0.75 |
+| `ixfr_incremental_tls_signed_10` | 0.436 | 0.546 | 0.436 | 0.546 |
+| `ixfr_incremental_tls_signed_100` | 0.452 | 0.594 | 0.451 | 0.594 |
+| `ixfr_incremental_tls_signed_1k` | 0.595 | 0.819 | 0.533 | 0.712 |
+| `ixfr_full_tls_signed_1k` | 0.596 | 0.877 | 0.536 | 0.774 |
+| `ixfr_current_tls_signed` | 0.34 | 0.563 | 0.34 | 0.563 |
 
 #### Client throughput
 
 | Workload | Blood records/s | miekg records/s | Blood MiB/s | miekg MiB/s |
 | :--- | ---: | ---: | ---: | ---: |
-| `axfr_tcp_100` | 568641.115 | 522854.375 | 17.316 | 15.922 |
-| `axfr_tcp_1k` | 4810577.509 | 4041675.238 | 142.883 | 120.045 |
-| `axfr_tcp_10k` | 12382544.104 | 7806688.838 | 366.779 | 231.239 |
-| `axfr_tcp_100k` | 16786489.027 | 8755784.174 | 497.09 | 259.281 |
-| `ixfr_incremental_tcp_10` | 91303.951 | 104251.216 | 3.726 | 4.254 |
-| `ixfr_incremental_tcp_100` | 747529.2 | 590489.709 | 23.231 | 18.351 |
-| `ixfr_incremental_tcp_1k` | 4133813.69 | 3220963.209 | 123.056 | 95.882 |
-| `ixfr_full_tcp_1k` | 4207874.016 | 3557922.77 | 124.982 | 105.677 |
-| `ixfr_current_tcp` | 6467.259 | 5412.72 | 0.561 | 0.47 |
-| `axfr_tls_100` | 235452.716 | 173346.748 | 7.17 | 5.279 |
-| `axfr_tls_1k` | 1800134.741 | 1567972.058 | 53.467 | 46.572 |
-| `axfr_tls_10k` | 8623343.033 | 5945901.923 | 255.429 | 176.121 |
-| `axfr_tls_100k` | 14845627.122 | 7983766.453 | 439.616 | 236.419 |
-| `ixfr_incremental_tls_10` | 32548.678 | 23972.603 | 1.328 | 0.978 |
-| `ixfr_incremental_tls_100` | 229792.104 | 191410.808 | 7.141 | 5.948 |
-| `ixfr_incremental_tls_1k` | 1774506.841 | 1436508.198 | 52.824 | 42.762 |
-| `ixfr_full_tls_1k` | 1773711.89 | 1644758.44 | 52.683 | 48.852 |
-| `ixfr_current_tls` | 2339.181 | 1850.283 | 0.203 | 0.161 |
-| `axfr_tls_signed_100` | 248780.488 | 166428.717 | 7.576 | 5.068 |
-| `axfr_tls_signed_1k` | 1628164.318 | 1185330.295 | 48.36 | 35.207 |
-| `axfr_tls_signed_10k` | 5874027.309 | 3486080.251 | 173.992 | 103.26 |
-| `axfr_tls_signed_100k` | 7880792.473 | 4291931.33 | 233.37 | 127.095 |
-| `ixfr_incremental_tls_signed_10` | 31766.994 | 28573.878 | 1.296 | 1.166 |
-| `ixfr_incremental_tls_signed_100` | 308034.061 | 166511.096 | 9.573 | 5.175 |
-| `ixfr_incremental_tls_signed_1k` | 1651769.483 | 1222959.977 | 49.17 | 36.405 |
-| `ixfr_full_tls_signed_1k` | 1646783.103 | 1350555.386 | 48.913 | 40.114 |
-| `ixfr_current_tls_signed` | 2447.477 | 1993.851 | 0.212 | 0.173 |
+| `axfr_tcp_100` | 612461.796 | 733375.035 | 18.651 | 22.333 |
+| `axfr_tcp_1k` | 4642456.703 | 3986742.688 | 137.89 | 118.414 |
+| `axfr_tcp_10k` | 11500411.632 | 5232539.89 | 340.65 | 154.991 |
+| `axfr_tcp_100k` | 15193734.472 | 8841095.277 | 449.924 | 261.807 |
+| `ixfr_incremental_tcp_10` | 83437.133 | 83728.051 | 3.405 | 3.416 |
+| `ixfr_incremental_tcp_100` | 639834.627 | 678076.61 | 19.884 | 21.073 |
+| `ixfr_incremental_tcp_1k` | 5295833.487 | 3719675.751 | 157.647 | 110.728 |
+| `ixfr_full_tcp_1k` | 4898749.401 | 3952023.539 | 145.502 | 117.383 |
+| `ixfr_current_tcp` | 6898.55 | 6369.427 | 0.599 | 0.553 |
+| `axfr_tls_100` | 237231.922 | 182102.209 | 7.224 | 5.545 |
+| `axfr_tls_1k` | 1858567.123 | 1572482.498 | 55.203 | 46.706 |
+| `axfr_tls_10k` | 8178811.954 | 5909164.759 | 242.262 | 175.033 |
+| `axfr_tls_100k` | 14351520.843 | 8105148.912 | 424.984 | 240.014 |
+| `ixfr_incremental_tls_10` | 32507.715 | 26305.455 | 1.326 | 1.073 |
+| `ixfr_incremental_tls_100` | 234762.98 | 175490.403 | 7.296 | 5.454 |
+| `ixfr_incremental_tls_1k` | 1799954.105 | 1396304.244 | 53.581 | 41.565 |
+| `ixfr_full_tls_1k` | 2054680.756 | 1366908.536 | 61.028 | 40.6 |
+| `ixfr_current_tls` | 2311.471 | 2107.299 | 0.201 | 0.183 |
+| `axfr_tls_signed_100` | 244873.266 | 178816.55 | 7.457 | 5.445 |
+| `axfr_tls_signed_1k` | 1660658.794 | 1277383.429 | 49.325 | 37.941 |
+| `axfr_tls_signed_10k` | 6284637.135 | 3464695.234 | 186.155 | 102.626 |
+| `axfr_tls_signed_100k` | 8431013.097 | 4256158.773 | 249.663 | 126.035 |
+| `ixfr_incremental_tls_signed_10` | 32106.999 | 25627.32 | 1.31 | 1.046 |
+| `ixfr_incremental_tls_signed_100` | 230300.963 | 175010.517 | 7.157 | 5.439 |
+| `ixfr_incremental_tls_signed_1k` | 1687275.856 | 1225885.226 | 50.227 | 36.492 |
+| `ixfr_full_tls_signed_1k` | 1682150.735 | 1142313.835 | 49.963 | 33.929 |
+| `ixfr_current_tls_signed` | 2944.788 | 1776.988 | 0.256 | 0.154 |
 
 #### Client process resources
 
 | Workload | Blood CPU ms | miekg CPU ms | Blood peak MiB | miekg peak MiB |
 | :--- | ---: | ---: | ---: | ---: |
-| `axfr_tcp_100` | 3.881 | 1727.334 | 2.719 | 19.75 |
-| `axfr_tcp_1k` | 3.313 | 1306.547 | 2.938 | 20.703 |
-| `axfr_tcp_10k` | 9.488 | 323.755 | 2.844 | 20 |
-| `axfr_tcp_100k` | 71.84 | 910.06 | 2.938 | 21.312 |
-| `ixfr_incremental_tcp_10` | 2.358 | 1216.849 | 2.641 | 20.203 |
-| `ixfr_incremental_tcp_100` | 3.029 | 867.261 | 2.766 | 19.625 |
-| `ixfr_incremental_tcp_1k` | 3.011 | 688.257 | 2.891 | 19.531 |
-| `ixfr_full_tcp_1k` | 2.99 | 1024.809 | 2.891 | 20.172 |
-| `ixfr_current_tcp` | 2.306 | 2433.903 | 2.609 | 19.469 |
-| `axfr_tls_100` | 4.097 | 857.862 | 3.484 | 19.625 |
-| `axfr_tls_1k` | 5.352 | 802.515 | 3.797 | 20 |
-| `axfr_tls_10k` | 13.696 | 642.437 | 3.891 | 20.984 |
-| `axfr_tls_100k` | 78.973 | 1144.615 | 3.922 | 21.797 |
-| `ixfr_incremental_tls_10` | 3.927 | 540.488 | 3.375 | 20.219 |
-| `ixfr_incremental_tls_100` | 3.962 | 516.897 | 3.531 | 20.156 |
-| `ixfr_incremental_tls_1k` | 4.979 | 1794.706 | 3.75 | 21.016 |
-| `ixfr_full_tls_1k` | 4.986 | 1021.431 | 3.812 | 20.75 |
-| `ixfr_current_tls` | 3.965 | 1042.759 | 3.391 | 20.266 |
-| `axfr_tls_signed_100` | 4.346 | 762.619 | 3.609 | 20.578 |
-| `axfr_tls_signed_1k` | 5.702 | 843.257 | 3.906 | 20.516 |
-| `axfr_tls_signed_10k` | 19.316 | 574.89 | 4.156 | 20.953 |
-| `axfr_tls_signed_100k` | 150.813 | 1560.178 | 4.156 | 21.922 |
-| `ixfr_incremental_tls_signed_10` | 4 | 1412.868 | 3.453 | 20.125 |
-| `ixfr_incremental_tls_signed_100` | 4.304 | 1509.819 | 3.609 | 20.844 |
-| `ixfr_incremental_tls_signed_1k` | 5.81 | 409.433 | 3.906 | 20.5 |
-| `ixfr_full_tls_signed_1k` | 5.755 | 1077.911 | 4 | 20.734 |
-| `ixfr_current_tls_signed` | 4.033 | 680.855 | 3.438 | 20.312 |
+| `axfr_tcp_100` | 2.883 | 713.599 | 2.484 | 19.234 |
+| `axfr_tcp_1k` | 3.046 | 425.829 | 2.609 | 19.406 |
+| `axfr_tcp_10k` | 9.239 | 1206.298 | 2.703 | 19.875 |
+| `axfr_tcp_100k` | 83.302 | 988.192 | 2.719 | 21.297 |
+| `ixfr_incremental_tcp_10` | 2.409 | 1146.601 | 2.391 | 19.25 |
+| `ixfr_incremental_tcp_100` | 2.408 | 364.976 | 2.516 | 19.156 |
+| `ixfr_incremental_tcp_1k` | 2.88 | 1352.829 | 2.641 | 19.828 |
+| `ixfr_full_tcp_1k` | 2.874 | 1056.91 | 2.641 | 20.562 |
+| `ixfr_current_tcp` | 2.439 | 668.232 | 2.359 | 19.703 |
+| `axfr_tls_100` | 4.479 | 851.257 | 3.125 | 20.812 |
+| `axfr_tls_1k` | 4.832 | 929.721 | 3.281 | 20.641 |
+| `axfr_tls_10k` | 11.676 | 637.668 | 3.375 | 21.312 |
+| `axfr_tls_100k` | 79.425 | 2249.722 | 3.469 | 21.828 |
+| `ixfr_incremental_tls_10` | 3.887 | 531.522 | 3.031 | 20.156 |
+| `ixfr_incremental_tls_100` | 3.923 | 1597.172 | 3.156 | 20.562 |
+| `ixfr_incremental_tls_1k` | 4.887 | 476.012 | 3.312 | 20.203 |
+| `ixfr_full_tls_1k` | 4.695 | 1379.989 | 3.312 | 20.484 |
+| `ixfr_current_tls` | 3.913 | 926.716 | 3.031 | 21 |
+| `axfr_tls_signed_100` | 4.073 | 1125.523 | 3.266 | 20.328 |
+| `axfr_tls_signed_1k` | 5.474 | 966.839 | 3.5 | 20.812 |
+| `axfr_tls_signed_10k` | 18.095 | 1195.454 | 3.719 | 21.766 |
+| `axfr_tls_signed_100k` | 140.51 | 866.755 | 3.547 | 21.578 |
+| `ixfr_incremental_tls_signed_10` | 4.101 | 630.187 | 3.109 | 19.875 |
+| `ixfr_incremental_tls_signed_100` | 4.427 | 468.802 | 3.266 | 20.188 |
+| `ixfr_incremental_tls_signed_1k` | 5.538 | 1184.684 | 3.5 | 20.906 |
+| `ixfr_full_tls_signed_1k` | 5.519 | 961.303 | 3.5 | 20.422 |
+| `ixfr_current_tls_signed` | 3.807 | 850.362 | 3.078 | 20.469 |
 
 #### Signed AXFR server
 
 | Operation | Unit | Blood | miekg |
 | :--- | --- | ---: | ---: |
-| `server_dot_axfr_wall` | ms | 0.386 | 0.367 |
-| `server_dot_axfr_tps` | transfers/s | 2590.288 | 2721.141 |
-| `server_queued4_dot_axfr_batch_wall` | ms | 1.183 | 0.594 |
-| `server_queued4_dot_axfr_tps` | transfers/s | 3381.025 | 6737.968 |
+| `server_dot_axfr_wall` | ms | 0.446 | 0.423 |
+| `server_dot_axfr_tps` | transfers/s | 2241.577 | 2362.18 |
+| `server_queued4_dot_axfr_batch_wall` | ms | 1.24 | 0.591 |
+| `server_queued4_dot_axfr_tps` | transfers/s | 3227.069 | 6772.601 |

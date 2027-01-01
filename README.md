@@ -37,13 +37,13 @@ The pure library is a fetched package — the whole codec, zone parser,
 DNSSEC and resolver core with no network capability:
 
 ```sh
-blood pkg add github:ebastos/blood-dns@v0.4.1 --path pkg/dns --caps Clock,Fs,Random,Scheduler
+blood pkg add github:ebastos/blood-dns@v0.5.0 --path pkg/dns --caps Clock,Fs,Random,Scheduler
 ```
 
 ```blood
 // package.blood
 deps: [
-    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.4.1", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.5.0", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
 ]
 ```
 
@@ -73,13 +73,12 @@ deps: [
 ```
 
 (the release tarball carries `workspace.blood`, `package.lock` and
-`pkg/` for exactly this). On the development branch, `dns.dot` needs
-`dns.net` for the shared zone-transfer state. This adds no capabilities
-to either package. `dns.dot` and `dns.doh` additionally take
-Blood's `tls`, `tls.io` (and, for DoH, `http`/`schedule`) as direct
-deps; those packages are pre-alpha and unaudited, which is why the
-encrypted transports are a separate tier instead of everyone paying
-for them.
+`pkg/` for exactly this). `dns.dot` depends on `dns.net` for the shared
+zone-transfer state; this adds no capabilities to either package.
+`dns.dot` and `dns.doh` additionally take Blood's `tls`, `tls.io` (and,
+for DoH, `http`/`schedule`) as direct deps; those packages are pre-alpha
+and unaudited, which is why the encrypted transports are a separate tier
+instead of everyone paying for them.
 
 
 ## What it does
@@ -157,11 +156,10 @@ bin/lookup 1.1.1.1:53 example.org
 
 ## Standalone wire APIs
 
-On the development branch after 0.4.1, use `dns.unpack_domain_name`,
-`dns.unpack_rr` or `dns.unpack_rr_with_header` with the original packet
-and a byte offset. For `unpack_rr_with_header`, also supply an
-`RRHeader` and start at the RDATA, not the record owner. Each helper
-returns the decoded value and the next offset.
+Use `dns.unpack_domain_name`, `dns.unpack_rr` or `dns.unpack_rr_with_header`
+with the original packet and a byte offset. For `unpack_rr_with_header`,
+also supply an `RRHeader` and start at the RDATA, not the record owner.
+Each helper returns the decoded value and the next offset.
 Passing the complete packet keeps earlier compression targets available.
 Use `dns.is_msg` only to check for a 12-byte header, not to validate input.
 
@@ -299,53 +297,52 @@ covers is described in [docs/TESTING.md](docs/TESTING.md).
 
 Run `make bench-report` to check the fixtures and print a Markdown
 comparison against miekg/dns v1.1.57. The [complete baseline](docs/BENCHMARKS.md)
-contains all 277 paired measurements, including tail latencies, transfer
+contains all 280 paired measurements, including tail latencies, transfer
 rates, CPU time and peak RSS. These are observations, not performance
 targets. No benchmark in this report gates a build.
 
-The snapshot below was collected on 2026-12-31 at `c947d0f` on an Apple
-M4, macOS arm64, with Blood 0.0.28 and Go 1.26.1. Microbenchmarks use
-the median of 30 Blood samples and three Go runs. Network measurements
-use loopback, not a public DNS server.
+The snapshot below was collected on 2027-01-01 on an Apple M4, macOS
+26.7.3 arm64, with Blood 0.0.30 (`#76630ce8`) and Go 1.26.1.
+Microbenchmarks use the median of 30 Blood samples and three Go runs.
+Network measurements use loopback, not a public DNS server.
 
 ### Messages, records and certificates
 
 | Operation | Unit | Blood | miekg |
 | :--- | --- | ---: | ---: |
-| Pack compressed response | ns | 565.2 | 906.5 |
-| Pack uncompressed response | ns | 355.6 | 735.8 |
-| Unpack response | ns | 737.7 | 1,575 |
-| Parse 86-record zone | µs | 19.56 | 41.82 |
-| Decode name through two pointers | ns | 38.42 | 47.35 |
-| Unpack SOA with header supplied | ns | 86.05 | 133.5 |
-| Get HTTPS record length | ns | 47.55 | 9.77 |
-| Write 100 compressed records | µs | 5.34 | 5.15 |
-| Write 1,000 compressed records | µs | 75.35 | 50.02 |
-| Lookup by code, 255 private types | ns | 3.69 | 4.97 |
-| Lookup by name, 255 private types | ns | 3.11 | 4.88 |
-| Format private record, 4 KiB | µs | 1.47 | 0.43 |
-| Parse 10,000 private records | ms | 2.56 | 5.54 |
-| Create TLSA association, SPKI SHA-256 | ns | 649.85 | 1,826 |
-| Verify matching TLSA, SPKI SHA-256 | ns | 653.81 | 1,823 |
-| Reject truncated record | ns | 21.48 | 42.03 |
-| Reject wrong TSIG key | ns | 554.05 | 819.2 |
+| Pack compressed response | ns | 484.5 | 901.8 |
+| Pack uncompressed response | ns | 324.8 | 730.8 |
+| Unpack response | ns | 670.6 | 1,542 |
+| Parse 86-record zone | µs | 19.58 | 42.31 |
+| Decode name through two pointers | ns | 34.83 | 46.88 |
+| Unpack SOA with header supplied | ns | 81.55 | 137.5 |
+| Get HTTPS record length | ns | 4.49 | 8.20 |
+| Write 100 compressed records | µs | 5.12 | 5.14 |
+| Write 1,000 compressed records | µs | 73.06 | 49.32 |
+| Lookup by code, 255 private types | ns | 3.73 | 4.74 |
+| Lookup by name, 255 private types | ns | 3.48 | 4.91 |
+| Format private record, 4 KiB | µs | 1.45 | 0.44 |
+| Parse 10,000 private records | ms | 2.37 | 5.55 |
+| Create TLSA association, SPKI SHA-256 | ns | 664.46 | 1,823 |
+| Verify matching TLSA, SPKI SHA-256 | ns | 679.34 | 1,831 |
+| Reject truncated record | ns | 21.67 | 42.30 |
+| Reject wrong TSIG key | ns | 532.39 | 825.8 |
 
-- **Wire operations:** The compressed writers were close at 100 records
-  but separated at 1,000. Blood grows its output while Go starts with a
-  sized buffer. Blood's `RR.len` now validates the HTTPS record and
-  counts its bytes through the packing paths without storing them or
-  allocating (48 ns, down from 96); miekg estimates its length. Packing
-  the HTTPS record dropped from 95 to 69 ns because SVCB parameters no
-  longer allocate a temporary buffer per parameter. The sizing check
-  costs packing a few percent: simple record packs and writers moved up
-  5-13%, and the compressed response pack from 462 to 565 ns, still well
-  under Go's 907.
-- **Private types:** Blood's numeric lookup stayed near 3.7 ns and its
-  name lookup now stays near 3.5 ns at every cardinality. The registry
+- **Wire operations:** The compressed writers stay ahead through 100
+  records and separate at 1,000, where Blood grows its output while Go
+  starts with a sized buffer. Blood's `RR.len` validates and sizes the
+  record directly in a leaf fast path with zero heap allocations and no
+  encoder state (4.49 ns vs miekg's 8.20 ns, while still enforcing full
+  name, parameter and 64 KiB RDATA validation). Packing `HTTPS` skips
+  sorting when `SvcParam` keys are already ordered (45.20 ns vs Go's
+  154.4), and removing the per-write sizing branch from `Encoder` keeps
+  compressed response packing at 484 ns vs Go's 902.
+- **Private types:** Blood's numeric lookup stays near 3.7 ns and its
+  name lookup stays near 3.5 ns at every cardinality. The registry
   folds case while hashing and keeps a mnemonic of up to six octets in
   its slot word, so a short-name hit never touches the entry; Go reads
-  an uppercase key from a global map. Registration also stayed ahead
-  (20 ns vs 32 ns): replacing a codec under its own mnemonic rewrites
+  an uppercase key from a global map. Registration stays ahead
+  (20.4 ns vs 31.8 ns): replacing a codec under its own mnemonic rewrites
   the value in place.
 - **DANE and errors:** Both sides parse DER for each association. Matching
   and mismatching a given association took similar times. The six failure
@@ -355,28 +352,28 @@ use loopback, not a public DNS server.
 
 | Operation | Unit | Blood | miekg |
 | :--- | --- | ---: | ---: |
-| TLS 1.3 handshake, p50 | µs | 293.29 | 309.38 |
-| Established DoT, 45-byte reply, p50 | µs | 14.42 | 13.13 |
-| Established DoT, 512-byte reply, p50 | µs | 16.92 | 16.88 |
-| Established DoT, 32 KiB reply, p50 | µs | 37.75 | 59.58 |
-| Established DoT, 32 KiB reply, p99 | µs | 61.00 | 142.75 |
-| AXFR client, 100k A records, TCP | ms | 5.957 | 11.421 |
-| Same transfer, TLS | ms | 6.736 | 12.526 |
-| Same transfer, TLS with TSIG | ms | 12.689 | 23.300 |
-| Signed TLS AXFR, first nonempty envelope | ms | 0.590 | 0.781 |
-| Signed TLS AXFR, client process CPU | ms | 150.813 | 1,560.178 |
-| Signed TLS AXFR, client process peak RSS | MiB | 4.156 | 21.922 |
-| Signed TLS IXFR, 1,000 changes | ms | 0.608 | 0.821 |
-| Signed TLS AXFR server, one small transfer, mean | ms | 0.386 | 0.367 |
-| Signed TLS AXFR server, four-client batch, mean | ms | 1.183 | 0.594 |
+| TLS 1.3 handshake, p50 | µs | 273.46 | 286.54 |
+| Established DoT, 45-byte reply, p50 | µs | 15.00 | 13.63 |
+| Established DoT, 512-byte reply, p50 | µs | 14.96 | 13.13 |
+| Established DoT, 32 KiB reply, p50 | µs | 35.96 | 61.00 |
+| Established DoT, 32 KiB reply, p99 | µs | 62.92 | 147.58 |
+| AXFR client, 100k A records, TCP | ms | 6.582 | 11.311 |
+| Same transfer, TLS | ms | 6.968 | 12.338 |
+| Same transfer, TLS with TSIG | ms | 11.861 | 23.496 |
+| Signed TLS AXFR, first nonempty envelope | ms | 0.565 | 0.750 |
+| Signed TLS AXFR, client process CPU | ms | 140.510 | 866.755 |
+| Signed TLS AXFR, client process peak RSS | MiB | 3.547 | 21.578 |
+| Signed TLS IXFR, 1,000 changes | ms | 0.595 | 0.819 |
+| Signed TLS AXFR server, one small transfer, mean | ms | 0.446 | 0.423 |
+| Signed TLS AXFR server, four-client batch, mean | ms | 1.240 | 0.591 |
 
-- **DoT:** The short A answer had a lower median on miekg; 512-byte
-  replies were nearly tied. The 4 KiB and 32 KiB TXT replies had lower
-  medians on Blood. Handshakes exclude TCP connect and are measured
-  separately from established exchanges.
+- **DoT:** Small established replies had slightly lower medians on miekg,
+  while handshakes, 4 KiB throughput and 32 KiB replies favored Blood.
+  Handshakes exclude TCP connect and are measured separately from
+  established exchanges.
 - **Transfer clients:** Times are medians of 11 complete transfers,
   including dial and any TLS handshake. The 100k signed case delivered
-  about 7.88 million records/s on Blood and 4.29 million on miekg.
+  about 8.43 million records/s on Blood and 4.26 million on miekg.
   CPU and RSS cover a whole client process including startup, one
   warmup and all 11 transfers, not a single request.
 - **Transfer servers:** The small signed transfer uses three envelopes.

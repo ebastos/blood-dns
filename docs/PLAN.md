@@ -111,6 +111,11 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## History
 
+- 0.5.0: Blood 0.0.30, standalone wire codecs and `PacketWriter`,
+  direct zero-allocation `RR.len` and uncompressed `Msg.len`, opt-in
+  `PrivateRegistry` with open-addressed mnemonic indexing, DANE TLSA
+  and SMIMEA helpers, DoT server adapters, encrypted AXFR/IXFR over
+  TLS, and the 280-row comparative benchmark baseline (`docs/BENCHMARKS.md`).
 - 0.4.0: the capability split (four packages, one `namespace dns`, the
   pure root at `caps: [.Clock, .Fs, .Random, .Scheduler]`), the resolver core (`QueryTransport`,
   `Config`, CNAME chasing, the RFC 2308 cache, RFC 2782 SRV discovery,
