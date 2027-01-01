@@ -77,8 +77,8 @@ priv fn gateway_type(g: Gateway) -> u8 {
 
 priv fn put_gateway(mut e: Encoder, g: Gateway) fails { Error } {
     match g {
-        .Ipv4(ip) => e.buf.push_u32_be(ip.bits())
-        .Ipv6(ip) => e.buf.push_bytes(ip.octets())
+        .Ipv4(ip) => enc_push_u32_be(mut e,ip.bits())
+        .Ipv6(ip) => enc_push_bytes(mut e,ip.octets())
         .Host(name) => write_name(mut e,name,.Forbidden)?
         .Other(t) => if t < 4 { fail .InvalidRecord }
         .None => ()
@@ -87,7 +87,7 @@ priv fn put_gateway(mut e: Encoder, g: Gateway) fails { Error } {
 
 // miekg packDataAplPrefix: the address masked to the prefix, at most
 // (prefix+7)/8 octets, trailing zero octets dropped.
-priv fn put_apl(mut b: std.bytes.Bytes, p: AplPrefix) fails { Error } {
+priv fn put_apl(mut e: Encoder, p: AplPrefix) fails { Error } {
     let o: [u8; 16] = [0; 16]
     let (family, size): (u16, u64) = match p.address {
         .V4(ip) => {
@@ -105,66 +105,66 @@ priv fn put_apl(mut b: std.bytes.Bytes, p: AplPrefix) fails { Error } {
     let n = (bits+7)/8
     if bits % 8 != 0 { o[n-1] = (o[n-1].to_u64() & ((0xffu64 << (8-bits%8).to_u8()) & 0xff)).to_u8() }
     while n > 0 && o[n-1] == 0 { n -= 1 }
-    b.push_u16_be(family)
-    b.push_byte(p.prefix)
-    b.push_byte(if p.negation { 0x80 | n.to_u8() } else { n.to_u8() })
-    b.push_bytes(o[0..n])
+    enc_push_u16_be(mut e,family)
+    enc_push_byte(mut e,p.prefix)
+    enc_push_byte(mut e,if p.negation { 0x80 | n.to_u8() } else { n.to_u8() })
+    enc_push_bytes(mut e,o[0..n])
 }
 
 // Lengths are taken from the vectors, so values too long for their length
 // field fail. TSIG's 48-bit time refuses higher bits (miekg drops them).
 priv fn put_special(mut e: Encoder, data: Data) fails { Error } {
     match data {
-        .Apl(prefixes) => for p in prefixes { put_apl(mut e.buf,p)? }
+        .Apl(prefixes) => for p in prefixes { put_apl(mut e,p)? }
         .Hip(h) => {
             if h.hit.len() > 255 || h.public_key.len() > 65535 { fail .InvalidRecord }
-            e.buf.push_byte(h.hit.len().to_u8())
-            e.buf.push_byte(h.algorithm)
-            e.buf.push_u16_be(h.public_key.len().to_u16())
-            e.buf.push_bytes(h.hit.view_of())
-            e.buf.push_bytes(h.public_key.view_of())
+            enc_push_byte(mut e,h.hit.len().to_u8())
+            enc_push_byte(mut e,h.algorithm)
+            enc_push_u16_be(mut e,h.public_key.len().to_u16())
+            enc_push_bytes(mut e,h.hit.view_of())
+            enc_push_bytes(mut e,h.public_key.view_of())
             for s in h.servers { write_name(mut e,s,.Forbidden)? }
         }
         .Ipseckey(k) => {
-            e.buf.push_byte(k.precedence)
-            e.buf.push_byte(gateway_type(k.gateway))
-            e.buf.push_byte(k.algorithm)
+            enc_push_byte(mut e,k.precedence)
+            enc_push_byte(mut e,gateway_type(k.gateway))
+            enc_push_byte(mut e,k.algorithm)
             put_gateway(mut e,k.gateway)?
-            e.buf.push_bytes(k.public_key.view_of())
+            enc_push_bytes(mut e,k.public_key.view_of())
         }
         // miekg reads no gateway when the D bit is set (it switches on the
         // whole octet), so D with an address or host does not round-trip.
         .Amtrelay { precedence, discovery, gateway } => {
             let t = gateway_type(gateway)
             if t > 127 || (discovery && t >= 1 && t <= 3) { fail .InvalidRecord }
-            e.buf.push_byte(precedence)
-            e.buf.push_byte(if discovery { 0x80 | t } else { t })
+            enc_push_byte(mut e,precedence)
+            enc_push_byte(mut e,if discovery { 0x80 | t } else { t })
             put_gateway(mut e,gateway)?
         }
         .Tkey(k) => {
             if k.key.len() > 65535 || k.other.len() > 65535 { fail .InvalidRecord }
             write_name(mut e,k.algorithm,.Forbidden)?
-            e.buf.push_u32_be(k.inception)
-            e.buf.push_u32_be(k.expiration)
-            e.buf.push_u16_be(k.mode)
-            e.buf.push_u16_be(k.error)
-            e.buf.push_u16_be(k.key.len().to_u16())
-            e.buf.push_bytes(k.key.view_of())
-            e.buf.push_u16_be(k.other.len().to_u16())
-            e.buf.push_bytes(k.other.view_of())
+            enc_push_u32_be(mut e,k.inception)
+            enc_push_u32_be(mut e,k.expiration)
+            enc_push_u16_be(mut e,k.mode)
+            enc_push_u16_be(mut e,k.error)
+            enc_push_u16_be(mut e,k.key.len().to_u16())
+            enc_push_bytes(mut e,k.key.view_of())
+            enc_push_u16_be(mut e,k.other.len().to_u16())
+            enc_push_bytes(mut e,k.other.view_of())
         }
         .Tsig(s) => {
             if s.time_signed >> 48 != 0 || s.mac.len() > 65535 || s.other.len() > 65535 { fail .InvalidRecord }
             write_name(mut e,s.algorithm,.Forbidden)?
-            e.buf.push_u16_be((s.time_signed >> 32).to_u16())
-            e.buf.push_u32_be((s.time_signed & 0xffffffff).to_u32())
-            e.buf.push_u16_be(s.fudge)
-            e.buf.push_u16_be(s.mac.len().to_u16())
-            e.buf.push_bytes(s.mac.view_of())
-            e.buf.push_u16_be(s.orig_id)
-            e.buf.push_u16_be(s.error)
-            e.buf.push_u16_be(s.other.len().to_u16())
-            e.buf.push_bytes(s.other.view_of())
+            enc_push_u16_be(mut e,(s.time_signed >> 32).to_u16())
+            enc_push_u32_be(mut e,(s.time_signed & 0xffffffff).to_u32())
+            enc_push_u16_be(mut e,s.fudge)
+            enc_push_u16_be(mut e,s.mac.len().to_u16())
+            enc_push_bytes(mut e,s.mac.view_of())
+            enc_push_u16_be(mut e,s.orig_id)
+            enc_push_u16_be(mut e,s.error)
+            enc_push_u16_be(mut e,s.other.len().to_u16())
+            enc_push_bytes(mut e,s.other.view_of())
         }
         _ => fail .InvalidRecord
     }

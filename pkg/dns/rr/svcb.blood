@@ -125,39 +125,39 @@ priv fn svc_param(key: u16, v: [u8]) -> SvcParam fails { Error } {
 
 // --- encode ---
 
-priv fn svc_value(mut b: std.bytes.Bytes, p: SvcParam) fails { Error } {
+priv fn svc_value(mut e: Encoder, p: SvcParam) fails { Error } {
     match p {
         .Mandatory(keys) => {
             // miekg packs the list sorted.
             let sorted = keys.clone()
             sort_u16(mut sorted)
-            for k in sorted { b.push_u16_be(k) }
+            for k in sorted { enc_push_u16_be(mut e,k) }
         }
         .Alpn(ids) => for id in ids {
             if id.len() == 0 || id.len() > 255 { fail .InvalidRecord }
-            b.push_byte(id.len().to_u8())
-            b.push_bytes(id.view_of())
+            enc_push_byte(mut e,id.len().to_u8())
+            enc_push_bytes(mut e,id.view_of())
         }
         .NoDefaultAlpn => ()
-        .Port(port) => b.push_u16_be(port)
+        .Port(port) => enc_push_u16_be(mut e,port)
         // miekg packs an empty hint list that its unpack then rejects.
         .Ipv4Hint(hints) => {
             if hints.len() == 0 { fail .InvalidRecord }
-            for ip in hints { b.push_u32_be(ip.bits()) }
+            for ip in hints { enc_push_u32_be(mut e,ip.bits()) }
         }
-        .Ech(config) => b.push_bytes(config.view_of())
+        .Ech(config) => enc_push_bytes(mut e,config.view_of())
         .Ipv6Hint(hints) => {
             if hints.len() == 0 { fail .InvalidRecord }
             for ip in hints {
                 if is_v4_mapped(ip.octets()) { fail .InvalidRecord }
-                b.push_bytes(ip.octets())
+                enc_push_bytes(mut e,ip.octets())
             }
         }
-        .DohPath(template) => b.push_bytes(template.view_of())
+        .DohPath(template) => enc_push_bytes(mut e,template.view_of())
         .Local { key, value } => {
             // A typed variant exists for 0-7, and 65535 is reserved.
             if key <= SVC_DOHPATH || key == SVC_RESERVED { fail .InvalidRecord }
-            b.push_bytes(value.view_of())
+            enc_push_bytes(mut e,value.view_of())
         }
     }
 }
@@ -180,17 +180,18 @@ priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
     for p in s.params { keys.push(p.key()) }
     sort_u16(mut keys)
     for i in 1..keys.len() { if keys[i] == keys[i-1] { fail .InvalidRecord } }
-    e.buf.push_u16_be(s.priority)
+    enc_push_u16_be(mut e,s.priority)
     // miekg packs the target uncompressed.
     write_name(mut e,s.target,.Forbidden)?
     for i in 0..keys.len() {
         for p in s.params {
             if p.key() != keys[i] { continue }
-            let v = std.bytes.Bytes.new()
-            svc_value(mut v,p)?
-            e.buf.push_u16_be(keys[i])
-            e.buf.push_u16_be(checked16(v.len())?)
-            e.buf.push_bytes(v.view_of())
+            enc_push_u16_be(mut e,keys[i])
+            let start = enc_len(e)
+            enc_push_u16_be(mut e,0)
+            svc_value(mut e,p)?
+            let size = checked16(enc_len(e)-start-2)?
+            enc_put_u16_be(mut e,start,size)
         }
     }
 }

@@ -312,15 +312,15 @@ use loopback, not a public DNS server.
 
 | Operation | Unit | Blood | miekg |
 | :--- | --- | ---: | ---: |
-| Pack compressed response | ns | 462.3 | 908.9 |
-| Pack uncompressed response | ns | 332.7 | 726.6 |
+| Pack compressed response | ns | 565.2 | 906.5 |
+| Pack uncompressed response | ns | 355.6 | 735.8 |
 | Unpack response | ns | 737.7 | 1,575 |
 | Parse 86-record zone | µs | 19.56 | 41.82 |
 | Decode name through two pointers | ns | 38.42 | 47.35 |
 | Unpack SOA with header supplied | ns | 86.05 | 133.5 |
-| Get HTTPS record length | ns | 96.07 | 7.71 |
-| Write 100 compressed records | µs | 5.19 | 5.10 |
-| Write 1,000 compressed records | µs | 73.34 | 48.43 |
+| Get HTTPS record length | ns | 47.55 | 9.77 |
+| Write 100 compressed records | µs | 5.34 | 5.15 |
+| Write 1,000 compressed records | µs | 75.35 | 50.02 |
 | Lookup by code, 255 private types | ns | 3.69 | 4.97 |
 | Lookup by name, 255 private types | ns | 3.24 | 4.95 |
 | Format private record, 4 KiB | µs | 1.47 | 0.43 |
@@ -332,8 +332,14 @@ use loopback, not a public DNS server.
 
 - **Wire operations:** The compressed writers were close at 100 records
   but separated at 1,000. Blood grows its output while Go starts with a
-  sized buffer. Blood's `RR.len` also encodes and validates the HTTPS
-  record; miekg estimates its length.
+  sized buffer. Blood's `RR.len` now validates the HTTPS record and
+  counts its bytes through the packing paths without storing them or
+  allocating (48 ns, down from 96); miekg estimates its length. Packing
+  the HTTPS record dropped from 95 to 69 ns because SVCB parameters no
+  longer allocate a temporary buffer per parameter. The sizing check
+  costs packing a few percent: simple record packs and writers moved up
+  5-13%, and the compressed response pack from 462 to 565 ns, still well
+  under Go's 907.
 - **Private types:** Blood's numeric lookup stayed near 3.7 ns and its
   name lookup now stays near 3.5 ns at every cardinality. The registry
   folds case while hashing and keeps a mnemonic of up to six octets in

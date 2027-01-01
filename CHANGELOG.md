@@ -6,6 +6,10 @@
   include `PacketWriter` for shared compression and rollback, `RRHeader`
   for decoding RDATA at an offset, record lengths, header text and
   generic RFC 3597 conversion. Compression now handles offset zero.
+- Compute `RR.len` and uncompressed `Msg.len` without allocating: the
+  encoder sizes through the same packing and validation paths, so a
+  length fails identically and costs about half as much. SVCB parameters
+  and EDNS options pack without a temporary buffer per item.
 - Add OPT version and Z accessors, DNS timestamp parsing, message size,
   record type, LOC, CERT, ZONEMD and EDE constants, and certificate,
   algorithm and digest name lookups.

@@ -87,14 +87,14 @@ priv fn parse_wire_name(name: str, mut wire: [u8; 256], mut starts: [u8; 128]) -
     (out_len + 1, nlabels)
 }
 
-// Write presentation name `name` directly into `buf` without compression or
-// temporary heap allocations.
-priv fn write_name_plain(mut buf: std.bytes.Bytes, name: str) fails { Error } {
+// Write presentation name `name` for `e`, counting its bytes when sizing and
+// storing them otherwise. No temporary heap allocations either way.
+priv fn write_name_plain(mut e: Encoder, name: str) fails { Error } {
     let s: [u8] = name
     let n = s.len()
     if n == 0 { fail .InvalidName }
     if n == 1 && s[0] == '.' {
-        buf.push_byte(0)
+        enc_push_byte(mut e,0)
         return
     }
     let pos: u64 = 0
@@ -105,8 +105,8 @@ priv fn write_name_plain(mut buf: std.bytes.Bytes, name: str) fails { Error } {
         if pos == n || s[pos] == '.' {
             let llen = pos - lstart
             if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
-            buf.push_byte(llen.to_u8())
-            buf.push_bytes(s[lstart..pos])
+            enc_push_byte(mut e,llen.to_u8())
+            enc_push_bytes(mut e,s[lstart..pos])
             total += 1 + llen
             if pos < n { pos += 1 }
         } else {
@@ -123,18 +123,18 @@ priv fn write_name_plain(mut buf: std.bytes.Bytes, name: str) fails { Error } {
                 llen += 1
             }
             if llen == 0 || total + 1 + llen >= 255 { fail .InvalidName }
-            buf.push_byte(llen.to_u8())
-            buf.push_bytes(label[0..llen])
+            enc_push_byte(mut e,llen.to_u8())
+            enc_push_bytes(mut e,label[0..llen])
             total += 1 + llen
         }
     }
-    buf.push_byte(0)
+    enc_push_byte(mut e,0)
 }
 
 priv fn name_bytes(s: str) -> std.bytes.Bytes fails { Error } {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
-    write_name_plain(mut b,s)?
-    b
+    let e = encoder_new(s.len() + 2,false)
+    write_name_plain(mut e,s)?
+    e.buf
 }
 
 /// Validate a presentation name and return its absolute form with canonical
@@ -158,9 +158,9 @@ pub fn normalize_name(s: str) -> str fails { Error } {
 pub fn pack_domain_name(name: str) -> Vec<u8> fails { Error } {
     if name.is_empty() { return [] }
     if !is_fqdn(name) { fail .InvalidName }
-    let b = std.bytes.Bytes.with_capacity(255)
-    write_name_plain(mut b,name)?
-    std.bytes.Bytes.into_vec(move b)
+    let e = encoder_new(255,false)
+    write_name_plain(mut e,name)?
+    std.bytes.Bytes.into_vec(move e.buf)
 }
 
 /// miekg `UnpackDomainName`: decode the name at `offset` in `packet` and

@@ -127,16 +127,16 @@ priv fn ascii_eq_fold(a: str, b: str) -> bool {
 // without the signature, with the signer name lower-cased (miekg
 // `packSigWire`).
 priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
-    let b = std.bytes.Bytes.with_capacity(128)
-    b.push_u16_be(s.type_covered)
-    b.push_byte(s.algorithm)
-    b.push_byte(s.labels)
-    b.push_u32_be(s.orig_ttl)
-    b.push_u32_be(s.expiration)
-    b.push_u32_be(s.inception)
-    b.push_u16_be(s.key_tag)
-    write_name_plain(mut b,canonical_name(s.signer_name))?
-    b
+    let e = encoder_new(128,false)
+    e.buf.push_u16_be(s.type_covered)
+    e.buf.push_byte(s.algorithm)
+    e.buf.push_byte(s.labels)
+    e.buf.push_u32_be(s.orig_ttl)
+    e.buf.push_u32_be(s.expiration)
+    e.buf.push_u32_be(s.inception)
+    e.buf.push_u16_be(s.key_tag)
+    write_name_plain(mut e,canonical_name(s.signer_name))?
+    e.buf
 }
 
 priv fn ed25519_check(key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {

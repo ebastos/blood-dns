@@ -749,6 +749,20 @@ test "RR.pack and RR.len agree on standalone uncompressed records" {
     assert max.len()? == 1+10+65535 && max.pack(false)?.len() == max.len()?
 }
 
+// RR.len counts bytes through the encoder's sizing mode: no buffer, no
+// allocation. Keep it that way.
+@budget(max_heap_allocs: 0)
+priv fn len_without_allocating() fails { dns.Error } {
+    let a = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
+    assert a.len()? == 13+10+4
+    let ns = RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") }
+    assert ns.len()? == 13+10+16
+}
+
+test "RR.len counts bytes without allocating" {
+    len_without_allocating()?
+}
+
 test "PacketWriter appends names and records with shared compression" {
     let w = PacketWriter.new([],true)?
     assert w.pack_domain_name("example.org.")? == 13

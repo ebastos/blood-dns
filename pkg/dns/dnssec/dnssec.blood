@@ -60,15 +60,15 @@ priv fn parse_type_bitmap(w: [u8]) -> Vec<u16> fails { Error } {
     types
 }
 
-priv fn put_window(mut b: std.bytes.Bytes, window: u16, block: [u8], n: u16) {
-    b.push_byte(window.to_u8())
-    b.push_byte(n.to_u8())
-    b.push_bytes(block[0..n.to_u64()])
+priv fn put_window(mut e: Encoder, window: u16, block: [u8], n: u16) {
+    enc_push_byte(mut e,window.to_u8())
+    enc_push_byte(mut e,n.to_u8())
+    enc_push_bytes(mut e,block[0..n.to_u64()])
 }
 
 // miekg packDataNsec: a type may not sort before an earlier one's window or
 // octet; types sharing an octet may come in any order and may repeat.
-priv fn put_type_bitmap(mut b: std.bytes.Bytes, types: Vec<u16>) fails { Error } {
+priv fn put_type_bitmap(mut e: Encoder, types: Vec<u16>) fails { Error } {
     let window: u16 = 0
     let n: u16 = 0
     let block: [u8; 32] = [0; 32]
@@ -76,7 +76,7 @@ priv fn put_type_bitmap(mut b: std.bytes.Bytes, types: Vec<u16>) fails { Error }
         let w = t / 256
         let len = (t % 256) / 8 + 1
         if w > window && n != 0 {
-            put_window(mut b,window,block,n)
+            put_window(mut e,window,block,n)
             block = [0; 32]
             n = 0
         }
@@ -86,71 +86,71 @@ priv fn put_type_bitmap(mut b: std.bytes.Bytes, types: Vec<u16>) fails { Error }
         window = w
         n = len
     }
-    if n != 0 { put_window(mut b,window,block,n) }
+    if n != 0 { put_window(mut e,window,block,n) }
 }
 
 // --- encode ---
 
-priv fn put_salt(mut b: std.bytes.Bytes, salt: Vec<u8>) fails { Error } {
+priv fn put_salt(mut e: Encoder, salt: Vec<u8>) fails { Error } {
     if salt.len() > 255 { fail .InvalidRecord }
-    b.push_byte(salt.len().to_u8())
-    b.push_bytes(salt.view_of())
+    enc_push_byte(mut e,salt.len().to_u8())
+    enc_push_bytes(mut e,salt.view_of())
 }
 
 // Signer and next names are packed uncompressed, as miekg packs them.
 priv fn put_dnssec(mut e: Encoder, data: Data) fails { Error } {
     match data {
         .Ds(d) | .Cds(d) | .Dlv(d) | .Ta(d) => {
-            e.buf.push_u16_be(d.key_tag)
-            e.buf.push_byte(d.algorithm)
-            e.buf.push_byte(d.digest_type)
-            e.buf.push_bytes(d.digest.view_of())
+            enc_push_u16_be(mut e,d.key_tag)
+            enc_push_byte(mut e,d.algorithm)
+            enc_push_byte(mut e,d.digest_type)
+            enc_push_bytes(mut e,d.digest.view_of())
         }
         .Dnskey(k) | .Cdnskey(k) | .Key(k) | .Rkey(k) => {
-            e.buf.push_u16_be(k.flags)
-            e.buf.push_byte(k.protocol)
-            e.buf.push_byte(k.algorithm)
-            e.buf.push_bytes(k.public_key.view_of())
+            enc_push_u16_be(mut e,k.flags)
+            enc_push_byte(mut e,k.protocol)
+            enc_push_byte(mut e,k.algorithm)
+            enc_push_bytes(mut e,k.public_key.view_of())
         }
         .Rrsig(s) | .Sig(s) => {
-            e.buf.push_u16_be(s.type_covered)
-            e.buf.push_byte(s.algorithm)
-            e.buf.push_byte(s.labels)
-            e.buf.push_u32_be(s.orig_ttl)
-            e.buf.push_u32_be(s.expiration)
-            e.buf.push_u32_be(s.inception)
-            e.buf.push_u16_be(s.key_tag)
+            enc_push_u16_be(mut e,s.type_covered)
+            enc_push_byte(mut e,s.algorithm)
+            enc_push_byte(mut e,s.labels)
+            enc_push_u32_be(mut e,s.orig_ttl)
+            enc_push_u32_be(mut e,s.expiration)
+            enc_push_u32_be(mut e,s.inception)
+            enc_push_u16_be(mut e,s.key_tag)
             write_name(mut e,s.signer_name,.Forbidden)?
-            e.buf.push_bytes(s.signature.view_of())
+            enc_push_bytes(mut e,s.signature.view_of())
         }
         .Nsec { next, types } => {
             write_name(mut e,next,.Forbidden)?
-            put_type_bitmap(mut e.buf,types)?
+            put_type_bitmap(mut e,types)?
         }
         .Nsec3(n) => {
-            e.buf.push_byte(n.hash)
-            e.buf.push_byte(n.flags)
-            e.buf.push_u16_be(n.iterations)
-            put_salt(mut e.buf,n.salt)?
-            put_salt(mut e.buf,n.next_hashed)?
-            put_type_bitmap(mut e.buf,n.types)?
+            enc_push_byte(mut e,n.hash)
+            enc_push_byte(mut e,n.flags)
+            enc_push_u16_be(mut e,n.iterations)
+            put_salt(mut e,n.salt)?
+            put_salt(mut e,n.next_hashed)?
+            put_type_bitmap(mut e,n.types)?
         }
         .Nsec3param(p) => {
-            e.buf.push_byte(p.hash)
-            e.buf.push_byte(p.flags)
-            e.buf.push_u16_be(p.iterations)
-            put_salt(mut e.buf,p.salt)?
+            enc_push_byte(mut e,p.hash)
+            enc_push_byte(mut e,p.flags)
+            enc_push_u16_be(mut e,p.iterations)
+            put_salt(mut e,p.salt)?
         }
         .Csync { serial, flags, types } => {
-            e.buf.push_u32_be(serial)
-            e.buf.push_u16_be(flags)
-            put_type_bitmap(mut e.buf,types)?
+            enc_push_u32_be(mut e,serial)
+            enc_push_u16_be(mut e,flags)
+            put_type_bitmap(mut e,types)?
         }
         .Zonemd { serial, scheme, hash, digest } => {
-            e.buf.push_u32_be(serial)
-            e.buf.push_byte(scheme)
-            e.buf.push_byte(hash)
-            e.buf.push_bytes(digest.view_of())
+            enc_push_u32_be(mut e,serial)
+            enc_push_byte(mut e,scheme)
+            enc_push_byte(mut e,hash)
+            enc_push_bytes(mut e,digest.view_of())
         }
         _ => fail .InvalidRecord
     }

@@ -36,7 +36,8 @@ declare, or a not-ported row without a reason fails the suite. See
   disable compression and `dns.unpack(packet.view_of())` to parse it. As in
   miekg, names that may not be compressed (SRV and DNAME targets) can still
   be pointed to by later names. `msg.len(compress)` is the exact packed size,
-  like miekg `Msg.Len`, and is not capped at 64 KiB. miekg's `Len` overcounts
+  like miekg `Msg.Len`, and is not capped at 64 KiB; `msg.len(false)` sizes
+  without storing the packet. miekg's `Len` overcounts
   an OPENPGPKEY, DNSKEY, KEY or RKEY key, CERT certificate, RRSIG or SIG
   signature, DHCID digest or HIP or IPSECKEY public key whose length is not a
   multiple of 3 octets (it uses the base64 decoded-length bound), an NSEC3
@@ -754,7 +755,8 @@ declare, or a not-ported row without a reason fails the suite. See
   presentation strings. Equivalent spellings such as `a.` and `\097.`
   can therefore take different amounts of space. `rr.len()`
   returns exactly the size of `rr.pack(false)`, with the same validation
-  errors, including `TooLarge` for RDATA over 65535 octets. miekg's
+  errors, including `TooLarge` for RDATA over 65535 octets, without storing
+  the bytes or allocating a buffer. miekg's
   `Len(rr)` can return a size for unencodable records and overestimate
   NSEC3. See `TestRRPackAndLen` and `TestRRPackDivergences`.
 - `dns.PacketWriter.new(prefix, compress = true)` (Blood extra) copies

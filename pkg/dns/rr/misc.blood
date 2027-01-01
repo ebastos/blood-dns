@@ -55,53 +55,53 @@ priv fn put_misc(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,next,.Forbidden)?
         }
         .Kx { preference, exchanger } => {
-            e.buf.push_u16_be(preference)
+            enc_push_u16_be(mut e,preference)
             write_name(mut e,exchanger,.Forbidden)?
         }
         .Px { preference, map822, mapx400 } => {
-            e.buf.push_u16_be(preference)
+            enc_push_u16_be(mut e,preference)
             write_name(mut e,map822,.Forbidden)?
             write_name(mut e,mapx400,.Forbidden)?
         }
         .Rt { preference, host } => {
-            e.buf.push_u16_be(preference)
+            enc_push_u16_be(mut e,preference)
             write_name(mut e,host,.Forbidden)?
         }
         .Lp { preference, fqdn } => {
-            e.buf.push_u16_be(preference)
+            enc_push_u16_be(mut e,preference)
             write_name(mut e,fqdn,.Forbidden)?
         }
         .L32 { preference, locator } => {
-            e.buf.push_u16_be(preference)
-            e.buf.push_u32_be(locator.bits())
+            enc_push_u16_be(mut e,preference)
+            enc_push_u32_be(mut e,locator.bits())
         }
         .L64 { preference, locator } => {
-            e.buf.push_u16_be(preference)
-            put_u64(mut e.buf,locator)
+            enc_push_u16_be(mut e,preference)
+            put_u64(mut e,locator)
         }
         .Nid { preference, node_id } => {
-            e.buf.push_u16_be(preference)
-            put_u64(mut e.buf,node_id)
+            enc_push_u16_be(mut e,preference)
+            put_u64(mut e,node_id)
         }
         // miekg's packUint48 drops the high 16 bits; Blood refuses them.
         .Eui48(address) => {
             if address >> 48 != 0 { fail .InvalidRecord }
-            e.buf.push_u16_be((address >> 32).to_u16())
-            e.buf.push_u32_be((address & 0xffffffff).to_u32())
+            enc_push_u16_be(mut e,(address >> 32).to_u16())
+            enc_push_u32_be(mut e,(address & 0xffffffff).to_u32())
         }
-        .Eui64(address) => put_u64(mut e.buf,address)
-        .Uid(value) | .Gid(value) => e.buf.push_u32_be(value)
-        .X25(s) | .Uinfo(s) => put_chunks(mut e.buf,[s.clone()])?
-        .Gpos { longitude, latitude, altitude } => put_chunks(mut e.buf,[longitude.clone(),latitude.clone(),altitude.clone()])?
-        .Avc(chunks) | .Ninfo(chunks) => put_chunks(mut e.buf,chunks)?
-        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => e.buf.push_bytes(bytes.view_of())
+        .Eui64(address) => put_u64(mut e,address)
+        .Uid(value) | .Gid(value) => enc_push_u32_be(mut e,value)
+        .X25(s) | .Uinfo(s) => put_chunks(mut e,[s.clone()])?
+        .Gpos { longitude, latitude, altitude } => put_chunks(mut e,[longitude.clone(),latitude.clone(),altitude.clone()])?
+        .Avc(chunks) | .Ninfo(chunks) => put_chunks(mut e,chunks)?
+        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => enc_push_bytes(mut e,bytes.view_of())
         _ => fail .InvalidRecord
     }
 }
 
-priv fn put_u64(mut b: std.bytes.Bytes, x: u64) {
-    b.push_u32_be((x >> 32).to_u32())
-    b.push_u32_be((x & 0xffffffff).to_u32())
+priv fn put_u64(mut e: Encoder, x: u64) {
+    enc_push_u32_be(mut e,(x >> 32).to_u32())
+    enc_push_u32_be(mut e,(x & 0xffffffff).to_u32())
 }
 
 // --- present ---

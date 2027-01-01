@@ -8,7 +8,8 @@ workload. Do not average the rows or count them as independent trials.
 ## Reproduce the run
 
 - Date and revision: 2026-12-31, `c947d0f` (private-registry rows re-measured
-  after the name-index rework).
+  after the name-index rework; wire and message-pack rows re-measured after
+  the sizing encoder).
 - Host: Apple M4, 10 CPU cores, 16 GiB, macOS 26.7.3, arm64.
 - Toolchains: Blood 0.0.28 (`43475fb3`, optimized microbenchmarks),
   Go 1.26.1, miekg/dns v1.1.57 as pinned in `interop/go.mod`.
@@ -38,8 +39,9 @@ uses MX.
 
 These are native API costs. Blood returns new buffers for standalone
 packing; Go reuses caller-owned buffers and an RFC 3597 receiver.
-Blood's `RR.len` encodes and validates the record, while miekg estimates
-the length. They are not identical validation contracts.
+Blood's `RR.len` validates the record and counts its bytes without
+storing them, while miekg estimates the length. They are not identical
+validation contracts.
 
 The writer cases measure a **whole batch**, not one record. Each batch
 starts with fresh output and a shared compression table. Blood grows
@@ -151,8 +153,8 @@ when processing can overlap the rest of the transfer.
 
 | Operation | Blood (ns/op) | miekg (ns/op) |
 | :--- | ---: | ---: |
-| `pack` | 462.306 | 908.9 |
-| `pack_uncompressed` | 332.652 | 726.6 |
+| `pack` | 565.231 | 906.5 |
+| `pack_uncompressed` | 355.621 | 735.8 |
 | `sign_ed25519` | 9280.109 | 14562 |
 | `unpack` | 737.702 | 1575 |
 | `verify_ecdsa_p256` | 25339.195 | 37547 |
@@ -169,15 +171,15 @@ when processing can overlap the rest of the transfer.
 | `pack_domain_long` | 63.43 | 112.5 |
 | `pack_domain_max` | 128.281 | 287.9 |
 | `pack_domain_short` | 19.644 | 20.55 |
-| `pack_rr_a` | 31.6 | 41.15 |
-| `pack_rr_aaaa` | 32.286 | 36.83 |
-| `pack_rr_dnskey` | 32.564 | 67.3 |
-| `pack_rr_https` | 98.206 | 151.6 |
-| `pack_rr_mx` | 45.179 | 58.37 |
-| `pack_rr_soa` | 65.534 | 94.91 |
-| `pack_rr_txt` | 36.115 | 48.35 |
-| `rr_len` | 96.067 | 7.713 |
-| `rr_to_rfc3597` | 82.106 | 108.6 |
+| `pack_rr_a` | 35.894 | 40.82 |
+| `pack_rr_aaaa` | 35.785 | 36.11 |
+| `pack_rr_dnskey` | 34.976 | 69.09 |
+| `pack_rr_https` | 68.501 | 154.4 |
+| `pack_rr_mx` | 50.692 | 58.09 |
+| `pack_rr_soa` | 72.498 | 94.53 |
+| `pack_rr_txt` | 38.326 | 48.37 |
+| `rr_len` | 47.546 | 9.771 |
+| `rr_to_rfc3597` | 86.146 | 112.4 |
 | `unpack_domain_nested_pointer` | 38.421 | 47.35 |
 | `unpack_domain_plain` | 25.78 | 31.68 |
 | `unpack_domain_simple_pointer` | 29.851 | 39.12 |
@@ -189,10 +191,10 @@ when processing can overlap the rest of the transfer.
 | `unpack_rr_soa` | 114.788 | 173.2 |
 | `unpack_rr_txt` | 77.259 | 123.3 |
 | `unpack_rr_with_header` | 86.046 | 133.5 |
-| `writer_1` | 55.63 | 138.3 |
-| `writer_10` | 513.601 | 529.6 |
-| `writer_100` | 5186.829 | 5098 |
-| `writer_1000` | 73343.426 | 48428 |
+| `writer_1` | 57.806 | 143.7 |
+| `writer_10` | 533.524 | 525.7 |
+| `writer_100` | 5338.664 | 5146 |
+| `writer_1000` | 75354.656 | 50018 |
 
 ### Private record registry and codecs
 

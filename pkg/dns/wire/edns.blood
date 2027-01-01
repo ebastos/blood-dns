@@ -223,9 +223,9 @@ priv fn subnet_view(d: [u8]) -> Option<EdnsOption> {
 // Typed when that value packs back to exactly `data`, else `Local`.
 priv fn decode_option(code: u16, data: Vec<u8>) -> EdnsOption {
     if option_view(code,data.view_of()) is .Some(o) {
-        let again = std.bytes.Bytes.new()
-        if (try put_option_data(mut again,o)) is .Ok(_) {
-            if std.bytes.Bytes.into_vec(move again) == data { return o }
+        let e = encoder_new(32,false)
+        if (try put_option_data(mut e,o)) is .Ok(_) {
+            if std.bytes.Bytes.into_vec(move e.buf) == data { return o }
         }
     }
     .Local { code, data: data.clone() }
@@ -236,28 +236,28 @@ priv fn decode_option(code: u16, data: Vec<u8>) -> EdnsOption {
 // The option data miekg's pack writes. It refuses a subnet it cannot write
 // (miekg's "bad address family", "bad netmask" and "bad address") and,
 // unlike miekg, a scope wider than the family, which miekg's unpack rejects.
-priv fn put_option_data(mut b: std.bytes.Bytes, o: EdnsOption) fails { Error } {
+priv fn put_option_data(mut e: Encoder, o: EdnsOption) fails { Error } {
     match o {
         .Llq { version, opcode, error, id, lease_life } => {
-            b.push_u16_be(version)
-            b.push_u16_be(opcode)
-            b.push_u16_be(error)
-            b.push_u64_be(id)
-            b.push_u32_be(lease_life)
+            enc_push_u16_be(mut e,version)
+            enc_push_u16_be(mut e,opcode)
+            enc_push_u16_be(mut e,error)
+            enc_push_u64_be(mut e,id)
+            enc_push_u32_be(mut e,lease_life)
         }
         .Ul { lease, key_lease } => {
-            b.push_u32_be(lease)
-            if key_lease != 0 { b.push_u32_be(key_lease) }
+            enc_push_u32_be(mut e,lease)
+            if key_lease != 0 { enc_push_u32_be(mut e,key_lease) }
         }
-        .Nsid(bytes) | .Dau(bytes) | .Dhu(bytes) | .N3u(bytes) | .Cookie(bytes) | .Padding(bytes) => b.push_bytes(bytes.view_of())
-        .Local { data, .. } => b.push_bytes(data.view_of())
-        .Esu(uri) => b.push_str(uri)
-        .Subnet(s) => put_subnet(mut b,s)?
-        .Expire(e) => if e is .Some(v) { b.push_u32_be(v) }
-        .TcpKeepalive(t) => if t != 0 { b.push_u16_be(t) }
+        .Nsid(bytes) | .Dau(bytes) | .Dhu(bytes) | .N3u(bytes) | .Cookie(bytes) | .Padding(bytes) => enc_push_bytes(mut e,bytes.view_of())
+        .Local { data, .. } => enc_push_bytes(mut e,data.view_of())
+        .Esu(uri) => enc_push_str(mut e,uri)
+        .Subnet(s) => put_subnet(mut e,s)?
+        .Expire(t) => if t is .Some(v) { enc_push_u32_be(mut e,v) }
+        .TcpKeepalive(t) => if t != 0 { enc_push_u16_be(mut e,t) }
         .Ede { info_code, extra_text } => {
-            b.push_u16_be(info_code)
-            b.push_str(extra_text)
+            enc_push_u16_be(mut e,info_code)
+            enc_push_str(mut e,extra_text)
         }
     }
 }
@@ -265,7 +265,7 @@ priv fn put_option_data(mut b: std.bytes.Bytes, o: EdnsOption) fails { Error } {
 // miekg EDNS0_SUBNET.pack. Family 1 takes an IPv4 or IPv4-mapped address
 // (Go's To4); family 2 any address, an IPv4 one as IPv4-mapped (Go keeps
 // net.ParseIP results in 16 octets).
-priv fn put_subnet(mut b: std.bytes.Bytes, s: Subnet) fails { Error } {
+priv fn put_subnet(mut e: Encoder, s: Subnet) fails { Error } {
     let o: [u8; 16] = match s.address {
         .V6(ip) => ip.octets()
         .V4(ip) => {
@@ -288,24 +288,25 @@ priv fn put_subnet(mut b: std.bytes.Bytes, s: Subnet) fails { Error } {
     }
     let mask = s.source_netmask.to_u64()
     if mask > width || (s.family != 0 && s.source_scope.to_u64() > width) { fail .InvalidRecord }
-    b.push_u16_be(s.family)
-    b.push_byte(s.source_netmask)
-    b.push_byte(s.source_scope)
+    enc_push_u16_be(mut e,s.family)
+    enc_push_byte(mut e,s.source_netmask)
+    enc_push_byte(mut e,s.source_scope)
     let n = (mask+7)/8
     for i in 0..n {
         let keep = if mask >= 8*(i+1) { 8 } else { mask - 8*i }
         let bits = (0xffu64 << (8-keep).to_u8()) & 0xff
-        b.push_byte((o[start+i].to_u64() & bits).to_u8())
+        enc_push_byte(mut e,(o[start+i].to_u64() & bits).to_u8())
     }
 }
 
-priv fn put_options(mut b: std.bytes.Bytes, options: Vec<EdnsOption>) fails { Error } {
+priv fn put_options(mut e: Encoder, options: Vec<EdnsOption>) fails { Error } {
     for opt in options {
-        let data = std.bytes.Bytes.new()
-        put_option_data(mut data,opt)?
-        b.push_u16_be(opt.code())
-        b.push_u16_be(checked16(data.len())?)
-        b.push_bytes(data.view_of())
+        enc_push_u16_be(mut e,opt.code())
+        let start = enc_len(e)
+        enc_push_u16_be(mut e,0)
+        put_option_data(mut e,opt)?
+        let size = checked16(enc_len(e)-start-2)?
+        enc_put_u16_be(mut e,start,size)
     }
 }
 
