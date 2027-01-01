@@ -322,7 +322,7 @@ use loopback, not a public DNS server.
 | Write 100 compressed records | µs | 5.34 | 5.15 |
 | Write 1,000 compressed records | µs | 75.35 | 50.02 |
 | Lookup by code, 255 private types | ns | 3.69 | 4.97 |
-| Lookup by name, 255 private types | ns | 3.24 | 4.95 |
+| Lookup by name, 255 private types | ns | 3.11 | 4.88 |
 | Format private record, 4 KiB | µs | 1.47 | 0.43 |
 | Parse 10,000 private records | ms | 2.56 | 5.54 |
 | Create TLSA association, SPKI SHA-256 | ns | 649.85 | 1,826 |

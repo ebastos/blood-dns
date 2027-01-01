@@ -19,7 +19,8 @@ original.
   (`bin/dig --check tools/dig/checks.txt` against 1.1.1.1 and 8.8.8.8)
 - Longer fuzz: `make fuzz` (`DNS_FUZZ_N`, `DNS_FUZZ_SEED`)
 - Benchmarks: `make bench`; `make bench-ecdsa` gates P-256/P-384 verify
-  at ≤ 0.90 of miekg's time
+  at ≤ 0.90 of miekg's time; `make bench-private-name` gates private
+  name lookup at ≤ 0.85 of miekg's time
 
 ## Layout
 

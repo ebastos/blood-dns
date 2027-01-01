@@ -137,6 +137,11 @@ blood build oracle.main -o interop/oracle
   test types so other tests see the normal type table.
   `TestPrivateAPIZoneText` and `TestPrivateAPIPresentation` compare
   registry-aware parsing and formatting, including fallback to RFC 3597.
+  The Blood tests in `pkg/dns/private_tests.blood` cover the name index
+  `code_for_name` reads: prefix and suffix collisions, names through 63
+  octets, invalid and non-ASCII bytes, removals and replaces leaving no
+  stale names, the full private-use range, tombstone churn across short
+  and long names, and the zone parser's snapshot of the registry.
 
 ## Resolver core, encrypted transports
 
@@ -270,8 +275,8 @@ Network rows have their own units and statistics, not the microbenchmark
 sampling policy. No baseline target uses a performance threshold.
 
 See [the recorded baseline](BENCHMARKS.md) for the fixture sizes,
-measurement boundaries and results. The existing pipeline and ECDSA
-targets are separate and are not run by `make bench-report`.
+measurement boundaries and results. The existing pipeline, ECDSA and
+private-name targets are separate and are not run by `make bench-report`.
 
 ### TCP pipeline
 
@@ -311,7 +316,11 @@ Blood source; bench_tests.blood and `TestBenchInputs`, both run by
 sign to the same Ed25519 signature). `make bench` gates nothing;
 `make bench-ecdsa` (bench/ecdsa_gate.sh, not part of `make check`) fails
 unless ECDSA P-256 and P-384 verify each take at most 0.90 of miekg's
-time, on the medians of three runs of each in turn. The inputs: a
+time, on the medians of three runs of each in turn. `make
+bench-private-name` (bench/private_name.sh, also not part of `make
+check`, `bench-all` or `bench-report`) interleaves `PRIVATE_NAME_ROUNDS`
+(default 5) rounds of the private name-lookup benchmarks against miekg
+and fails unless every ratio is at most 0.85. The inputs: a
 279-octet response (a CNAME, four A, three NS, four glue records and an
 OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
 Ed25519 only, and verifies Ed25519, ECDSA and RSA.

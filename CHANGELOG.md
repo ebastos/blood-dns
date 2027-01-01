@@ -10,6 +10,12 @@
   encoder sizes through the same packing and validation paths, so a
   length fails identically and costs about half as much. SVCB parameters
   and EDNS options pack without a temporary buffer per item.
+- Index private registry names in an open-addressed slot table: lookup
+  folds case while hashing, keeps mnemonics of up to six octets in the
+  slot word itself, and holds long names by a 47-bit tag before the
+  equality pass, so `code_for_name` stays near 3 ns from 1 to 255
+  registrations instead of growing to 1.6 µs. Replace-in-place stays
+  allocation-free and stale names never survive a remove or replace.
 - Add OPT version and Z accessors, DNS timestamp parsing, message size,
   record type, LOC, CERT, ZONEMD and EDE constants, and certificate,
   algorithm and digest name lookups.
