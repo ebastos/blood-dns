@@ -87,14 +87,13 @@ priv fn parse_wire_name(name: str, mut wire: [u8; 256], mut starts: [u8; 128]) -
     (out_len + 1, nlabels)
 }
 
-// Write presentation name `name` for `e`, counting its bytes when sizing and
-// storing them otherwise. No temporary heap allocations either way.
-priv fn write_name_plain(mut e: Encoder, name: str) fails { Error } {
+// Write presentation name `name` into `out` uncompressed.
+priv fn write_name_plain(mut out: std.bytes.Bytes, name: str) fails { Error } {
     let s: [u8] = name
     let n = s.len()
     if n == 0 { fail .InvalidName }
     if n == 1 && s[0] == '.' {
-        enc_push_byte(mut e,0)
+        out.push_byte(0)
         return
     }
     let pos: u64 = 0
@@ -105,8 +104,8 @@ priv fn write_name_plain(mut e: Encoder, name: str) fails { Error } {
         if pos == n || s[pos] == '.' {
             let llen = pos - lstart
             if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
-            enc_push_byte(mut e,llen.to_u8())
-            enc_push_bytes(mut e,s[lstart..pos])
+            out.push_byte(llen.to_u8())
+            out.push_bytes(s[lstart..pos])
             total += 1 + llen
             if pos < n { pos += 1 }
         } else {
@@ -123,18 +122,148 @@ priv fn write_name_plain(mut e: Encoder, name: str) fails { Error } {
                 llen += 1
             }
             if llen == 0 || total + 1 + llen >= 255 { fail .InvalidName }
-            enc_push_byte(mut e,llen.to_u8())
-            enc_push_bytes(mut e,label[0..llen])
+            out.push_byte(llen.to_u8())
+            out.push_bytes(label[0..llen])
             total += 1 + llen
         }
     }
-    enc_push_byte(mut e,0)
+    out.push_byte(0)
+}
+
+priv fn wire_label_escaped_len(s: [u8], mut pos: u64, start_len: u64) -> u64 fails { Error } {
+    let n = s.len()
+    let llen = start_len
+    if llen > 63 { fail .InvalidName }
+    while pos < n {
+        let c = s[pos]
+        pos += 1
+        if c == '.' { break }
+        if llen >= 63 { fail .InvalidName }
+        if c == '\\' { let _ = escape_bytes(s,mut pos)? }
+        llen += 1
+    }
+    llen
+}
+
+priv fn wire_next_label_len(s: [u8], mut pos: u64) -> u64 fails { Error } {
+    let n = s.len()
+    let lstart = pos
+    while pos < n && s[pos] != '.' && s[pos] != '\\' { pos += 1 }
+    if pos == n || s[pos] == '.' {
+        let l = pos - lstart
+        if pos < n { pos += 1 }
+        return l
+    }
+    wire_label_escaped_len(s,mut pos,pos - lstart)?
+}
+
+@cold
+priv fn wire_name_len_slow(name: str) -> u64 fails { Error } {
+    let s: [u8] = name
+    let n = s.len()
+    if n == 0 { fail .InvalidName }
+    if n == 1 && s[0] == '.' { return 1 }
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < n {
+        let llen = wire_next_label_len(s,mut pos)?
+        if llen == 0 || llen > 63 || total + 1 + llen >= 255 { fail .InvalidName }
+        total += 1 + llen
+    }
+    total + 1
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_eq_mask(w: u64, rep: u64) -> u64 {
+    let x = w ^ rep
+    (x - 0x0101010101010101u64) & (~x) & 0x8080808080808080u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_word_bad(w: u64, prev_dot: u64) -> (u64, u64) {
+    let dots = swar_eq_mask(w,0x2e2e2e2e2e2e2e2eu64)
+    let bs = swar_eq_mask(w,0x5c5c5c5c5c5c5c5cu64)
+    (bs | (dots & ((dots << 8) | prev_dot)), dots >> 56)
+}
+
+@inline(always) @overflow(wrap)
+priv fn wire_name_len_8_16(s: [u8], n: u64) -> u64 {
+    let w0 = std.bytes.load_u64_le(s,0)
+    let w1 = std.bytes.load_u64_le(s,n - 8)
+    let (bad0, end0) = swar_word_bad(w0,0x80u64)
+    let seam = if n == 16 { end0 } else { 0u64 }
+    let (bad1, end1) = swar_word_bad(w1,seam)
+    if (bad0 | bad1) != 0 { return 0 }
+    n + 2 - (end1 >> 7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn wire_name_len_17_63(s: [u8], n: u64) -> u64 {
+    let bad: u64 = 0
+    let prev_dot: u64 = 0x80u64
+    let i: u64 = 0
+    while i + 8 <= n {
+        let (b, next_dot) = swar_word_bad(std.bytes.load_u64_le(s,i),prev_dot)
+        bad |= b
+        prev_dot = next_dot
+        i += 8
+    }
+    if i < n {
+        let (b, next_dot) = swar_word_bad(std.bytes.load_u64_le(s,n - 8),0u64)
+        bad |= b
+        prev_dot = next_dot
+    }
+    if bad != 0 { return 0 }
+    n + 2 - (prev_dot >> 7)
+}
+
+@inline(always) @overflow(wrap)
+priv fn wire_name_len_2_7(s: [u8], n: u64) -> u64 {
+    let prev_dot = true
+    for i in 0..n {
+        let c = s[i]
+        if c == '\\' { return 0 }
+        if c == '.' {
+            if prev_dot { return 0 }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    if prev_dot { n + 1 } else { n + 2 }
+}
+
+// Fast-path wire length for unescaped names of 1..=63 octets: returns
+// 1..=65 when valid and unescaped, or 0 to delegate to `wire_name_len_slow`
+// (for empty, >63, escaped, or invalid names). Leaf function (no calls).
+@inline(always) @overflow(wrap)
+priv fn wire_name_len_fast(name: str) -> u64 {
+    let s: [u8] = name
+    let n = s.len()
+    if n >= 8 && n <= 16 { return wire_name_len_8_16(s,n) }
+    if n == 1 {
+        let c = s[0]
+        return if c == '.' { 1 } else if c == '\\' { 0 } else { 3 }
+    }
+    if n == 0 || n > 63 { return 0 }
+    if n > 16 { return wire_name_len_17_63(s,n) }
+    wire_name_len_2_7(s,n)
+}
+
+// Validate a presentation name and return its uncompressed wire length
+// without allocating. Matches `write_name_plain` on every valid and invalid
+// input.
+@inline
+priv fn wire_name_len(name: str) -> u64 fails { Error } {
+    let n = wire_name_len_fast(name)
+    if n != 0 { return n }
+    wire_name_len_slow(name)?
 }
 
 priv fn name_bytes(s: str) -> std.bytes.Bytes fails { Error } {
-    let e = encoder_new(s.len() + 2,false)
-    write_name_plain(mut e,s)?
-    e.buf
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    write_name_plain(mut out,s)?
+    out
 }
 
 /// Validate a presentation name and return its absolute form with canonical
@@ -158,9 +287,9 @@ pub fn normalize_name(s: str) -> str fails { Error } {
 pub fn pack_domain_name(name: str) -> Vec<u8> fails { Error } {
     if name.is_empty() { return [] }
     if !is_fqdn(name) { fail .InvalidName }
-    let e = encoder_new(255,false)
-    write_name_plain(mut e,name)?
-    std.bytes.Bytes.into_vec(move e.buf)
+    let out = std.bytes.Bytes.with_capacity(255)
+    write_name_plain(mut out,name)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// miekg `UnpackDomainName`: decode the name at `offset` in `packet` and

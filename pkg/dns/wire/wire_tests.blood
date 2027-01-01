@@ -749,18 +749,142 @@ test "RR.pack and RR.len agree on standalone uncompressed records" {
     assert max.len()? == 1+10+65535 && max.pack(false)?.len() == max.len()?
 }
 
-// RR.len counts bytes through the encoder's sizing mode: no buffer, no
-// allocation. Keep it that way.
+// RR.len computes the uncompressed wire length directly without allocating.
+// Pin every fast and slow path (including HTTPS/SVCB with local keys and
+// non-root targets, NAPTR, HINFO, OPT, NSEC3, APL and TSIG) at 0 heap allocs.
 @budget(max_heap_allocs: 0)
-priv fn len_without_allocating() fails { dns.Error } {
-    let a = RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) }
-    assert a.len()? == 13+10+4
-    let ns = RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") }
-    assert ns.len()? == 13+10+16
+priv fn len_without_allocating(rrs: Vec<RR>, expected: Vec<u64>) fails { dns.Error } {
+    for i in 0..rrs.len() {
+        assert rrs[i].len()? == expected[i]
+    }
+}
+
+priv fn must_rr(text: str) -> RR fails { ParseError, Error } {
+    match new_rr(text)? {
+        .Some(rr) => rr,
+        .None => fail Error.InvalidRecord,
+    }
 }
 
 test "RR.len counts bytes without allocating" {
-    len_without_allocating()?
+    let rrs: Vec<RR> = [
+        RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0x7f000001)) },
+        RR { name: "example.org.", ttl: 0, data: .Ns("ns.example.org.") },
+        must_rr("www.example.org. 300 IN HTTPS 1 . alpn=h2 port=443 ipv4hint=192.0.2.1")?,
+        must_rr("www.example.org. 300 IN HTTPS 1 target.example.org. mandatory=alpn,port alpn=h2,h3 no-default-alpn port=443 ipv4hint=192.0.2.1 ech=AQID ipv6hint=2001:db8::1 dohpath=/dns-query key20=ab key65000=cd key65001=ef")?,
+        must_rr("example.org. 60 IN NAPTR 100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.org!\" .")?,
+        must_rr("example.org. 60 IN HINFO \"cpu\" \"os\"")?,
+        must_rr("example.org. 60 IN NSEC3 1 1 12 abcdef 0123456789abcdef0123456789abcdef A RRSIG")?,
+        must_rr("example.org. 60 IN APL 1:192.0.2.0/24 !2:2001:db8::/32")?,
+        RR { name: ".", data: .Opt([.Nsid([1u8,2u8]), .Subnet(Subnet { family: 1, source_netmask: 24, source_scope: 0, address: .V4(std.sys.Ipv4Addr.LOCALHOST) })]) },
+        RR { name: "key.example.", class: ANY, data: .Tsig(Tsig { algorithm: "hmac-sha256.", time_signed: 1700000000, fudge: 300, mac: [1u8,2u8,3u8], orig_id: 1, error: 0, other: [] }) },
+    ]
+    let expected: Vec<u64> = []
+    for rr in rrs { expected.push(rr.pack(false)?.len()) }
+    len_without_allocating(rrs,expected)?
+}
+
+priv fn assert_len_matches_pack(rr: RR) {
+    match (try rr.len(), try rr.pack(false)) {
+        (.Ok(n), .Ok(w)) => assert n == w.len(),
+        (.Err(e1), .Err(e2)) => assert e1 == e2,
+        _ => assert false,
+    }
+}
+
+test "RR.len matches RR.pack across name lengths, SWAR seams and escapes" {
+    let ip = std.sys.Ipv4Addr.LOCALHOST
+    let fixed: Vec<str> = [
+        "", ".", "a", "a.", "\\", "..", ".a", "a..", ".a.", "a.b", "a.b.",
+        r#"a\.b."#, r#"a\046b."#, r#"a\255."#, r#"a\256."#, r#"a\1a."#, r#"a\"#,
+        "example.org.", "www.example.org.", "www.example.org",
+        "aaaaaaa.", "aaaaaaaa", "aaaaaaaa.", "aaaaaaaaa", "aaaaaaaaa.",
+        "aaaaaaaaaaaaaaa.", "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa.",
+        "aaaaaaaaaaaaaaaaa.", "aaaaaaaaaaaaaaaaaaaaaaaa.",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.",
+    ]
+    for name in fixed {
+        assert_len_matches_pack(RR { name: name.clone(), data: .A(ip) })
+    }
+    // Exhaustively test lengths 2..=34: valid (with and without trailing dot),
+    // leading dot, every adjacent-dot seam (k, k+1), and backslash at every pos.
+    for n in 2..=34u64 {
+        let base = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n { base.push_byte('a') }
+        let plain = base.to_str()?
+        assert_len_matches_pack(RR { name: plain, data: .A(ip) })
+        let dotted = std.bytes.Bytes.with_capacity(n)
+        for j in 0..n { dotted.push_byte(if j + 1 == n { '.' } else { 'a' }) }
+        assert_len_matches_pack(RR { name: dotted.to_str()?, data: .A(ip) })
+        let lead = std.bytes.Bytes.with_capacity(n)
+        for j in 0..n { lead.push_byte(if j == 0 { '.' } else { 'a' }) }
+        assert_len_matches_pack(RR { name: lead.to_str()?, data: .A(ip) })
+        for k in 0..n - 1 {
+            let dd = std.bytes.Bytes.with_capacity(n)
+            for j in 0..n { dd.push_byte(if j == k || j == k + 1 { '.' } else { 'a' }) }
+            assert_len_matches_pack(RR { name: dd.to_str()?, data: .A(ip) })
+        }
+        for k in 0..n {
+            let esc = std.bytes.Bytes.with_capacity(n)
+            for j in 0..n { esc.push_byte(if j == k { '\\' } else { 'a' }) }
+            assert_len_matches_pack(RR { name: esc.to_str()?, data: .A(ip) })
+        }
+    }
+    // 63-octet label (valid) vs 64-octet label (invalid), and 255 vs 256 wire octets.
+    let l63 = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..63 { l63.push_byte('a') }
+    let s63 = l63.to_str()?
+    assert_len_matches_pack(RR { name: s63.clone(), data: .A(ip) })
+    assert_len_matches_pack(RR { name: "$s63.", data: .A(ip) })
+    assert_len_matches_pack(RR { name: "${s63}x", data: .A(ip) })
+    assert_len_matches_pack(RR { name: "${s63}x.", data: .A(ip) })
+    let l61 = s63[0..61].clone()
+    let max255 = "$s63.$s63.$s63.$l61."
+    let over256 = "$s63.$s63.$s63.${l61}a."
+    assert_len_matches_pack(RR { name: max255, data: .A(ip) })
+    assert_len_matches_pack(RR { name: over256, data: .A(ip) })
+}
+
+test "RR.len matches RR.pack on SVCB/HTTPS and typed validation edge cases" {
+    let v4 = std.sys.Ipv4Addr.LOCALHOST
+    let v6_ok = std.sys.Ipv6Addr.from_octets([0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1])
+    let v6_mapped = std.sys.Ipv6Addr.from_octets([0,0,0,0,0,0,0,0,0,0,0xff,0xff,127,0,0,1])
+    let cases: Vec<RR> = [
+        // Unsorted SVCB params (triggers sort path in put_svcb and bitmask in svcb_rr_len)
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ipv4Hint([v4]), .Port(443), .Alpn([[0x68u8,0x32u8]])] }) },
+        // Duplicate typed key
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Port(443), .Port(8443)] }) },
+        // Duplicate local key < 64
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 20, value: [1u8] }, .Local { key: 20, value: [2u8] }] }) },
+        // Distinct and duplicate local keys >= 64
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 65000, value: [1u8] }, .Local { key: 65001, value: [2u8] }, .Local { key: 65002, value: [3u8] }] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 65000, value: [1u8] }, .Local { key: 65001, value: [2u8] }, .Local { key: 65000, value: [3u8] }] }) },
+        // Invalid local keys (<= 7 or reserved 65535)
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 7, value: [1u8] }] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 65535, value: [1u8] }] }) },
+        // Empty ALPN ID, empty IPv4Hint, empty IPv6Hint, v4-mapped IPv6Hint, valid IPv6Hint
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Alpn([[]])] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ipv4Hint([])] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ipv6Hint([])] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ipv6Hint([v6_mapped])] }) },
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ipv6Hint([v6_ok])] }) },
+        // Invalid target name on HTTPS
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: "bad..target.", params: [.Port(443)] }) },
+        // Oversized HTTPS param (> 65535)
+        RR { name: "www.example.org.", data: .Https(Svcb { priority: 1, target: ".", params: [.Ech(Vec.filled(65536,1u8))] }) },
+        // EUI48 > 48 bits, bad TSIG 48-bit time, bad NSEC bitmap order, bad Unknown/Empty, bad Subnet
+        RR { name: "example.org.", data: .Eui48(1u64 << 48) },
+        RR { name: "key.example.", class: ANY, data: .Tsig(Tsig { algorithm: "hmac-sha256.", time_signed: 1u64 << 48, fudge: 300, mac: [], orig_id: 1, error: 0, other: [] }) },
+        RR { name: "example.org.", data: .Nsec { next: "next.example.org.", types: [256u16, 1u16] } },
+        RR { name: "example.org.", data: .Unknown { code: A, bytes: [1u8,2u8,3u8,4u8] } },
+        RR { name: "example.org.", data: .Unknown { code: ANY, bytes: [] } },
+        RR { name: "example.org.", data: .Empty { code: TXT } },
+        RR { name: "example.org.", data: .Empty { code: A } },
+        RR { name: ".", data: .Opt([.Subnet(Subnet { family: 1, source_netmask: 24, source_scope: 0, address: .V6(v6_ok) })]) },
+        RR { name: ".", data: .Opt([.Subnet(Subnet { family: 1, source_netmask: 24, source_scope: 0, address: .V6(v6_mapped) })]) },
+        RR { name: ".", data: .Opt([.Subnet(Subnet { family: 2, source_netmask: 129, source_scope: 0, address: .V6(v6_ok) })]) },
+    ]
+    for rr in cases { assert_len_matches_pack(rr) }
 }
 
 test "PacketWriter appends names and records with shared compression" {

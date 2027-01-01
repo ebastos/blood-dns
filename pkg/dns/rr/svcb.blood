@@ -125,39 +125,39 @@ priv fn svc_param(key: u16, v: [u8]) -> SvcParam fails { Error } {
 
 // --- encode ---
 
-priv fn svc_value(mut e: Encoder, p: SvcParam) fails { Error } {
+priv fn svc_value(mut out: std.bytes.Bytes, p: SvcParam) fails { Error } {
     match p {
         .Mandatory(keys) => {
             // miekg packs the list sorted.
             let sorted = keys.clone()
             sort_u16(mut sorted)
-            for k in sorted { enc_push_u16_be(mut e,k) }
+            for k in sorted { out.push_u16_be(k) }
         }
         .Alpn(ids) => for id in ids {
             if id.len() == 0 || id.len() > 255 { fail .InvalidRecord }
-            enc_push_byte(mut e,id.len().to_u8())
-            enc_push_bytes(mut e,id.view_of())
+            out.push_byte(id.len().to_u8())
+            out.push_bytes(id.view_of())
         }
         .NoDefaultAlpn => ()
-        .Port(port) => enc_push_u16_be(mut e,port)
+        .Port(port) => out.push_u16_be(port)
         // miekg packs an empty hint list that its unpack then rejects.
         .Ipv4Hint(hints) => {
             if hints.len() == 0 { fail .InvalidRecord }
-            for ip in hints { enc_push_u32_be(mut e,ip.bits()) }
+            for ip in hints { out.push_u32_be(ip.bits()) }
         }
-        .Ech(config) => enc_push_bytes(mut e,config.view_of())
+        .Ech(config) => out.push_bytes(config.view_of())
         .Ipv6Hint(hints) => {
             if hints.len() == 0 { fail .InvalidRecord }
             for ip in hints {
                 if is_v4_mapped(ip.octets()) { fail .InvalidRecord }
-                enc_push_bytes(mut e,ip.octets())
+                out.push_bytes(ip.octets())
             }
         }
-        .DohPath(template) => enc_push_bytes(mut e,template.view_of())
+        .DohPath(template) => out.push_bytes(template.view_of())
         .Local { key, value } => {
             // A typed variant exists for 0-7, and 65535 is reserved.
             if key <= SVC_DOHPATH || key == SVC_RESERVED { fail .InvalidRecord }
-            enc_push_bytes(mut e,value.view_of())
+            out.push_bytes(value.view_of())
         }
     }
 }
@@ -174,26 +174,152 @@ priv fn sort_u16(mut v: Vec<u16>) {
     }
 }
 
-// miekg packDataSVCB: pairs sorted by key, a repeated key is an error.
-priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
-    let keys: Vec<u16> = []
+priv fn put_svcb_param(mut out: std.bytes.Bytes, p: SvcParam) fails { Error } {
+    out.push_u16_be(p.key())
+    let start = out.len()
+    out.push_u16_be(0)
+    svc_value(mut out,p)?
+    let size = checked16(out.len()-start-2)?
+    out.put_u16_be(start,size)
+}
+
+priv fn svcb_params_sorted(params: Vec<SvcParam>) -> bool {
+    let n = params.len()
+    if n <= 1 { return true }
+    let prev = params[0].key()
+    for i in 1..n {
+        let k = params[i].key()
+        if k <= prev { return false }
+        prev = k
+    }
+    true
+}
+
+priv fn put_svcb_unsorted(mut e: Encoder, s: Svcb) fails { Error } {
+    let keys: Vec<u16> = Vec.with_capacity(s.params.len())
     for p in s.params { keys.push(p.key()) }
     sort_u16(mut keys)
     for i in 1..keys.len() { if keys[i] == keys[i-1] { fail .InvalidRecord } }
-    enc_push_u16_be(mut e,s.priority)
-    // miekg packs the target uncompressed.
+    e.buf.push_u16_be(s.priority)
     write_name(mut e,s.target,.Forbidden)?
-    for i in 0..keys.len() {
+    for k in keys {
         for p in s.params {
-            if p.key() != keys[i] { continue }
-            enc_push_u16_be(mut e,keys[i])
-            let start = enc_len(e)
-            enc_push_u16_be(mut e,0)
-            svc_value(mut e,p)?
-            let size = checked16(enc_len(e)-start-2)?
-            enc_put_u16_be(mut e,start,size)
+            if p.key() == k { put_svcb_param(mut e.buf,p)? }
         }
     }
+}
+
+// miekg packDataSVCB: pairs sorted by key, a repeated key is an error.
+priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
+    if !svcb_params_sorted(s.params) {
+        put_svcb_unsorted(mut e,s)?
+        return
+    }
+    e.buf.push_u16_be(s.priority)
+    // miekg packs the target uncompressed.
+    write_name(mut e,s.target,.Forbidden)?
+    for p in s.params { put_svcb_param(mut e.buf,p)? }
+}
+
+@inline(always) @overflow(wrap)
+priv fn svcb_alpn_len(ids: Vec<Vec<u8>>) -> u64 fails { Error } {
+    let total: u64 = 0
+    for id in ids {
+        let ilen = id.len()
+        if ilen == 0 || ilen > 255 { fail .InvalidRecord }
+        total += 1 + ilen
+    }
+    total
+}
+
+@inline(always) @overflow(wrap)
+priv fn svcb_ipv6_len(hints: Vec<std.sys.Ipv6Addr>) -> u64 fails { Error } {
+    let hlen = hints.len()
+    if hlen == 0 { fail .InvalidRecord }
+    for ip in hints {
+        if is_v4_mapped(ip.octets()) { fail .InvalidRecord }
+    }
+    hlen * 16
+}
+
+@inline(always) @overflow(wrap)
+priv fn svcb_param_len_hi(p: SvcParam) -> (u16, u64) fails { Error } {
+    match p {
+        .Ech(config) => (SVC_ECH, config.len())
+        .Ipv6Hint(hints) => (SVC_IPV6HINT, svcb_ipv6_len(hints)?)
+        .DohPath(template) => (SVC_DOHPATH, template.len())
+        .Local { key, value } => {
+            if key <= SVC_DOHPATH || key == SVC_RESERVED { fail .InvalidRecord }
+            (key, value.len())
+        }
+        _ => fail .InvalidRecord
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn svcb_param_len(p: SvcParam) -> (u16, u64) fails { Error } {
+    match p {
+        .Mandatory(keys) => (SVC_MANDATORY, keys.len() * 2)
+        .Alpn(ids) => (SVC_ALPN, svcb_alpn_len(ids)?)
+        .NoDefaultAlpn => (SVC_NO_DEFAULT_ALPN, 0)
+        .Port(_) => (SVC_PORT, 2)
+        .Ipv4Hint(hints) => {
+            let hlen = hints.len()
+            if hlen == 0 { fail .InvalidRecord }
+            (SVC_IPV4HINT, hlen * 4)
+        }
+        _ => svcb_param_len_hi(p)?
+    }
+}
+
+priv fn svcb_mark_seen(mut seen_lo: u64, params: Vec<SvcParam>, idx: u64, key: u16) fails { Error } {
+    if key < 64 {
+        let bit = 1u64 << key.to_u8()
+        if (seen_lo & bit) != 0 { fail .InvalidRecord }
+        seen_lo |= bit
+        return
+    }
+    for j in 0..idx {
+        if params[j] is .Local { key: k, .. } && k == key { fail .InvalidRecord }
+    }
+}
+
+@cold
+priv fn svcb_rr_len_slow(owner: u64, s: Svcb) -> u64 fails { Error } {
+    let total: u64 = 2 + wire_name_len(s.target)?
+    let seen_lo: u64 = 0
+    for idx in 0..s.params.len() {
+        let (key, vlen) = svcb_param_len(s.params[idx])?
+        if vlen > 65535 { fail .TooLarge }
+        svcb_mark_seen(mut seen_lo,s.params,idx,key)?
+        total += 4 + vlen
+        if total > 65535 { fail .TooLarge }
+    }
+    if total > 65535 { fail .TooLarge }
+    owner + 10 + total
+}
+
+// Fast-path SVCB/HTTPS record length: leaf loop (no calls, no allocations,
+// no sorting), tail-calling `svcb_rr_len_slow` only for non-root targets or
+// `.Local` keys >= 64.
+@inline(always) @overflow(wrap)
+priv fn svcb_rr_len(owner: u64, s: Svcb) -> u64 fails { Error } {
+    let ts: [u8] = s.target
+    if ts.len() != 1 || ts[0] != '.' {
+        return svcb_rr_len_slow(owner,s)?
+    }
+    let total: u64 = 3
+    let seen_lo: u64 = 0
+    for p in s.params {
+        let (key, vlen) = svcb_param_len(p)?
+        if key >= 64 { return svcb_rr_len_slow(owner,s)? }
+        let bit = 1u64 << key.to_u8()
+        if (seen_lo & bit) != 0 { fail .InvalidRecord }
+        seen_lo |= bit
+        total += 4 + vlen
+    }
+    if total > 65535 { fail .TooLarge }
+    owner + 10 + total
 }
 
 // --- present ---

@@ -135,7 +135,7 @@ priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
     e.buf.push_u32_be(s.expiration)
     e.buf.push_u32_be(s.inception)
     e.buf.push_u16_be(s.key_tag)
-    write_name_plain(mut e,canonical_name(s.signer_name))?
+    write_name_plain(mut e.buf,canonical_name(s.signer_name))?
     e.buf
 }
 

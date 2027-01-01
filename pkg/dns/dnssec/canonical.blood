@@ -203,7 +203,7 @@ pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fai
             c.name = canonical_name("*.$tail.")
         }
         let e = encoder_new(64,false)
-        write_name_plain(mut e,c.name)?
+        write_name_plain(mut e.buf,c.name)?
         let rdata = e.buf.len() + 10
         e.buf.push_u16_be(c.rtype())
         e.buf.push_u16_be(c.class)

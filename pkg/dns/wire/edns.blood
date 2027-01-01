@@ -239,25 +239,25 @@ priv fn decode_option(code: u16, data: Vec<u8>) -> EdnsOption {
 priv fn put_option_data(mut e: Encoder, o: EdnsOption) fails { Error } {
     match o {
         .Llq { version, opcode, error, id, lease_life } => {
-            enc_push_u16_be(mut e,version)
-            enc_push_u16_be(mut e,opcode)
-            enc_push_u16_be(mut e,error)
-            enc_push_u64_be(mut e,id)
-            enc_push_u32_be(mut e,lease_life)
+            e.buf.push_u16_be(version)
+            e.buf.push_u16_be(opcode)
+            e.buf.push_u16_be(error)
+            e.buf.push_u64_be(id)
+            e.buf.push_u32_be(lease_life)
         }
         .Ul { lease, key_lease } => {
-            enc_push_u32_be(mut e,lease)
-            if key_lease != 0 { enc_push_u32_be(mut e,key_lease) }
+            e.buf.push_u32_be(lease)
+            if key_lease != 0 { e.buf.push_u32_be(key_lease) }
         }
-        .Nsid(bytes) | .Dau(bytes) | .Dhu(bytes) | .N3u(bytes) | .Cookie(bytes) | .Padding(bytes) => enc_push_bytes(mut e,bytes.view_of())
-        .Local { data, .. } => enc_push_bytes(mut e,data.view_of())
-        .Esu(uri) => enc_push_str(mut e,uri)
-        .Subnet(s) => put_subnet(mut e,s)?
-        .Expire(t) => if t is .Some(v) { enc_push_u32_be(mut e,v) }
-        .TcpKeepalive(t) => if t != 0 { enc_push_u16_be(mut e,t) }
+        .Nsid(bytes) | .Dau(bytes) | .Dhu(bytes) | .N3u(bytes) | .Cookie(bytes) | .Padding(bytes) => e.buf.push_bytes(bytes.view_of())
+        .Local { data, .. } => e.buf.push_bytes(data.view_of())
+        .Esu(uri) => e.buf.push_str(uri)
+        .Subnet(s) => put_subnet(mut e.buf,s)?
+        .Expire(t) => if t is .Some(v) { e.buf.push_u32_be(v) }
+        .TcpKeepalive(t) => if t != 0 { e.buf.push_u16_be(t) }
         .Ede { info_code, extra_text } => {
-            enc_push_u16_be(mut e,info_code)
-            enc_push_str(mut e,extra_text)
+            e.buf.push_u16_be(info_code)
+            e.buf.push_str(extra_text)
         }
     }
 }
@@ -265,7 +265,7 @@ priv fn put_option_data(mut e: Encoder, o: EdnsOption) fails { Error } {
 // miekg EDNS0_SUBNET.pack. Family 1 takes an IPv4 or IPv4-mapped address
 // (Go's To4); family 2 any address, an IPv4 one as IPv4-mapped (Go keeps
 // net.ParseIP results in 16 octets).
-priv fn put_subnet(mut e: Encoder, s: Subnet) fails { Error } {
+priv fn put_subnet(mut out: std.bytes.Bytes, s: Subnet) fails { Error } {
     let o: [u8; 16] = match s.address {
         .V6(ip) => ip.octets()
         .V4(ip) => {
@@ -288,26 +288,79 @@ priv fn put_subnet(mut e: Encoder, s: Subnet) fails { Error } {
     }
     let mask = s.source_netmask.to_u64()
     if mask > width || (s.family != 0 && s.source_scope.to_u64() > width) { fail .InvalidRecord }
-    enc_push_u16_be(mut e,s.family)
-    enc_push_byte(mut e,s.source_netmask)
-    enc_push_byte(mut e,s.source_scope)
+    out.push_u16_be(s.family)
+    out.push_byte(s.source_netmask)
+    out.push_byte(s.source_scope)
     let n = (mask+7)/8
     for i in 0..n {
         let keep = if mask >= 8*(i+1) { 8 } else { mask - 8*i }
         let bits = (0xffu64 << (8-keep).to_u8()) & 0xff
-        enc_push_byte(mut e,(o[start+i].to_u64() & bits).to_u8())
+        out.push_byte((o[start+i].to_u64() & bits).to_u8())
     }
 }
 
 priv fn put_options(mut e: Encoder, options: Vec<EdnsOption>) fails { Error } {
     for opt in options {
-        enc_push_u16_be(mut e,opt.code())
-        let start = enc_len(e)
-        enc_push_u16_be(mut e,0)
+        e.buf.push_u16_be(opt.code())
+        let start = e.buf.len()
+        e.buf.push_u16_be(0)
         put_option_data(mut e,opt)?
-        let size = checked16(enc_len(e)-start-2)?
-        enc_put_u16_be(mut e,start,size)
+        let size = checked16(e.buf.len()-start-2)?
+        e.buf.put_u16_be(start,size)
     }
+}
+
+priv fn subnet_len(s: Subnet) -> u64 fails { Error } {
+    let width: u64 = match s.family {
+        0 => 0
+        1 => {
+            if s.address is .V6(ip) && !is_v4_mapped(ip.octets()) { fail .InvalidRecord }
+            32
+        }
+        2 => 128
+        _ => fail .InvalidRecord
+    }
+    let mask = s.source_netmask.to_u64()
+    if mask > width || (s.family != 0 && s.source_scope.to_u64() > width) { fail .InvalidRecord }
+    4 + (mask + 7) / 8
+}
+
+priv fn option_data_len_ext2(o: EdnsOption) -> u64 {
+    match o {
+        .Expire(.Some(_)) => 4
+        .TcpKeepalive(t) => if t != 0 { 2 } else { 0 }
+        .Ede { extra_text, .. } => 2 + extra_text.len()
+        _ => 0
+    }
+}
+
+priv fn option_data_len_ext(o: EdnsOption) -> u64 fails { Error } {
+    match o {
+        .Local { data, .. } => data.len()
+        .Esu(uri) => uri.len()
+        .Subnet(s) => subnet_len(s)?
+        _ => option_data_len_ext2(o)
+    }
+}
+
+priv fn option_data_len(o: EdnsOption) -> u64 fails { Error } {
+    match o {
+        .Llq { .. } => 18
+        .Ul { key_lease, .. } => if key_lease != 0 { 8 } else { 4 }
+        .Nsid(bytes) | .Dau(bytes) | .Dhu(bytes) | .N3u(bytes) | .Cookie(bytes) | .Padding(bytes) => bytes.len()
+        _ => option_data_len_ext(o)?
+    }
+}
+
+priv fn options_len(options: Vec<EdnsOption>) -> u64 fails { Error } {
+    let total: u64 = 0
+    for opt in options {
+        let dlen = option_data_len(opt)?
+        if dlen > 65535 { fail .TooLarge }
+        total += 4 + dlen
+        if total > 65535 { fail .TooLarge }
+    }
+    total
 }
 
 // --- present ---

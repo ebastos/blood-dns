@@ -7,16 +7,9 @@ namespace dns
 // `parent_key` is 0 for the root or the offset_key of the following suffix.
 // Small messages stay in the 64-slot inline array with zero heap allocations;
 // large messages spill to `spill`.
-// In sizing mode (`sizing`) no bytes are stored: every write helper only
-// adds octets to `count` (which compression mode otherwise owns as its
-// table-entry tally; the two never mix), so a length walks the same packing
-// and validation paths without a buffer or an allocation. The flag is one
-// byte in the struct's padding; the per-write mode check still costs the
-// compressed pack path a few percent, which the sizing wins pay for.
 priv struct Encoder {
     buf: std.bytes.Bytes,
     compress: bool,
-    sizing: bool = false,
     table: [u64; 64] = [0u64; 64],
     spill: Vec<u64> = [],
     count: u64 = 0,
@@ -24,63 +17,6 @@ priv struct Encoder {
 
 priv fn encoder_new(cap: u64, compress: bool) -> Encoder {
     Encoder { buf: std.bytes.Bytes.with_capacity(cap), compress }
-}
-
-priv fn encoder_sizing() -> Encoder {
-    Encoder { buf: std.bytes.Bytes.new(), compress: false, sizing: true }
-}
-
-// The write helpers below keep the real and sizing paths on one body: a
-// sizing encoder counts, a packing encoder stores. `enc_len` reads the
-// logical length either way, and `enc_put_u16_be`, which patches an
-// already-written field, has nothing to patch when sizing.
-
-@inline(always)
-priv fn enc_push_byte(mut e: Encoder, c: u8) {
-    if e.sizing { e.count += 1; return }
-    e.buf.push_byte(c)
-}
-
-@inline(always)
-priv fn enc_push_bytes(mut e: Encoder, bytes: [u8]) {
-    if e.sizing { e.count += bytes.len(); return }
-    e.buf.push_bytes(bytes)
-}
-
-@inline(always)
-priv fn enc_push_str(mut e: Encoder, s: str) {
-    if e.sizing { e.count += s.len(); return }
-    e.buf.push_str(s)
-}
-
-@inline(always)
-priv fn enc_push_u16_be(mut e: Encoder, v: u16) {
-    if e.sizing { e.count += 2; return }
-    e.buf.push_u16_be(v)
-}
-
-@inline(always)
-priv fn enc_push_u32_be(mut e: Encoder, v: u32) {
-    if e.sizing { e.count += 4; return }
-    e.buf.push_u32_be(v)
-}
-
-@inline(always)
-priv fn enc_push_u64_be(mut e: Encoder, v: u64) {
-    if e.sizing { e.count += 8; return }
-    e.buf.push_u64_be(v)
-}
-
-@inline(always)
-priv fn enc_len(e: Encoder) -> u64 {
-    if e.sizing { return e.count }
-    e.buf.len()
-}
-
-@inline(always)
-priv fn enc_put_u16_be(mut e: Encoder, at: u64, v: u16) {
-    if e.sizing { return }
-    e.buf.put_u16_be(at,v)
 }
 
 /// RFC 3597 forbids compressing names inside RDATA of types defined later
@@ -258,14 +194,13 @@ priv fn write_name_compressed_slow(mut e: Encoder, name: str, mode: Compression,
 // seen is recorded for later pointers even when this name may not be
 // compressed itself (RFC 3597 RDATA), so later names can point into it.
 priv fn write_name(mut e: Encoder, name: str, mode: Compression) fails { Error } {
-    // Sizing encoders never compress, so both go through the plain path.
-    if e.sizing || !e.compress {
-        write_name_plain(mut e,name)?
+    if !e.compress {
+        write_name_plain(mut e.buf,name)?
         return
     }
     let base = e.buf.len()
     if base >= 16384 && mode == .Forbidden {
-        write_name_plain(mut e,name)?
+        write_name_plain(mut e.buf,name)?
         return
     }
     let s: [u8] = name
@@ -383,50 +318,61 @@ priv fn validate_edns(m: Msg) fails { Error } {
 priv fn put_soa(mut e: Encoder, soa: Soa) fails { Error } {
     write_name(mut e,soa.ns,.Allowed)?
     write_name(mut e,soa.mbox,.Allowed)?
-    enc_push_u32_be(mut e,soa.serial)
-    enc_push_u32_be(mut e,soa.refresh)
-    enc_push_u32_be(mut e,soa.retry)
-    enc_push_u32_be(mut e,soa.expire)
-    enc_push_u32_be(mut e,soa.minimum)
+    e.buf.push_u32_be(soa.serial)
+    e.buf.push_u32_be(soa.refresh)
+    e.buf.push_u32_be(soa.retry)
+    e.buf.push_u32_be(soa.expire)
+    e.buf.push_u32_be(soa.minimum)
 }
 
 priv fn put_chunks(mut e: Encoder, chunks: Vec<Vec<u8>>) fails { Error } {
     for chunk in chunks {
         if chunk.len() > 255 { fail .InvalidRecord }
-        enc_push_byte(mut e,chunk.len().to_u8())
-        enc_push_bytes(mut e,chunk.view_of())
+        e.buf.push_byte(chunk.len().to_u8())
+        e.buf.push_bytes(chunk.view_of())
     }
+}
+
+@overflow(wrap)
+priv fn chunks_len(chunks: Vec<Vec<u8>>) -> u64 fails { Error } {
+    let total: u64 = 0
+    for chunk in chunks {
+        let n = chunk.len()
+        if n > 255 { fail .InvalidRecord }
+        total += 1 + n
+    }
+    total
 }
 
 priv fn put_caa(mut e: Encoder, flags: u8, tag: str, value: Vec<u8>) fails { Error } {
     if tag.len() > 255 { fail .InvalidRecord }
-    enc_push_byte(mut e,flags)
-    enc_push_byte(mut e,tag.len().to_u8())
-    enc_push_str(mut e,tag)
-    enc_push_bytes(mut e,value.view_of())
+    e.buf.push_byte(flags)
+    e.buf.push_byte(tag.len().to_u8())
+    e.buf.push_str(tag)
+    e.buf.push_bytes(value.view_of())
 }
 
 priv fn put_tlsa(mut e: Encoder, t: Tlsa) {
-    enc_push_byte(mut e,t.usage)
-    enc_push_byte(mut e,t.selector)
-    enc_push_byte(mut e,t.matching_type)
-    enc_push_bytes(mut e,t.certificate.view_of())
+    e.buf.push_byte(t.usage)
+    e.buf.push_byte(t.selector)
+    e.buf.push_byte(t.matching_type)
+    e.buf.push_bytes(t.certificate.view_of())
 }
 
 priv fn put_loc(mut e: Encoder, l: Loc) {
-    enc_push_byte(mut e,l.version)
-    enc_push_byte(mut e,l.size)
-    enc_push_byte(mut e,l.horiz_pre)
-    enc_push_byte(mut e,l.vert_pre)
-    enc_push_u32_be(mut e,l.latitude)
-    enc_push_u32_be(mut e,l.longitude)
-    enc_push_u32_be(mut e,l.altitude)
+    e.buf.push_byte(l.version)
+    e.buf.push_byte(l.size)
+    e.buf.push_byte(l.horiz_pre)
+    e.buf.push_byte(l.vert_pre)
+    e.buf.push_u32_be(l.latitude)
+    e.buf.push_u32_be(l.longitude)
+    e.buf.push_u32_be(l.altitude)
 }
 
 // miekg packs the replacement uncompressed.
 priv fn put_naptr(mut e: Encoder, n: Naptr) fails { Error } {
-    enc_push_u16_be(mut e,n.order)
-    enc_push_u16_be(mut e,n.preference)
+    e.buf.push_u16_be(n.order)
+    e.buf.push_u16_be(n.preference)
     put_chunks(mut e,[n.flags.clone(),n.service.clone(),n.regexp.clone()])?
     write_name(mut e,n.replacement,.Forbidden)?
 }
@@ -434,28 +380,51 @@ priv fn put_naptr(mut e: Encoder, n: Naptr) fails { Error } {
 // The `blob_type` records: RDATA with no domain names.
 priv fn put_blob(mut e: Encoder, data: Data) fails { Error } {
     match data {
-        .Null(bytes) | .Openpgpkey(bytes) => enc_push_bytes(mut e,bytes.view_of())
+        .Null(bytes) | .Openpgpkey(bytes) => e.buf.push_bytes(bytes.view_of())
         .Hinfo { cpu, os } => put_chunks(mut e,[cpu.clone(),os.clone()])?
         .Sshfp { algorithm, fp_type, fingerprint } => {
-            enc_push_byte(mut e,algorithm)
-            enc_push_byte(mut e,fp_type)
-            enc_push_bytes(mut e,fingerprint.view_of())
+            e.buf.push_byte(algorithm)
+            e.buf.push_byte(fp_type)
+            e.buf.push_bytes(fingerprint.view_of())
         }
         .Tlsa(t) | .Smimea(t) => put_tlsa(mut e,t)
         .Uri { priority, weight, target } => {
-            enc_push_u16_be(mut e,priority)
-            enc_push_u16_be(mut e,weight)
-            enc_push_bytes(mut e,target.view_of())
+            e.buf.push_u16_be(priority)
+            e.buf.push_u16_be(weight)
+            e.buf.push_bytes(target.view_of())
         }
         .Spf(chunks) => put_chunks(mut e,chunks)?
         .Cert { cert_type, key_tag, algorithm, certificate } => {
-            enc_push_u16_be(mut e,cert_type)
-            enc_push_u16_be(mut e,key_tag)
-            enc_push_byte(mut e,algorithm)
-            enc_push_bytes(mut e,certificate.view_of())
+            e.buf.push_u16_be(cert_type)
+            e.buf.push_u16_be(key_tag)
+            e.buf.push_byte(algorithm)
+            e.buf.push_bytes(certificate.view_of())
         }
         .Loc(l) => put_loc(mut e,l)
         _ => fail .InvalidRecord
+    }
+}
+
+priv fn blob_len_ext(data: Data) -> u64 fails { Error } {
+    match data {
+        .Uri { target, .. } => 4 + target.len()
+        .Spf(chunks) => chunks_len(chunks)?
+        .Cert { certificate, .. } => 5 + certificate.len()
+        .Loc(_) => 16
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn blob_len(data: Data) -> u64 fails { Error } {
+    match data {
+        .Null(bytes) | .Openpgpkey(bytes) => bytes.len()
+        .Hinfo { cpu, os } => {
+            if cpu.len() > 255 || os.len() > 255 { fail .InvalidRecord }
+            2 + cpu.len() + os.len()
+        }
+        .Sshfp { fingerprint, .. } => 2 + fingerprint.len()
+        .Tlsa(t) | .Smimea(t) => 3 + t.certificate.len()
+        _ => blob_len_ext(data)?
     }
 }
 
@@ -466,13 +435,13 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
         .Dname(name) => write_name(mut e,name,.Forbidden)?
         .A(_) | .Aaaa(_) | .Txt(_) | .Caa { .. } | .Opt(_) | .Unknown { .. } => put_flat(mut e,data)?
         .Mx { preference, exchange } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             write_name(mut e,exchange,.Allowed)?
         }
         .Srv { priority, weight, port, target } => {
-            enc_push_u16_be(mut e,priority)
-            enc_push_u16_be(mut e,weight)
-            enc_push_u16_be(mut e,port)
+            e.buf.push_u16_be(priority)
+            e.buf.push_u16_be(weight)
+            e.buf.push_u16_be(port)
             write_name(mut e,target,.Forbidden)?
         }
         .Soa(soa) => put_soa(mut e,soa)?
@@ -482,7 +451,7 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,txt,.Forbidden)?
         }
         .Afsdb { subtype, hostname } => {
-            enc_push_u16_be(mut e,subtype)
+            e.buf.push_u16_be(subtype)
             write_name(mut e,hostname,.Forbidden)?
         }
         .Naptr(n) => put_naptr(mut e,n)?
@@ -497,12 +466,84 @@ priv fn put_data(mut e: Encoder, data: Data) fails { Error } {
     }
 }
 
+priv fn naptr_len(n: Naptr) -> u64 fails { Error } {
+    if n.flags.len() > 255 || n.service.len() > 255 || n.regexp.len() > 255 { fail .InvalidRecord }
+    7 + n.flags.len() + n.service.len() + n.regexp.len() + wire_name_len(n.replacement)?
+}
+
+priv fn rdata_len_groups(data: Data) -> u64 fails { Error } {
+    match data {
+        .Ds(_) | .Cds(_) | .Dnskey(_) | .Cdnskey(_) | .Rrsig(_) | .Nsec { .. } | .Nsec3(_) | .Nsec3param(_) | .Key(_) | .Sig(_) | .Dlv(_) | .Ta(_) | .Csync { .. } | .Zonemd { .. } | .Rkey(_) => dnssec_len(data)?
+        .Mb(_) | .Md(_) | .Mf(_) | .Mg(_) | .Mr(_) | .Minfo { .. } | .Nsapptr(_) | .Talink { .. } | .Kx { .. } | .Px { .. } | .Rt { .. } | .Lp { .. } | .L32 { .. } | .L64 { .. } | .Nid { .. } | .Eui48(_) | .Eui64(_) | .Uid(_) | .Gid(_) | .X25(_) | .Uinfo(_) | .Gpos { .. } | .Avc(_) | .Ninfo(_) | .Eid(_) | .Nimloc(_) | .Dhcid(_) => misc_len(data)?
+        .Apl(_) | .Hip(_) | .Ipseckey(_) | .Amtrelay { .. } | .Tkey(_) | .Tsig(_) => special_len(data)?
+        .Null(_) | .Hinfo { .. } | .Sshfp { .. } | .Tlsa(_) | .Smimea(_) | .Openpgpkey(_) | .Uri { .. } | .Spf(_) | .Cert { .. } | .Loc(_) => blob_len(data)?
+        _ => rdata_len_tail(data)?
+    }
+}
+
+priv fn rdata_len_ext(data: Data) -> u64 fails { Error } {
+    match data {
+        .Srv { target, .. } => 6 + wire_name_len(target)?
+        .Rp { mbox, txt } => wire_name_len(mbox)? + wire_name_len(txt)?
+        .Afsdb { hostname, .. } => 2 + wire_name_len(hostname)?
+        .Naptr(n) => naptr_len(n)?
+        _ => rdata_len_groups(data)?
+    }
+}
+
+priv fn rdata_len_flat_tail(data: Data) -> u64 fails { Error } {
+    match data {
+        .Empty { code } => {
+            if !has_empty_form(code) { fail .InvalidRecord }
+            0
+        }
+        .A(_) => 4
+        .Aaaa(_) => 16
+        .Txt(chunks) => chunks_len(chunks)?
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn rdata_len_tail(data: Data) -> u64 fails { Error } {
+    match data {
+        .Caa { tag, value, .. } => {
+            if tag.len() > 255 { fail .InvalidRecord }
+            2 + tag.len() + value.len()
+        }
+        .Unknown { code, bytes } => {
+            if has_typed_variant(code) || code == ANY { fail .InvalidRecord }
+            bytes.len()
+        }
+        _ => rdata_len_flat_tail(data)?
+    }
+}
+
+@cold
+priv fn rr_len_other(owner: u64, data: Data) -> u64 fails { Error } {
+    let rdlen = match data {
+        .Ns(name) | .Cname(name) | .Ptr(name) | .Dname(name) => wire_name_len(name)?
+        .Mx { exchange, .. } => 2 + wire_name_len(exchange)?
+        .Soa(soa) => 20 + wire_name_len(soa.ns)? + wire_name_len(soa.mbox)?
+        .Opt(opts) => options_len(opts)?
+        .Svcb(s) | .Https(s) => return svcb_rr_len_slow(owner,s)?
+        _ => rdata_len_ext(data)?
+    }
+    if rdlen > 65535 { fail .TooLarge }
+    owner + 10 + rdlen
+}
+
+@cold
+priv fn rr_len_slow(rr: RR) -> u64 fails { Error } {
+    let owner = wire_name_len_slow(rr.name)?
+    rr_len_other(owner,rr.data)?
+}
+
 // RDATA with no domain names (opaque Unknown bytes included), so no
 // compression state is needed.
 priv fn put_flat(mut e: Encoder, data: Data) fails { Error } {
     match data {
-        .A(ip) => enc_push_u32_be(mut e,ip.bits())
-        .Aaaa(ip) => enc_push_bytes(mut e,ip.octets())
+        .A(ip) => e.buf.push_u32_be(ip.bits())
+        .Aaaa(ip) => e.buf.push_bytes(ip.octets())
         .Txt(chunks) => put_chunks(mut e,chunks)?
         .Caa { flags, tag, value } => put_caa(mut e,flags,tag,value)?
         .Opt(opts) => put_options(mut e,opts)?
@@ -515,79 +556,79 @@ priv fn put_unknown(mut e: Encoder, code: u16, bytes: Vec<u8>) fails { Error } {
     // A typed variant exists; opaque bytes would bypass its validation.
     // ANY has no RDATA: use `Empty`.
     if has_typed_variant(code) || code == ANY { fail .InvalidRecord }
-    enc_push_bytes(mut e,bytes.view_of())
+    e.buf.push_bytes(bytes.view_of())
 }
 
 priv fn put_record(mut e: Encoder, rr: RR) fails { Error } {
     write_name(mut e,rr.name,.Allowed)?
     match rr.data {
         .A(ip) => {
-            enc_push_u16_be(mut e,A)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            enc_push_u16_be(mut e,4)
-            enc_push_u32_be(mut e,ip.bits())
+            e.buf.push_u16_be(A)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            e.buf.push_u16_be(4)
+            e.buf.push_u32_be(ip.bits())
         }
         .Aaaa(ip) => {
-            enc_push_u16_be(mut e,AAAA)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            enc_push_u16_be(mut e,16)
-            enc_push_bytes(mut e,ip.octets())
+            e.buf.push_u16_be(AAAA)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            e.buf.push_u16_be(16)
+            e.buf.push_bytes(ip.octets())
         }
         .Ns(name) => {
-            enc_push_u16_be(mut e,NS)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            let start = enc_len(e)
-            enc_push_u16_be(mut e,0)
+            e.buf.push_u16_be(NS)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
             write_name(mut e,name,.Allowed)?
-            let size = checked16(enc_len(e)-start-2)?
-            enc_put_u16_be(mut e,start,size)
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
         }
         .Cname(name) => {
-            enc_push_u16_be(mut e,CNAME)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            let start = enc_len(e)
-            enc_push_u16_be(mut e,0)
+            e.buf.push_u16_be(CNAME)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
             write_name(mut e,name,.Allowed)?
-            let size = checked16(enc_len(e)-start-2)?
-            enc_put_u16_be(mut e,start,size)
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
         }
         .Ptr(name) => {
-            enc_push_u16_be(mut e,PTR)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            let start = enc_len(e)
-            enc_push_u16_be(mut e,0)
+            e.buf.push_u16_be(PTR)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
             write_name(mut e,name,.Allowed)?
-            let size = checked16(enc_len(e)-start-2)?
-            enc_put_u16_be(mut e,start,size)
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
         }
         .Opt(opts) => {
-            enc_push_u16_be(mut e,OPT)
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
+            e.buf.push_u16_be(OPT)
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
             if opts.is_empty() {
-                enc_push_u16_be(mut e,0)
+                e.buf.push_u16_be(0)
             } else {
-                let start = enc_len(e)
-                enc_push_u16_be(mut e,0)
+                let start = e.buf.len()
+                e.buf.push_u16_be(0)
                 put_options(mut e,opts)?
-                let size = checked16(enc_len(e)-start-2)?
-                enc_put_u16_be(mut e,start,size)
+                let size = checked16(e.buf.len()-start-2)?
+                e.buf.put_u16_be(start,size)
             }
         }
         _ => {
-            enc_push_u16_be(mut e,rr.rtype())
-            enc_push_u16_be(mut e,rr.class)
-            enc_push_u32_be(mut e,rr.ttl)
-            let start = enc_len(e)
-            enc_push_u16_be(mut e,0)
+            e.buf.push_u16_be(rr.rtype())
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(rr.ttl)
+            let start = e.buf.len()
+            e.buf.push_u16_be(0)
             put_data(mut e,rr.data)?
-            let size = checked16(enc_len(e)-start-2)?
-            enc_put_u16_be(mut e,start,size)
+            let size = checked16(e.buf.len()-start-2)?
+            e.buf.put_u16_be(start,size)
         }
     }
 }
@@ -595,16 +636,16 @@ priv fn put_record(mut e: Encoder, rr: RR) fails { Error } {
 // Header and question section; record counts come from `m`.
 priv fn encode_head_into(mut e: Encoder, m: Msg) fails { Error } {
     validate_edns(m)?
-    enc_push_u16_be(mut e,m.id)
-    enc_push_u16_be(mut e,m.flags)
-    enc_push_u16_be(mut e,checked16(m.question.len())?)
-    enc_push_u16_be(mut e,checked16(m.answer.len())?)
-    enc_push_u16_be(mut e,checked16(m.authority.len())?)
-    enc_push_u16_be(mut e,checked16(m.additional.len())?)
+    e.buf.push_u16_be(m.id)
+    e.buf.push_u16_be(m.flags)
+    e.buf.push_u16_be(checked16(m.question.len())?)
+    e.buf.push_u16_be(checked16(m.answer.len())?)
+    e.buf.push_u16_be(checked16(m.authority.len())?)
+    e.buf.push_u16_be(checked16(m.additional.len())?)
     for q in m.question {
         write_name(mut e,q.name,.Allowed)?
-        enc_push_u16_be(mut e,q.qtype)
-        enc_push_u16_be(mut e,q.qclass)
+        e.buf.push_u16_be(q.qtype)
+        e.buf.push_u16_be(q.qclass)
     }
 }
 
@@ -646,16 +687,27 @@ pub fn RR.pack(rr: RR, compress: bool = false) -> Vec<u8> fails { Error } {
 
 /// Uncompressed wire length of one record: the same bytes as
 /// `RR.pack(false)` without keeping them, and miekg `Len(rr)` for most valid
-/// records. It walks the same packing and validation paths in the encoder's
-/// sizing mode, which counts bytes without storing them or allocating. It
-/// fails where packing fails: an invalid owner or RDATA name, or RDATA over
-/// 65535 octets (`TooLarge`). miekg's `Len` does not validate names, returns
-/// a length for RDATA over 65535 octets, and disagrees with its own `PackRR`
-/// for records such as NSEC3.
+/// records. Computes the length directly without allocating a buffer or
+/// compression state while enforcing the same validation rules as
+/// `RR.pack(false)`: an invalid owner or RDATA name, invalid RDATA fields,
+/// or RDATA over 65535 octets (`TooLarge`). miekg's `Len` does not validate
+/// names, returns a length for RDATA over 65535 octets, and disagrees with
+/// its own `PackRR` for records such as NSEC3.
+@overflow(wrap)
 pub fn RR.len(rr: RR) -> u64 fails { Error } {
-    let e = encoder_sizing()
-    put_record(mut e,rr)?
-    enc_len(e)
+    let owner = wire_name_len_fast(rr.name)
+    if owner == 0 { return rr_len_slow(rr)? }
+    match rr.data {
+        .A(_) => owner + 14
+        .Aaaa(_) => owner + 26
+        .Https(s) | .Svcb(s) => svcb_rr_len(owner,s)?
+        .Txt(chunks) => {
+            let rdlen = chunks_len(chunks)?
+            if rdlen > 65535 { fail .TooLarge }
+            owner + 10 + rdlen
+        }
+        _ => rr_len_other(owner,rr.data)?
+    }
 }
 
 /// miekg `RFC3597.ToRFC3597`: return `rr` as its RFC 3597 form, keeping
@@ -785,15 +837,25 @@ pub fn PacketWriter.pack_rr(mut w: PacketWriter, rr: RR) -> u64 fails { Error } 
     }
 }
 
+priv fn msg_len_uncompressed(m: Msg) -> u64 fails { Error } {
+    validate_edns(m)?
+    let _ = checked16(m.question.len())?
+    let _ = checked16(m.answer.len())?
+    let _ = checked16(m.authority.len())?
+    let _ = checked16(m.additional.len())?
+    let total: u64 = 12
+    for q in m.question { total += wire_name_len(q.name)? + 4 }
+    for rr in m.answer { total += rr.len()? }
+    for rr in m.authority { total += rr.len()? }
+    for rr in m.additional { total += rr.len()? }
+    total
+}
+
 /// Exact length of `m.pack(compress)`, like miekg `Msg.Len`. It fails where
 /// packing fails on the contents, including a single RDATA over 65535
 /// octets; only the total message size is not capped at 64 KiB.
 pub fn Msg.len(m: Msg, compress: bool = true) -> u64 fails { Error } {
-    if !compress {
-        let e = encoder_sizing()
-        encode_into(mut e,m)?
-        return enc_len(e)
-    }
+    if !compress { return msg_len_uncompressed(m)? }
     let est = 12 + (m.question.len() + m.answer.len() + m.authority.len() + m.additional.len()) * 32
     let cap = std.num.clamp(est,512,4096)
     let e = encoder_new(cap,compress)

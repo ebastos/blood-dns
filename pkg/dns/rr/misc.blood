@@ -55,53 +55,102 @@ priv fn put_misc(mut e: Encoder, data: Data) fails { Error } {
             write_name(mut e,next,.Forbidden)?
         }
         .Kx { preference, exchanger } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             write_name(mut e,exchanger,.Forbidden)?
         }
         .Px { preference, map822, mapx400 } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             write_name(mut e,map822,.Forbidden)?
             write_name(mut e,mapx400,.Forbidden)?
         }
         .Rt { preference, host } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             write_name(mut e,host,.Forbidden)?
         }
         .Lp { preference, fqdn } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             write_name(mut e,fqdn,.Forbidden)?
         }
         .L32 { preference, locator } => {
-            enc_push_u16_be(mut e,preference)
-            enc_push_u32_be(mut e,locator.bits())
+            e.buf.push_u16_be(preference)
+            e.buf.push_u32_be(locator.bits())
         }
         .L64 { preference, locator } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             put_u64(mut e,locator)
         }
         .Nid { preference, node_id } => {
-            enc_push_u16_be(mut e,preference)
+            e.buf.push_u16_be(preference)
             put_u64(mut e,node_id)
         }
         // miekg's packUint48 drops the high 16 bits; Blood refuses them.
         .Eui48(address) => {
             if address >> 48 != 0 { fail .InvalidRecord }
-            enc_push_u16_be(mut e,(address >> 32).to_u16())
-            enc_push_u32_be(mut e,(address & 0xffffffff).to_u32())
+            e.buf.push_u16_be((address >> 32).to_u16())
+            e.buf.push_u32_be((address & 0xffffffff).to_u32())
         }
         .Eui64(address) => put_u64(mut e,address)
-        .Uid(value) | .Gid(value) => enc_push_u32_be(mut e,value)
+        .Uid(value) | .Gid(value) => e.buf.push_u32_be(value)
         .X25(s) | .Uinfo(s) => put_chunks(mut e,[s.clone()])?
         .Gpos { longitude, latitude, altitude } => put_chunks(mut e,[longitude.clone(),latitude.clone(),altitude.clone()])?
         .Avc(chunks) | .Ninfo(chunks) => put_chunks(mut e,chunks)?
-        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => enc_push_bytes(mut e,bytes.view_of())
+        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => e.buf.push_bytes(bytes.view_of())
         _ => fail .InvalidRecord
     }
 }
 
+priv fn misc_fixed_len(data: Data) -> u64 fails { Error } {
+    match data {
+        .L32 { .. } => 6
+        .L64 { .. } | .Nid { .. } => 10
+        .Eui48(address) => {
+            if address >> 48 != 0 { fail .InvalidRecord }
+            6
+        }
+        .Eui64(_) => 8
+        .Uid(_) | .Gid(_) => 4
+        _ => misc_text_len(data)?
+    }
+}
+
+priv fn misc_text_len(data: Data) -> u64 fails { Error } {
+    match data {
+        .X25(s) | .Uinfo(s) => {
+            if s.len() > 255 { fail .InvalidRecord }
+            1 + s.len()
+        }
+        .Gpos { longitude, latitude, altitude } => {
+            if longitude.len() > 255 || latitude.len() > 255 || altitude.len() > 255 { fail .InvalidRecord }
+            3 + longitude.len() + latitude.len() + altitude.len()
+        }
+        .Avc(chunks) | .Ninfo(chunks) => chunks_len(chunks)?
+        .Eid(bytes) | .Nimloc(bytes) | .Dhcid(bytes) => bytes.len()
+        _ => fail .InvalidRecord
+    }
+}
+
+priv fn misc_pref_name_len(data: Data) -> u64 fails { Error } {
+    match data {
+        .Kx { exchanger, .. } => 2 + wire_name_len(exchanger)?
+        .Px { map822, mapx400, .. } => 2 + wire_name_len(map822)? + wire_name_len(mapx400)?
+        .Rt { host, .. } => 2 + wire_name_len(host)?
+        .Lp { fqdn, .. } => 2 + wire_name_len(fqdn)?
+        _ => misc_fixed_len(data)?
+    }
+}
+
+priv fn misc_len(data: Data) -> u64 fails { Error } {
+    match data {
+        .Mb(name) | .Md(name) | .Mf(name) | .Mg(name) | .Mr(name) | .Nsapptr(name) => wire_name_len(name)?
+        .Minfo { rmail, email } => wire_name_len(rmail)? + wire_name_len(email)?
+        .Talink { previous, next } => wire_name_len(previous)? + wire_name_len(next)?
+        _ => misc_pref_name_len(data)?
+    }
+}
+
 priv fn put_u64(mut e: Encoder, x: u64) {
-    enc_push_u32_be(mut e,(x >> 32).to_u32())
-    enc_push_u32_be(mut e,(x & 0xffffffff).to_u32())
+    e.buf.push_u32_be((x >> 32).to_u32())
+    e.buf.push_u32_be((x & 0xffffffff).to_u32())
 }
 
 // --- present ---
