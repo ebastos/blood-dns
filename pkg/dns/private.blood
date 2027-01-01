@@ -37,15 +37,379 @@ pub struct PrivateCodec {
 /// names are unique within one registry and cannot shadow a standard type
 /// mnemonic. Registries are independent values, not package state.
 pub struct PrivateRegistry {
-    // Keys are caller-supplied u16 codes already checked against the private
-    // range, not untrusted wire bytes or text; std.Map is intentional here.
+    // Keys are caller-supplied u16 codes and validated type names, not
+    // untrusted wire bytes or text.
     entries: std.Map<u16, PrivateCodec>,
+    // Case-insensitive name index: open addressing over a flat slot table
+    // at quarter load, so a lookup probes once in practice. Slot 0 is
+    // empty and u64.MAX is a tombstone; neither value can be a packed
+    // entry. An entry packs its whole key for short names and a tag for
+    // long ones:
+    //  - names of at most 6 octets (bit 63 clear): bits 62..16 hold the
+    //    first six upper-cased name octets and bits 15..0 the code, so a
+    //    hit is decided by the slot word alone - the entry is never
+    //    touched. Bit 47 (the sixth octet's high bit) is always clear
+    //    because validated names start with an ASCII letter.
+    //  - longer names (bit 63 set): bits 62..16 hold a 47-bit tag of the
+    //    name's hash and bits 15..0 hold position+1 in `names`, where the
+    //    full name lives for the equality pass.
+    // Names are stored upper-case, so lookups fold the query while hashing
+    // and compare with inline folding: one hash pass, one probe, no
+    // buffer and no allocation. Only validated [A-Z0-9-] names reach the
+    // index.
+    slots: std.Vec<u64>,
+    names: std.Vec<PrivateNameEntry>,
+    live: u64,
+    used: u64,
     pub duplicate: PrivateDuplicate,
+}
+
+priv struct PrivateNameEntry {
+    name: str,
+    code: u16,
 }
 
 /// An empty registry with `duplicate` as its policy for a repeated code.
 pub fn PrivateRegistry.new(duplicate: PrivateDuplicate = .Reject) -> PrivateRegistry {
-    PrivateRegistry { entries: std.Map.new(), duplicate: duplicate }
+    PrivateRegistry {
+        entries: std.Map.new(),
+        slots: std.Vec.new(),
+        names: std.Vec.new(),
+        live: 0,
+        used: 0,
+        duplicate: duplicate,
+    }
+}
+
+// Upper-case ASCII fold for one byte.
+priv fn private_fold_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+// Upper-case every ASCII lowercase byte lane of a word whose lanes are all
+// below 0x80: a lane is lowercase when it is in [0x61,0x7a], tested without
+// cross-lane carries, and its 0x20 bit is cleared.
+priv fn private_swar_upper(w: u64) -> u64 {
+    w & ~(((((w + 0x1f1f1f1f1f1f1f1fu64) & ~(w + 0x0505050505050505u64)) & 0x8080808080808080u64) >> 2))
+}
+
+// The first eight upper-cased octets of the query, packed little-endian and
+// zero-padded. The query is folded with one SIMD pass and borrowed as bytes
+// once, so no per-access storage check runs on the hot path.
+priv fn private_fold_head(q: [u8]) -> u64 {
+    let v: simd<u8, 16> = std.simd.u8x16.load_tail(q, 0, 0u8)
+    let lower: simd<bool, 16> = std.simd.u8x16.in_range(v, 0x61u8, 0x7au8)
+    let up: simd<u8, 16> = std.simd.u8x16.wrapping_sub(v, std.simd.u8x16.splat(32u8))
+    let f: simd<u8, 16> = std.simd.u8x16.select(lower, up, v)
+    let a: [u8; 16] = std.simd.u8x16.to_array(f)
+    std.bytes.load_u64_le(a, 0)
+}
+
+// Splitmix-style final avalanche: every output bit depends on every input
+// bit (xor then multiply alone never diffuses entropy into the low bits
+// that pick the slot).
+priv fn private_hash_finish(h: u64) -> u64 {
+    let x: u64 = h ^ (h >> 33)
+    let y: u64 = x.wrapping_mul(0xff51afd7ed558ccdu64)
+    y ^ (y >> 33)
+}
+
+// Hash of a name of at most eight octets: one folded word with the length
+// folded in. Names that agree in their first eight octets but differ in
+// length disagree in the padding octet, so the word plus length is exact.
+priv fn private_short_hash(w: u64, n: u64) -> u64 {
+    private_hash_finish(w ^ n.wrapping_mul(0x9e3779b97f4a7c15u64))
+}
+
+// The octets of `name` from `from` to the end, packed little-endian and
+// zero-padded. A serial variable-shift chain costs more latency than the
+// whole lookup, so this is only ever fed at most seven octets.
+priv fn private_tail_word(name: [u8], from: u64) -> u64 {
+    let w: u64 = 0
+    let j = from
+    let shift: u64 = 0
+    while j < name.len() {
+        w = w | (name[j].to_u64() << shift)
+        shift = shift + 8
+        j = j + 1
+    }
+    w
+}
+
+// One FNV-1a step over a case-folded word.
+priv fn private_fnv_step(h: u64, w: u64) -> u64 {
+    // A non-ASCII word leaves its lanes unfolded; it can never match a
+    // stored name, which is always validated [A-Z0-9-].
+    let folded: u64 = if (w & 0x8080808080808080u64) != 0 { w } else { private_swar_upper(w) }
+    (h ^ folded).wrapping_mul(0x100000001b3u64)
+}
+
+// Hash of a name of seven or more octets: FNV-1a over the case-folded bytes,
+// one word at a time, then the avalanche. The caller passes the query
+// borrowed once as bytes.
+priv fn private_name_hash(name: [u8]) -> u64 {
+    let n: u64 = name.len()
+    let h0: u64 = 0xcbf29ce484222325u64
+    let whole: u64 = n & 0xfffffffffffffff8u64
+    let h: u64 = h0
+    let i: u64 = 0
+    while i < whole {
+        h = private_fnv_step(h, std.bytes.load_u64_le(name, i))
+        i = i + 8
+    }
+    if i < n {
+        // Fold the 1..7 tail octets in a single step: a per-byte multiply
+        // chain costs more latency than the whole lookup.
+        h = private_fnv_step(h, private_tail_word(name, i))
+    }
+    private_hash_finish(h0 ^ h)
+}
+
+// Case-insensitive equality of equal-length byte strings; `stored` comes
+// from a validated upper-case name. Words are folded on the query side only.
+priv fn private_name_fold_eq(stored: [u8], query: [u8]) -> bool {
+    let n: u64 = stored.len()
+    let whole: u64 = n & 0xfffffffffffffff8u64
+    let i: u64 = 0
+    while i < whole {
+        let a: u64 = std.bytes.load_u64_le(stored, i)
+        let b: u64 = std.bytes.load_u64_le(query, i)
+        // A non-ASCII query byte can never match the stored ASCII name.
+        if (b & 0x8080808080808080u64) != 0 { return false }
+        if a != private_swar_upper(b) { return false }
+        i = i + 8
+    }
+    while i < n {
+        if stored[i] != private_fold_byte(query[i]) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Whether a slot word is an occupied entry (never 0 or the tombstone).
+priv fn private_slot_used(s: u64) -> bool {
+    s != 0 && s != std.u64.MAX
+}
+
+// Short-key slot: the first six upper-cased octets plus the code.
+priv fn private_short_slot(q: [u8], code: u16) -> u64 {
+    ((private_fold_head(q) & 0xffffffffffffu64) << 16) | code.to_u64()
+}
+
+// Long-key slot: a 47-bit hash tag over the position in `names`.
+priv fn private_long_slot(pos: u64, h: u64) -> u64 {
+    let tag: u64 = (h >> 17) & 0x7fffffffffffu64
+    0x8000000000000000u64 | (tag << 16) | (pos + 1)
+}
+
+// Place one name in the index. The caller guarantees the name is absent
+// and upper-case and that the table has room, so the probe stops at the
+// first free or tombstoned slot.
+priv fn private_index_put(mut reg: PrivateRegistry, move name: str, h: u64, code: u16) {
+    let mask: u64 = reg.slots.len() - 1
+    let at: u64 = h & mask
+    while private_slot_used(reg.slots[at]) { at = (at + 1) & mask }
+    let was_empty: bool = reg.slots[at] == 0
+    let slot: u64 = if name.len() <= 6 {
+        // Short key: the folded octets are the key, the code rides in the
+        // low 16 bits, and the entry is never stored anywhere else.
+        private_short_slot(name, code)
+    } else {
+        // Long key: the full name lives in `names`; the slot holds a tag.
+        let pos: u64 = reg.names.len()
+        private_long_slot(pos, h)
+    }
+    reg.names.push(PrivateNameEntry { name: name, code: code })
+    let _ = reg.slots.set(at, slot) ?? ()
+    reg.live = reg.live + 1
+    if was_empty { reg.used = reg.used + 1 }
+}
+
+// Rebuild the index at `cap` slots (a power of two) from `entries`.
+priv fn private_index_rebuild(mut reg: PrivateRegistry, cap: u64) {
+    reg.slots = std.Vec.filled(cap, 0u64)
+    reg.names = std.Vec.new()
+    reg.live = 0
+    reg.used = 0
+    for e in reg.entries.entries() {
+        let q: [u8] = e.1.name
+        let n: u64 = q.len()
+        let h: u64 = if n <= 8 {
+            private_short_hash(private_fold_head(q), n)
+        } else {
+            private_name_hash(q)
+        }
+        private_index_put(mut reg, e.1.name.clone(), h, e.0)
+    }
+}
+
+priv fn private_name_insert(mut reg: PrivateRegistry, move name: str, code: u16) {
+    let cap: u64 = reg.slots.len()
+    if cap == 0 {
+        private_index_rebuild(mut reg, 8)
+    } else if (reg.live + 1) * 4 > cap {
+        // Quarter load: a lookup probes once in practice, and the private-
+        // use range caps a registry at 255 names (8 KiB of slots).
+        private_index_rebuild(mut reg, cap * 2)
+    } else if (reg.used - reg.live) * 2 > cap - reg.used ||
+        reg.names.len() > reg.live * 2 + 16 {
+        // Tombstones or stale entries only when they crowd the table more
+        // than the empty slots do; the replace-in-place pattern (remove
+        // then insert the same key) never trips this.
+        private_index_rebuild(mut reg, cap)
+    }
+    let q: [u8] = name
+    let n: u64 = q.len()
+    let h: u64 = if n <= 8 {
+        private_short_hash(private_fold_head(q), n)
+    } else {
+        private_name_hash(q)
+    }
+    private_index_put(mut reg, name, h, code)
+}
+
+// Whether the long-name candidate in slot word `s` matches the query.
+// `want` is the tag word a matching slot must carry above its position.
+priv fn private_long_hit(reg: PrivateRegistry, s: u64, want: u64, q: [u8], n: u64) -> bool {
+    if (s & 0xffffffffffff0000u64) != want { return false }
+    match reg.names.get_view((s & 0xffffu64) - 1) {
+        .Some(e) => {
+            let st: [u8] = e.name
+            st.len() == n && private_name_fold_eq(st, q)
+        },
+        .None => false,
+    }
+}
+
+// Short-key removal: the folded octets identify the slot word.
+priv fn private_short_remove(mut reg: PrivateRegistry, q: [u8], n: u64, w: u64, cap: u64) {
+    let mask: u64 = cap - 1
+    let key: u64 = w & 0xffffffffffffu64
+    let at: u64 = private_short_hash(w, n) & mask
+    let probes: u64 = 0
+    while probes < cap {
+        let s: u64 = reg.slots[at]
+        if s == 0 { return }
+        if (s >> 16) == key {
+            let _ = reg.slots.set(at, std.u64.MAX) ?? ()
+            reg.live = reg.live - 1
+            return
+        }
+        at = (at + 1) & mask
+        probes = probes + 1
+    }
+}
+
+// Long-key removal: a tag match earns an equality pass over the entry.
+priv fn private_long_remove(mut reg: PrivateRegistry, q: [u8], n: u64, cap: u64) {
+    let mask: u64 = cap - 1
+    let h: u64 = private_long_hash(q, n)
+    let want: u64 = 0x8000000000000000u64 | ((h >> 17) & 0x7fffffffffffu64) << 16
+    let at: u64 = h & mask
+    let probes: u64 = 0
+    while probes < cap {
+        let s: u64 = reg.slots[at]
+        if s == 0 { return }
+        if private_long_hit(reg, s, want, q, n) {
+            let _ = reg.slots.set(at, std.u64.MAX) ?? ()
+            reg.live = reg.live - 1
+            return
+        }
+        at = (at + 1) & mask
+        probes = probes + 1
+    }
+}
+
+priv fn private_name_remove(mut reg: PrivateRegistry, name: str) {
+    let cap: u64 = reg.slots.len()
+    if cap == 0 { return }
+    let q: [u8] = name
+    let n: u64 = q.len()
+    if n <= 6 {
+        private_short_remove(mut reg, q, n, private_fold_head(q), cap)
+        return
+    }
+    private_long_remove(mut reg, q, n, cap)
+}
+
+// The hash for any name above the six-octet short-key class.
+priv fn private_long_hash(q: [u8], n: u64) -> u64 {
+    if n <= 8 {
+        private_short_hash(private_fold_head(q), n)
+    } else {
+        private_name_hash(q)
+    }
+}
+
+// Short-key lookup: the folded query octets are their own key, so a hit is
+// decided by the slot word alone - the entry is never touched.
+priv fn private_short_find(reg: PrivateRegistry, q: [u8], n: u64, cap: u64) -> Option<u16> {
+    let mask: u64 = cap - 1
+    let w: u64 = private_fold_head(q)
+    let key: u64 = w & 0xffffffffffffu64
+    let at: u64 = private_short_hash(w, n) & mask
+    let probes: u64 = 0
+    while probes < cap {
+        let s: u64 = reg.slots[at]
+        if s == 0 { return .None }
+        // A long slot has bit 63 set, which shifts into bit 47 of the
+        // shifted word; a short key's top octet is an ASCII letter, so the
+        // single compare below cannot match a long slot.
+        if s != std.u64.MAX && (s >> 16) == key {
+            return .Some((s & 0xffffu64).to_u16())
+        }
+        at = (at + 1) & mask
+        probes = probes + 1
+    }
+    .None
+}
+
+// Long-key lookup: a tag match earns an equality pass over the entry.
+priv fn private_long_find(reg: PrivateRegistry, q: [u8], n: u64, cap: u64) -> Option<u16> {
+    let mask: u64 = cap - 1
+    let h: u64 = private_long_hash(q, n)
+    let want: u64 = 0x8000000000000000u64 | ((h >> 17) & 0x7fffffffffffu64) << 16
+    let at: u64 = h & mask
+    let probes: u64 = 0
+    while probes < cap {
+        let s: u64 = reg.slots[at]
+        if s == 0 { return .None }
+        if (s & 0xffffffffffff0000u64) == want {
+            match private_long_entry(reg, s, q, n) {
+                .Some(code) => return .Some(code),
+                .None => {},
+            }
+        }
+        at = (at + 1) & mask
+        probes = probes + 1
+    }
+    .None
+}
+
+// The code in the entry a long slot word points at, when it matches.
+priv fn private_long_entry(reg: PrivateRegistry, s: u64, q: [u8], n: u64) -> Option<u16> {
+    match reg.names.get_view((s & 0xffffu64) - 1) {
+        .Some(e) => {
+            let st: [u8] = e.name
+            if st.len() == n && private_name_fold_eq(st, q) { return .Some(e.code) }
+        },
+        .None => {},
+    }
+    .None
+}
+
+// The code registered under an upper-case-ignoring match of `name`.
+priv fn private_name_find(reg: PrivateRegistry, name: str) -> Option<u16> {
+    let cap: u64 = reg.slots.len()
+    if cap == 0 { return .None }
+    // Borrow the query once: per-access storage checks on the owned string
+    // cost more than the whole lookup otherwise.
+    let q: [u8] = name
+    let n: u64 = q.len()
+    if n <= 6 {
+        return private_short_find(reg, q, n, cap)
+    }
+    private_long_find(reg, q, n, cap)
 }
 
 // The RFC 6895 private-use range; 0 and 65535 are not private-use codes.
@@ -84,10 +448,10 @@ priv fn private_reserved_name(name: str) -> bool {
 }
 
 priv fn private_name_taken(reg: PrivateRegistry, code: u16, name: str) -> bool {
-    for e in reg.entries.entries() {
-        if e.0 != code && e.1.name == name { return true }
+    match private_name_find(reg, name) {
+        .Some(existing) => existing != code,
+        .None => false,
     }
-    false
 }
 
 priv fn private_insert(mut reg: PrivateRegistry, code: u16, move stored: PrivateCodec) -> bool {
@@ -95,11 +459,26 @@ priv fn private_insert(mut reg: PrivateRegistry, code: u16, move stored: Private
         match reg.duplicate {
             .Reject => return false,
             .Replace => {
+                // Replacing a codec under its own mnemonic leaves the name
+                // index untouched: the slot word only holds the key and the
+                // code, and Map.insert rewrites the value in place.
+                match reg.entries.get_view(code) {
+                    .Some(old) => {
+                        if old.name == stored.name {
+                            reg.entries.insert(code, move stored)
+                            return true
+                        }
+                        private_name_remove(mut reg, old.name)
+                    },
+                    .None => {},
+                }
+                private_name_insert(mut reg, stored.name.clone(), code)
                 reg.entries.insert(code, move stored)
                 return true
             }
         }
     }
+    private_name_insert(mut reg, stored.name.clone(), code)
     reg.entries.insert(code, move stored)
     true
 }
@@ -132,8 +511,13 @@ pub fn PrivateRegistry.add(mut reg: PrivateRegistry, code: u16, move codec: Priv
 
 /// Remove the codec for `code`, returning whether one was registered.
 pub fn PrivateRegistry.remove(mut reg: PrivateRegistry, code: u16) -> bool {
-    if reg.entries.remove(code) is .Some(_) { return true }
-    false
+    match reg.entries.remove(code) {
+        .Some(old) => {
+            private_name_remove(mut reg, old.name)
+            true
+        },
+        .None => false,
+    }
 }
 
 /// Whether `code` is registered in this registry.
@@ -155,9 +539,5 @@ pub fn PrivateRegistry.codec(reg: PrivateRegistry, code: u16) -> Option<PrivateC
 /// codec has that name.
 pub fn PrivateRegistry.code_for_name(reg: PrivateRegistry, name: str) -> Option<u16> {
     if name.is_empty() || name.len() > 63 { return .None }
-    let up = private_upper(name)
-    for e in reg.entries.entries() {
-        if e.1.name == up { return .Some(e.0) }
-    }
-    .None
+    private_name_find(reg, name)
 }

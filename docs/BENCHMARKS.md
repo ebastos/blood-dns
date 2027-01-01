@@ -7,7 +7,8 @@ workload. Do not average the rows or count them as independent trials.
 
 ## Reproduce the run
 
-- Date and revision: 2026-12-31, `fe7cffe` (library unchanged from `a8400a8`).
+- Date and revision: 2026-12-31, `c947d0f` (private-registry rows re-measured
+  after the name-index rework).
 - Host: Apple M4, 10 CPU cores, 16 GiB, macOS 26.7.3, arm64.
 - Toolchains: Blood 0.0.28 (`43475fb3`, optimized microbenchmarks),
   Go 1.26.1, miekg/dns v1.1.57 as pinned in `interop/go.mod`.
@@ -59,8 +60,10 @@ Lookup targets the last **registered** type, not a random key. Counts
 are private registrations, excluding miekg's built-ins. The 255-code
 range (65280 through 65534) is full at the largest size. Blood uses a
 caller-owned registry; numeric lookup returns a codec, while name
-lookup folds case and scans entries. Go reads global maps using an
-already uppercase key. The fixture restores those maps after use.
+lookup folds case while hashing into an open-addressed index whose slot
+holds the whole key for mnemonics of up to six octets. Go reads global
+maps using an already uppercase key. The fixture restores those maps
+after use.
 Presentation also includes UTF-8 validation in the Blood callback.
 
 ### DANE and rejection paths
@@ -199,17 +202,17 @@ when processing can overlap the rest of the transfer.
 | `lookup_10` | 3.682 | 4.78 |
 | `lookup_100` | 3.71 | 4.971 |
 | `lookup_255` | 3.692 | 4.972 |
-| `lookup_name_1` | 20.834 | 5.129 |
-| `lookup_name_10` | 88.176 | 5.005 |
-| `lookup_name_100` | 691.406 | 5.237 |
-| `lookup_name_255` | 1583.812 | 5.472 |
+| `lookup_name_1` | 3.476 | 4.921 |
+| `lookup_name_10` | 3.973 | 4.863 |
+| `lookup_name_100` | 3.469 | 5.945 |
+| `lookup_name_255` | 3.108 | 4.876 |
 | `pack_16` | 31.062 | 37.16 |
 | `pack_256` | 35.219 | 54.04 |
 | `pack_4096` | 136.23 | 359 |
 | `present_16` | 93.561 | 137.5 |
 | `present_256` | 219.516 | 148.8 |
 | `present_4096` | 1471.624 | 430.4 |
-| `register` | 25.345 | 34.46 |
+| `register` | 20.372 | 31.93 |
 | `unpack_16` | 102.589 | 103.3 |
 | `unpack_256` | 114.773 | 121 |
 | `unpack_4096` | 220.638 | 430.7 |

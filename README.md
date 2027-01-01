@@ -303,7 +303,7 @@ contains all 277 paired measurements, including tail latencies, transfer
 rates, CPU time and peak RSS. These are observations, not performance
 targets. No benchmark in this report gates a build.
 
-The snapshot below was collected on 2026-12-31 at `fe7cffe` on an Apple
+The snapshot below was collected on 2026-12-31 at `c947d0f` on an Apple
 M4, macOS arm64, with Blood 0.0.28 and Go 1.26.1. Microbenchmarks use
 the median of 30 Blood samples and three Go runs. Network measurements
 use loopback, not a public DNS server.
@@ -322,7 +322,7 @@ use loopback, not a public DNS server.
 | Write 100 compressed records | µs | 5.19 | 5.10 |
 | Write 1,000 compressed records | µs | 73.34 | 48.43 |
 | Lookup by code, 255 private types | ns | 3.69 | 4.97 |
-| Lookup by name, 255 private types | ns | 1,583.81 | 5.47 |
+| Lookup by name, 255 private types | ns | 3.24 | 4.95 |
 | Format private record, 4 KiB | µs | 1.47 | 0.43 |
 | Parse 10,000 private records | ms | 2.56 | 5.54 |
 | Create TLSA association, SPKI SHA-256 | ns | 649.85 | 1,826 |
@@ -334,9 +334,13 @@ use loopback, not a public DNS server.
   but separated at 1,000. Blood grows its output while Go starts with a
   sized buffer. Blood's `RR.len` also encodes and validates the HTTPS
   record; miekg estimates its length.
-- **Private types:** Blood's numeric lookup stayed near 3.7 ns. Its name
-  lookup grew from 20.8 ns with one entry to 1,584 ns with 255. It folds
-  case and scans the registry; Go reads an uppercase key from a global map.
+- **Private types:** Blood's numeric lookup stayed near 3.7 ns and its
+  name lookup now stays near 3.5 ns at every cardinality. The registry
+  folds case while hashing and keeps a mnemonic of up to six octets in
+  its slot word, so a short-name hit never touches the entry; Go reads
+  an uppercase key from a global map. Registration also stayed ahead
+  (20 ns vs 32 ns): replacing a codec under its own mnemonic rewrites
+  the value in place.
 - **DANE and errors:** Both sides parse DER for each association. Matching
   and mismatching a given association took similar times. The six failure
   cases measure rejection of fixed inputs, not worst-case behavior.

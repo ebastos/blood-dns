@@ -102,3 +102,247 @@ test "private registry duplicate policies reject or replace without touching oth
     assert a.remove(65400)
     assert b.contains(65400) && b.len() == 1
 }
+
+test "private registry looks up exact names amid prefix and suffix collisions" {
+    let reg = PrivateRegistry.new()
+    let names = ["ALPHA", "ALPHABET", "ALPHA-2", "ALPHA2", "XALPHA", "XALPHABET", "BETA", "ABETA", "BETAX", "BETA-ALPHA"]
+    let codes = [65280u16, 65281u16, 65282u16, 65283u16, 65284u16, 65285u16, 65286u16, 65287u16, 65288u16, 65289u16]
+    for i in 0..names.len() {
+        assert reg.add(codes[i], test_codec(names[i],4))?
+    }
+    assert reg.len() == 10
+    for i in 0..names.len() {
+        assert reg.code_for_name(names[i]) == .Some(codes[i])
+        assert reg.code_for_name(std.text.lower(names[i])) == .Some(codes[i])
+        assert reg.codec(codes[i]) is .Some(c) && c.name == names[i]
+    }
+    assert reg.code_for_name("aLPHA-2") == .Some(65282u16)
+    for miss in ["ALPH", "ALPHAB", "ALPHA-", "-ALPHA", "ALPHABETS", "BET", "ETAX", "XALPHAX", "ALPHA-BETA"] {
+        assert reg.code_for_name(miss).is_none()
+    }
+}
+
+test "private registry accepts names of every length through 63 with hyphens and digits" {
+    let reg = PrivateRegistry.new()
+    for len in 1..64 {
+        let fill = if len % 2 == 0 { "5" } else { "-" }
+        let name = "P${std.text.repeat(fill, len - 1)}"
+        assert name.len() == len
+        let code = (65280 + len).to_u16()
+        assert reg.add(code, test_codec(name,4))?
+    }
+    assert reg.len() == 63
+    for len in 1..64 {
+        let fill = if len % 2 == 0 { "5" } else { "-" }
+        let name = "P${std.text.repeat(fill, len - 1)}"
+        let code = (65280 + len).to_u16()
+        assert reg.code_for_name(name) == .Some(code)
+        assert reg.code_for_name(std.text.lower(name)) == .Some(code)
+        assert reg.codec(code) is .Some(c) && c.name == name
+    }
+    assert reg.code_for_name("P-----").is_none()
+    assert reg.code_for_name("P555555").is_none()
+    assert reg.code_for_name("P-").is_none()
+    assert reg.code_for_name("--").is_none()
+}
+
+test "private registry rejects invalid ASCII bytes and misses non-ASCII without folding" {
+    let reg = PrivateRegistry.new()
+    assert reg.add(65280, test_codec("SLAG",4))?
+    assert reg.add(65281, test_codec("SLAG-1",4))?
+    assert reg.add(65282, test_codec("SLAG11",4))?
+    let nul = "\x00"
+    let cr = "\x0d"
+    let dc1 = "\x11"
+    let bad = ["", "-SLAG", "1SLAG", "_SLAG", ".SLAG", "SLAG.", "SLAG B", "SLAG/B", "SLAG+B", "SLAG:B", "SLAG\tB", "SLAG\nB",
+        "SLAG${nul}", "SLAG${cr}", "SLAG${cr}1", "SLAG${dc1}", "SLAG${dc1}1"]
+    for name in bad {
+        assert (try reg.add(65283, test_codec(name,4))).is_err()
+        assert reg.code_for_name(name).is_none()
+    }
+    assert reg.code_for_name("SLAG") == .Some(65280u16)
+    assert reg.code_for_name("SLAG-1") == .Some(65281u16)
+    assert reg.code_for_name("SLAG11") == .Some(65282u16)
+    let too_long = "SLAG${std.text.repeat("A", 60)}"
+    assert too_long.len() == 64
+    assert (try reg.add(65283, test_codec(too_long,4))).is_err()
+    assert reg.code_for_name(too_long).is_none()
+    let nonascii = ["ſLAG", "ıLAG", "SLAGé", "SLßG", "ＳＬＡＧ", "SLАG"]
+    for name in nonascii {
+        assert (try reg.add(65283, test_codec(name,4))).is_err()
+        assert reg.code_for_name(name).is_none()
+    }
+    assert reg.len() == 3 && reg.code_for_name("slag") == .Some(65280u16)
+}
+
+test "private registry rejected duplicates and removals leave no stale names" {
+    let reg = PrivateRegistry.new(.Reject)
+    assert reg.add(65280, test_codec("FIRST",4))?
+    assert reg.add(65280, test_codec("SECOND",8))? == false
+    assert reg.len() == 1 && reg.code_for_name("FIRST") == .Some(65280u16)
+    assert reg.code_for_name("SECOND").is_none()
+    assert reg.codec(65280) is .Some(c) && c.name == "FIRST" && c.max_rdata == 4
+    assert reg.add(65281, test_codec("SECOND",8))?
+    assert reg.code_for_name("SECOND") == .Some(65281u16)
+    assert (try reg.add(65282, test_codec("second",4))).is_err()
+    assert reg.len() == 2 && reg.code_for_name("FIRST") == .Some(65280u16)
+    assert !reg.remove(0) && !reg.remove(65279) && !reg.remove(65535)
+    assert reg.len() == 2 && reg.contains(65280) && reg.contains(65281)
+    assert reg.remove(65280)
+    assert reg.code_for_name("FIRST").is_none()
+    assert !reg.remove(65280) && !reg.remove(65282)
+    assert reg.len() == 1 && reg.code_for_name("SECOND") == .Some(65281u16)
+    assert reg.add(65282, test_codec("first",4))?
+    assert reg.code_for_name("FIRST") == .Some(65282u16)
+    assert reg.code_for_name("SECOND") == .Some(65281u16)
+    assert reg.codec(65282) is .Some(c) && c.name == "FIRST"
+}
+
+test "private registry successful and failed replaces retire old names" {
+    let reg = PrivateRegistry.new(.Replace)
+    assert reg.add(65280, test_codec("FIRST",4))?
+    assert reg.add(65281, test_codec("SECOND",8))?
+    assert (try reg.add(65280, test_codec("second",9))).is_err()
+    assert (try reg.add(65280, test_codec("TYPE1",9))).is_err()
+    assert reg.len() == 2
+    assert reg.code_for_name("FIRST") == .Some(65280u16)
+    assert reg.code_for_name("SECOND") == .Some(65281u16)
+    assert reg.codec(65280) is .Some(c) && c.name == "FIRST" && c.max_rdata == 4
+    assert reg.add(65280, test_codec("THIRD",16))?
+    assert reg.len() == 2 && reg.code_for_name("FIRST").is_none()
+    assert reg.code_for_name("THIRD") == .Some(65280u16)
+    assert reg.codec(65280) is .Some(c) && c.name == "THIRD" && c.max_rdata == 16
+    assert reg.code_for_name("SECOND") == .Some(65281u16)
+    assert reg.add(65282, test_codec("first",4))?
+    assert reg.code_for_name("FIRST") == .Some(65282u16)
+    assert reg.add(65280, test_codec("third",32))?
+    assert reg.codec(65280) is .Some(c) && c.max_rdata == 32
+    assert reg.add(65280, test_codec("FOURTH",64))?
+    assert reg.code_for_name("THIRD").is_none()
+    assert reg.code_for_name("FOURTH") == .Some(65280u16)
+    assert reg.code_for_name("FIRST") == .Some(65282u16)
+    assert (try reg.add(65280, test_codec("first",12))).is_err()
+    assert reg.code_for_name("FOURTH") == .Some(65280u16)
+    assert reg.code_for_name("FIRST") == .Some(65282u16)
+    assert reg.remove(65280)
+    assert !reg.remove(65280)
+    assert reg.code_for_name("FOURTH").is_none() && reg.code_for_name("THIRD").is_none()
+    assert reg.len() == 2
+    assert reg.add(65283, test_codec("fourth",4))?
+    assert reg.code_for_name("FOURTH") == .Some(65283u16)
+    assert reg.code_for_name("SECOND") == .Some(65281u16)
+}
+
+test "private registry holds the full private-use range" {
+    let reg = PrivateRegistry.new()
+    for i in 0..255 {
+        let code = (65280 + i).to_u16()
+        let name = "PV${i}"
+        assert reg.add(code, test_codec(name,4))?
+        assert reg.len() == i + 1
+    }
+    assert reg.len() == 255
+    assert reg.contains(65280) && reg.contains(65534)
+    assert !reg.contains(65279) && !reg.contains(65535)
+    assert !reg.remove(0) && !reg.remove(65279) && !reg.remove(65535)
+    assert reg.len() == 255 && reg.code_for_name("PV254") == .Some(65534u16)
+    for i in 0..255 {
+        let code = (65280 + i).to_u16()
+        let name = "PV${i}"
+        assert reg.code_for_name(name) == .Some(code)
+        assert reg.code_for_name(std.text.lower(name)) == .Some(code)
+        assert reg.codec(code) is .Some(c) && c.name == name
+    }
+    assert reg.code_for_name("PV255").is_none()
+    assert reg.code_for_name("PV00").is_none()
+    assert reg.code_for_name("VV0").is_none()
+    assert reg.remove(65280)
+    assert reg.code_for_name("PV0").is_none() && reg.len() == 254
+    assert reg.add(65280, test_codec("REUSED-0",4))?
+    assert reg.len() == 255 && reg.code_for_name("PV0").is_none()
+    assert reg.code_for_name("REUSED-0") == .Some(65280u16)
+    assert reg.code_for_name("PV254") == .Some(65534u16)
+    assert reg.remove(65534)
+    assert reg.code_for_name("PV254").is_none()
+    assert reg.code_for_name("PV154") == .Some(65434u16)
+    assert reg.len() == 254
+    assert reg.add(65534, test_codec("pv254",4))?
+    assert reg.len() == 255 && reg.code_for_name("PV254") == .Some(65534u16)
+    assert reg.codec(65534) is .Some(c) && c.name == "PV254"
+}
+
+test "private registry survives tombstone churn across short and long names" {
+    let reg = PrivateRegistry.new(.Replace)
+    // Short (<= 6 octets, key in the slot) and long (>= 7, tag plus entry)
+    // names share the table; repeated add/remove cycles force tombstone
+    // cleanup rebuilds at a small capacity.
+    for round in 0..6 {
+        for i in 0..12 {
+            let code = (65280 + i).to_u16()
+            let name = if i % 2 == 0 { "S${round}X${i}" } else { "LONGER-NAME-${round}-${i}" }
+            assert reg.add(code, test_codec(name,4))?
+        }
+        for i in 0..12 {
+            let code = (65280 + i).to_u16()
+            let name = if i % 2 == 0 { "S${round}X${i}" } else { "LONGER-NAME-${round}-${i}" }
+            assert reg.code_for_name(name) == .Some(code)
+            assert reg.code_for_name(std.text.lower(name)) == .Some(code)
+        }
+        // Remove every third entry, then check the survivors and the holes.
+        for i in 0..12 {
+            if i % 3 == 0 {
+                assert reg.remove((65280 + i).to_u16())
+            }
+        }
+        for i in 0..12 {
+            let code = (65280 + i).to_u16()
+            let name = if i % 2 == 0 { "S${round}X${i}" } else { "LONGER-NAME-${round}-${i}" }
+            if i % 3 == 0 {
+                assert reg.code_for_name(name).is_none()
+            } else {
+                assert reg.code_for_name(name) == .Some(code)
+            }
+        }
+        for i in 0..12 {
+            let _ = reg.remove((65280 + i).to_u16())
+        }
+        assert reg.len() == 0
+    }
+    assert reg.code_for_name("S0X0").is_none()
+    assert reg.code_for_name("LONGER-NAME-0-1").is_none()
+    assert reg.add(65280, test_codec("AFTER-CHURN",4))?
+    assert reg.code_for_name("AFTER-CHURN") == .Some(65280u16)
+    assert reg.code_for_name("AFTER-CHUR").is_none()
+}
+
+test "zone parser snapshots registry names across replacements and removals" {
+    let reg = PrivateRegistry.new(.Replace)
+    assert reg.add(65280, test_codec("FIRST",4))?
+    assert reg.add(65281, test_codec("SECOND",8))?
+    assert reg.add(65280, test_codec("THIRD",16))?
+    assert reg.remove(65281)
+    let zp = ZoneParser.new_with_registry("a. 60 IN THIRD ok\n", "example.", "file", reg)
+    let stale_first = ZoneParser.new_with_registry("a. 60 IN FIRST ok\n", "example.", "file", reg)
+    let stale_second = ZoneParser.new_with_registry("a. 60 IN SECOND ok\n", "example.", "file", reg)
+    // Mutate the original after the parser snapshots it: THIRD is replaced,
+    // and the stale names FIRST and SECOND are reused on new codes.
+    assert reg.add(65280, test_codec("AFTER",32))?
+    assert reg.add(65281, test_codec("FIRST",4))?
+    assert reg.add(65282, test_codec("SECOND",4))?
+    assert reg.code_for_name("THIRD").is_none()
+    assert reg.code_for_name("AFTER") == .Some(65280u16)
+    assert reg.code_for_name("FIRST") == .Some(65281u16)
+    assert reg.code_for_name("SECOND") == .Some(65282u16)
+    let rr = zp.next()? ?? fail std.Malformed { at: 0 }
+    assert rr.data == .Unknown { code: 65280, bytes: std.bytes.of_str("ok") }
+    let first_rejected = match try stale_first.next() {
+        .Ok(_) => false,
+        .Err(e) => std.text.contains(e.to_string(), "unknown RR type: \"FIRST\" at line: 1:"),
+    }
+    let second_rejected = match try stale_second.next() {
+        .Ok(_) => false,
+        .Err(e) => std.text.contains(e.to_string(), "unknown RR type: \"SECOND\" at line: 1:"),
+    }
+    assert first_rejected
+    assert second_rejected
+}

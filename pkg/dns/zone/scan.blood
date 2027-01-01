@@ -126,7 +126,7 @@ priv fn copy_private_codec(c: PrivateCodec) -> PrivateCodec {
 priv fn copy_private_registry(reg: PrivateRegistry) -> PrivateRegistry {
     let out = PrivateRegistry.new(reg.duplicate)
     for e in reg.entries.entries() {
-        out.entries.insert(e.0, copy_private_codec(e.1))
+        let _ = private_insert(mut out, e.0, copy_private_codec(e.1))
     }
     out
 }
