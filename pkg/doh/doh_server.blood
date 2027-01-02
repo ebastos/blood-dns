@@ -1,0 +1,179 @@
+namespace dns
+
+// RFC 8484 DNS over HTTPS (DoH) URI Template expansion (RFC 6570), HTTP
+// Cache-Control / Age freshness helpers (§5.1), and server-side HTTP GET/POST
+// request handling (§4.1–4.2) with RFC 8467 468-octet response padding.
+
+priv fn expand_query_token(template: str, token: str, sep: str, method: DohMethod, b64: str) -> str {
+    match method {
+        .Get => template.replace(token,"${sep}dns=${b64}")
+        .Post => template.replace(token,"")
+    }
+}
+
+/// Replace RFC 6570 `{?dns}`, `{&dns}`, or `{dns}` URI template expressions
+/// for a DoH request (`method` `.Get` expands the base64url wire message;
+/// `.Post` strips `{?dns}` / `{&dns}` query templates per RFC 8484 §4.1).
+pub fn expand_doh_uri_template(template: str, method: DohMethod, dns_wire: [u8]) -> str {
+    let b64 = std.enc.base64_str(dns_wire,.UrlNoPad)
+    if template.contains("{?dns}") { return expand_query_token(template,"{?dns}","?",method,b64) }
+    if template.contains("{&dns}") { return expand_query_token(template,"{&dns}","&",method,b64) }
+    if template.contains("{dns}") { return template.replace("{dns}",b64) }
+    if method == .Get { doh_get_url(template,dns_wire) } else { template.clone() }
+}
+
+/// Build the RFC 8484 §5.1 HTTP `Cache-Control` response header for `reply`:
+/// `max-age=<min_ttl>` when cacheable and positive, or `no-cache, no-store`
+/// when `TC=1` or minimum TTL is 0.
+pub fn doh_cache_control_header(reply: Msg) -> str {
+    if reply.truncated() { return "no-cache, no-store" }
+    let ttl = dns_response_min_cache_ttl(reply)
+    if ttl == 0 { return "no-cache, no-store" }
+    "max-age=${ttl}"
+}
+
+priv fn parse_max_age_directive(cc: str) -> Option<u64> {
+    for raw_part in cc.split(",") {
+        let part = std.text.ascii_lower_str(raw_part.trim())
+        if part == "no-store" || part == "no-cache" { return .None }
+        if part.starts_with("max-age=") {
+            let val_s = part[8..part.len()].trim()
+            let parsed: Option<u64> = try std.num.parse_u64(val_s)
+            if parsed is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// Compute remaining HTTP freshness lifetime in seconds from `Cache-Control`
+/// and optional `Age` headers per RFC 8484 §5.1 / RFC 9111.
+/// Returns `.None` when `no-store`/`no-cache` is present or no `max-age` is given.
+pub fn parse_http_cache_freshness(cache_control: Option<str>, age_header: Option<str>) -> Option<u32> {
+    let .Some(cc) = cache_control else { return .None }
+    let .Some(max_age) = parse_max_age_directive(cc) else { return .None }
+    let age: u64 = match age_header {
+        .Some(a) => std.num.parse_u64(a.trim()) ?? 0
+        .None => 0
+    }
+    if age >= max_age { return .Some(0) }
+    let rem = max_age - age
+    let clamped = if rem > 0x7fffffffu64 { 0x7fffffffu32 } else { rem.to_u32() }
+    .Some(clamped)
+}
+
+/// Protocol-level incoming HTTP request passed to [[handle_doh_http_request]].
+@derive(Eq, Show)
+pub struct DohHttpRequest {
+    pub method: str,
+    pub path_and_query: str,
+    pub content_type: Option<str>,
+    pub accept: Option<str>,
+    pub body: Vec<u8>,
+}
+
+/// Protocol-level outgoing HTTP response returned by [[handle_doh_http_request]].
+@derive(Eq, Show)
+pub struct DohHttpResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub cache_control: str,
+    pub body: Vec<u8>,
+}
+
+priv fn doh_error_resp(status: u16, detail: str) -> DohHttpResponse {
+    DohHttpResponse {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        cache_control: "no-store",
+        body: std.bytes.of_str(detail),
+    }
+}
+
+priv fn extract_single_dns_query_param(path_and_query: str) -> Result<str, DohHttpResponse> {
+    let .Ok(qmark) = (try path_and_query.find("?")) else {
+        return .Err(doh_error_resp(400,"missing ?dns= query parameter"))
+    }
+    let query_str = path_and_query[(qmark + 1)..path_and_query.len()].clone()
+    let found: Option<str> = .None
+    for pair in query_str.split("&") {
+        if pair.starts_with("dns=") {
+            if found.is_some() { return .Err(doh_error_resp(400,"duplicate dns query parameter")) }
+            found = .Some(pair[4..pair.len()].clone())
+        }
+    }
+    match found {
+        .Some(v) if !v.is_empty() => .Ok(v)
+        _ => .Err(doh_error_resp(400,"missing or empty dns query parameter"))
+    }
+}
+
+priv fn check_doh_media_header(hdr: Option<str>) -> bool {
+    let .Some(ct) = hdr else { return false }
+    let semi = ct.find(";") ?? ct.len()
+    let base = ct[0..semi].trim()
+    std.text.eq_ignore_ascii_case(base,DOH_MEDIA_TYPE)
+}
+
+priv fn extract_doh_get_payload(path_and_query: str) -> Result<Vec<u8>, DohHttpResponse> {
+    let param = match extract_single_dns_query_param(path_and_query) {
+        .Ok(p) => p
+        .Err(resp) => return .Err(resp)
+    }
+    let decoded = doh_decode_dns_param(param) catch {
+        _ => return .Err(doh_error_resp(400,"invalid base64url dns parameter"))
+    }
+    if decoded.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_error_resp(413,"DNS message exceeds 65535 bytes")) }
+    .Ok(decoded)
+}
+
+priv fn extract_doh_post_payload(req: DohHttpRequest) -> Result<Vec<u8>, DohHttpResponse> {
+    if !check_doh_media_header(req.content_type) {
+        return .Err(doh_error_resp(415,"Content-Type must be application/dns-message"))
+    }
+    if req.body.is_empty() { return .Err(doh_error_resp(400,"empty DoH POST body")) }
+    if req.body.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_error_resp(413,"DNS message exceeds 65535 bytes")) }
+    .Ok(req.body.clone())
+}
+
+priv fn extract_doh_wire_payload(req: DohHttpRequest) -> Result<Vec<u8>, DohHttpResponse> {
+    if std.text.eq_ignore_ascii_case(req.method,"GET") {
+        return extract_doh_get_payload(req.path_and_query)
+    }
+    if std.text.eq_ignore_ascii_case(req.method,"POST") {
+        return extract_doh_post_payload(req)
+    }
+    .Err(doh_error_resp(405,"only GET and POST are supported by RFC 8484"))
+}
+
+/// Process an incoming RFC 8484 DoH HTTP request (`GET` with `?dns=` or `POST`
+/// with `Content-Type: application/dns-message`):
+/// - Returns `405`, `415`, `413`, or `400` on HTTP/framing errors per RFC 8484 §4.1–4.2.
+/// - Dispatches valid DNS queries (`QR=0`) to `handler`, pads the reply to a
+///   468-octet block when the client sent EDNS(0) Padding (RFC 8467 §4.2), and
+///   sets `Cache-Control` from the reply's minimum TTL (§5.1).
+pub fn handle_doh_http_request(req: DohHttpRequest, handler: Msg -> Msg) -> DohHttpResponse {
+    let wire_in = match extract_doh_wire_payload(req) {
+        .Ok(w) => w
+        .Err(resp) => return resp
+    }
+    let .Ok(query) = (try unpack(wire_in.view_of())) else {
+        return doh_error_resp(400,"malformed DNS wire query")
+    }
+    if query.is_response() {
+        return doh_error_resp(400,"DoH request must have QR=0")
+    }
+    let padded = query.has_edns_option(EDNS0PADDING)
+    let reply = handler(query)
+    if padded && (try reply.pad_to_block(468)).is_err() {
+        return doh_error_resp(500,"failed to pad DNS response")
+    }
+    let .Ok(wire_out) = (try reply.pack()) else {
+        return doh_error_resp(500,"failed to pack DNS response")
+    }
+    DohHttpResponse {
+        status: 200,
+        content_type: DOH_MEDIA_TYPE,
+        cache_control: doh_cache_control_header(reply),
+        body: wire_out,
+    }
+}

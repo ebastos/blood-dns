@@ -1,0 +1,316 @@
+namespace dns
+
+// Persistent, pipelined DNS over TLS 1.3 client session (`DotClientConn`),
+// RFC 7828 `edns-tcp-keepalive` tracking, RFC 8467 query block padding, and
+// RFC 8310 Strict vs Opportunistic privacy profile dispatch (a Blood extra).
+
+/// RFC 8310 §8 Usage Profiles for DNS over TLS:
+/// - `Strict`: requires authenticated TLS 1.3 against `roots` and `server_name`;
+///   fails hard if the TLS connection or certificate check fails.
+/// - `Opportunistic`: attempts TLS 1.3 first and falls back to cleartext DNS
+///   (UDP with TCP fallback) if TLS setup or verification fails.
+@derive(Copy, Eq, Show)
+pub enum DotPrivacyProfile {
+    Strict,
+    Opportunistic,
+}
+
+/// Client policy knobs for persistent DoT exchanges (RFC 7828, RFC 8467).
+@derive(Copy, Eq, Show)
+pub struct DotClientOptions {
+    pub timeout_ms: u32 = 2000,
+    /// RFC 8467 §4.1 query padding block size (`128` recommended; `0` disables).
+    pub pad_block_size: u16 = 128,
+    /// RFC 7828 §3.2.1: include empty `edns-tcp-keepalive` option on EDNS queries.
+    pub request_keepalive: bool = true,
+}
+
+/// Persistent client-side TLS 1.3 connection for reusing a single session across
+/// sequential or out-of-order pipelined DoT queries (RFC 7858 §3.3, RFC 7766).
+pub linear struct DotClientConn {
+    pub poller: std.sys.Poller,
+    pub stream: tls.io.Stream,
+    pub rx_buf: std.bytes.Bytes,
+    pub server_keepalive_100ms: Option<u16>,
+    pub queries_sent: u64,
+}
+
+priv fn dot_conn_open_socket(addr: std.sys.SocketAddr, deadline_ns: u64) -> (std.sys.Poller, std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { fail .Timeout }
+    let left_ns = deadline_ns - now
+    let limit = std.os.Timespec { sec: (left_ns / 1000000000).to_i64(), nsec: (left_ns % 1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr,.Some(limit)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout
+        e => fail .Io(e)
+    }
+    std.sys.Net.set_nonblocking(fd,true) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
+    std.sys.Poll.register_fd(mut poller,fd.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            std.sys.Poll.close(mut poller) ?? ()
+            fail .Io(e)
+        }
+    }
+    (poller, fd)
+}
+
+priv fn dot_conn_drive_handshake(
+    move cfg: tls.ClientConfig,
+    move fd: std.os.Fd,
+    seed: [u8; 32],
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg,move fd,seed,std.sys.Clock.wall()) catch {
+        e => fail .Tls { detail: "$e" }
+    }) {
+        if std.sys.Clock.now() >= deadline_ns { hs.close(); fail .Timeout }
+        match (try hs.advance()) {
+            .Ok(.Open { stream }) => break move stream
+            .Ok(.Waiting { hs: waiting }) => continue(dot_handshake_wait(mut poller,move waiting,deadline_ns)?)
+            .Err(tls_err) => fail .Tls { detail: "$tls_err" }
+        }
+    }
+}
+
+/// Dial and complete a TLS 1.3 DoT handshake (ALPN `"dot"`) to `addr` authenticated
+/// for `server_name` under `roots`, returning a reusable [[DotClientConn]].
+pub fn DotClientConn.connect(
+    addr: std.sys.SocketAddr,
+    server_name: str,
+    move roots: tls.TrustStore,
+    timeout_ms: u32 = 2000,
+) -> DotClientConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let sni = tls.ServerName.parse(server_name) catch { _ => fail .BadServerName { name: server_name.clone() } }
+    let seed = dot_seed32()?
+    let deadline_ns = dot_deadline(timeout_ms)
+    let (poller, fd) = dot_conn_open_socket(addr,deadline_ns)?
+    let cfg = tls.ClientConfig { server_name: sni, roots, alpn: ["dot"] }
+    let stream = dot_conn_drive_handshake(move cfg,move fd,seed,deadline_ns,mut poller) catch {
+        e => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+    DotClientConn {
+        poller,
+        stream,
+        rx_buf: std.bytes.Bytes.with_capacity(514),
+        server_keepalive_100ms: .None,
+        queries_sent: 0,
+    }
+}
+
+/// Gracefully close `conn` with TLS `close_notify` within `timeout_ms` and release its poller.
+pub fn DotClientConn.close(move conn: DotClientConn, timeout_ms: u32 = 500)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let DotClientConn { poller, stream, .. } = move conn
+    let deadline_ns = dot_deadline(timeout_ms)
+    dot_shutdown(move stream,mut poller,deadline_ns)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn dot_abort_conn(move poller: std.sys.Poller, move stream: tls.io.Stream)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    stream.close()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn dot_ensure_keepalive_option(mut q: Msg) {
+    if q.has_edns_option(EDNS0TCPKEEPALIVE) { return }
+    let .Some(oi) = q.opt_index() else { return }
+    let .Opt(existing) = q.additional[oi].data else { return }
+    let next_opts = existing.clone()
+    next_opts.push(.TcpKeepalive { timeout: 0 })
+    q.additional[oi].data = .Opt(next_opts)
+}
+
+priv fn dot_prepare_outbound_query(query: Msg, opts: DotClientOptions) -> Msg {
+    let q = query.clone()
+    if !opts.request_keepalive && opts.pad_block_size == 0 { return q }
+    if q.opt_index().is_none() { q.set_edns(1232, false) }
+    if opts.request_keepalive { dot_ensure_keepalive_option(mut q) }
+    if opts.pad_block_size > 0 && (try q.pad_to_block(opts.pad_block_size)).is_err() {
+        return q
+    }
+    q
+}
+
+priv fn dot_extract_keepalive(reply: Msg) -> Option<u16> {
+    let .Some(oi) = reply.opt_index() else { return .None }
+    let .Opt(opts) = reply.additional[oi].data else { return .None }
+    for o in opts {
+        if o is .TcpKeepalive { timeout } && timeout > 0 {
+            return .Some(timeout)
+        }
+    }
+    .None
+}
+
+priv fn dot_pack_frames(queries: [Msg], opts: DotClientOptions) -> (Vec<Msg>, std.bytes.Bytes) fails { TransportError } {
+    let prepared: Vec<Msg> = Vec.with_capacity(queries.len())
+    let frames = std.bytes.Bytes.new()
+    for q in queries {
+        let pq = dot_prepare_outbound_query(q,opts)
+        let wire = pq.pack() catch { e => fail .Wire(e) }
+        if wire.is_empty() || wire.len() > 65535 { fail .Wire(.TooLarge) }
+        frames.push_u16_be(wire.len().to_u16())
+        frames.push_bytes(wire.view_of())
+        prepared.push(pq)
+    }
+    (prepared, frames)
+}
+
+priv fn dot_take_buffered_reply(mut rx_buf: std.bytes.Bytes) -> Option<Msg> fails { TransportError } {
+    let .Some(total) = dot_frame_total(rx_buf.view_of())? else { return .None }
+    let reply = unpack(rx_buf.view_of()[2..total]) catch { e => fail .Wire(e) }
+    rx_buf.consume(total)
+    .Some(reply)
+}
+
+priv fn dot_read_next_msg(
+    move stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut rx_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Msg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    loop (cur: tls.io.Stream = stream) {
+        let live = dot_stream_live(cur,deadline_ns)?
+        let buffered = dot_take_buffered_reply(mut rx_buf) catch { e => { live.close(); fail e } }
+        if buffered is .Some(reply) { return (live, reply) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = live.read(mut rx_buf)
+        match flow {
+            .Moved { .. } => continue(next)
+            .Blocked => continue(dot_read_wait(next,mut poller,deadline_ns)?)
+            .Ended => { next.close(); fail .Protocol { detail: "DoT stream closed before reply completed" } }
+            .Failed { error } => { next.close(); fail .Tls { detail: "$error" } }
+        }
+    }
+}
+
+priv fn match_pipelined_slot(prepared: [Msg], slots: [Option<Msg>], reply: Msg) -> u64 fails { TransportError } {
+    for i in 0..prepared.len() {
+        if slots[i].is_none() && response_matches(prepared[i],reply) {
+            return i
+        }
+    }
+    fail .Mismatch
+}
+
+priv fn dot_collect_pipelined_replies(
+    move cur_stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut rx_buf: std.bytes.Bytes,
+    prepared: [Msg],
+    deadline_ns: u64,
+    init_ka: Option<u16>,
+) -> (tls.io.Stream, Vec<Msg>, Option<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let slots: Vec<Option<Msg>> = Vec.filled(prepared.len(), .None)
+    let ka = init_ka
+    let live = loop (idx_s: (u64, tls.io.Stream) = (0, cur_stream)) {
+        let (done_n, s) = idx_s
+        if done_n >= prepared.len() { break s }
+        let (s2, reply) = dot_read_next_msg(s,mut poller,mut rx_buf,deadline_ns)?
+        if dot_extract_keepalive(reply) is .Some(t) { ka = .Some(t) }
+        let slot_idx = match_pipelined_slot(prepared,slots.view_of(),reply) catch {
+            e => { s2.close(); fail e }
+        }
+        slots[slot_idx] = .Some(reply)
+        continue((done_n + 1, s2))
+    }
+    let out: Vec<Msg> = Vec.with_capacity(prepared.len())
+    for item in slots {
+        if item is .Some(m) { out.push(m.clone()) }
+    }
+    (live, out, ka)
+}
+
+/// Send a batch of pipelined queries on one persistent TLS 1.3 [[DotClientConn]]
+/// and match replies back to each caller slot in original order even when the
+/// server answers out of order (RFC 7858 §3.3, RFC 7766 §6.2.1.1).
+pub fn DotClientConn.exchange_pipelined(
+    move conn: DotClientConn,
+    queries: [Msg],
+    opts: DotClientOptions,
+) -> (DotClientConn, Vec<Msg>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let DotClientConn { poller, stream, rx_buf, server_keepalive_100ms, queries_sent } = move conn
+    if queries.is_empty() {
+        return (DotClientConn { poller, stream, rx_buf, server_keepalive_100ms, queries_sent }, [])
+    }
+    let (prepared, frames) = dot_pack_frames(queries,opts) catch {
+        e => { dot_abort_conn(move poller,move stream); fail e }
+    }
+    let deadline_ns = dot_deadline(opts.timeout_ms)
+    let written = dot_write_all(stream,mut poller,deadline_ns,frames.view_of()) catch {
+        e => { std.sys.Poll.close(mut poller) ?? (); fail e }
+    }
+    let flushed = dot_flush_stream(written,mut poller,deadline_ns) catch {
+        e => { std.sys.Poll.close(mut poller) ?? (); fail e }
+    }
+    let (live, out, ka) = dot_collect_pipelined_replies(flushed,mut poller,mut rx_buf,prepared.view_of(),deadline_ns,server_keepalive_100ms) catch {
+        e => { std.sys.Poll.close(mut poller) ?? (); fail e }
+    }
+    let next_conn = DotClientConn {
+        poller,
+        stream: live,
+        rx_buf,
+        server_keepalive_100ms: ka,
+        queries_sent: queries_sent + queries.len(),
+    }
+    (next_conn, out)
+}
+
+/// Execute one DNS query on an already-open [[DotClientConn]], keeping the
+/// TLS 1.3 connection open for subsequent queries.
+pub fn DotClientConn.exchange(
+    move conn: DotClientConn,
+    query: Msg,
+    opts: DotClientOptions,
+) -> (DotClientConn, Msg)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { TransportError } {
+    let (next_conn, mut_vec) = conn.exchange_pipelined([query.clone()],opts)?
+    (next_conn, mut_vec[0].clone())
+}
+
+/// Endpoint parameters for RFC 8310 [[exchange_dot_with_profile]].
+pub struct DotProfileEndpoint {
+    pub profile: DotPrivacyProfile,
+    pub dot_addr: std.sys.SocketAddr,
+    pub plain_addr: std.sys.SocketAddr,
+    pub server_name: str,
+    pub config: Config,
+}
+
+/// Execute a DNS exchange according to an RFC 8310 [[DotPrivacyProfile]]:
+/// - `.Strict`: connects via TLS 1.3 to `ep.dot_addr` authenticated against `ep.server_name` & `roots`.
+/// - `.Opportunistic`: attempts TLS 1.3 to `ep.dot_addr` first, and on TLS/IO/Timeout failure
+///   falls back to cleartext DNS against `ep.plain_addr`.
+/// Returns `(reply, used_encrypted_tls)`.
+pub fn exchange_dot_with_profile(
+    ep: DotProfileEndpoint,
+    move roots: tls.TrustStore,
+    query: Msg,
+) -> (Msg, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    match ep.profile {
+        .Strict => {
+            let reply = exchange_dot(ep.dot_addr,ep.server_name,roots,query,ep.config.timeout_ms)?
+            (reply, true)
+        }
+        .Opportunistic => {
+            match (try exchange_dot(ep.dot_addr,ep.server_name,roots,query,ep.config.timeout_ms)) {
+                .Ok(reply) => (reply, true)
+                .Err(_) => {
+                    let ex = exchange_plain(ep.config,.Udp,ep.plain_addr,query)?
+                    (ex.message, false)
+                }
+            }
+        }
+    }
+}

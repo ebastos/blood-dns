@@ -1,0 +1,79 @@
+namespace dns
+
+priv fn hex_to_arr32(h: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(h)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+test "RFC 9180 Appendix A.1.1 official HPKE Base X25519 + HKDF-SHA256 + AES-128-GCM vector" {
+    let ikm_e = std.enc.hex_decode_vec("7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234")?
+    let ikm_r = std.enc.hex_decode_vec("6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037")?
+    let (sk_e, pk_e) = hpke_x25519_derive_keypair(ikm_e.view_of())?
+    let (sk_r, pk_r) = hpke_x25519_derive_keypair(ikm_r.view_of())?
+    assert std.enc.hex_str(sk_e[..]) == "52c4a758a802cd8b936eceea314432798d5baf2d7e9235dc084ab1b9cfa2f736"
+    assert std.enc.hex_str(pk_e[..]) == "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431"
+    assert std.enc.hex_str(sk_r[..]) == "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8"
+    assert std.enc.hex_str(pk_r[..]) == "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d"
+
+    let info = std.enc.hex_decode_vec("4f6465206f6e2061204772656369616e2055726e")?
+    let (enc, s_ctx) = hpke_setup_base_sender_with_ske(HPKE_AEAD_AES_128_GCM,pk_r,info.view_of(),sk_e)?
+    assert std.enc.hex_str(enc[..]) == "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431"
+    assert std.enc.hex_str(s_ctx.key.view_of()) == "4531685d41d65f03dc48f6b8302c05b0"
+    assert std.enc.hex_str(s_ctx.base_nonce[..]) == "56d890e5accaaf011cff4b7d"
+    assert std.enc.hex_str(s_ctx.exporter_secret[..]) == "45ff1c2e220db587171952c0592d5f5ebe103f1561a2614e38f2ffd47e99e3f8"
+
+    let pt0 = std.enc.hex_decode_vec("4265617574792069732074727574682c20747275746820626561757479")?
+    let aad0 = std.enc.hex_decode_vec("436f756e742d30")?
+    let ct0 = hpke_context_seal(mut s_ctx,aad0.view_of(),pt0.view_of())?
+    assert std.enc.hex_str(ct0.view_of()) == "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a"
+
+    let r_ctx = hpke_setup_base_recipient(HPKE_AEAD_AES_128_GCM,enc,sk_r,info.view_of())?
+    let opened0 = hpke_context_open(mut r_ctx,aad0.view_of(),ct0.view_of())?
+    assert opened0 == pt0
+
+    // Verify ChaCha20-Poly1305 AEAD mode as well
+    let (enc_c, sc_ctx) = hpke_setup_base_sender_with_ske(HPKE_AEAD_CHACHA20_POLY1305,pk_r,info.view_of(),sk_e)?
+    let rc_ctx = hpke_setup_base_recipient(HPKE_AEAD_CHACHA20_POLY1305,enc_c,sk_r,info.view_of())?
+    let c_ct = hpke_context_seal(mut sc_ctx,aad0.view_of(),pt0.view_of())?
+    let c_pt = hpke_context_open(mut rc_ctx,aad0.view_of(),c_ct.view_of())?
+    assert c_pt == pt0
+}
+
+test "RFC 9230 ODoH config serialization, query seal/open, response binding, and padding check" {
+    let ikm_target = hex_to_arr32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
+    let (target_sk, target_pk) = hpke_x25519_derive_keypair(ikm_target[..])?
+    let cfg = OdohKeyConfig {
+        kem_id: HPKE_KEM_X25519_HKDF_SHA256,
+        kdf_id: HPKE_KDF_HKDF_SHA256,
+        aead_id: HPKE_AEAD_AES_128_GCM,
+        public_key: target_pk,
+    }
+    let configs_wire = encode_odoh_configs([cfg])?
+    let parsed_cfgs = decode_odoh_configs(configs_wire.view_of())?
+    assert parsed_cfgs.len() == 1 && parsed_cfgs[0] == cfg
+
+    let q_wire: Vec<u8> = [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x00, 0x00, 0x01, 0x00, 0x01]
+    let eph_sk = hex_to_arr32("f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff")?
+    let (odoh_q_wire, client_qctx) = odoh_seal_query(cfg,q_wire.view_of(),32,eph_sk)?
+
+    let (target_got_q, target_qctx) = odoh_open_query(cfg,target_sk,odoh_q_wire.view_of())?
+    assert target_got_q == q_wire
+
+    let r_wire: Vec<u8> = [0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x00, 0x00, 0x01, 0x00, 0x01]
+    let r_nonce: Vec<u8> = Vec.filled(16, 0xaau8)
+    let odoh_r_wire = odoh_seal_response(target_qctx,r_wire.view_of(),64,r_nonce.view_of())?
+    let client_got_r = odoh_open_response(client_qctx,odoh_r_wire.view_of())?
+    assert client_got_r == r_wire
+
+    // Replay against a different query context MUST fail AEAD open!
+    let other_q: Vec<u8> = [0x00, 0x00, 0x01, 0x00]
+    let (_, other_qctx) = odoh_seal_query(cfg,other_q.view_of(),0,eph_sk)?
+    assert (try odoh_open_response(other_qctx,odoh_r_wire.view_of())).err() == .Some(.OpenFailed)
+
+    // Non-zero plaintext padding MUST fail decode_odoh_plaintext!
+    let bad_plain = encode_odoh_plaintext(other_q.view_of(),4)?
+    bad_plain[bad_plain.len() - 1] = 1
+    assert (try decode_odoh_plaintext(bad_plain.view_of())).err() == .Some(.NonZeroPadding)
+}

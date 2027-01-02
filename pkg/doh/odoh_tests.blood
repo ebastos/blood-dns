@@ -1,0 +1,85 @@
+namespace dns
+
+test "RFC 9230 ODoH proxy URL encoding, /.well-known/odohconfigs fetch, target HTTP handler, and OdohTransport" {
+    let url = build_odoh_proxy_url("https://proxy.example/odoh","target.example","/dns-query")
+    assert url == "https://proxy.example/odoh?targethost=target.example&targetpath=%2Fdns-query"
+
+    let ikm: [u8; 32] = [9u8; 32]
+    let (target_sk, target_pk) = hpke_x25519_derive_keypair(ikm[..])?
+    let key_cfg = OdohKeyConfig {
+        kem_id: HPKE_KEM_X25519_HKDF_SHA256,
+        kdf_id: HPKE_KDF_HKDF_SHA256,
+        aead_id: HPKE_AEAD_AES_128_GCM,
+        public_key: target_pk,
+    }
+    let configs_wire = encode_odoh_configs([key_cfg])?
+
+    // Pre-generate one deterministic encrypted ODoH query/response pair to test target HTTP handler + stub transport
+    let q0 = Msg.query(0,"example.org.",A)
+    let q0_wire = q0.pack()?
+    let eph_sk: [u8; 32] = [3u8; 32]
+    let (sealed_q, client_qctx) = odoh_seal_query(key_cfg,q0_wire.view_of(),16,eph_sk)?
+    let resp_nonce: Vec<u8> = Vec.filled(16, 0x55u8)
+
+    let target_http_resp = handle_odoh_target_http(
+        key_cfg,
+        target_sk,
+        DohHttpRequest {
+            method: "POST",
+            path_and_query: "/dns-query",
+            content_type: .Some(ODOH_MEDIA_TYPE),
+            accept: .Some(ODOH_MEDIA_TYPE),
+            body: sealed_q,
+        },
+        resp_nonce.view_of(),
+        32,
+        { q => {
+            let r = q.reply(NOERROR)
+            r.answer.push(RR { name: "example.org.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000244)) })
+            r
+        } },
+    )
+    assert target_http_resp.status == 200
+    assert target_http_resp.content_type == ODOH_MEDIA_TYPE
+    assert target_http_resp.cache_control == "no-store"
+
+    let opened_r_wire = odoh_open_response(client_qctx,target_http_resp.body.view_of())?
+    let opened_r = unpack(opened_r_wire.view_of())?
+    assert opened_r.addresses() == ["192.0.2.68"]
+
+    // Unknown key_id returns 401 Unauthorized per RFC 9230 §4.2
+    let wrong_ikm: [u8; 32] = [42u8; 32]
+    let (_, wrong_pk) = hpke_x25519_derive_keypair(wrong_ikm[..])?
+    let wrong_cfg = OdohKeyConfig {
+        kem_id: HPKE_KEM_X25519_HKDF_SHA256,
+        kdf_id: HPKE_KDF_HKDF_SHA256,
+        aead_id: HPKE_AEAD_AES_128_GCM,
+        public_key: wrong_pk,
+    }
+    let (wrong_q, _) = odoh_seal_query(wrong_cfg,q0_wire.view_of(),0,eph_sk)?
+    let unauth = handle_odoh_target_http(
+        key_cfg,
+        target_sk,
+        DohHttpRequest {
+            method: "POST",
+            path_and_query: "/dns-query",
+            content_type: .Some(ODOH_MEDIA_TYPE),
+            accept: .None,
+            body: wrong_q,
+        },
+        resp_nonce.view_of(),
+        0,
+        { q => q.reply(NOERROR) },
+    )
+    assert unauth.status == 401
+
+    // Test fetch_odoh_configs over http.Client.Stub
+    let h_cfg = http.ClientHeaders.new()
+    h_cfg.set("Content-Type",ODOH_MEDIA_TYPE)?
+    let cfg_route = http.StubRoute.ok(http.Method.Get,http.StubMatch.Exact { path: ODOH_WELL_KNOWN_PATH },200,move h_cfg,move configs_wire)
+    let stub = http.ClientStubConfig.empty().with_route(move cfg_route)
+    provide { http.Client.Stub(stub) } {
+        let fetched = fetch_odoh_configs("https://target.example/.well-known/odohconfigs",1000)?
+        assert fetched.len() == 1 && fetched[0] == key_cfg
+    }
+}

@@ -1,0 +1,136 @@
+namespace dns
+
+test "RFC 9250 DoQ stream framing, ID=0 enforcement, keepalive prohibition, and 0-RTT EDE 26" {
+    let q = Msg.query(0x9999,"example.org.",AAAA)
+    assert doq_is_0rtt_safe(q)
+    let frame = pack_doq_stream_msg(q)?
+    let (unpacked, used) = unpack_doq_stream_msg(frame.view_of())?
+    assert used == frame.len()
+    assert unpacked.id == 0
+    assert unpacked.question[0].name == "example.org."
+
+    // Non-zero ID on wire MUST fail with NonZeroMessageId -> DOQ_PROTOCOL_ERROR
+    let bad_id = frame.clone()
+    bad_id[2] = 0x12
+    bad_id[3] = 0x34
+    let err_id = (try unpack_doq_stream_msg(bad_id.view_of())).err()
+    assert err_id == .Some(.NonZeroMessageId(0x1234))
+    assert doq_error_code(.NonZeroMessageId(0x1234)) == DOQ_PROTOCOL_ERROR
+
+    // edns-tcp-keepalive option MUST be rejected per RFC 9250 §5.5.2
+    let q_ka = Msg.query(0,"example.org.",A)
+    q_ka.additional.push(RR {
+        name: ".",
+        class: 1232,
+        ttl: 0,
+        data: .Opt([.TcpKeepalive { timeout: 100 }]),
+    })
+    assert (try pack_doq_stream_msg(q_ka)).err() == .Some(.KeepaliveOptionForbidden)
+
+    // UPDATE is not 0-RTT safe and 0-RTT rejection emits EDE 26 Too Early
+    let upd = Msg { id: 7 }
+    upd.set_opcode(UPDATE)
+    upd.question = [Question { name: "example.org.", qtype: SOA }]
+    assert !doq_is_0rtt_safe(upd)
+    let rej = doq_reject_0rtt_too_early(upd)
+    assert rej.id == 0 && rej.rcode() == REFUSED
+    let .Some(oi) = rej.opt_index() else { assert false; return }
+    let .Opt(opts) = rej.additional[oi].data else { assert false; return }
+    assert opts.len() == 1 && opts[0] == .Ede { info_code: EDE_TOO_EARLY, extra_text: "Too Early" }
+}
+
+test "RFC 9953 DNS over CoAP (DoC) FETCH request and 2.05 Content Max-Age response round-trip" {
+    let q = Msg.query(42,"iot.example.org.",AAAA)
+    let tok: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+    let wire_req = pack_doc_fetch_query(q,"/dns-query{?dns}",tok.view_of(),0x1122)?
+    let req_coap = unpack_doc_coap(wire_req.view_of())?
+    assert req_coap.code == COAP_CODE_FETCH
+    assert req_coap.message_id == 0x1122
+    assert req_coap.token == tok
+    assert req_coap.uri_path == ["dns-query"]
+    assert req_coap.content_format == .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE)
+    assert req_coap.accept == .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE)
+    let inner_q = unpack(req_coap.payload.view_of())?
+    assert inner_q.id == 0 && inner_q.question[0].name == "iot.example.org."
+
+    let reply = inner_q.reply(NOERROR)
+    reply.answer.push(RR {
+        name: "iot.example.org.",
+        ttl: 180,
+        data: .A(std.sys.Ipv4Addr.from_bits(0xc0000237)),
+    })
+    let wire_resp = pack_doc_response(reply,tok.view_of(),0x1122)?
+    let resp_coap = unpack_doc_coap(wire_resp.view_of())?
+    assert resp_coap.code == COAP_CODE_CONTENT
+    assert resp_coap.max_age == .Some(180)
+    let inner_r = unpack(resp_coap.payload.view_of())?
+    assert inner_r.addresses() == ["192.0.2.55"]
+}
+
+test "RFC 9463 DNR / DDoD encrypted resolver discovery option round-trip and ipv4hint ban" {
+    let ip6 = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53])
+    let params: Vec<SvcParam> = [
+        .Alpn { ids: [std.bytes.of_str("h2"), std.bytes.of_str("doq")] },
+        .Port { port: 853 },
+        .DohPath { template: std.bytes.of_str("/dns-query{?dns}") },
+    ]
+    let inst = DnrInstance {
+        service_priority: 10,
+        adn: "dns.example.net.",
+        ipv4_addrs: [],
+        ipv6_addrs: [ip6],
+        svc_params: params.clone(),
+    }
+    let wire = encode_dnr_v6_option_data(inst)?
+    let parsed = decode_dnr_v6_option_data(wire.view_of())?
+    assert parsed.service_priority == 10
+    assert parsed.adn == "dns.example.net."
+    assert parsed.ipv6_addrs == [ip6]
+    assert parsed.svc_params == params
+
+    // ADN-only mode
+    let adn_only = DnrInstance {
+        service_priority: 20,
+        adn: "adn.example.net.",
+        ipv4_addrs: [],
+        ipv6_addrs: [],
+        svc_params: [],
+    }
+    let w2 = encode_dnr_v6_option_data(adn_only)?
+    let p2 = decode_dnr_v6_option_data(w2.view_of())?
+    assert p2.adn == "adn.example.net." && p2.ipv6_addrs.is_empty() && p2.svc_params.is_empty()
+
+    // ipv4hint inside DNR SvcParams MUST be rejected per RFC 9463 §3.1.6
+    let bad = DnrInstance {
+        service_priority: 1,
+        adn: "bad.example.net.",
+        ipv4_addrs: [],
+        ipv6_addrs: [ip6],
+        svc_params: [.Ipv4Hint { hints: [std.sys.Ipv4Addr.from_bits(0xc0000201)] }],
+    }
+    assert (try encode_dnr_v6_option_data(bad)).is_err()
+}
+
+test "RFC 6762 mDNS QU bit and RFC 6763 DNS-SD naming and TXT key=value codec" {
+    assert mdns_ipv4_socket_addr().port() == 5353
+    assert mdns_ipv6_socket_addr().port() == 5353
+    assert is_mdns_local_domain("printer.local.")
+    assert !is_mdns_local_domain("printer.example.org.")
+
+    let q0 = Question { name: "printer.local.", qtype: A, qclass: IN }
+    let q_qu = mdns_with_unicast_bit(q0,true)
+    assert mdns_question_wants_unicast(q_qu)
+    assert mdns_question_base_class(q_qu) == IN
+
+    let stype = dnssd_service_type_name("ipp","tcp","local")?
+    assert stype == "_ipp._tcp.local."
+    let sinst = dnssd_instance_name("Office.Laser","ipp","tcp","local")?
+    assert sinst == "Office\\.Laser._ipp._tcp.local."
+    assert dnssd_service_enum_name("local") == "_services._dns-sd._udp.local."
+
+    let encoded = encode_dnssd_txt_pairs([("txtvers", .Some("1")), ("paper", .None), ("empty", .Some(""))])?
+    assert encoded == ["txtvers=1", "paper", "empty="]
+    let with_dups: Vec<str> = ["txtvers=1", "", "=bad", "TXTVERS=2", "paper", "empty="]
+    let decoded = decode_dnssd_txt_pairs(with_dups.view_of())
+    assert decoded == [("txtvers", .Some("1")), ("paper", .None), ("empty", .Some(""))]
+}

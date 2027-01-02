@@ -1,0 +1,149 @@
+namespace dns
+
+// Tests for persistent DotClientConn session reuse, out-of-order pipelining,
+// RFC 7828 keepalive extraction, RFC 8467 query padding, and RFC 8310 Strict vs
+// Opportunistic privacy profiles.
+
+priv fn dot_pool_custom_server(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    max_queries: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    dot_pool_custom_serve(started,max_queries) catch { e => {
+        let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok()
+        dbg(e)
+        0
+    } }
+}
+
+priv fn dot_pool_reply_with_keepalive(q: Msg) -> Msg {
+    let r = q.reply(NOERROR)
+    if q.question.len() == 1 {
+        r.answer.push(RR {
+            name: q.question[0].name.clone(),
+            ttl: 60,
+            data: .A(std.sys.Ipv4Addr.from_bits(0xc0000209)),
+        })
+    }
+    r.additional.push(RR {
+        name: ".",
+        class: 1232,
+        ttl: 0,
+        data: .Opt([.TcpKeepalive { timeout: 150 }]),
+    })
+    r
+}
+
+priv fn dot_pool_custom_serve(
+    started: std.sync.Channel<std.sys.SocketAddr>,
+    max_queries: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError, TransportError } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(DOT_CERT_PEM),std.bytes.of_str(DOT_KEY_PEM),["dot.example"])?
+    let server_tls = tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["dot"] })?
+    defer tls.Tls.close_server(move server_tls)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    accept_dot_connection(listener,server_tls,5000,{ q => dot_pool_reply_with_keepalive(q) },max_queries)?
+}
+
+priv fn run_dot_pool_client(addr: std.sys.SocketAddr, move roots: tls.TrustStore) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
+    let conn0 = DotClientConn.connect(addr,"dot.example",roots,5000)?
+    let opts = DotClientOptions { timeout_ms: 5000, pad_block_size: 128, request_keepalive: true }
+    let (conn1, r1) = conn0.exchange(Msg.query(101,"one.example.org.",A),opts)?
+    let batch: Vec<Msg> = [
+        Msg.query(202,"two.example.org.",A),
+        Msg.query(303,"three.example.org.",A),
+        Msg.query(404,"four.example.org.",A),
+    ]
+    let (conn2, replies) = conn1.exchange_pipelined(batch.view_of(),opts)?
+    let ka = conn2.server_keepalive_100ms ?? 0
+    let total_sent = conn2.queries_sent
+    conn2.close(500)
+    "${r1.id}:${replies[0].id},${replies[1].id},${replies[2].id}:ka=${ka}:sent=${total_sent}"
+}
+
+test "DotClientConn reuses one TLS 1.3 connection for sequential and pipelined queries with keepalive and padding" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots = dot_roots()?
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let summary = ""
+        scope {
+            let srv = fork { dot_pool_custom_server(started,4) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got = match (try run_dot_pool_client(addr,roots)) {
+                .Ok(s) => s
+                .Err(e) => "err:${TransportError.to_string(e)}"
+            }
+            let srv_count = srv.join_ok()
+            summary = "${got}:srv=${srv_count}"
+        }
+        started.close_drain({ move _x => () })
+        summary
+    }
+    assert out == "101:202,303,404:ka=150:sent=4:srv=4"
+}
+
+priv fn plain_udp_once_server(started: std.sync.Channel<std.sys.SocketAddr>) -> u64
+    needs { std.sys.Net } {
+    let fd = match (try std.sys.bind_udp(std.sys.SocketAddr.localhost(0))) {
+        .Ok(f) => f
+        .Err(_) => { let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok(); return 0 }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    let served: Option<MsgAcceptAction> = try serve_udp_once(fd,{ q => {
+        let r = q.reply(NOERROR)
+        r.answer.push(RR { name: "example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000277)) })
+        r
+    } })
+    if served.is_some() { 1 } else { 0 }
+}
+
+test "RFC 8310 Strict fails hard on TLS mismatch while Opportunistic falls back cleanly to plain DNS" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let roots1 = dot_roots()?
+        let roots2 = dot_roots()?
+        let dot_ch = std.sync.Channel.new<std.sys.SocketAddr>(2)
+        let udp_ch = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let summary = ""
+        scope {
+            let t_dot = fork { dot_server(dot_ch,2) }
+            let t_udp = fork { plain_udp_once_server(udp_ch) }
+            let dot_addr = dot_ch.recv() ?? std.sys.SocketAddr.localhost(0)
+            let udp_addr = udp_ch.recv() ?? std.sys.SocketAddr.localhost(0)
+            let cfg = Config { timeout_ms: 3000, tcp_fallback: true }
+
+            let strict_ep = DotProfileEndpoint {
+                profile: .Strict,
+                dot_addr,
+                plain_addr: udp_addr,
+                server_name: "wrong.example",
+                config: cfg.clone(),
+            }
+            let strict_failed = (try exchange_dot_with_profile(strict_ep,roots1,Msg.query(11,"example.org.",A))).is_err()
+
+            let opp_ep = DotProfileEndpoint {
+                profile: .Opportunistic,
+                dot_addr,
+                plain_addr: udp_addr,
+                server_name: "wrong.example",
+                config: cfg,
+            }
+            let opp_got = match (try exchange_dot_with_profile(opp_ep,roots2,Msg.query(12,"example.org.",A))) {
+                .Ok((fb_msg, used_tls)) => "tls=${used_tls}:${std.text.join(fb_msg.addresses(),",")}"
+                .Err(e) => "err:${TransportError.to_string(e)}"
+            }
+            let _ = t_dot.join_ok()
+            let _ = t_udp.join_ok()
+            summary = "strict_err=${strict_failed}:${opp_got}"
+        }
+        dot_ch.close_drain({ move _x => () })
+        udp_ch.close_drain({ move _x => () })
+        summary
+    }
+    assert out == "strict_err=true:tls=false:192.0.2.119"
+}

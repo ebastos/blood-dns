@@ -1,0 +1,216 @@
+namespace dns
+
+// RFC 9230 Oblivious DNS over HTTPS (ODoH) HTTP client, proxy URL builder,
+// `/.well-known/odohconfigs` discovery, target HTTP endpoint handler, and
+// `OdohTransport` `QueryTransport` layer over Blood's `http` package.
+
+/// RFC 9230 §4 well-known URI path for publishing `ObliviousDoHConfigs`.
+pub const ODOH_WELL_KNOWN_PATH: str = "/.well-known/odohconfigs"
+
+priv fn is_rfc3986_unreserved_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_rfc3986_unreserved(b: u8) -> bool {
+    if is_rfc3986_unreserved_alnum(b) { return true }
+    b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn percent_encode_component(s: str) -> str {
+    let hex_digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_rfc3986_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digits.byte(((b >> 4) & 0x0f).to_u64()))
+            out.push_byte(hex_digits.byte((b & 0x0f).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Build an RFC 9230 §4.1 Oblivious Proxy request URI from `proxy_endpoint`,
+/// `target_host`, and `target_path` (`?targethost=...&targetpath=...`).
+pub fn build_odoh_proxy_url(proxy_endpoint: str, target_host: str, target_path: str) -> str {
+    let th = percent_encode_component(target_host)
+    let tp = percent_encode_component(target_path)
+    let sep = if proxy_endpoint.contains("?") { "&" } else { "?" }
+    "${proxy_endpoint}${sep}targethost=${th}&targetpath=${tp}"
+}
+
+priv fn is_odoh_media_type(ct: str) -> bool {
+    let semi = ct.find(";") ?? ct.len()
+    let media = ct[0..semi].trim()
+    std.text.eq_ignore_ascii_case(media,ODOH_MEDIA_TYPE)
+}
+
+/// Fetch and decode supported RFC 9230 `OdohKeyConfig` entries from an HTTPS
+/// `/.well-known/odohconfigs` endpoint via `http.Client`.
+pub fn fetch_odoh_configs(configs_url: str, timeout_ms: u32 = 5000) -> Vec<OdohKeyConfig>
+    needs { http.Client } fails { TransportError } {
+    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let req = http.ClientRequest.get(configs_url).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .Timeout
+        e => fail .Http { status: 0, detail: http.ClientError.describe(e) }
+    }
+    if !resp.is_ok() {
+        fail .Http { status: resp.status, detail: "ODoH config fetch returned HTTP error" }
+    }
+    decode_odoh_configs(resp.bytes()) catch {
+        _ => fail .Protocol { detail: "malformed ObliviousDoHConfigs payload" }
+    }
+}
+
+priv fn random_ephemeral_sk32() -> [u8; 32] needs { std.sys.Random } fails { TransportError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail .Random }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn build_odoh_post_request(url: str, move body: Vec<u8>, timeout_ms: u32) -> http.ClientRequest fails { TransportError } {
+    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let r0 = http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
+    let r1 = r0.with_header("Content-Type",ODOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "invalid ODoH Content-Type" } }
+    let r2 = r1.with_header("Accept",ODOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "invalid ODoH Accept" } }
+    // RFC 9230 §4.1: ODoH requests MUST carry Cache-Control: no-store
+    r2.with_header("Cache-Control","no-store") catch { _ => fail .Http { status: 0, detail: "invalid ODoH Cache-Control" } }
+}
+
+priv fn execute_odoh_http_call(url: str, move body: Vec<u8>, timeout_ms: u32) -> Vec<u8>
+    needs { http.Client } fails { TransportError } {
+    let req = build_odoh_post_request(url,move body,timeout_ms)?
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .Timeout
+        e => fail .Http { status: 0, detail: http.ClientError.describe(e) }
+    }
+    if !resp.is_ok() {
+        fail .Http { status: resp.status, detail: "ODoH proxy/target returned error status" }
+    }
+    if resp.header("content-type") is .Some(ct) {
+        if !is_odoh_media_type(ct) {
+            fail .Http { status: resp.status, detail: "unexpected ODoH Content-Type: $ct" }
+        }
+    }
+    resp.bytes().to_vec()
+}
+
+/// Execute one RFC 9230 Oblivious DoH exchange through `proxy_endpoint` toward
+/// `(target_host, target_path)` encrypted under `key_cfg`:
+/// - Zeros wire `ID = 0` before encryption and restores `query.id` on return.
+/// - Sends `Content-Type: application/oblivious-dns-message` and `Cache-Control: no-store`.
+/// - Verifies the target's HPKE-bound response and `response_matches`.
+pub fn exchange_odoh(
+    proxy_endpoint: str,
+    target_host: str,
+    target_path: str,
+    key_cfg: OdohKeyConfig,
+    query: Msg,
+    timeout_ms: u32 = 5000,
+) -> Msg needs { http.Client, std.sys.Random } fails { TransportError } {
+    let orig_id = query.id
+    let wire_query = query.clone()
+    wire_query.id = 0
+    let q_wire = wire_query.pack() catch { e => fail .Wire(e) }
+    let eph_sk = random_ephemeral_sk32()?
+    let (odoh_req_wire, qctx) = odoh_seal_query(key_cfg,q_wire.view_of(),0,eph_sk) catch {
+        _ => fail .Protocol { detail: "failed to HPKE-seal ODoH query" }
+    }
+    let url = build_odoh_proxy_url(proxy_endpoint,target_host,target_path)
+    let resp_bytes = execute_odoh_http_call(url,move odoh_req_wire,timeout_ms)?
+    let r_wire = odoh_open_response(qctx,resp_bytes.view_of()) catch {
+        _ => fail .Protocol { detail: "failed to open or authenticate ODoH response" }
+    }
+    let reply = unpack(r_wire.view_of()) catch { e => fail .Wire(e) }
+    if !response_matches(wire_query,reply) { fail .Mismatch }
+    if orig_id != 0 { reply.id = orig_id }
+    reply
+}
+
+/// [[QueryTransport]] layer over RFC 9230 Oblivious DoH.
+pub layer OdohTransport(
+    proxy_endpoint: str,
+    target_host: str,
+    target_path: str,
+    key_cfg: OdohKeyConfig,
+    timeout_ms: u32,
+): QueryTransport needs { http.Client, std.sys.Random } fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        exchange_odoh(proxy_endpoint,target_host,target_path,key_cfg,query,timeout_ms)?
+    }
+}
+
+priv fn odoh_http_err(status: u16, detail: str) -> DohHttpResponse {
+    DohHttpResponse {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        cache_control: "no-store",
+        body: std.bytes.of_str(detail),
+    }
+}
+
+priv fn validate_odoh_target_req(req: DohHttpRequest) -> Option<DohHttpResponse> {
+    if !std.text.eq_ignore_ascii_case(req.method,"POST") {
+        return .Some(odoh_http_err(405,"ODoH target requires POST"))
+    }
+    let ct_ok = match req.content_type {
+        .Some(ct) => is_odoh_media_type(ct)
+        .None => false
+    }
+    if !ct_ok {
+        return .Some(odoh_http_err(415,"Content-Type must be application/oblivious-dns-message"))
+    }
+    .None
+}
+
+priv fn decrypt_odoh_target_query(
+    cfg: OdohKeyConfig,
+    target_sk: [u8; 32],
+    body: [u8],
+) -> Result<(Msg, OdohClientQueryContext), DohHttpResponse> {
+    let (q_wire, qctx) = match (try odoh_open_query(cfg,target_sk,body)) {
+        .Ok(pair) => pair
+        .Err(.KeyIdMismatch) => return .Err(odoh_http_err(401,"unknown ODoH key_id"))
+        .Err(_) => return .Err(odoh_http_err(400,"invalid ODoH encrypted query"))
+    }
+    let query = unpack(q_wire.view_of()) catch {
+        _ => return .Err(odoh_http_err(400,"malformed inner DNS query"))
+    }
+    if query.is_response() { return .Err(odoh_http_err(400,"inner DNS message has QR=1")) }
+    .Ok((query, qctx.clone()))
+}
+
+/// Target-side RFC 9230 §4.2 ODoH HTTP `POST` handler:
+/// - Enforces `POST` (`405`) and `Content-Type: application/oblivious-dns-message` (`415`).
+/// - Returns `401 Unauthorized` on `KeyIdMismatch` (per RFC 9230 §4.2 so clients/proxies
+///   refresh `/.well-known/odohconfigs`) and `400 Bad Request` on HPKE decryption failure.
+/// - Runs `handler(query)`, seals the DNS response with `response_nonce`, and returns
+///   `200 OK` with `Content-Type: application/oblivious-dns-message` and `Cache-Control: no-store`.
+pub fn handle_odoh_target_http(
+    cfg: OdohKeyConfig,
+    target_sk: [u8; 32],
+    req: DohHttpRequest,
+    response_nonce: [u8],
+    response_padding: u16,
+    handler: Msg -> Msg,
+) -> DohHttpResponse {
+    if validate_odoh_target_req(req) is .Some(err_resp) { return err_resp }
+    let (query, qctx) = match decrypt_odoh_target_query(cfg,target_sk,req.body.view_of()) {
+        .Ok(pair) => pair
+        .Err(err_resp) => return err_resp
+    }
+    let reply = handler(query)
+    let .Ok(r_wire) = (try reply.pack()) else {
+        return odoh_http_err(500,"failed to pack inner DNS reply")
+    }
+    let .Ok(sealed) = (try odoh_seal_response(qctx,r_wire.view_of(),response_padding,response_nonce)) else {
+        return odoh_http_err(500,"failed to seal ODoH response")
+    }
+    DohHttpResponse { status: 200, content_type: ODOH_MEDIA_TYPE, cache_control: "no-store", body: sealed }
+}

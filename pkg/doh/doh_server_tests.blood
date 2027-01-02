@@ -1,0 +1,99 @@
+namespace dns
+
+test "RFC 6570 DoH URI template expansion and RFC 8484 §5.1 HTTP Cache-Control / Age freshness" {
+    let q = Msg.query(0,"example.org.",A)
+    let wire = q.pack()?
+    let get_url = expand_doh_uri_template("https://dns.example/dns-query{?dns}",.Get,wire.view_of())
+    assert get_url.starts_with("https://dns.example/dns-query?dns=")
+    let post_url = expand_doh_uri_template("https://dns.example/dns-query{?dns}",.Post,wire.view_of())
+    assert post_url == "https://dns.example/dns-query"
+
+    let r = q.reply(NOERROR)
+    r.answer.push(RR { name: "example.org.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) })
+    r.answer.push(RR { name: "example.org.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) })
+    let cc = doh_cache_control_header(r)
+    assert cc == "max-age=120"
+    assert parse_http_cache_freshness(.Some("public, max-age=120"),.Some("45")) == .Some(75)
+    assert parse_http_cache_freshness(.Some("max-age=30"),.Some("50")) == .Some(0)
+    assert parse_http_cache_freshness(.Some("no-store, max-age=120"),.None) == .None
+}
+
+priv fn doh_test_handler(req_q: Msg) -> Msg {
+    let rep = req_q.reply(NOERROR)
+    rep.answer.push(RR { name: "example.org.", ttl: 90, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000210)) })
+    rep
+}
+
+test "RFC 8484 server handler: GET, POST, 468-byte padding echo, and 400/405/413/415 status codes" {
+    let q = Msg.query(0,"example.org.",A)
+    q.set_edns(1232,false)
+    let _ = try q.pad_to_block(128)
+    let q_wire = q.pack()?
+    let get_path = expand_doh_uri_template("/dns-query{?dns}",.Get,q_wire.view_of())
+
+    // Valid GET with padded query -> 200 OK padded to 468 bytes with max-age=90
+    let get_resp = handle_doh_http_request(DohHttpRequest {
+        method: "GET",
+        path_and_query: get_path,
+        content_type: .None,
+        accept: .Some(DOH_MEDIA_TYPE),
+        body: [],
+    },{ m => doh_test_handler(m) })
+    assert get_resp.status == 200
+    assert get_resp.content_type == DOH_MEDIA_TYPE
+    assert get_resp.cache_control == "max-age=90"
+    assert get_resp.body.len() == 468
+    let parsed_get = unpack(get_resp.body.view_of())?
+    assert parsed_get.addresses() == ["192.0.2.16"]
+
+    // Valid POST
+    let post_resp = handle_doh_http_request(DohHttpRequest {
+        method: "POST",
+        path_and_query: "/dns-query",
+        content_type: .Some("application/dns-message"),
+        accept: .Some(DOH_MEDIA_TYPE),
+        body: q_wire.clone(),
+    },{ m => doh_test_handler(m) })
+    assert post_resp.status == 200 && post_resp.body.len() == 468
+
+    // 405 Method Not Allowed
+    let put_resp = handle_doh_http_request(DohHttpRequest {
+        method: "PUT",
+        path_and_query: "/dns-query",
+        content_type: .Some(DOH_MEDIA_TYPE),
+        accept: .None,
+        body: q_wire.clone(),
+    },{ m => doh_test_handler(m) })
+    assert put_resp.status == 405
+
+    // 415 Unsupported Media Type
+    let bad_ct = handle_doh_http_request(DohHttpRequest {
+        method: "POST",
+        path_and_query: "/dns-query",
+        content_type: .Some("application/json"),
+        accept: .None,
+        body: q_wire,
+    },{ m => doh_test_handler(m) })
+    assert bad_ct.status == 415
+
+    // 413 Payload Too Large (> 65535 bytes)
+    let huge = Vec.filled(65536, 0u8)
+    let too_big = handle_doh_http_request(DohHttpRequest {
+        method: "POST",
+        path_and_query: "/dns-query",
+        content_type: .Some(DOH_MEDIA_TYPE),
+        accept: .None,
+        body: huge,
+    },{ m => doh_test_handler(m) })
+    assert too_big.status == 413
+
+    // 400 Bad Request on malformed base64url
+    let bad_b64 = handle_doh_http_request(DohHttpRequest {
+        method: "GET",
+        path_and_query: "/dns-query?dns=***invalid***",
+        content_type: .None,
+        accept: .None,
+        body: [],
+    },{ m => doh_test_handler(m) })
+    assert bad_b64.status == 400
+}
