@@ -148,18 +148,38 @@ priv fn prp_model_remove(mut m: PrpModel, code: u16) -> bool {
     true
 }
 
-// Returns: 0 = error, 1 = inserted/replaced (true), 2 = rejected duplicate (false).
-priv fn prp_model_add(mut m: PrpModel, code: u16, raw_name: str, mr: u16, mt: u32, mk: u32) -> u8 {
-    if code < 65280 || code > 65534 { return 0 }
-    if mr == 0 || mt == 0 || mk == 0 { return 0 }
-    if raw_name.len() == 0 || raw_name.len() > 63 { return 0 }
-    let up = prp_ascii_upper(raw_name)
-    if !prp_valid_name_oracle(up) || prp_reserved_oracle(up) { return 0 }
-    if prp_model_code_for_name(m, up) is .Some(existing) && existing != code {
-        return 0
+priv struct PrpAddSpec {
+    code: u16,
+    raw_name: str,
+    max_rdata: u16,
+    max_text: u32,
+    max_tokens: u32,
+}
+
+priv fn prp_valid_bounds(spec: PrpAddSpec) -> bool {
+    spec.code >= 65280 && spec.code <= 65534 &&
+    spec.max_rdata != 0 && spec.max_text != 0 && spec.max_tokens != 0
+}
+
+priv fn prp_valid_raw_name(m: PrpModel, spec: PrpAddSpec, up: str) -> bool {
+    if spec.raw_name.len() == 0 || spec.raw_name.len() > 63 { return false }
+    if !prp_valid_name_oracle(up) || prp_reserved_oracle(up) { return false }
+    match prp_model_code_for_name(m, up) {
+        .Some(existing) => existing == spec.code,
+        .None => true,
     }
-    let entry = PrpModelEntry { code, name: up, max_rdata: mr, max_text: mt, max_tokens: mk }
-    match prp_model_index(m, code) {
+}
+
+// Returns: 0 = error, 1 = inserted/replaced (true), 2 = rejected duplicate (false).
+priv fn prp_model_add(mut m: PrpModel, spec: PrpAddSpec) -> u8 {
+    if !prp_valid_bounds(spec) { return 0 }
+    let up = prp_ascii_upper(spec.raw_name)
+    if !prp_valid_raw_name(m, spec, up) { return 0 }
+    let entry = PrpModelEntry {
+        code: spec.code, name: up,
+        max_rdata: spec.max_rdata, max_text: spec.max_text, max_tokens: spec.max_tokens,
+    }
+    match prp_model_index(m, spec.code) {
         .Some(i) => match m.duplicate {
             .Reject => 2,
             .Replace => {
@@ -223,68 +243,70 @@ priv fn prp_assert_full_sync(reg: PrivateRegistry, m: PrpModel, mut t: std.Tape)
     }
 }
 
-priv fn prp_gen_name(mut t: std.Tape, bucket: u64, seq: u64) -> str {
-    let prefixes: Vec<str> = ["PRE", "ALPHA", "BETA", "PQ", "K"]
-    let suffixes: Vec<str> = ["", "X", "END", "-TAIL", "09"]
+priv fn prp_prefixes() -> Vec<str> { ["PRE", "ALPHA", "BETA", "PQ", "K"] }
+
+priv fn prp_suffixes() -> Vec<str> { ["", "X", "END", "-TAIL", "09"] }
+
+priv fn prp_pad_or_trim(base: str, target: u64, fill_a: str, fill_b: str, mut t: std.Tape) -> str {
+    if base.len() >= target {
+        base[0..target].clone()
+    } else {
+        let fill = if t.bool() { fill_a } else { fill_b }
+        "${base}${fill.repeat(target - base.len())}"
+    }
+}
+
+priv fn prp_gen_short(mut t: std.Tape, seq: u64) -> str {
     let pool_short: Vec<str> = ["A", "Z9", "P-1", "ALPH", "BETA", "PREX"]
+    if t.pick(3) == 0 {
+        pool_short[t.pick(pool_short.len())].clone()
+    } else {
+        let len = 1 + t.pick(6)
+        prp_pad_or_trim("S${seq}", len, "Z", "-", mut t)
+    }
+}
+
+priv fn prp_gen_seam(mut t: std.Tape, seq: u64) -> str {
+    let lens: [u64; 5] = [7, 8, 15, 16, 17]
+    let target = lens[t.pick(5)]
+    prp_pad_or_trim("W${seq}-", target, "M", "5", mut t)
+}
+
+priv fn prp_gen_long(mut t: std.Tape, seq: u64) -> str {
+    let prefixes = prp_prefixes()
+    let suffixes = prp_suffixes()
+    let target = 9 + t.pick(55)
+    let p = prefixes[t.pick(prefixes.len())]
+    let sf = suffixes[t.pick(suffixes.len())]
+    prp_pad_or_trim("${p}${seq}${sf}", target, "Q", "-", mut t)
+}
+
+priv fn prp_gen_collision(mut t: std.Tape) -> str {
+    let prefixes = prp_prefixes()
+    let suffixes = prp_suffixes()
+    let p = prefixes[t.pick(prefixes.len())]
+    let sf = suffixes[t.pick(suffixes.len())]
+    let mids: Vec<str> = ["", "A", "1", "-", "AA", "123", "MID-7", "MIDDLE-SEAM"]
+    "${p}${mids[t.pick(mids.len())]}${sf}"
+}
+
+priv fn prp_gen_invalid(mut t: std.Tape) -> str {
+    let bad: Vec<str> = [
+        "", "1BAD", "-BAD", "A_B", "A B", "A.B", "A/B", "A\x00B",
+        "A", "AAAA", "MX", "TXT", "IN", "CH", "CS", "HS", "NONE", "ANY",
+        "TYPE1", "TYPE65280", "CLASS1", "class99",
+        "X".repeat(64), "SL\x0dG", "SLAGé", "ſLAG", "ＳＬＡＧ", "SLАG",
+    ]
+    bad[t.pick(bad.len())].clone()
+}
+
+priv fn prp_gen_name(mut t: std.Tape, bucket: u64, seq: u64) -> str {
     match bucket {
-        // Short names (1..6 bytes -> inline slot word).
-        0 => {
-            if t.pick(3) == 0 {
-                pool_short[t.pick(pool_short.len())].clone()
-            } else {
-                let len = 1 + t.pick(6)
-                let base = "S${seq}"
-                if base.len() >= len {
-                    base[0..len].clone()
-                } else {
-                    let pad = if t.bool() { "Z" } else { "-" }
-                    "${base}${pad.repeat(len - base.len())}"
-                }
-            }
-        }
-        // Word-seam lengths: 7, 8, 15, 16, 17 bytes.
-        1 => {
-            let lens: [u64; 5] = [7, 8, 15, 16, 17]
-            let target = lens[t.pick(5)]
-            let head = "W${seq}-"
-            if head.len() >= target {
-                head[0..target].clone()
-            } else {
-                let fill = if t.bool() { "M" } else { "5" }
-                "${head}${fill.repeat(target - head.len())}"
-            }
-        }
-        // Long names (9..63 bytes -> 47-bit hash-tag slots).
-        2 => {
-            let target = 9 + t.pick(55)
-            let p = prefixes[t.pick(prefixes.len())]
-            let sf = suffixes[t.pick(suffixes.len())]
-            let core = "${p}${seq}${sf}"
-            if core.len() >= target {
-                core[0..target].clone()
-            } else {
-                let fill = if t.bool() { "Q" } else { "-" }
-                "${core}${fill.repeat(target - core.len())}"
-            }
-        }
-        // Shared prefix/suffix collisions across short/seam/long.
-        3 => {
-            let p = prefixes[t.pick(prefixes.len())]
-            let sf = suffixes[t.pick(suffixes.len())]
-            let mids: Vec<str> = ["", "A", "1", "-", "AA", "123", "MID-7", "MIDDLE-SEAM"]
-            "${p}${mids[t.pick(mids.len())]}${sf}"
-        }
-        // Invalid or reserved names.
-        _ => {
-            let bad: Vec<str> = [
-                "", "1BAD", "-BAD", "A_B", "A B", "A.B", "A/B", "A\x00B",
-                "A", "AAAA", "MX", "TXT", "IN", "CH", "CS", "HS", "NONE", "ANY",
-                "TYPE1", "TYPE65280", "CLASS1", "class99",
-                "X".repeat(64), "SL\x0dG", "SLAGé", "ſLAG", "ＳＬＡＧ", "SLАG",
-            ]
-            bad[t.pick(bad.len())].clone()
-        }
+        0 => prp_gen_short(mut t, seq),      // Short names (1..6 bytes -> inline slot word).
+        1 => prp_gen_seam(mut t, seq),       // Word-seam lengths: 7, 8, 15, 16, 17 bytes.
+        2 => prp_gen_long(mut t, seq),       // Long names (9..63 bytes -> 47-bit hash-tag slots).
+        3 => prp_gen_collision(mut t),       // Shared prefix/suffix collisions across short/seam/long.
+        _ => prp_gen_invalid(mut t),         // Invalid or reserved names.
     }
 }
 
@@ -303,210 +325,263 @@ priv struct PrpStats {
     max_live: u64,
 }
 
+priv struct PrpCtx {
+    reg: PrivateRegistry,
+    model: PrpModel,
+    stats: PrpStats,
+}
+
+@derive(Copy)
+priv struct PrpBefore {
+    cap: u64,
+    live: u64,
+    used: u64,
+    tombs: u64,
+}
+
+priv fn prp_is_seam_len(n: u64) -> bool {
+    n == 7 || n == 8 || n == 15 || n == 16 || n == 17
+}
+
+priv fn prp_draw_bounds(mut t: std.Tape) -> (u16, u32, u32) {
+    let mr = (1 + t.pick(64)).to_u16()
+    let mt = (1 + t.pick(128)).to_u32()
+    let mk = (1 + t.pick(16)).to_u32()
+    (mr, mt, mk)
+}
+
+priv fn prp_pick_bad_code(mut t: std.Tape) -> u16 {
+    let bad_codes: [u16; 4] = [0, 1, 65279, 65535]
+    bad_codes[t.pick(4)]
+}
+
+priv fn prp_classify_op_roll(r: u64) -> u64 {
+    let cutoffs: [u64; 6] = [42, 60, 76, 85, 90, 95]
+    for i in 0..6 {
+        if r < cutoffs[i] { return i }
+    }
+    6
+}
+
+// Ensure deterministic reachability of growth, short, seam, long,
+// replacements, tombstones, and invalid names while keeping the
+// sequence tape-driven across 50..120 steps.
+priv fn prp_pick_op(step: u64, mut t: std.Tape) -> u64 {
+    if step < 10 { return 0 } // initial adds across short/seam/long to trigger cap growth
+    let fixed: [u64; 6] = [1, 0, 3, 4, 5, 6]
+    if step < 16 { return fixed[step - 10] }
+    prp_classify_op_roll(t.pick(100))
+}
+
+priv fn prp_add_bucket(step: u64, mut t: std.Tape) -> u64 {
+    if step < 9 { return step / 3 }
+    t.pick(4)
+}
+
+priv fn prp_is_tombstone_reuse(reg: PrivateRegistry, before: PrpBefore) -> bool {
+    reg.slots.len() == before.cap && reg.used == before.used && reg.live == before.live + 1 && before.tombs > 0
+}
+
+priv fn prp_tally_add_result(mut ctx: PrpCtx, got_res: Result<bool, Error>, want: u8) -> bool {
+    match (got_res, want) {
+        (.Ok(true), 1) => true,
+        (.Ok(false), 2) => { ctx.stats.rejected_dups += 1; false }
+        (.Err(_), 0) => { ctx.stats.invalid_rejected += 1; false }
+        _ => { assert false; false }
+    }
+}
+
+priv fn prp_apply_add(mut ctx: PrpCtx, spec: PrpAddSpec) -> (Result<bool, Error>, u8) {
+    let want = prp_model_add(mut ctx.model, spec)
+    let codec = prp_make_codec(spec.raw_name, spec.max_rdata, spec.max_text, spec.max_tokens)
+    let got_res = try ctx.reg.add(spec.code, codec)
+    (got_res, want)
+}
+
+priv fn prp_op_add(mut ctx: PrpCtx, step: u64, before: PrpBefore, mut t: std.Tape) {
+    let bucket = prp_add_bucket(step, mut t)
+    let raw_code: u16 = if step < 10 { (65280 + step).to_u16() } else { (65280 + t.pick(40)).to_u16() }
+    let name = prp_case_perm(prp_gen_name(mut t, bucket, step), mut t)
+    let (mr, mt, mk) = prp_draw_bounds(mut t)
+    let spec = PrpAddSpec { code: raw_code, raw_name: name.clone(), max_rdata: mr, max_text: mt, max_tokens: mk }
+    let (got_res, want) = prp_apply_add(mut ctx, spec)
+    if prp_tally_add_result(mut ctx, got_res, want) && prp_is_tombstone_reuse(ctx.reg, before) {
+        ctx.stats.tombstone_reuses += 1
+    }
+    prp_assert_entry_eq(ctx.reg, ctx.model, raw_code)
+    let q = prp_case_perm(name, mut t)
+    assert ctx.reg.code_for_name(q) == prp_model_code_for_name(ctx.model, q)
+}
+
+priv fn prp_op_remove(mut ctx: PrpCtx, step: u64, mut t: std.Tape) {
+    let code: u16 = if ctx.model.entries.len() > 0 && (step == 10 || t.pick(3) < 2) {
+        ctx.model.entries[t.pick(ctx.model.entries.len())].code
+    } else if t.pick(5) == 0 {
+        prp_pick_bad_code(mut t)
+    } else {
+        (65280 + t.pick(255)).to_u16()
+    }
+    let old_name = match prp_model_codec(ctx.model, code) {
+        .Some(e) => e.name,
+        .None => "",
+    }
+    let want = prp_model_remove(mut ctx.model, code)
+    let got = ctx.reg.remove(code)
+    assert got == want
+    prp_assert_entry_eq(ctx.reg, ctx.model, code)
+    if !old_name.is_empty() {
+        assert ctx.reg.code_for_name(old_name).is_none()
+        assert ctx.reg.code_for_name(prp_ascii_lower(old_name)).is_none()
+    }
+}
+
+priv fn prp_tally_lookup_hit(mut stats: PrpStats, e: PrpModelEntry, q: str) {
+    if q != e.name { stats.case_perm_hits += 1 }
+    if e.name.len() <= 6 {
+        stats.short_hits += 1
+    } else {
+        stats.long_hits += 1
+        if prp_is_seam_len(e.name.len()) { stats.seam_hits += 1 }
+    }
+}
+
+priv fn prp_op_lookup(mut ctx: PrpCtx, step: u64, mut t: std.Tape) {
+    if ctx.model.entries.len() == 0 {
+        let miss = prp_gen_name(mut t, t.pick(4), step)
+        assert ctx.reg.code_for_name(miss) == prp_model_code_for_name(ctx.model, miss)
+        return
+    }
+    let e = ctx.model.entries[t.pick(ctx.model.entries.len())].clone()
+    let q = prp_case_perm(e.name, mut t)
+    assert ctx.reg.code_for_name(q) == .Some(e.code)
+    assert ctx.reg.code_for_name(e.name) == .Some(e.code)
+    assert ctx.reg.code_for_name(prp_ascii_lower(e.name)) == .Some(e.code)
+    prp_tally_lookup_hit(mut ctx.stats, e, q)
+    // Boundary miss: truncate or append a char.
+    let miss1 = "${e.name}Z"
+    assert ctx.reg.code_for_name(miss1) == prp_model_code_for_name(ctx.model, miss1)
+    if e.name.len() > 1 {
+        let miss2 = e.name[0..e.name.len() - 1]
+        assert ctx.reg.code_for_name(miss2) == prp_model_code_for_name(ctx.model, miss2)
+    }
+}
+
+priv fn prp_op_dup_add(mut ctx: PrpCtx, step: u64, same_name: bool, mut t: std.Tape) {
+    if ctx.model.entries.len() == 0 { return }
+    let target = ctx.model.entries[t.pick(ctx.model.entries.len())].clone()
+    let raw_name = if same_name { target.name.clone() } else { prp_gen_name(mut t, t.pick(4), step + 500) }
+    let name = prp_case_perm(raw_name, mut t)
+    let (mr, mt, mk) = prp_draw_bounds(mut t)
+    let spec = PrpAddSpec { code: target.code, raw_name: name.clone(), max_rdata: mr, max_text: mt, max_tokens: mk }
+    let (got_res, want) = prp_apply_add(mut ctx, spec)
+    if prp_tally_add_result(mut ctx, got_res, want) {
+        ctx.stats.replacements += 1
+        if same_name { ctx.stats.same_name_replaces += 1 }
+        if prp_ascii_upper(name) != target.name {
+            assert ctx.reg.code_for_name(target.name).is_none()
+        }
+    }
+    prp_assert_entry_eq(ctx.reg, ctx.model, target.code)
+    assert ctx.reg.code_for_name(name) == prp_model_code_for_name(ctx.model, name)
+}
+
+priv fn prp_draw_zero_bound_spec(step: u64, mut t: std.Tape) -> PrpAddSpec {
+    let code = (65280 + t.pick(255)).to_u16()
+    let mt: u32 = if t.bool() { 0 } else { 16 }
+    let mk: u32 = if mt != 0 { 0 } else { 4 }
+    PrpAddSpec { code, raw_name: "INV${step}", max_rdata: 4, max_text: mt, max_tokens: mk }
+}
+
+priv fn prp_draw_invalid_spec(step: u64, mut t: std.Tape) -> PrpAddSpec {
+    let sub = t.pick(4)
+    if sub == 0 {
+        return PrpAddSpec { code: prp_pick_bad_code(mut t), raw_name: "INV${step}", max_rdata: 4, max_text: 16, max_tokens: 4 }
+    }
+    if sub == 3 { return prp_draw_zero_bound_spec(step, mut t) }
+    let code = (65280 + t.pick(255)).to_u16()
+    let name = if sub == 1 { prp_gen_name(mut t, 4, step) } else { "INV${step}" }
+    let mr: u16 = if sub == 2 { 0 } else { 4 }
+    PrpAddSpec { code, raw_name: name, max_rdata: mr, max_text: 16, max_tokens: 4 }
+}
+
+priv fn prp_op_invalid_add(mut ctx: PrpCtx, step: u64, mut t: std.Tape) {
+    let spec = prp_draw_invalid_spec(step, mut t)
+    let code = spec.code
+    let (got_res, want) = prp_apply_add(mut ctx, spec)
+    let _ = prp_tally_add_result(mut ctx, got_res, want)
+    prp_assert_entry_eq(ctx.reg, ctx.model, code)
+}
+
+priv fn prp_op_nonascii_probe(mut ctx: PrpCtx, mut t: std.Tape) {
+    let nonascii_probes: Vec<str> = ["ſ", "ı", "é", "ß", "Ｓ", "А"]
+    let tok = nonascii_probes[t.pick(nonascii_probes.len())]
+    let probe = if ctx.model.entries.len() > 0 {
+        let e = ctx.model.entries[t.pick(ctx.model.entries.len())].clone()
+        if e.name.len() > 1 && t.bool() {
+            "${tok}${e.name[1..e.name.len()]}"
+        } else {
+            "${e.name}${tok}"
+        }
+    } else {
+        "SLAG${tok}"
+    }
+    assert (try ctx.reg.add(65534, prp_make_codec(probe, 4, 16, 4))).is_err()
+    assert ctx.reg.code_for_name(probe) == prp_model_code_for_name(ctx.model, probe)
+    ctx.stats.nonascii_misses += 1
+}
+
+priv fn prp_record_step_stats(mut ctx: PrpCtx, live_before: u64, prev_tombs: u64) -> u64 {
+    let cur_cap = ctx.reg.slots.len()
+    if cur_cap > ctx.stats.max_cap { ctx.stats.max_cap = cur_cap }
+    if ctx.reg.live > ctx.stats.max_live { ctx.stats.max_live = ctx.reg.live }
+    let cur_tombs = prp_count_tombstones(ctx.reg)
+    if cur_tombs < prev_tombs && ctx.reg.live >= live_before {
+        ctx.stats.tombstone_reuses += 1
+    }
+    cur_tombs
+}
+
+priv fn prp_dispatch_op(mut ctx: PrpCtx, op: u64, step: u64, before: PrpBefore, mut t: std.Tape) {
+    match op {
+        0 => prp_op_add(mut ctx, step, before, mut t),
+        1 => prp_op_remove(mut ctx, step, mut t),
+        2 => prp_op_lookup(mut ctx, step, mut t),
+        3 => prp_op_dup_add(mut ctx, step, false, mut t),
+        4 => prp_op_dup_add(mut ctx, step, true, mut t),
+        5 => prp_op_invalid_add(mut ctx, step, mut t),
+        _ => prp_op_nonascii_probe(mut ctx, mut t),
+    }
+}
+
 priv fn prp_run_policy(policy: PrivateDuplicate, mut t: std.Tape) -> PrpStats {
-    let reg = PrivateRegistry.new(policy)
-    let model = PrpModel { duplicate: policy, entries: [] }
-    let stats = PrpStats {
-        short_hits: 0, seam_hits: 0, long_hits: 0, replacements: 0,
-        same_name_replaces: 0, rejected_dups: 0, tombstone_reuses: 0,
-        invalid_rejected: 0, nonascii_misses: 0, case_perm_hits: 0,
-        max_cap: 0, max_live: 0,
+    let ctx = PrpCtx {
+        reg: PrivateRegistry.new(policy),
+        model: PrpModel { duplicate: policy, entries: [] },
+        stats: PrpStats {
+            short_hits: 0, seam_hits: 0, long_hits: 0, replacements: 0,
+            same_name_replaces: 0, rejected_dups: 0, tombstone_reuses: 0,
+            invalid_rejected: 0, nonascii_misses: 0, case_perm_hits: 0,
+            max_cap: 0, max_live: 0,
+        },
     }
     let total_ops = 50 + t.pick(71)
-    let nonascii_probes: Vec<str> = ["ſ", "ı", "é", "ß", "Ｓ", "А"]
     let prev_tombs: u64 = 0
 
     for step in 0..total_ops {
-        let cap_before = reg.slots.len()
-        let live_before = reg.live
-        let used_before = reg.used
-        let tombs_before = prp_count_tombstones(reg)
-
-        // Ensure deterministic reachability of growth, short, seam, long,
-        // replacements, tombstones, and invalid names while keeping the
-        // sequence tape-driven across 50..120 steps.
-        let op: u64 = if step < 10 {
-            0 // initial adds across short/seam/long to trigger cap growth
-        } else if step == 10 {
-            1 // remove to plant a tombstone
-        } else if step == 11 {
-            0 // add new name to reuse tombstone or churn
-        } else if step == 12 {
-            3 // duplicate code (tests .Reject or .Replace)
-        } else if step == 13 {
-            4 // same-name duplicate code
-        } else if step == 14 {
-            5 // invalid/reserved add
-        } else if step == 15 {
-            6 // non-ASCII probe
-        } else {
-            let r = t.pick(100)
-            if r < 42 { 0 }       // add (new or existing)
-            else if r < 60 { 1 }  // remove
-            else if r < 76 { 2 }  // lookup / case-perm probe
-            else if r < 85 { 3 }  // duplicate-code add (new name)
-            else if r < 90 { 4 }  // same-name duplicate-code add
-            else if r < 95 { 5 }  // invalid/reserved/zero-bound add
-            else { 6 }            // non-ASCII & boundary miss probe
+        let before = PrpBefore {
+            cap: ctx.reg.slots.len(),
+            live: ctx.reg.live,
+            used: ctx.reg.used,
+            tombs: prp_count_tombstones(ctx.reg),
         }
-
-        if op == 0 {
-            let bucket: u64 = if step < 3 { 0 } else if step < 6 { 1 } else if step < 9 { 2 } else { t.pick(4) }
-            let raw_code: u16 = if step < 10 {
-                (65280 + step).to_u16()
-            } else {
-                (65280 + t.pick(40)).to_u16()
-            }
-            let raw_name = prp_gen_name(mut t, bucket, step)
-            let name = prp_case_perm(raw_name, mut t)
-            let mr = (1 + t.pick(64)).to_u16()
-            let mt = (1 + t.pick(128)).to_u32()
-            let mk = (1 + t.pick(16)).to_u32()
-            let want = prp_model_add(mut model, raw_code, name, mr, mt, mk)
-            let got_res = try reg.add(raw_code, prp_make_codec(name, mr, mt, mk))
-            match (got_res, want) {
-                (.Ok(true), 1) => {
-                    if reg.slots.len() == cap_before && reg.used == used_before && reg.live == live_before + 1 && tombs_before > 0 {
-                        stats.tombstone_reuses += 1
-                    }
-                }
-                (.Ok(false), 2) => stats.rejected_dups += 1,
-                (.Err(_), 0) => stats.invalid_rejected += 1,
-                _ => assert false,
-            }
-            prp_assert_entry_eq(reg, model, raw_code)
-            let q = prp_case_perm(name, mut t)
-            assert reg.code_for_name(q) == prp_model_code_for_name(model, q)
-        } else if op == 1 {
-            let code: u16 = if model.entries.len() > 0 && (step == 10 || t.pick(3) < 2) {
-                model.entries[t.pick(model.entries.len())].code
-            } else if t.pick(5) == 0 {
-                let bad_codes: [u16; 4] = [0, 1, 65279, 65535]
-                bad_codes[t.pick(4)]
-            } else {
-                (65280 + t.pick(255)).to_u16()
-            }
-            let old_name = match prp_model_codec(model, code) {
-                .Some(e) => e.name,
-                .None => "",
-            }
-            let want = prp_model_remove(mut model, code)
-            let got = reg.remove(code)
-            assert got == want
-            prp_assert_entry_eq(reg, model, code)
-            if !old_name.is_empty() {
-                assert reg.code_for_name(old_name).is_none()
-                assert reg.code_for_name(prp_ascii_lower(old_name)).is_none()
-            }
-        } else if op == 2 {
-            if model.entries.len() > 0 {
-                let e = model.entries[t.pick(model.entries.len())].clone()
-                let q = prp_case_perm(e.name, mut t)
-                assert reg.code_for_name(q) == .Some(e.code)
-                assert reg.code_for_name(e.name) == .Some(e.code)
-                assert reg.code_for_name(prp_ascii_lower(e.name)) == .Some(e.code)
-                if q != e.name { stats.case_perm_hits += 1 }
-                if e.name.len() <= 6 {
-                    stats.short_hits += 1
-                } else {
-                    stats.long_hits += 1
-                    let n = e.name.len()
-                    if n == 7 || n == 8 || n == 15 || n == 16 || n == 17 {
-                        stats.seam_hits += 1
-                    }
-                }
-                // Boundary miss: truncate or append a char.
-                let miss1 = "${e.name}Z"
-                assert reg.code_for_name(miss1) == prp_model_code_for_name(model, miss1)
-                if e.name.len() > 1 {
-                    let miss2 = e.name[0..e.name.len() - 1]
-                    assert reg.code_for_name(miss2) == prp_model_code_for_name(model, miss2)
-                }
-            } else {
-                let miss = prp_gen_name(mut t, t.pick(4), step)
-                assert reg.code_for_name(miss) == prp_model_code_for_name(model, miss)
-            }
-        } else if op == 3 || op == 4 {
-            if model.entries.len() > 0 {
-                let target = model.entries[t.pick(model.entries.len())].clone()
-                let name = if op == 4 {
-                    prp_case_perm(target.name, mut t)
-                } else {
-                    prp_case_perm(prp_gen_name(mut t, t.pick(4), step + 500), mut t)
-                }
-                let mr = (1 + t.pick(64)).to_u16()
-                let mt = (1 + t.pick(128)).to_u32()
-                let mk = (1 + t.pick(16)).to_u32()
-                let want = prp_model_add(mut model, target.code, name, mr, mt, mk)
-                let got_res = try reg.add(target.code, prp_make_codec(name, mr, mt, mk))
-                match (got_res, want) {
-                    (.Ok(true), 1) => {
-                        stats.replacements += 1
-                        if op == 4 { stats.same_name_replaces += 1 }
-                        if prp_ascii_upper(name) != target.name {
-                            assert reg.code_for_name(target.name).is_none()
-                        }
-                    }
-                    (.Ok(false), 2) => stats.rejected_dups += 1,
-                    (.Err(_), 0) => stats.invalid_rejected += 1,
-                    _ => assert false,
-                }
-                prp_assert_entry_eq(reg, model, target.code)
-                assert reg.code_for_name(name) == prp_model_code_for_name(model, name)
-            }
-        } else if op == 5 {
-            let sub = t.pick(4)
-            let code: u16 = if sub == 0 {
-                let bad_codes: [u16; 4] = [0, 1, 65279, 65535]
-                bad_codes[t.pick(4)]
-            } else {
-                (65280 + t.pick(255)).to_u16()
-            }
-            let name = if sub == 1 { prp_gen_name(mut t, 4, step) } else { "INV${step}" }
-            let mr: u16 = if sub == 2 { 0 } else { 4 }
-            let mt: u32 = if sub == 3 && t.bool() { 0 } else { 16 }
-            let mk: u32 = if sub == 3 && mr != 0 && mt != 0 { 0 } else { 4 }
-            let want = prp_model_add(mut model, code, name, mr, mt, mk)
-            let got_res = try reg.add(code, prp_make_codec(name, mr, mt, mk))
-            match (got_res, want) {
-                (.Ok(true), 1) => (),
-                (.Ok(false), 2) => stats.rejected_dups += 1,
-                (.Err(_), 0) => stats.invalid_rejected += 1,
-                _ => assert false,
-            }
-            prp_assert_entry_eq(reg, model, code)
-        } else {
-            let tok = nonascii_probes[t.pick(nonascii_probes.len())]
-            let probe = if model.entries.len() > 0 {
-                let e = model.entries[t.pick(model.entries.len())].clone()
-                if e.name.len() > 1 && t.bool() {
-                    "${tok}${e.name[1..e.name.len()]}"
-                } else {
-                    "${e.name}${tok}"
-                }
-            } else {
-                "SLAG${tok}"
-            }
-            assert (try reg.add(65534, prp_make_codec(probe, 4, 16, 4))).is_err()
-            assert reg.code_for_name(probe) == prp_model_code_for_name(model, probe)
-            stats.nonascii_misses += 1
-        }
-
-        let cur_cap = reg.slots.len()
-        if cur_cap > stats.max_cap { stats.max_cap = cur_cap }
-        if reg.live > stats.max_live { stats.max_live = reg.live }
-        let cur_tombs = prp_count_tombstones(reg)
-        if cur_tombs < prev_tombs && reg.live >= live_before {
-            stats.tombstone_reuses += 1
-        }
-        prev_tombs = cur_tombs
-
-        assert reg.len() == model.entries.len()
+        prp_dispatch_op(mut ctx, prp_pick_op(step, mut t), step, before, mut t)
+        prev_tombs = prp_record_step_stats(mut ctx, before.live, prev_tombs)
+        assert ctx.reg.len() == ctx.model.entries.len()
         if step % 10 == 0 || step + 1 == total_ops {
-            prp_assert_full_sync(reg, model, mut t)
+            prp_assert_full_sync(ctx.reg, ctx.model, mut t)
         }
     }
-    stats
+    ctx.stats
 }
 
 test "property: PrivateRegistry stateful model holds across short-slot long-tag tombstone and rehash churn" (seed: u64, mut t: std.Tape) {

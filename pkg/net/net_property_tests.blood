@@ -73,6 +73,35 @@ priv fn np_send_staggered(s: Conn, stream: [u8], chunks: [u64])
     std.sim.Env.set_net_faults(std.sim.NetFaults.none())
 }
 
+priv fn np_pick_chunk_size(rem: u64, mut t: std.Tape) -> u64 {
+    match t.pick(5) {
+        0 => 1u64
+        1 => 2 + t.pick(14)
+        2 => 16 + t.pick(240)
+        3 => 256 + t.pick(4096)
+        _ => rem
+    }
+}
+
+priv fn np_frame_end(starts: [u64], i: u64, total: u64) -> u64 {
+    if i + 1 < starts.len() { starts[i + 1] } else { total }
+}
+
+priv fn np_classify_chunk(starts: [u64], total: u64, pos: u64, end: u64) -> (u64, u64, u64) {
+    let split_prefix: u64 = 0
+    let split_body: u64 = 0
+    let complete_in: u64 = 0
+    for i in 0..starts.len() {
+        let fs = starts[i]
+        let fe = np_frame_end(starts, i, total)
+        if end == fs + 1 { split_prefix += 1 }
+        if end > fs + 2 && end < fe { split_body += 1 }
+        if pos <= fs && end >= fe { complete_in += 1 }
+    }
+    let coalesced: u64 = if complete_in >= 2 { 1 } else { 0 }
+    (split_prefix, split_body, coalesced)
+}
+
 // Builds a chunk schedule covering `[0, total)` while guaranteeing the
 // requested split/coalesce behaviors can be reached and counted.
 priv fn np_make_chunks(
@@ -86,161 +115,158 @@ priv fn np_make_chunks(
     let split_body: u64 = 0
     let coalesced: u64 = 0
     while pos < total {
-        let rem = total - pos
-        let size = match t.pick(5) {
-            0 => 1u64
-            1 => 2 + t.pick(14)
-            2 => 16 + t.pick(240)
-            3 => 256 + t.pick(4096)
-            _ => rem
-        }
-        let take = std.num.min(size,rem)
+        let take = std.num.min(np_pick_chunk_size(total - pos, mut t), total - pos)
         let end = pos + take
-        // Classify this chunk against frame boundaries.
-        let complete_in: u64 = 0
-        for i in 0..starts.len() {
-            let fs = starts[i]
-            let fe = if i + 1 < starts.len() { starts[i + 1] } else { total }
-            if end == fs + 1 { split_prefix += 1 }
-            if end > fs + 2 && end < fe { split_body += 1 }
-            if pos <= fs && end >= fe { complete_in += 1 }
-        }
-        if complete_in >= 2 { coalesced += 1 }
+        let (sp, sb, co) = np_classify_chunk(starts, total, pos, end)
+        split_prefix += sp
+        split_body += sb
+        coalesced += co
         chunks.push(take)
         pos = end
     }
     (chunks, split_prefix, split_body, coalesced)
 }
 
-priv fn np_run_trial(trial: u64, mut t: std.Tape) -> (u64, u64, u64, u64, u64, u64)
-    needs { std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider }
-    fails { std.sys.IoError, ConnError, Error, TsigError } {
-    let total_prefix_splits: u64 = 0
-    let total_body_splits: u64 = 0
-    let total_coalesced: u64 = 0
-    let total_compactions: u64 = 0
-    let total_handoffs: u64 = 0
-    let total_large: u64 = 0
+priv struct NpTrialStream {
+    msgs: Vec<Msg>,
+    queries: Vec<Msg>,
+    stream: std.bytes.Bytes,
+    starts: Vec<u64>,
+    large: u64,
+}
 
-    let (conn, server) = np_open(np_addr(5390))?
-    defer server.close_quiet()
+priv fn np_pick_frame_kind(i: u64, min_idx: u64, big_idx: u64, mut t: std.Tape) -> u64 {
+    if i == min_idx { 0u64 } else if i == big_idx { 3u64 } else { t.pick(4) }
+}
 
-    let n = 4 + t.pick(13) // 4..=16 frames
+priv fn np_trial_query(id: u16, i: u64, kind: u64) -> Msg {
+    if kind == 0 {
+        Msg { id, flags: 0x0100 }
+    } else {
+        Msg.query(id, "q${i}.example.", if kind == 1 { A } else { TXT })
+    }
+}
+
+priv fn np_build_trial_stream(n: u64, mut t: std.Tape) -> NpTrialStream fails { Error } {
     let msgs: Vec<Msg> = []
     let queries: Vec<Msg> = []
     let stream = std.bytes.Bytes.new()
     let starts: Vec<u64> = []
+    let large: u64 = 0
     let min_idx = t.pick(n)
-    let big_idx = t.pick(n)
-    if big_idx == min_idx { big_idx = (min_idx + 1) % n }
+    let raw_big = t.pick(n)
+    let big_idx = if raw_big == min_idx { (min_idx + 1) % n } else { raw_big }
 
     for i in 0..n {
-        let kind = if i == min_idx {
-            0u64
-        } else if i == big_idx {
-            3u64
-        } else {
-            t.pick(4)
-        }
+        let kind = np_pick_frame_kind(i, min_idx, big_idx, mut t)
         let id = (1000 + i).to_u16()
-        let m = np_frame_msg(id,i,kind,mut t)
-        let packed = m.pack(false) catch { e => { conn.close_quiet(); fail e } }
+        let m = np_frame_msg(id, i, kind, mut t)
+        let packed = m.pack(false)?
         if kind == 0 { assert packed.len() == 12 }
-        if packed.len() >= 2048 { total_large += 1 }
+        if packed.len() >= 2048 { large += 1 }
         starts.push(stream.len())
         stream.push_u16_be(packed.len().to_u16())
         stream.push_bytes(packed.view_of())
         msgs.push(m)
-        let q = if kind == 0 {
-            Msg { id, flags: 0x0100 }
-        } else {
-            Msg.query(id,"q${i}.example.",if kind == 1 { A } else { TXT })
-        }
-        queries.push(q)
+        queries.push(np_trial_query(id, i, kind))
     }
+    NpTrialStream { msgs, queries, stream, starts, large }
+}
 
-    let raw = stream.view_of()
-    let (chunks, sp, sb, co) = np_make_chunks(starts[..],raw.len(),mut t)
+priv fn np_trial_chunks(
+    trial: u64,
+    starts: [u64],
+    total: u64,
+    mut t: std.Tape,
+) -> (Vec<u64>, u64, u64, u64) {
+    let (chunks, sp, sb, co) = np_make_chunks(starts, total, mut t)
     if trial == 0 {
-        chunks.clear()
         let cut = starts[2] + 1 // split frame 2's 2-byte prefix across handoff!
-        chunks.push(1)
-        chunks.push(cut - 1)
-        chunks.push(raw.len() - cut)
-        sp = 2
-        co = 1
-    } else if trial == 1 {
-        chunks.clear()
+        return ([1, cut - 1, total - cut], 2, sb, 1)
+    }
+    if trial == 1 {
         let cut_end = starts[1] + 1 // buffer 1 byte of frame 1 across handoff!
         let mid_body = starts[2] + 5
-        chunks.push(1)
-        chunks.push(starts[0] + 5 - 1)
-        chunks.push(cut_end - (starts[0] + 5))
-        chunks.push(mid_body - cut_end)
-        chunks.push(raw.len() - mid_body)
-        sp = 2
-        sb = 2
-        co = 1
+        return ([1, starts[0] + 5 - 1, cut_end - (starts[0] + 5), mid_body - cut_end, total - mid_body], 2, 2, 1)
     }
-    total_prefix_splits += sp
-    total_body_splits += sb
-    total_coalesced += co
+    (chunks, sp, sb, co)
+}
 
-    np_send_staggered(server,raw,chunks[..]) catch { e => { conn.close_quiet(); fail e } }
+priv fn np_pick_handoff(trial: u64, n: u64, mut t: std.Tape) -> u64 {
+    if trial == 0 || trial == 1 { return 1 }
+    if t.pick(3) == 0 { n } else { 1 + t.pick(n - 1) }
+}
 
-    let handoff_k: u64 = if trial == 0 || trial == 1 {
-        1
-    } else if t.pick(3) == 0 {
-        n // pure Conn.read_msg path through all frames
-    } else {
-        1 + t.pick(n - 1)
-    }
-
-    conn.set_read_deadline(np_in(60000))
-    let handed_off = false
+priv fn np_read_before_handoff(mut conn: Conn, msgs: [Msg], count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider }
+    fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let compactions: u64 = 0
     let prev_rx_pos: u64 = 0
-
-    for i in 0..handoff_k {
-        let got = conn.read_msg() catch { e => { conn.close_quiet(); fail e } }
+    for i in 0..count {
+        let got = conn.read_msg()?
         assert got == msgs[i]
-        if conn.rx_pos < prev_rx_pos { total_compactions += 1 }
+        if conn.rx_pos < prev_rx_pos { compactions += 1 }
         prev_rx_pos = conn.rx_pos
     }
+    compactions
+}
 
+priv fn np_verify_handoff(move conn: Conn, plan: NpTrialStream, handoff_k: u64, n: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider }
+    fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let handed_off = conn.rx_pos < conn.rx.len()
+    let p = Pipeline.new(move conn, n)?
+    defer { let _ = p.close() }
+    for i in handoff_k..n {
+        let _ = p.send(plan.queries[i], np_in(60000))?
+    }
+    let seen: Vec<bool> = Vec.filled(n - handoff_k, false)
+    for _ in handoff_k..n {
+        let ev = p.next(np_in(60000)) ?? {
+            assert false
+            return handed_off
+        }
+        let idx = ev.ticket
+        assert idx < n - handoff_k && !seen[idx]
+        seen[idx] = true
+        match ev.outcome {
+            .Reply(ex) => assert ex.message == plan.msgs[handoff_k + idx]
+            _ => assert false
+        }
+    }
+    assert p.outstanding() == 0
+    assert p.next(np_in(5)).is_none()
+    handed_off
+}
+
+priv fn np_run_trial(trial: u64, mut t: std.Tape) -> (u64, u64, u64, u64, u64, u64)
+    needs { std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider }
+    fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let (conn, server) = np_open(np_addr(5390))?
+    defer server.close_quiet()
+
+    let n = 4 + t.pick(13) // 4..=16 frames
+    let plan = np_build_trial_stream(n, mut t) catch { e => { conn.close_quiet(); fail e } }
+    let raw = plan.stream.view_of()
+    let (chunks, sp, sb, co) = np_trial_chunks(trial, plan.starts[..], raw.len(), mut t)
+    np_send_staggered(server, raw, chunks[..]) catch { e => { conn.close_quiet(); fail e } }
+
+    let handoff_k = np_pick_handoff(trial, n, mut t)
+    conn.set_read_deadline(np_in(60000))
+    let compactions = np_read_before_handoff(mut conn, plan.msgs[..], handoff_k) catch { e => { conn.close_quiet(); fail e } }
+
+    let handoffs: u64 = 0
+    let handed_off = false
     if handoff_k < n {
-        if conn.rx_pos < conn.rx.len() {
-            total_handoffs += 1
-            handed_off = true
-        }
-        let p = Pipeline.new(move conn,n)?
-        defer { let _ = p.close() }
-        for i in handoff_k..n {
-            let _ = p.send(queries[i],np_in(60000))?
-        }
-        let seen: Vec<bool> = Vec.filled(n - handoff_k,false)
-        for _ in handoff_k..n {
-            let ev = p.next(np_in(60000)) ?? {
-                assert false
-                return (total_prefix_splits, total_body_splits, total_coalesced, total_compactions, total_handoffs, total_large)
-            }
-            let idx = ev.ticket
-            assert idx < n - handoff_k
-            assert !seen[idx]
-            seen[idx] = true
-            match ev.outcome {
-                .Reply(ex) => assert ex.message == msgs[handoff_k + idx]
-                _ => assert false
-            }
-        }
-        assert p.outstanding() == 0
-        assert p.next(np_in(5)).is_none()
+        handed_off = np_verify_handoff(move conn, plan, handoff_k, n)?
+        if handed_off { handoffs = 1 }
     } else {
         conn.close_quiet()
     }
     if trial == 0 || trial == 1 {
         assert handed_off
     }
-    (total_prefix_splits, total_body_splits, total_coalesced, total_compactions, total_handoffs, total_large)
+    (sp, sb, co, compactions, handoffs, plan.large)
 }
 
 test "property: Conn cursor-indexed TCP rx framing handles arbitrary chunk splits coalescing and Pipeline handoff" (seed: u64, mut t: std.Tape) {
@@ -294,20 +320,18 @@ priv struct ModelPending {
 
 priv struct ModelRetired {
     id: u16,
-    question: Vec<Question>,
+    q_name: str,
+    q_type: u16,
+    q_class: u16,
     opcode: u16,
 }
 
-priv fn np_model_answers(r: Msg, question: [Question], opcode: u16) -> bool {
-    if (r.flags & OPCODE_BITS) != opcode { return false }
-    if r.question.len() == 0 { return true }
-    if r.question.len() != question.len() { return false }
-    for i in 0..question.len() {
-        let a = question[i]
-        let b = r.question[i]
-        if a.qtype != b.qtype || a.qclass != b.qclass || !a.name.eq_ignore_ascii_case(b.name) { return false }
-    }
-    true
+priv fn np_model_matches_retired(r: Msg, retired: ModelRetired) -> bool {
+    if (r.flags & OPCODE_BITS) != retired.opcode { return false }
+    if r.question.is_empty() { return true }
+    if r.question.len() != 1 { return false }
+    let q = r.question[0]
+    q.qtype == retired.q_type && q.qclass == retired.q_class && q.name.eq_ignore_ascii_case(retired.q_name)
 }
 
 priv fn np_model_taken(pending: [ModelPending], retired: [ModelRetired], id: u16) -> bool {
@@ -332,7 +356,13 @@ priv fn np_model_expire(
     for ticket in expired {
         let .Some(i) = pending.find_index({ p => p.ticket == ticket }) else { continue }
         let p = pending.swap_remove(i) ?? continue
-        retired.push(ModelRetired { id: p.wire_id, question: p.question.clone(), opcode: p.opcode })
+        retired.push(ModelRetired {
+            id: p.wire_id,
+            q_name: p.q_name.clone(),
+            q_type: p.q_type,
+            q_class: p.q_class,
+            opcode: p.opcode,
+        })
         if retired.len() > RETIRED_MAX { retired.drop_front(1) }
         due.push_back((p.ticket, p.query_id, true))
     }
@@ -348,44 +378,32 @@ priv fn np_build_reply(wire: [u8], tag: u16) -> Msg fails { Error } {
     r
 }
 
-priv fn np_forged_frame(target_wire: [u8], kind: u64) -> Vec<u8> fails { Error } {
-    let r = np_build_reply(target_wire,0xee)?
-    match kind {
-        0 => {
-            // Wrong ID (guaranteed != target).
-            r.id = r.id.wrapping_add(0x1357)
-            r.pack()?
-        }
-        1 => {
-            // QR=0 (looks like a query, not a reply).
-            r.flags = r.flags & 0x7fff
-            r.pack()?
-        }
-        2 => {
-            // Wrong opcode (NOTIFY instead of QUERY).
-            r.flags = (r.flags & 0x87ff) | (NOTIFY << 11)
-            r.pack()?
-        }
-        3 => {
-            // Wrong question name.
-            if r.question.len() > 0 { r.question[0].name = "wrong.example." }
-            else { r.question.push(Question { name: "wrong.example.", qtype: A, qclass: IN }) }
-            r.pack()?
-        }
-        4 => {
-            // Wrong question type (guaranteed != target query's qtype).
-            if r.question.len() > 0 {
-                r.question[0].qtype = if r.question[0].qtype == A { AAAA } else { A }
-            } else {
-                r.question.push(Question { name: "wrong.example.", qtype: AAAA, qclass: IN })
-            }
-            r.pack()?
-        }
-        _ => {
-            // Short frame (< 12 bytes).
-            [0x00u8, 0x01, 0x02, 0x03, 0x04]
-        }
+priv fn np_forge_wrong_name(mut r: Msg) {
+    if r.question.len() > 0 { r.question[0].name = "wrong.example." }
+    else { r.question.push(Question { name: "wrong.example.", qtype: A, qclass: IN }) }
+}
+
+priv fn np_forge_wrong_type(mut r: Msg) {
+    if r.question.len() > 0 {
+        r.question[0].qtype = if r.question[0].qtype == A { AAAA } else { A }
+    } else {
+        r.question.push(Question { name: "wrong.example.", qtype: AAAA, qclass: IN })
     }
+}
+
+priv fn np_forged_frame(target_wire: [u8], kind: u64) -> Vec<u8> fails { Error } {
+    let r = np_build_reply(target_wire, 0xee)?
+    if kind >= 5 {
+        return [0x00u8, 0x01, 0x02, 0x03, 0x04] // Short frame (< 12 bytes).
+    }
+    match kind {
+        0 => r.id = r.id.wrapping_add(0x1357)                        // Wrong ID.
+        1 => r.flags = r.flags & 0x7fff                             // QR=0.
+        2 => r.flags = (r.flags & 0x87ff) | (NOTIFY << 11)          // Wrong opcode.
+        3 => np_forge_wrong_name(mut r)                             // Wrong question name.
+        _ => np_forge_wrong_type(mut r)                             // Wrong question type.
+    }
+    r.pack()?
 }
 
 priv fn np_assert_event(ev: PipelineEvent, want_ticket: u64, want_qid: u16, want_timeout: bool) {
@@ -619,7 +637,7 @@ test "property: Pipeline stateful model holds under out-of-order replies ID coll
                         let after = std.sim.ClockCtrl.peek_ns()
                         np_model_expire(mut pending,mut retired,mut due,after)
                         // If a matching retired entry existed, the late reply un-retires it.
-                        if retired.find_index({ r => r.id == rid && np_model_answers(late_reply,r.question[..],r.opcode) }) is .Some(k) {
+                        if retired.find_index({ r => r.id == rid && np_model_matches_retired(late_reply, r) }) is .Some(k) {
                             let _ = retired.try_remove(k)
                             hit_late_dropped += 1
                         }
@@ -673,7 +691,7 @@ test "property: Pipeline stateful model holds under out-of-order replies ID coll
         let now_v2 = std.sim.ClockCtrl.peek_ns()
         np_model_expire(mut pending,mut retired,mut due,now_v2)
         // Model victim timeout too:
-        retired.push(ModelRetired { id: v_wire_id, question: [Question { name: "victim.example.", qtype: A, qclass: IN }], opcode: 0 })
+        retired.push(ModelRetired { id: v_wire_id, q_name: "victim.example.", q_type: A, q_class: IN, opcode: 0 })
         if retired.len() > RETIRED_MAX { retired.drop_front(1) }
         due.push_back((v_ticket, victim_id, true))
         let saw_v_timeout = false
