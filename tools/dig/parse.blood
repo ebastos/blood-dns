@@ -329,7 +329,7 @@ priv fn is_bool_expect_key(key: str) -> bool {
 
 priv fn validate_rcode_or_type_expect(key: str, val: str) -> bool fails { ParseError } {
     if key == "rcode" {
-        if dns.string_to_rcode(std.text.ascii_upper_str(val)).is_none() {
+        if dns.iana_string_to_rcode(val).is_none() {
             fail ParseError.Bad { message: "unknown rcode: $val" }
         }
         return true
@@ -425,13 +425,6 @@ priv fn has_type(msg: dns.Msg, want: u16) -> bool {
     false
 }
 
-priv fn opt_do(msg: dns.Msg) -> bool {
-    match msg.opt_index() {
-        .Some(i) => (msg.additional[i].ttl & dns.DO) != 0
-        .None => false,
-    }
-}
-
 priv fn numeric_reply_metric(key: str, r: Reply) -> Option<u64> {
     match key {
         "answers" => .Some(r.msg.answer.len())
@@ -463,7 +456,7 @@ priv fn header_flag_bit(key: str) -> Option<u16> {
 }
 
 priv fn eval_bool_expect_got(key: str, msg: dns.Msg) -> Option<bool> {
-    if key == "has_do" || key == "do" { return .Some(opt_do(msg)) }
+    if key == "has_do" || key == "do" { return .Some(msg.dnssec_ok()) }
     if key == "cookie" { return .Some(msg.cookie().is_some()) }
     if key == "nsid" { return .Some(msg.nsid().is_some()) }
     if header_flag_bit(key) is .Some(bit) { return .Some((msg.flags & bit) != 0) }
@@ -492,9 +485,9 @@ pub fn check_expectation(e: Expectation, r: Reply) -> Result<(), str> {
     if check_bool_expectation(e,r) is .Some(res) { return res }
     match e.key {
         "rcode" => {
-            let want = dns.string_to_rcode(std.text.ascii_upper_str(e.value)) ?? return .Err("unknown rcode ${e.value}")
+            let want = dns.iana_string_to_rcode(e.value) ?? return .Err("unknown rcode ${e.value}")
             let got = r.msg.rcode()
-            if got == want { .Ok(()) } else { .Err("got ${dns.rcode_to_string(got)}") }
+            if got == want { .Ok(()) } else { .Err("got ${dns.iana_rcode_to_string(got)}") }
         }
         "has" => {
             let want = parse_type(e.value) ?? return .Err("unknown type ${e.value}")

@@ -304,3 +304,44 @@ test "dig +idna, +json, +trace, +validate, +odoh, and Jan 2027 IANA RR types" {
     assert check_expectation(exp("dnssec_status=BOGUS"),r).is_err()
     assert (try parse_expectation("dnssec_status=UNKNOWN")).is_err()
 }
+
+test "dig supports IANA rcodes DSOTYPENI and BADVERS and checks do/has_do via dnssec_ok" {
+    assert (try parse_expectation("rcode=DSOTYPENI")).is_ok()
+    assert (try parse_expectation("rcode=dsotypeni")).is_ok()
+    assert (try parse_expectation("rcode=BADVERS")).is_ok()
+    assert (try parse_expectation("rcode=badvers")).is_ok()
+
+    let r = base_reply()
+    r.msg.set_rcode(dns.DSOTYPENI)
+    assert (check_expectation(exp("rcode=DSOTYPENI"),r)).is_ok()
+    assert (check_expectation(exp("rcode=dsotypeni"),r)).is_ok()
+    match check_expectation(exp("rcode=NOERROR"),r) {
+        .Ok(()) => assert false
+        .Err(d) => assert d == "got DSOTYPENI"
+    }
+
+    // Filtered body exercises push_header with dns.iana_rcode_to_string.
+    let opts = parse_cli(["+noall","+question","example.com"]) ?? return assert false
+    let header = format_reply(r.msg,opts,r.elapsed_ns,"1.1.1.1:53")
+    assert header.contains(";; opcode: QUERY, status: DSOTYPENI, id: 7")
+
+    let bv = base_reply()
+    bv.msg.set_rcode(dns.BADVERS)
+    assert (check_expectation(exp("rcode=BADVERS"),bv)).is_ok()
+    assert (check_expectation(exp("rcode=badvers"),bv)).is_ok()
+    assert (check_expectation(exp("rcode=NOERROR"),bv)).is_err()
+
+    let d = base_reply()
+    assert (check_expectation(exp("do=0"),d)).is_ok()
+    assert (check_expectation(exp("do=1"),d)).is_err()
+    assert (check_expectation(exp("has_do=0"),d)).is_ok()
+    assert (check_expectation(exp("has_do=1"),d)).is_err()
+    d.msg.set_edns(1232,false)
+    assert (check_expectation(exp("do=0"),d)).is_ok()
+    assert (check_expectation(exp("has_do=0"),d)).is_ok()
+    d.msg.set_edns(1232,true)
+    assert (check_expectation(exp("do=1"),d)).is_ok()
+    assert (check_expectation(exp("do=0"),d)).is_err()
+    assert (check_expectation(exp("has_do=1"),d)).is_ok()
+    assert (check_expectation(exp("has_do=0"),d)).is_err()
+}

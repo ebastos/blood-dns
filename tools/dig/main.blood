@@ -102,7 +102,7 @@ priv const HEADER_FLAG_LABELS: [(u16, str); 7] = [
 
 priv fn push_header(mut out: std.bytes.Bytes, m: dns.Msg) {
     out.push_str(";; opcode: ${dns.iana_opcode_to_string(m.opcode())}, ")
-    out.push_str("status: ${dns.rcode_to_string(m.rcode())}, id: ${m.id}\n")
+    out.push_str("status: ${dns.iana_rcode_to_string(m.rcode())}, id: ${m.id}\n")
     out.push_str(";; flags:")
     for b in HEADER_FLAG_LABELS {
         if (m.flags & b.0) != 0 { out.push_str(b.1) }
@@ -314,9 +314,11 @@ priv layer DigQueryTransport(opts: Opts, server: std.sys.SocketAddr): dns.QueryT
     }
 }
 
-priv fn current_wall_epoch_secs() -> u64 needs { std.sys.Clock } {
+priv fn current_wall_epoch_secs() -> u64 needs { std.sys.Clock } fails { dns.TransportError } {
     let ns = std.time.wall_ns()
-    if ns <= 0 { return 1798848000 }
+    if ns <= 0 {
+        fail dns.TransportError.Protocol { detail: "system wall clock returned non-positive epoch time" }
+    }
     (ns / 1000000000).to_u64()
 }
 
@@ -324,7 +326,7 @@ priv fn dispatch(opts: Opts, server: std.sys.SocketAddr, msg: dns.Msg) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dns.TransportError } {
     let reply = dispatch_raw(opts,server,msg)?
     if opts.validate {
-        let now_epoch = current_wall_epoch_secs()
+        let now_epoch = current_wall_epoch_secs()?
         let anchors = dns.TrustAnchorStore.with_iana_root()
         let st = provide { DigQueryTransport(opts,server) } {
             dns.validate_chain_with_transport(msg,reply.msg,anchors,now_epoch,dns.ValidatorPolicy.default())
