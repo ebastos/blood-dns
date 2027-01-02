@@ -1936,11 +1936,11 @@ declare, or a not-ported row without a reason fails the suite. See
     `dns.IdnaConfig`, `dns.punycode_encode`, `dns.punycode_decode`,
     `dns.idna_to_ascii`, `dns.idna_to_ascii_with`, `dns.idna_to_unicode`,
     `dns.idna_to_unicode_with` (RFC 3492 / RFC 5890-5893 / UTS #46).
-  - **Extended resource records, EDNS options, DNS Cookies, DNS-in-JSON & DSO (`pkg/dns/rr/ext_rr.blood`, `pkg/dns/wire/edns_ext.blood`, `pkg/dns/wire/json_dso.blood`, `pkg/dns/zone/emit.blood`)**:
+  - **Extended resource records, EDNS options, DNS Cookies, DNS-in-JSON & DSO (`pkg/dns/rr/ext_rr.blood`, `pkg/dns/wire/edns_ext.blood`, `pkg/dns/wire/{json,dso}.blood`, `pkg/dns/zone/emit.blood`)**:
     `dns.Isdn`, `dns.DhcidInfo`, `dns.Dsync`, `dns.Hhit`, `dns.Brid`,
     `dns.Resinfo`, `dns.openpgpkey_name` (RFC 7929), `dns.CaaIssue`,
     `dns.parse_caa_issue` (RFC 8659/8657), `RR.txt_joined`,
-    `RR.txt_joined_bytes`, `dns.rfc8482_hinfo_rr`,
+    `RR.txt_joined_bytes`, `RR.soa_serial`, `dns.rfc8482_hinfo_rr`,
     `dns.rfc8482_minimal_any_reply`, `dns.is_rfc8482_hinfo` (RFC 8482),
     `dns.validate_svcb_rfc9460`, `dns.select_svcb_endpoints` (RFC 9460/9461);
     `RR.opt_do`, `RR.set_opt_do`, `Msg.dnssec_ok`, `Msg.edns_version`,
@@ -1960,7 +1960,7 @@ declare, or a not-ported row without a reason fails the suite. See
     `Msg.to_rfc8427_json`, `dns.msg_from_rfc8427_json` (RFC 8427);
     `dns.DsoTlv`, `dns.DsoMsg`, `dns.pack_dso`, `dns.unpack_dso`,
     `dns.DsoSessionState` (RFC 8490 / RFC 8765).
-  - **Complete DNSSEC validation, signing, ZONEMD & trust anchors (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,validate}.blood`, `pkg/dns/resolver/validate_chain.blood`)**:
+  - **Complete DNSSEC validation, signing, ZONEMD & trust anchors (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,signing_key,validate}.blood`, `pkg/dns/crypto/sign_math.blood`, `pkg/dns/resolver/validate_chain.blood`)**:
     `RR.canonical_rfc6840`, `dns.canonical_wire_rfc6840`,
     `dns.compute_zonemd`, `dns.verify_zonemd` (RFC 8976);
     `dns.iana_root_trust_anchors`, `dns.TrustAnchorStore` (RFC 9718 XML
@@ -1968,8 +1968,10 @@ declare, or a not-ported row without a reason fails the suite. See
     `dns.evaluate_root_key_sentinel` (RFC 8509), `dns.Rfc5011Tracker`
     (RFC 5011 30-day hold-down, revocation & JSON persistence),
     `dns.zsk_prepublish_schedule`, `dns.ksk_double_ds_schedule` (RFC
-    7583); `dns.ZoneSignConfig`, `dns.sign_zone`,
-    `dns.sign_zone_with_ksk` (NSEC, NSEC3 Opt-Out, RFC 8901 multi-signer,
+    7583); `dns.SigningKey` (`wipe`, `algorithm`, `public_key`,
+    `sign_message`, `sign_rrset`, `sig0_sign`), `dns.ZoneSignConfig`,
+    `dns.sign_zone`, `dns.sign_zone_with`, `dns.sign_zone_with_ksk`,
+    `dns.sign_zone_with_ksk_key` (NSEC, NSEC3 Opt-Out, RFC 8901 multi-signer,
     signed ZONEMD), `dns.epsilon_successor_name` (RFC 4470),
     `dns.synthesize_compact_denial_nsec` (RFC 9824),
     `dns.TsigProvider.HmacRfc8945`, `dns.check_tsig_truncation_policy`
@@ -1982,7 +1984,7 @@ declare, or a not-ported row without a reason fails the suite. See
     `dns.validate_chain_with_transport`, `dns.is_cds_delete_record`,
     `dns.is_cdnskey_delete_record`, `dns.dsboot_signal_qname`, and
     `dns.verify_multi_ns_cds_consistency` (RFC 4035/5155/6840/8078/9276/9615/9824/9975).
-  - **Authoritative zone engine, AXFR/IXFR deltas, DDNS, NOTIFY & catalog zones (`pkg/dns/zone/{store,xfr_ddns,catalog_notify}.blood`)**:
+  - **Authoritative zone engine, AXFR/IXFR deltas, DDNS, NOTIFY & catalog zones (`pkg/dns/zone/{store,denial_index,xfr_ddns,catalog_notify}.blood`)**:
     `dns.AuthoritativeZone`, `dns.AuthoritativeQueryOptions`,
     `AuthoritativeZone.from_records`, `AuthoritativeZone.from_zone_text`,
     `AuthoritativeZone.query` (RFC 1034/4592/6672/8482/9471/9619/9824),
@@ -1994,8 +1996,8 @@ declare, or a not-ported row without a reason fails the suite. See
     (RFC 2136/3007/9664), `dns.evaluate_incoming_notify` (RFC 1996), and
     `dns.CatalogZone` (`to_records`, `from_records`,
     `dns.diff_catalog_zones`, RFC 9432).
-  - **Iterative recursive resolver, RFC cache & special-use zones (`pkg/dns/resolver/{rfc_cache,special_names,recursor}.blood`, `pkg/net/transport.blood`)**:
-    `dns.RfcCache`, `dns.RfcCacheConfig` (RFC 2308 negative caching, RFC
+  - **Iterative recursive resolver, RFC cache & special-use zones (`pkg/dns/resolver/{rfc_cache,special_names,recursor,policy}.blood`, `pkg/net/transport.blood`)**:
+    `dns.RfcCache` (`len`, `evict_expired`), `dns.RfcCacheConfig` (RFC 2308 negative caching, RFC
     8020 `NXDOMAIN` cut, RFC 9520 failure caching and `>=30s` throttle,
     RFC 8767 `lookup_stale` with `TTL=30` and `EDE 3`/`19`, RFC 7871 ECS
     prefix scoping, RFC 8198/9077 aggressive NSEC synthesis with `EDE
@@ -2008,13 +2010,13 @@ declare, or a not-ported row without a reason fails the suite. See
     `dns.prime_root_nameservers` (RFC 9609), `dns.Recursor`,
     `dns.RecursorConfig`, `dns.QnameMinimization` (RFC 9156),
     `Recursor.set_local_root` (RFC 8806), `Recursor.resolve`,
-    `dns.OpportunisticProbeTable` (RFC 9539), `dns.synthesize_dns64_aaaa`,
+    `dns.OpportunisticProbeTable` (`new`, `with_key`, RFC 9539), `dns.synthesize_dns64_aaaa`,
     `dns.extract_dns64_prefix_rfc7050` (RFC 6147/7050),
     `dns.sort_addresses_rfc6724`, `dns.interleave_happy_eyeballs` (RFC
     6724/8305), `dns.build_ddr_svcb_rr` (RFC 9462),
     `dns.split_horizon_claim_qname` (RFC 9704), and
     `dns.sanitize_proxy_forward_query` (RFC 5625).
-  - **DoT pooling & profiles, DoH server, pure-Blood HPKE + ODoH, and DoQ/DoC/DNR/mDNS/DNS-SD (`pkg/dot/dot_pool.blood`, `pkg/doh/{doh_server,odoh}.blood`, `pkg/dns/crypto/hpke_odoh.blood`, `pkg/dns/wire/modern_transports.blood`)**:
+  - **DoT pooling & profiles, DoH server, pure-Blood HPKE + ODoH, and DoQ/DoC/DNR/mDNS/DNS-SD (`pkg/dot/dot_pool.blood`, `pkg/doh/{doh_server,odoh}.blood`, `pkg/dns/crypto/hpke_odoh.blood`, `pkg/dns/wire/{doq,doc_coap,dnr,mdns_dnssd}.blood`)**:
     `dns.DotClientConn` (`connect`, `exchange`, `exchange_pipelined`,
     `close`), `dns.DotClientOptions`, `dns.DotPrivacyProfile`,
     `dns.DotProfileEndpoint`, `dns.exchange_dot_with_profile` (RFC
@@ -2027,6 +2029,7 @@ declare, or a not-ported row without a reason fails the suite. See
     `dns.hpke_key_schedule_base`, `dns.hpke_setup_base_sender_with_ske`,
     `dns.hpke_setup_base_recipient`, `dns.hpke_context_seal`,
     `dns.hpke_context_open`, `dns.hpke_context_export`,
+    `dns.HpkeContext` (`wipe`), `dns.OdohClientQueryContext` (`wipe`),
     `dns.OdohKeyConfig`, `dns.encode_odoh_configs`,
     `dns.decode_odoh_configs`, `dns.odoh_seal_query`,
     `dns.odoh_open_query`, `dns.odoh_seal_response`,
@@ -2499,6 +2502,7 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.Msg.truncate_rrset`              |
 | (none)                         | `dns.format_zone`,                    |
 |                                | `dns.parse_zone_records`,             |
+|                                | `dns.RR.soa_serial`,                  |
 |                                | `dns.Msg.to_rfc8427_json`,            |
 |                                | `dns.msg_from_rfc8427_json`,          |
 |                                | `dns.DsoMsg`, `dns.pack_dso`,         |
@@ -2508,10 +2512,16 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.TrustAnchorStore`,               |
 |                                | `dns.Rfc5011Tracker`,                 |
 |                                | `dns.sign_zone`,                      |
+|                                | `dns.sign_zone_with`,                 |
+|                                | `dns.sign_zone_with_ksk_key`,         |
 |                                | `dns.sign_zone_ecdsa`,                |
 |                                | `dns.validate_zone_response`,         |
 |                                | `dns.validate_chain_with_transport`   |
-| (none)                         | `dns.EcdsaSigningKey`,                |
+| (none)                         | `dns.SigningKey` (`wipe`,             |
+|                                | `algorithm`, `public_key`,            |
+|                                | `sign_message`, `sign_rrset`,         |
+|                                | `sig0_sign`),                         |
+|                                | `dns.EcdsaSigningKey`,                |
 |                                | `dns.ecdsa_sign_message`,             |
 |                                | `dns.sign_rrset_ecdsa`,               |
 |                                | `dns.sig0_sign_ecdsa`,                |
@@ -2523,7 +2533,10 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.AuthoritativeZone.apply_signed_update`, |
 |                                | `dns.evaluate_incoming_notify`,       |
 |                                | `dns.CatalogZone`                     |
-| (none)                         | `dns.RfcCache`, `dns.Recursor`,       |
+| (none)                         | `dns.RfcCache` (`len`,                |
+|                                | `evict_expired`), `dns.Recursor`,     |
+|                                | `dns.OpportunisticProbeTable` (`new`, |
+|                                | `with_key`),                          |
 |                                | `dns.NameserverTransport`,            |
 |                                | `dns.SystemNameserverTransport`,      |
 |                                | `dns.answer_special_or_local_zone`    |
@@ -2532,6 +2545,8 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.exchange_dot_with_profile`       |
 | (none)                         | `dns.expand_doh_uri_template`,        |
 |                                | `dns.handle_doh_http_request`,        |
+|                                | `dns.HpkeContext` (`wipe`),           |
+|                                | `dns.OdohClientQueryContext` (`wipe`),|
 |                                | `dns.OdohKeyConfig`,                  |
 |                                | `dns.exchange_odoh`,                  |
 |                                | `dns.OdohTransport`,                  |

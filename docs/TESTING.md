@@ -116,7 +116,7 @@ agrees with miekg on what it accepts:
 - RFC completeness unit and vector suites verify every protocol area in
   `docs/RFCs/06-master-checklist.md`: `pkg/dns/serial_tests.blood` and
   `pkg/dns/idna_tests.blood` (RFC 1982, RFC 2181, RFC 9619, 0x20, IDNA2008 /
-  Punycode / Bidi), `pkg/dns/wire/{iana,truncate_rrset,edns_ext,json_dso,modern_transports}_tests.blood`
+  Punycode / Bidi), `pkg/dns/wire/{iana,truncate_rrset,edns_ext,json,dso,modern_transports}_tests.blood`
   (January 2027 IANA registries, RRset-atomic truncation, RFC 9018 Appendix A
   cookie vectors, RFC 8427 DNS-in-JSON, RFC 8490/8765 DSO & Push, RFC 9250 DoQ,
   RFC 9953 DoC, RFC 9463 DNR, RFC 6762/6763 mDNS/DNS-SD),
@@ -360,8 +360,10 @@ check`, `bench-all` or `bench-report`) interleaves `PRIVATE_NAME_ROUNDS`
 (default 5) rounds of the private name-lookup benchmarks against miekg
 and fails unless every ratio is at most 0.85. The inputs: a
 279-octet response (a CNAME, four A, three NS, four glue records and an
-OPT), an 86-record zone, and an RRSIG over three A records. Blood signs
-Ed25519 only, and verifies Ed25519, ECDSA and RSA.
+OPT), an 86-record zone, and an RRSIG over three A records. `RR.sign`
+signs Ed25519 only (matching miekg), while Blood's extra `SigningKey`,
+`EcdsaSigningKey`, and `RsaSigningKey` APIs also sign ECDSA P-256/P-384
+and RSA-SHA256/SHA-512; verification covers Ed25519, ECDSA and RSA.
 
 For current measurements use [the baseline tables](BENCHMARKS.md).
 The older Blood 0.0.27 measurements used a different warmup and run

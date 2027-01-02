@@ -163,7 +163,7 @@ priv fn collect_bailiwick_glue_addrs(
     for rr in additional {
         let o = canonical_name(rr.name)
         // RFC 9471 strict bailiwick rule: ignore glue outside `parent_zone`!
-        if !is_sub_domain(parent_zone,o) || !slice_has_str(ns_names,o) { continue }
+        if !is_sub_domain(parent_zone,o) || !ns_names.any({ n => n == o }) { continue }
         match rr.data {
             .A(ip4) => raw.push(std.sys.SocketAddr.v4(ip4,53))
             .Aaaa(ip6) => raw.push(std.sys.SocketAddr.v6(ip6,53))

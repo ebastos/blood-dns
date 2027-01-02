@@ -36,8 +36,8 @@ optional/specialized · **P3** deprecated — don't implement (or parse-only).
 | CORE-25 | RRset TTL uniformity rule | 2181 §5.2 | P1 | 01 §1.1 | yes | `rrsets_have_uniform_ttl` & `normalize_rrset_ttls` (`pkg/dns/serial.blood`) |
 | CORE-26 | Serial number arithmetic (RFC 1982 comparisons) | 1982 | P0 | 01 §1.1, 05 §5.1 | yes | `serial_cmp`, `serial_lt`/`le`/`gt`/`ge`, `serial_add` (`pkg/dns/serial.blood`) |
 | CORE-27 | 0x20 case-randomization (optional hardening) | (draft) | P2 | 01 §1.2 | yes | `randomize_case_0x20`, `matches_case_0x20`, `exchange_with_0x20_fallback` |
-| CORE-28 | DSO opcode, session TLVs, keepalive/retry-delay | 8490 | P2 | 01 §1.10 | yes | `DsoMsg`, `DsoTlv`, `pack_dso`, `unpack_dso`, `DsoSessionState` (`pkg/dns/wire/json_dso.blood`) |
-| CORE-29 | JSON representation of messages | 8427 | P2 | 01 §1.13 | yes | `Msg.to_rfc8427_json` & `msg_from_rfc8427_json` (`pkg/dns/wire/json_dso.blood`) |
+| CORE-28 | DSO opcode, session TLVs, keepalive/retry-delay | 8490 | P2 | 01 §1.10 | yes | `DsoMsg`, `DsoTlv`, `pack_dso`, `unpack_dso`, `DsoSessionState` (`pkg/dns/wire/dso.blood`) |
+| CORE-29 | JSON representation of messages | 8427 | P2 | 01 §1.13 | yes | `Msg.to_rfc8427_json` & `msg_from_rfc8427_json` (`pkg/dns/wire/json.blood`) |
 | CORE-30 | Multiple QTYPEs (MQTYPE options) — parse or ignore | 10029 | P2 | 01 §1.14 | yes | `Msg.mqtype_query`/`set_mqtype_query`, `Msg.mqtype_response`/`set_mqtype_response` + `AuthoritativeZone.query` |
 
 ## B. Resource records (02-rr-types.md)
@@ -80,15 +80,15 @@ optional/specialized · **P3** deprecated — don't implement (or parse-only).
 | TRANS-13 | LLQ / Update-Lease / MQTYPE / Report-Channel option handling | 8764/9664/10029/9567 | P2 | 03 §3.1 | yes | `EdnsOption.Llq`, `EdnsOption.Ul` (tracked by `AuthoritativeZone.apply_update`), `mqtype_*`, `report_channel` |
 | TRANS-14 | DoT: port 853, TLS 1.3+, Strict + Opportunistic profiles, session resumption | 7858/8310 | P1 | 03 §3.4 | yes | `exchange_dot`, `DotTransport`, `DotClientConn` (connection reuse & out-of-order pipelining), `DotPrivacyProfile.{Strict, Opportunistic}`, `serve_dot_connection` |
 | TRANS-15 | DoH: GET/POST, base64url `dns`, media type, HTTP cache semantics, error mapping | 8484 | P1 | 03 §3.5 | yes | `exchange_doh`, `DohTransport`, `expand_doh_uri_template`, `doh_cache_control_header`, `parse_http_cache_freshness`, `handle_doh_http_request` |
-| TRANS-16 | DoQ: ALPN `doq`, stream-per-query, error codes, no keepalive option | 9250 | P2 | 03 §3.11 | partial | RFC 9250 stream framing, `ID=0`, `edns-tcp-keepalive` prohibition (`DOQ_PROTOCOL_ERROR`), `DoqQuicStream`, `exchange_doq` (0-RTT `EDE 26` -> 1-RTT retry), `DoqStreamTransport`, and `serve_doq_bi_stream` (`wire/modern_transports.blood`, `pkg/net/modern_net.blood`); QUIC UDP stack is caller-supplied (zero FFI) |
+| TRANS-16 | DoQ: ALPN `doq`, stream-per-query, error codes, no keepalive option | 9250 | P2 | 03 §3.11 | partial | RFC 9250 stream framing, `ID=0`, `edns-tcp-keepalive` prohibition (`DOQ_PROTOCOL_ERROR`), `DoqQuicStream`, `exchange_doq` (0-RTT `EDE 26` -> 1-RTT retry), `DoqStreamTransport`, and `serve_doq_bi_stream` (`wire/doq.blood`, `pkg/net/modern_net.blood`); QUIC UDP stack is caller-supplied (zero FFI) |
 | TRANS-17 | ODoH (proxy/target, HPKE) + `ohttp` SVCB discovery | 9230/9540 | P2 | 03 §3.12 | yes | Pure-Blood RFC 9180 HPKE (App. A.1.1 verified) + RFC 9230 `exchange_odoh`, `fetch_odoh_configs`, `handle_odoh_target_http`, `OdohTransport`, `SVC_OHTTP`, `bdig +odoh=...` |
 | TRANS-18 | DoC (CoAP transport) + `docpath` | 9953 | P2 | 03 §3.13 | partial | RFC 9953 CoAP `FETCH`/`2.05 Content` (`Content-Format 553`, `Max-Age`) wire codec, `docpath` SvcParam, and live UDP `exchange_doc_udp`, `serve_doc_udp_once` & `DocUdpTransport` (`pkg/net/modern_net.blood`); DTLS/OSCORE layer is caller-supplied |
-| TRANS-19 | DDR: `_dns.resolver.arpa` discovery + publishing | 9462 | P2 | 03 §3.7 | yes | `DDR_QNAME` (`_dns.resolver.arpa.`), `build_ddr_svcb_rr` (`pkg/dns/resolver/recursor.blood`) |
+| TRANS-19 | DDR: `_dns.resolver.arpa` discovery + publishing | 9462 | P2 | 03 §3.7 | yes | `DDR_QNAME` (`_dns.resolver.arpa.`), `build_ddr_svcb_rr` (`pkg/dns/resolver/policy.blood`) |
 | TRANS-20 | DDoD DHCP/RA/IKEv2 options | 9463/9464 | P2 | 03 §3.7 | yes | `DnrInstance`, `encode_dnr_v6_option_data`, `decode_dnr_v6_option_data` (`OPTION_V4_DNR=162`, `OPTION_V6_DNR=144`, `RA=40`) |
 | TRANS-21 | Resolver SVCB mapping (`alpn` dot/doq/h2/h3, `dohpath`) | 9461 | P2 | 03 §3.7 | yes | `select_svcb_endpoints` & `resolve_svcb_endpoints_with_transport` |
 | TRANS-22 | XFR over TLS | 9103 | P2 | 03 §3.14 | yes | `transfer_dot`, `DotTransferIn`, `serve_dot_xfr_connection` (`pkg/dot/`) |
-| TRANS-23 | Opportunistic encrypted recursive→authoritative | 9539 | P2 | 03 §3.15 | yes | `OpportunisticProbeTable` (`pkg/dns/resolver/recursor.blood`) + `exchange_dot_with_profile(.Opportunistic, ...)` |
-| TRANS-24 | Proxy-mode conformance (if applicable) | 5625 | P2 | 03 §3.16 | yes | `sanitize_proxy_forward_query` (`pkg/dns/resolver/recursor.blood`, preserves EDNS & `RD=1`) |
+| TRANS-23 | Opportunistic encrypted recursive→authoritative | 9539 | P2 | 03 §3.15 | yes | `OpportunisticProbeTable` (`pkg/dns/resolver/policy.blood`) + `exchange_dot_with_profile(.Opportunistic, ...)` |
+| TRANS-24 | Proxy-mode conformance (if applicable) | 5625 | P2 | 03 §3.16 | yes | `sanitize_proxy_forward_query` (`pkg/dns/resolver/policy.blood`, preserves EDNS & `RD=1`) |
 | TRANS-25 | Privacy knobs & documentation (minimization, ECS-off, padding) | 9076/8932 | P1 | 03 §3.17 | yes | `QnameMinimization` (`.Relaxed` default), `respect_ecs: false` default, RFC 8467 `128`/`468` padding knobs |
 
 ## D. DNSSEC (04-dnssec.md)
@@ -158,12 +158,12 @@ optional/specialized · **P3** deprecated — don't implement (or parse-only).
 | OPS-24 | Reverse zones: in-addr.arpa, ip6.arpa, RFC 2317 classless delegation | 1035/3596/2317 | P1 | 05 §8.2 | yes | `reverse_addr` + `rfc2317_subzone_name` & `rfc2317_parent_cnames` (`pkg/dns/resolver/special_names.blood`) |
 | OPS-25 | IDNA: to_ascii/to_unicode, UTS-46 mapping, A-label validation, Punycode | 5890–5895/3492/UTS-46 | P1 | 05 §8.3 | yes | `punycode_encode`, `punycode_decode`, `idna_to_ascii[_with]`, `idna_to_unicode[_with]` (`pkg/dns/idna.blood`, incl. RFC 5893 Bidi & hyphen rules) |
 | OPS-26 | DNS64 synthesis | 6147/8880/7050 | P2 | 05 §9.1 | yes | `synthesize_dns64_aaaa` (incl. byte-8 zero `u`-bit per RFC 6052), `extract_dns64_prefix_rfc7050` (`ipv4only.arpa.`), integrated into `Recursor` |
-| OPS-27 | Address selection / Happy Eyeballs helpers | 6724/8305 | P2 | 05 §9.2 | yes | `sort_addresses_rfc6724` & `interleave_happy_eyeballs` (`pkg/dns/resolver/recursor.blood`) |
+| OPS-27 | Address selection / Happy Eyeballs helpers | 6724/8305 | P2 | 05 §9.2 | yes | `sort_addresses_rfc6724` & `interleave_happy_eyeballs` (`pkg/dns/resolver/policy.blood`) |
 | OPS-28 | DNS error reporting (Report-Channel) | 9567 | P2 | 05 §9.4 | yes | `Msg.report_channel`/`set_report_channel`, `build_error_report_qname` (`_er.<qtype>.<qname>.<ede>._er.<agent>`), echoed by `AuthoritativeZone.query` |
 | OPS-29 | RESINFO publication/parse | 9606 | P2 | 05 §9.5 | yes | `Resinfo` codec (`qmin`, `exterr`, `infourl`, `temp-*` in `pkg/dns/rr/ext_rr.blood`) |
 | OPS-30 | Catalog zones (secondary provisioning) | 9432 | P2 | 05 §9.6 | yes | `CatalogZone` schema v2 (`to_records`, `from_records`, `diff_catalog_zones` with `coo`/`group` properties in `pkg/dns/zone/catalog_notify.blood`) |
-| OPS-31 | Split-horizon local authority | 9704 | P2 | 05 §9.3 | yes | `split_horizon_claim_qname` (`pkg/dns/resolver/recursor.blood`) & `Recursor` local-zone interception |
-| OPS-32 | mDNS / DNS-SD / DNS Push / Discovery Proxy / SRP | 6762/6763/8765/8766/9665 | P3 (scope) | 05 §10 | partial | RFC 6762 mDNS addrs/`QU` bit, RFC 6763 DNS-SD naming & `TXT` `key=value` codec (`wire/modern_transports.blood`), and RFC 8765 Push TLVs (`wire/json_dso.blood`); multicast daemon out of scope |
+| OPS-31 | Split-horizon local authority | 9704 | P2 | 05 §9.3 | yes | `split_horizon_claim_qname` (`pkg/dns/resolver/policy.blood`) & `Recursor` local-zone interception |
+| OPS-32 | mDNS / DNS-SD / DNS Push / Discovery Proxy / SRP | 6762/6763/8765/8766/9665 | P3 (scope) | 05 §10 | partial | RFC 6762 mDNS addrs/`QU` bit, RFC 6763 DNS-SD naming & `TXT` `key=value` codec (`wire/mdns_dnssd.blood`), and RFC 8765 Push TLVs (`wire/dso.blood`); multicast daemon out of scope |
 | OPS-33 | Mixed IPv4/IPv6 transport guidance | 10001 | P1 | 05 §11 | yes | Dual-stack `iana_root_hints`, `Family.{Any, Ipv4, Ipv6}`, `Recursor` v4/v6 failover, `interleave_happy_eyeballs` |
 | OPS-34 | CDS/CDNSKEY/CSYNC consistency (parent-side) | 9975 | P2 | 04 §4.17 | yes | `verify_multi_ns_cds_consistency` (`pkg/dns/dnssec/validate.blood`) |
 

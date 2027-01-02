@@ -98,13 +98,6 @@ priv fn collect_zone_cuts(zone_canon: str, records: [RR]) -> (Vec<str>, Vec<str>
     (cuts, dnames)
 }
 
-// Retained while `pkg/dns/zone/store.blood` and `pkg/dns/resolver/recursor.blood`
-// still reference it outside this slice.
-priv fn slice_has_str(xs: [str], target: str) -> bool {
-    for x in xs { if x == target { return true } }
-    false
-}
-
 priv fn cmp_owner_canon(a: str, b: str) -> Ordering {
     (try canonical_compare(a,b)).ok() ?? a.cmp(b)
 }

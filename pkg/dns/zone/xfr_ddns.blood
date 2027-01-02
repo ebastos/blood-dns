@@ -86,13 +86,6 @@ pub enum IxfrClientOutcome {
     Incremental { zone: AuthoritativeZone, serial: u32, deltas_applied: u64 },
 }
 
-priv fn soa_serial_of(rr: RR) -> Option<u32> {
-    match rr.data {
-        .Soa(s) => .Some(s.serial)
-        _ => .None
-    }
-}
-
 priv fn count_soa_rrs(stream: [RR]) -> u64 {
     let n: u64 = 0
     for rr in stream { if rr.rtype() == SOA { n += 1 } }
@@ -144,10 +137,10 @@ priv fn apply_one_ixfr_delta_pair(
 ) -> Option<(u64, u32)> {
     let end_limit = stream.len() - 1
     if start_pos >= end_limit { return .None }
-    let del_serial = soa_serial_of(stream[start_pos]) ?? return .None
+    let del_serial = stream[start_pos].soa_serial() ?? return .None
     let mid_pos = consume_delta_deletes(mut working,stream,start_pos + 1,end_limit)
     if mid_pos >= end_limit { return .None }
-    let add_serial = soa_serial_of(stream[mid_pos]) ?? return .None
+    let add_serial = stream[mid_pos].soa_serial() ?? return .None
     if !serial_lt(del_serial,add_serial) { return .None }
     let next_pos = consume_delta_adds(mut working,stream,mid_pos + 1,end_limit)
     .Some((next_pos, add_serial))
@@ -194,9 +187,9 @@ priv fn run_all_ixfr_deltas(
 
 priv fn check_ixfr_stream_framing(stream: [RR]) -> (u32, bool) fails { ZoneValidationError } {
     if stream.is_empty() { fail ZoneValidationError.MissingApexSoa }
-    let head_serial = soa_serial_of(stream[0]) ?? fail ZoneValidationError.MissingApexSoa
+    let head_serial = stream[0].soa_serial() ?? fail ZoneValidationError.MissingApexSoa
     if stream.len() == 1 { return (head_serial, true) }
-    let tail_serial = soa_serial_of(stream[stream.len() - 1]) ?? fail ZoneValidationError.MissingApexSoa
+    let tail_serial = stream[stream.len() - 1].soa_serial() ?? fail ZoneValidationError.MissingApexSoa
     if tail_serial != head_serial { fail ZoneValidationError.MultipleApexSoa }
     (head_serial, false)
 }
