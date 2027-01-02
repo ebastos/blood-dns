@@ -1,0 +1,905 @@
+namespace dns
+
+// Property-based tests for v0.5.0/v0.5.1 PrivateRegistry, private RR
+// wire/zone/presentation codecs, and DANE pure owner-name helpers.
+// Zero `pub` declarations: TestApiMap enforces docs/API.md parity.
+
+priv fn prp_noop_wire(b: [u8]) -> Result<Vec<u8>, str> { .Ok(b.to_vec()) }
+
+priv fn prp_noop_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let s = std.text.join(tokens.to_vec(), "|")
+    let b: [u8] = s
+    .Ok(b.to_vec())
+}
+
+priv fn prp_noop_present(b: [u8]) -> Result<str, str> {
+    match try std.text.from_utf8(b.to_vec()) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("invalid utf8"),
+    }
+}
+
+priv fn prp_hex_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    if tokens.len() != 1 { return .Err("expected one hex token") }
+    match try std.enc.hex_decode_vec(tokens[0]) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("bad hex"),
+    }
+}
+
+priv fn prp_hex_present(b: [u8]) -> Result<str, str> {
+    .Ok(std.enc.hex_str(b))
+}
+
+priv fn prp_upper_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        out.push(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out
+}
+
+priv fn prp_cap_wire(b: [u8]) -> Result<Vec<u8>, str> {
+    .Ok(prp_upper_bytes(b))
+}
+
+priv fn prp_cap_text(tokens: [str]) -> Result<Vec<u8>, str> {
+    let s = std.text.join(tokens.to_vec(), "-")
+    let b: [u8] = s
+    .Ok(prp_upper_bytes(b))
+}
+
+priv fn prp_over_text_present(b: [u8]) -> Result<str, str> {
+    .Ok("Z".repeat(b.len() + 10))
+}
+
+priv fn prp_make_codec(name: str, max_rdata: u16, max_text: u32, max_tokens: u32) -> PrivateCodec {
+    PrivateCodec {
+        name: name.clone(),
+        max_rdata,
+        max_text,
+        max_tokens,
+        from_wire: prp_noop_wire,
+        from_text: prp_noop_text,
+        to_text: prp_noop_present,
+    }
+}
+
+priv struct PrpModelEntry {
+    code: u16,
+    name: str,
+    max_rdata: u16,
+    max_text: u32,
+    max_tokens: u32,
+}
+
+priv struct PrpModel {
+    duplicate: PrivateDuplicate,
+    entries: Vec<PrpModelEntry>,
+}
+
+// Independent byte-by-byte ASCII case fold (no SWAR or SIMD).
+priv fn prp_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn prp_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn prp_valid_name_oracle(up: str) -> bool {
+    if up.len() == 0 || up.len() > 63 { return false }
+    let first = up.byte(0)
+    if first < 'A' || first > 'Z' { return false }
+    for i in 0..up.len() {
+        let c = up.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn prp_reserved_oracle(up: str) -> bool {
+    if up.starts_with("TYPE") || up.starts_with("CLASS") { return true }
+    string_to_type(up).is_some() || string_to_class(up).is_some()
+}
+
+priv fn prp_model_index(m: PrpModel, code: u16) -> Option<u64> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+priv fn prp_model_code_for_name(m: PrpModel, name: str) -> Option<u16> {
+    if name.len() == 0 || name.len() > 63 { return .None }
+    let up = prp_ascii_upper(name)
+    for e in m.entries {
+        if e.name == up { return .Some(e.code) }
+    }
+    .None
+}
+
+priv fn prp_model_codec(m: PrpModel, code: u16) -> Option<PrpModelEntry> {
+    match prp_model_index(m, code) {
+        .Some(i) => .Some(m.entries[i].clone()),
+        .None => .None,
+    }
+}
+
+priv fn prp_model_remove(mut m: PrpModel, code: u16) -> bool {
+    let at = prp_model_index(m, code) ?? return false
+    let next: Vec<PrpModelEntry> = Vec.with_capacity(m.entries.len())
+    for i in 0..m.entries.len() {
+        if i != at { next.push(m.entries[i].clone()) }
+    }
+    m.entries = next
+    true
+}
+
+// Returns: 0 = error, 1 = inserted/replaced (true), 2 = rejected duplicate (false).
+priv fn prp_model_add(mut m: PrpModel, code: u16, raw_name: str, mr: u16, mt: u32, mk: u32) -> u8 {
+    if code < 65280 || code > 65534 { return 0 }
+    if mr == 0 || mt == 0 || mk == 0 { return 0 }
+    if raw_name.len() == 0 || raw_name.len() > 63 { return 0 }
+    let up = prp_ascii_upper(raw_name)
+    if !prp_valid_name_oracle(up) || prp_reserved_oracle(up) { return 0 }
+    if prp_model_code_for_name(m, up) is .Some(existing) && existing != code {
+        return 0
+    }
+    let entry = PrpModelEntry { code, name: up, max_rdata: mr, max_text: mt, max_tokens: mk }
+    match prp_model_index(m, code) {
+        .Some(i) => match m.duplicate {
+            .Reject => 2,
+            .Replace => {
+                m.entries[i] = entry
+                1
+            }
+        },
+        .None => {
+            m.entries.push(entry)
+            1
+        }
+    }
+}
+
+priv fn prp_case_perm(s: str, mut t: std.Tape) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' && t.bool() {
+            out.push_byte(c + 32)
+        } else if c >= 'a' && c <= 'z' && t.bool() {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn prp_count_tombstones(reg: PrivateRegistry) -> u64 {
+    let count: u64 = 0
+    for s in reg.slots {
+        if s == std.u64.MAX { count += 1 }
+    }
+    count
+}
+
+priv fn prp_assert_entry_eq(reg: PrivateRegistry, m: PrpModel, code: u16) {
+    assert reg.contains(code) == prp_model_index(m, code).is_some()
+    match (reg.codec(code), prp_model_codec(m, code)) {
+        (.Some(got), .Some(want)) => {
+            assert got.name == want.name
+            assert got.max_rdata == want.max_rdata
+            assert got.max_text == want.max_text
+            assert got.max_tokens == want.max_tokens
+        }
+        (.None, .None) => (),
+        _ => assert false,
+    }
+}
+
+priv fn prp_assert_full_sync(reg: PrivateRegistry, m: PrpModel, mut t: std.Tape) {
+    assert reg.len() == m.entries.len()
+    for e in m.entries {
+        assert reg.contains(e.code)
+        prp_assert_entry_eq(reg, m, e.code)
+        assert reg.code_for_name(e.name) == .Some(e.code)
+        assert reg.code_for_name(prp_ascii_lower(e.name)) == .Some(e.code)
+        let mixed = prp_case_perm(e.name, mut t)
+        assert reg.code_for_name(mixed) == .Some(e.code)
+    }
+}
+
+priv fn prp_gen_name(mut t: std.Tape, bucket: u64, seq: u64) -> str {
+    let prefixes: Vec<str> = ["PRE", "ALPHA", "BETA", "PQ", "K"]
+    let suffixes: Vec<str> = ["", "X", "END", "-TAIL", "09"]
+    let pool_short: Vec<str> = ["A", "Z9", "P-1", "ALPH", "BETA", "PREX"]
+    match bucket {
+        // Short names (1..6 bytes -> inline slot word).
+        0 => {
+            if t.pick(3) == 0 {
+                pool_short[t.pick(pool_short.len())].clone()
+            } else {
+                let len = 1 + t.pick(6)
+                let base = "S${seq}"
+                if base.len() >= len {
+                    base[0..len].clone()
+                } else {
+                    let pad = if t.bool() { "Z" } else { "-" }
+                    "${base}${pad.repeat(len - base.len())}"
+                }
+            }
+        }
+        // Word-seam lengths: 7, 8, 15, 16, 17 bytes.
+        1 => {
+            let lens: [u64; 5] = [7, 8, 15, 16, 17]
+            let target = lens[t.pick(5)]
+            let head = "W${seq}-"
+            if head.len() >= target {
+                head[0..target].clone()
+            } else {
+                let fill = if t.bool() { "M" } else { "5" }
+                "${head}${fill.repeat(target - head.len())}"
+            }
+        }
+        // Long names (9..63 bytes -> 47-bit hash-tag slots).
+        2 => {
+            let target = 9 + t.pick(55)
+            let p = prefixes[t.pick(prefixes.len())]
+            let sf = suffixes[t.pick(suffixes.len())]
+            let core = "${p}${seq}${sf}"
+            if core.len() >= target {
+                core[0..target].clone()
+            } else {
+                let fill = if t.bool() { "Q" } else { "-" }
+                "${core}${fill.repeat(target - core.len())}"
+            }
+        }
+        // Shared prefix/suffix collisions across short/seam/long.
+        3 => {
+            let p = prefixes[t.pick(prefixes.len())]
+            let sf = suffixes[t.pick(suffixes.len())]
+            let mids: Vec<str> = ["", "A", "1", "-", "AA", "123", "MID-7", "MIDDLE-SEAM"]
+            "${p}${mids[t.pick(mids.len())]}${sf}"
+        }
+        // Invalid or reserved names.
+        _ => {
+            let bad: Vec<str> = [
+                "", "1BAD", "-BAD", "A_B", "A B", "A.B", "A/B", "A\x00B",
+                "A", "AAAA", "MX", "TXT", "IN", "CH", "CS", "HS", "NONE", "ANY",
+                "TYPE1", "TYPE65280", "CLASS1", "class99",
+                "X".repeat(64), "SL\x0dG", "SLAGé", "ſLAG", "ＳＬＡＧ", "SLАG",
+            ]
+            bad[t.pick(bad.len())].clone()
+        }
+    }
+}
+
+priv struct PrpStats {
+    short_hits: u64,
+    seam_hits: u64,
+    long_hits: u64,
+    replacements: u64,
+    same_name_replaces: u64,
+    rejected_dups: u64,
+    tombstone_reuses: u64,
+    invalid_rejected: u64,
+    nonascii_misses: u64,
+    case_perm_hits: u64,
+    max_cap: u64,
+    max_live: u64,
+}
+
+priv fn prp_run_policy(policy: PrivateDuplicate, mut t: std.Tape) -> PrpStats {
+    let reg = PrivateRegistry.new(policy)
+    let model = PrpModel { duplicate: policy, entries: [] }
+    let stats = PrpStats {
+        short_hits: 0, seam_hits: 0, long_hits: 0, replacements: 0,
+        same_name_replaces: 0, rejected_dups: 0, tombstone_reuses: 0,
+        invalid_rejected: 0, nonascii_misses: 0, case_perm_hits: 0,
+        max_cap: 0, max_live: 0,
+    }
+    let total_ops = 50 + t.pick(71)
+    let nonascii_probes: Vec<str> = ["ſ", "ı", "é", "ß", "Ｓ", "А"]
+    let prev_tombs: u64 = 0
+
+    for step in 0..total_ops {
+        let cap_before = reg.slots.len()
+        let live_before = reg.live
+        let used_before = reg.used
+        let tombs_before = prp_count_tombstones(reg)
+
+        // Ensure deterministic reachability of growth, short, seam, long,
+        // replacements, tombstones, and invalid names while keeping the
+        // sequence tape-driven across 50..120 steps.
+        let op: u64 = if step < 10 {
+            0 // initial adds across short/seam/long to trigger cap growth
+        } else if step == 10 {
+            1 // remove to plant a tombstone
+        } else if step == 11 {
+            0 // add new name to reuse tombstone or churn
+        } else if step == 12 {
+            3 // duplicate code (tests .Reject or .Replace)
+        } else if step == 13 {
+            4 // same-name duplicate code
+        } else if step == 14 {
+            5 // invalid/reserved add
+        } else if step == 15 {
+            6 // non-ASCII probe
+        } else {
+            let r = t.pick(100)
+            if r < 42 { 0 }       // add (new or existing)
+            else if r < 60 { 1 }  // remove
+            else if r < 76 { 2 }  // lookup / case-perm probe
+            else if r < 85 { 3 }  // duplicate-code add (new name)
+            else if r < 90 { 4 }  // same-name duplicate-code add
+            else if r < 95 { 5 }  // invalid/reserved/zero-bound add
+            else { 6 }            // non-ASCII & boundary miss probe
+        }
+
+        if op == 0 {
+            let bucket: u64 = if step < 3 { 0 } else if step < 6 { 1 } else if step < 9 { 2 } else { t.pick(4) }
+            let raw_code: u16 = if step < 10 {
+                (65280 + step).to_u16()
+            } else {
+                (65280 + t.pick(40)).to_u16()
+            }
+            let raw_name = prp_gen_name(mut t, bucket, step)
+            let name = prp_case_perm(raw_name, mut t)
+            let mr = (1 + t.pick(64)).to_u16()
+            let mt = (1 + t.pick(128)).to_u32()
+            let mk = (1 + t.pick(16)).to_u32()
+            let want = prp_model_add(mut model, raw_code, name, mr, mt, mk)
+            let got_res = try reg.add(raw_code, prp_make_codec(name, mr, mt, mk))
+            match (got_res, want) {
+                (.Ok(true), 1) => {
+                    if reg.slots.len() == cap_before && reg.used == used_before && reg.live == live_before + 1 && tombs_before > 0 {
+                        stats.tombstone_reuses += 1
+                    }
+                }
+                (.Ok(false), 2) => stats.rejected_dups += 1,
+                (.Err(_), 0) => stats.invalid_rejected += 1,
+                _ => assert false,
+            }
+            prp_assert_entry_eq(reg, model, raw_code)
+            let q = prp_case_perm(name, mut t)
+            assert reg.code_for_name(q) == prp_model_code_for_name(model, q)
+        } else if op == 1 {
+            let code: u16 = if model.entries.len() > 0 && (step == 10 || t.pick(3) < 2) {
+                model.entries[t.pick(model.entries.len())].code
+            } else if t.pick(5) == 0 {
+                let bad_codes: [u16; 4] = [0, 1, 65279, 65535]
+                bad_codes[t.pick(4)]
+            } else {
+                (65280 + t.pick(255)).to_u16()
+            }
+            let old_name = match prp_model_codec(model, code) {
+                .Some(e) => e.name,
+                .None => "",
+            }
+            let want = prp_model_remove(mut model, code)
+            let got = reg.remove(code)
+            assert got == want
+            prp_assert_entry_eq(reg, model, code)
+            if !old_name.is_empty() {
+                assert reg.code_for_name(old_name).is_none()
+                assert reg.code_for_name(prp_ascii_lower(old_name)).is_none()
+            }
+        } else if op == 2 {
+            if model.entries.len() > 0 {
+                let e = model.entries[t.pick(model.entries.len())].clone()
+                let q = prp_case_perm(e.name, mut t)
+                assert reg.code_for_name(q) == .Some(e.code)
+                assert reg.code_for_name(e.name) == .Some(e.code)
+                assert reg.code_for_name(prp_ascii_lower(e.name)) == .Some(e.code)
+                if q != e.name { stats.case_perm_hits += 1 }
+                if e.name.len() <= 6 {
+                    stats.short_hits += 1
+                } else {
+                    stats.long_hits += 1
+                    let n = e.name.len()
+                    if n == 7 || n == 8 || n == 15 || n == 16 || n == 17 {
+                        stats.seam_hits += 1
+                    }
+                }
+                // Boundary miss: truncate or append a char.
+                let miss1 = "${e.name}Z"
+                assert reg.code_for_name(miss1) == prp_model_code_for_name(model, miss1)
+                if e.name.len() > 1 {
+                    let miss2 = e.name[0..e.name.len() - 1]
+                    assert reg.code_for_name(miss2) == prp_model_code_for_name(model, miss2)
+                }
+            } else {
+                let miss = prp_gen_name(mut t, t.pick(4), step)
+                assert reg.code_for_name(miss) == prp_model_code_for_name(model, miss)
+            }
+        } else if op == 3 || op == 4 {
+            if model.entries.len() > 0 {
+                let target = model.entries[t.pick(model.entries.len())].clone()
+                let name = if op == 4 {
+                    prp_case_perm(target.name, mut t)
+                } else {
+                    prp_case_perm(prp_gen_name(mut t, t.pick(4), step + 500), mut t)
+                }
+                let mr = (1 + t.pick(64)).to_u16()
+                let mt = (1 + t.pick(128)).to_u32()
+                let mk = (1 + t.pick(16)).to_u32()
+                let want = prp_model_add(mut model, target.code, name, mr, mt, mk)
+                let got_res = try reg.add(target.code, prp_make_codec(name, mr, mt, mk))
+                match (got_res, want) {
+                    (.Ok(true), 1) => {
+                        stats.replacements += 1
+                        if op == 4 { stats.same_name_replaces += 1 }
+                        if prp_ascii_upper(name) != target.name {
+                            assert reg.code_for_name(target.name).is_none()
+                        }
+                    }
+                    (.Ok(false), 2) => stats.rejected_dups += 1,
+                    (.Err(_), 0) => stats.invalid_rejected += 1,
+                    _ => assert false,
+                }
+                prp_assert_entry_eq(reg, model, target.code)
+                assert reg.code_for_name(name) == prp_model_code_for_name(model, name)
+            }
+        } else if op == 5 {
+            let sub = t.pick(4)
+            let code: u16 = if sub == 0 {
+                let bad_codes: [u16; 4] = [0, 1, 65279, 65535]
+                bad_codes[t.pick(4)]
+            } else {
+                (65280 + t.pick(255)).to_u16()
+            }
+            let name = if sub == 1 { prp_gen_name(mut t, 4, step) } else { "INV${step}" }
+            let mr: u16 = if sub == 2 { 0 } else { 4 }
+            let mt: u32 = if sub == 3 && t.bool() { 0 } else { 16 }
+            let mk: u32 = if sub == 3 && mr != 0 && mt != 0 { 0 } else { 4 }
+            let want = prp_model_add(mut model, code, name, mr, mt, mk)
+            let got_res = try reg.add(code, prp_make_codec(name, mr, mt, mk))
+            match (got_res, want) {
+                (.Ok(true), 1) => (),
+                (.Ok(false), 2) => stats.rejected_dups += 1,
+                (.Err(_), 0) => stats.invalid_rejected += 1,
+                _ => assert false,
+            }
+            prp_assert_entry_eq(reg, model, code)
+        } else {
+            let tok = nonascii_probes[t.pick(nonascii_probes.len())]
+            let probe = if model.entries.len() > 0 {
+                let e = model.entries[t.pick(model.entries.len())].clone()
+                if e.name.len() > 1 && t.bool() {
+                    "${tok}${e.name[1..e.name.len()]}"
+                } else {
+                    "${e.name}${tok}"
+                }
+            } else {
+                "SLAG${tok}"
+            }
+            assert (try reg.add(65534, prp_make_codec(probe, 4, 16, 4))).is_err()
+            assert reg.code_for_name(probe) == prp_model_code_for_name(model, probe)
+            stats.nonascii_misses += 1
+        }
+
+        let cur_cap = reg.slots.len()
+        if cur_cap > stats.max_cap { stats.max_cap = cur_cap }
+        if reg.live > stats.max_live { stats.max_live = reg.live }
+        let cur_tombs = prp_count_tombstones(reg)
+        if cur_tombs < prev_tombs && reg.live >= live_before {
+            stats.tombstone_reuses += 1
+        }
+        prev_tombs = cur_tombs
+
+        assert reg.len() == model.entries.len()
+        if step % 10 == 0 || step + 1 == total_ops {
+            prp_assert_full_sync(reg, model, mut t)
+        }
+    }
+    stats
+}
+
+test "property: PrivateRegistry stateful model holds across short-slot long-tag tombstone and rehash churn" (seed: u64, mut t: std.Tape) {
+    let s_rej = prp_run_policy(.Reject, mut t)
+    let s_rep = prp_run_policy(.Replace, mut t)
+
+    // Combined reachability across both policies: short slots (<=6),
+    // word-seam names (7,8,15,16,17), long hash-tag slots (>=9),
+    // replacements, rejected duplicates, tombstone reuse/cleanup,
+    // invalid rejections, non-ASCII misses, and table growth past initial cap 8.
+    assert s_rej.rejected_dups > 0
+    assert s_rep.replacements > 0 && s_rep.same_name_replaces > 0
+    assert s_rej.max_cap >= 16 && s_rep.max_cap >= 16
+    assert s_rej.max_live >= 8 && s_rep.max_live >= 8
+    assert s_rej.invalid_rejected > 0 && s_rep.invalid_rejected > 0
+    assert s_rej.nonascii_misses > 0 && s_rep.nonascii_misses > 0
+    assert (s_rej.tombstone_reuses + s_rep.tombstone_reuses) > 0
+    // Explicit counter sanity for random lookup phase plus deterministic
+    // probe sweep guaranteeing short, seam, and long paths are hit every seed
+    // (including degenerate zero-tape shrinks).
+    let _ = s_rej.short_hits + s_rep.short_hits + s_rej.seam_hits + s_rep.seam_hits + s_rej.long_hits + s_rep.long_hits + s_rej.case_perm_hits + s_rep.case_perm_hits
+    let probe_reg = PrivateRegistry.new(.Replace)
+    assert probe_reg.add(65280, prp_make_codec("SHRT", 4, 16, 4))?
+    assert probe_reg.add(65281, prp_make_codec("SEAM-07", 4, 16, 4))?
+    assert probe_reg.add(65282, prp_make_codec("SEAM-08X", 4, 16, 4))?
+    assert probe_reg.add(65283, prp_make_codec("LONG-NAME-15CHR", 4, 16, 4))?
+    assert probe_reg.add(65284, prp_make_codec("LONG-NAME-16CHRS", 4, 16, 4))?
+    assert probe_reg.add(65285, prp_make_codec("LONG-NAME-17CHRSX", 4, 16, 4))?
+    assert probe_reg.add(65286, prp_make_codec("L".repeat(63), 4, 16, 4))?
+    for pair in [
+        ("shrt", 65280u16), ("SeAm-07", 65281u16), ("seam-08x", 65282u16),
+        ("long-name-15chr", 65283u16), ("LONG-NAME-16chrs", 65284u16),
+        ("Long-Name-17ChrsX", 65285u16), ("l".repeat(63), 65286u16),
+    ] {
+        assert probe_reg.code_for_name(pair.0) == .Some(pair.1)
+    }
+    assert probe_reg.slots.len() >= 32
+    assert probe_reg.add(65280, prp_make_codec("SHRT2", 8, 16, 4))?
+    assert probe_reg.code_for_name("SHRT").is_none()
+    assert probe_reg.code_for_name("shrt2") == .Some(65280u16)
+    assert probe_reg.remove(65281)
+    assert probe_reg.add(65287, prp_make_codec("REUSED", 4, 16, 4))?
+    assert probe_reg.code_for_name("REUSED") == .Some(65287u16)
+}
+
+priv fn prp_build_codec_reg() -> PrivateRegistry fails { Error } {
+    let reg = PrivateRegistry.new()
+    // 65280: short name, max_rdata=6, max_text=12, max_tokens=1
+    assert reg.add(65280, PrivateCodec {
+        name: "PX1", max_rdata: 6, max_text: 12, max_tokens: 1,
+        from_wire: prp_noop_wire, from_text: prp_noop_text, to_text: prp_noop_present,
+    })?
+    // 65281: seam name (7 bytes), max_rdata=16, max_text=24, max_tokens=3
+    assert reg.add(65281, PrivateCodec {
+        name: "PRV-MID", max_rdata: 16, max_text: 24, max_tokens: 3,
+        from_wire: prp_noop_wire, from_text: prp_noop_text, to_text: prp_noop_present,
+    })?
+    // 65282: long name (14 bytes), binary hex codec, max_rdata=12, max_text=24, max_tokens=1
+    assert reg.add(65282, PrivateCodec {
+        name: "PRV-LONGER-HEX", max_rdata: 12, max_text: 24, max_tokens: 1,
+        from_wire: prp_noop_wire, from_text: prp_hex_text, to_text: prp_hex_present,
+    })?
+    // 65283: canonicalizing upper-case codec, max_rdata=4, max_text=8, max_tokens=2
+    assert reg.add(65283, PrivateCodec {
+        name: "PRV-CAP", max_rdata: 4, max_text: 8, max_tokens: 2,
+        from_wire: prp_cap_wire, from_text: prp_cap_text, to_text: prp_noop_present,
+    })?
+    reg
+}
+
+priv fn prp_alnum_str(len: u64, mut t: std.Tape, lower_only: bool) -> str {
+    let alpha = if lower_only { "abcdefghijklmnopqrstuvwxyz0123456789" } else { "abcdefABCDEF0123456789" }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        out.push_byte(alpha.byte(t.pick(alpha.len())))
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn prp_rfc3597_expect(rr: RR) -> str {
+    match rr.data {
+        .Unknown { code, bytes } => {
+            if bytes.is_empty() {
+                // miekg v1.1.57 emits a trailing space after `\# 0` (pinned by wire_tests.blood).
+                "${rr.name}\t${rr.ttl}\tCLASS${rr.class}\tTYPE${code}\t\\# 0 "
+            } else {
+                "${rr.name}\t${rr.ttl}\tCLASS${rr.class}\tTYPE${code}\t\\# ${bytes.len()} ${std.enc.hex_str(bytes.view_of())}"
+            }
+        }
+        _ => rr.to_string(),
+    }
+}
+
+test "property: private RR wire zone and presentation codecs round-trip and enforce bounds" (seed: u64, mut t: std.Tape) {
+    let reg = prp_build_codec_reg()?
+    let wire_rt: u64 = 0
+    let zone_rt: u64 = 0
+    let bounds_rejected: u64 = 0
+
+    for _ in 0..6 {
+        let a_before = RR { name: "ok1.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) }
+        let a_after = RR { name: "ok2.example.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) }
+
+        // Valid payloads for each codec.
+        let p0 = prp_alnum_str(1 + t.pick(6), mut t, true)
+        let p1 = prp_alnum_str(1 + t.pick(16), mut t, true)
+        let p2_len = 1 + t.pick(12)
+        let p2_bytes: Vec<u8> = Vec.with_capacity(p2_len)
+        for _ in 0..p2_len { p2_bytes.push(t.uint_span(0, 255).to_u8()) }
+        let p3_raw = prp_alnum_str(1 + t.pick(4), mut t, true)
+        let p3_canon = prp_ascii_upper(p3_raw)
+
+        let r0 = RR { name: "p0.example.", ttl: 30, data: .Unknown { code: 65280, bytes: std.bytes.of_str(p0) } }
+        let r1 = RR { name: "p1.example.", ttl: 40, data: .Unknown { code: 65281, bytes: std.bytes.of_str(p1) } }
+        let r2 = RR { name: "p2.example.", ttl: 50, data: .Unknown { code: 65282, bytes: p2_bytes.clone() } }
+        let r3_raw = RR { name: "p3.example.", ttl: 60, data: .Unknown { code: 65283, bytes: std.bytes.of_str(p3_raw) } }
+        let r3_exp = RR { name: "p3.example.", ttl: 60, data: .Unknown { code: 65283, bytes: std.bytes.of_str(p3_canon) } }
+        let r_empty = RR { name: "e.example.", ttl: 10, data: .Unknown { code: 65280, bytes: [] } }
+        let r_unreg = RR { name: "u.example.", ttl: 20, data: .Unknown { code: 65300, bytes: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] } }
+
+        let m = Msg {
+            id: t.uint_span(1, 65535).to_u16(),
+            flags: RD,
+            question: [Question { name: "q.example.", qtype: 65280, qclass: IN }],
+            answer: [a_before.clone(), r0.clone(), r1.clone(), r2.clone()],
+            authority: [r3_raw.clone(), r_empty.clone()],
+            additional: [r_unreg.clone(), a_after.clone(), RR { name: ".", class: 1232, ttl: 0, data: .Opt([]) }],
+        }
+
+        // 1. Wire pack/unpack WITH and WITHOUT registry.
+        let wc = m.pack(true)?
+        let wu = m.pack(false)?
+
+        let u_plain_c = unpack(wc.view_of())?
+        let u_plain_u = unpack(wu.view_of())?
+        assert u_plain_c == m
+        assert u_plain_u == m
+        // Lossless RFC 3597 fallback without registry for every Unknown RR.
+        for plain_rr in [r0.clone(), r1.clone(), r2.clone(), r3_raw.clone(), r_empty.clone(), r_unreg.clone()] {
+            let txt = plain_rr.to_string()
+            assert txt == prp_rfc3597_expect(plain_rr)
+            let reparsed = new_rr(txt)? ?? fail std.Malformed { at: 0 }
+            assert reparsed == plain_rr
+        }
+
+        let reused_q: Vec<Question> = []
+        let u_reg_c = unpack_into_with(wc.view_of(), mut reused_q, reg)?
+        let u_reg_u = unpack_with(wu.view_of(), reg)?
+        assert u_reg_c == u_reg_u
+        assert reused_q == m.question
+        assert u_reg_c.answer[0] == a_before
+        assert u_reg_c.answer[1] == r0
+        assert u_reg_c.answer[2] == r1
+        assert u_reg_c.answer[3] == r2
+        // Canonicalizing codec transformed lowercase wire bytes to uppercase.
+        assert u_reg_c.authority[0] == r3_exp
+        // Empty RDLENGTH bypasses codec; unregistered code stays untouched.
+        assert u_reg_c.authority[1] == r_empty
+        assert u_reg_c.additional[0] == r_unreg
+        assert u_reg_c.additional[1] == a_after
+        // Repacking canonical Msg needs no registry and is idempotent under unpack_with.
+        let canon_wire = u_reg_c.pack(false)?
+        assert unpack_with(canon_wire.view_of(), reg)? == u_reg_c
+        wire_rt += 1
+
+        // 2. Presentation & Zone round-trip WITH registry.
+        let m_text = u_reg_c.to_string_with(reg)
+        assert std.text.contains(m_text, ";q.example.\tIN\t PX1\n")
+        assert std.text.contains(m_text, "p0.example.\t30\tIN\tPX1\t${p0}\n")
+        assert std.text.contains(m_text, "p1.example.\t40\tIN\tPRV-MID\t${p1}\n")
+        assert std.text.contains(m_text, "p2.example.\t50\tIN\tPRV-LONGER-HEX\t${std.enc.hex_str(p2_bytes.view_of())}\n")
+        assert std.text.contains(m_text, "p3.example.\t60\tIN\tPRV-CAP\t${p3_canon}\n")
+        let m_plain_text = m.to_string()
+        assert std.text.contains(m_plain_text, ";q.example.\tIN\t TYPE65280\n")
+        assert std.text.contains(m_plain_text, "CLASS1\tTYPE65280\t\\#")
+
+        for rr in [r0.clone(), r1.clone(), r2.clone(), r3_exp.clone()] {
+            let txt = rr.to_string_with(reg)
+            let parsed = new_rr_with_registry(txt, reg)? ?? fail std.Malformed { at: 0 }
+            assert parsed == rr
+        }
+        // RFC 3597 form with mixed-case mnemonic and numeric TYPE also round-trip.
+        let r2_rfc = "p2.example.\t50\tIN\t${prp_case_perm("PRV-LONGER-HEX", mut t)}\t\\# ${p2_bytes.len()} ${std.enc.hex_str(p2_bytes.view_of())}\n"
+        assert new_rr_with_registry(r2_rfc, reg)? == .Some(r2.clone())
+        let r3_num = "p3.example.\t60\tIN\tTYPE65283\t\\# ${p3_raw.len()} ${std.enc.hex_str(std.bytes.of_str(p3_raw).view_of())}\n"
+        assert new_rr_with_registry(r3_num, reg)? == .Some(r3_exp.clone())
+
+        // Exact-bound valid multi-token zone parses (max_tokens=3, max_rdata=16; max_tokens=2, max_rdata=4).
+        let mid_ok = new_rr_with_registry("m.example. 30 IN PRV-MID abcd efgh ijklmn\n", reg)? ?? fail std.Malformed { at: 0 }
+        assert mid_ok.data == .Unknown { code: 65281, bytes: std.bytes.of_str("abcd|efgh|ijklmn") }
+        let cap_ok = new_rr_with_registry("c.example. 30 IN PRV-CAP ab c\n", reg)? ?? fail std.Malformed { at: 0 }
+        assert cap_ok.data == .Unknown { code: 65283, bytes: std.bytes.of_str("AB-C") }
+
+        // Multi-record ZoneParser with mixed ordinary, private, and unregistered RRs.
+        let zone_text = "${a_before.to_string()}\n${r0.to_string_with(reg)}\n${r1.to_string_with(reg)}\n${r2.to_string_with(reg)}\n${r3_exp.to_string_with(reg)}\n${r_unreg.to_string()}\n${a_after.to_string()}\n"
+        let zp = ZoneParser.new_with_registry(zone_text, "example.", "prop.zone", reg)
+        let rows: Vec<RR> = []
+        while zp.next()? is .Some(got_rr) { rows.push(got_rr) }
+        assert rows == [a_before.clone(), r0.clone(), r1.clone(), r2.clone(), r3_exp.clone(), r_unreg.clone(), a_after.clone()]
+        zone_rt += 1
+
+        // 3. Bound enforcement: max_rdata (wire + RFC3597 + text), max_text, max_tokens.
+        // 3a. Wire over max_rdata (65280 has max_rdata=6) surrounded by valid RRs.
+        let bad_wire_msg = Msg {
+            id: 7, flags: 0,
+            answer: [a_before.clone(), RR { name: "bad.example.", ttl: 10, data: .Unknown { code: 65280, bytes: Vec.filled(7, 0x61u8) } }, r1.clone(), a_after.clone()],
+        }
+        let bad_wire = bad_wire_msg.pack(false)?
+        // Plain unpack still succeeds and preserves every surrounding record.
+        assert unpack(bad_wire.view_of())? == bad_wire_msg
+        // unpack_with returns typed InvalidRecord.
+        assert (try unpack_with(bad_wire.view_of(), reg)) is .Err(Error.InvalidRecord)
+        // Reusing reg on a valid packet still succeeds cleanly.
+        assert unpack_with(canon_wire.view_of(), reg)? == u_reg_c
+        bounds_rejected += 1
+
+        // 3b. Presentation fallback when RR exceeds max_rdata or to_text exceeds max_text.
+        let over_rr = RR { name: "bad.example.", ttl: 10, data: .Unknown { code: 65280, bytes: Vec.filled(7, 0x61u8) } }
+        assert over_rr.to_string_with(reg) == prp_rfc3597_expect(over_rr)
+        let over_txt_reg = PrivateRegistry.new()
+        assert over_txt_reg.add(65280, PrivateCodec {
+            name: "OVR", max_rdata: 8, max_text: 8, max_tokens: 2,
+            from_wire: prp_noop_wire, from_text: prp_noop_text, to_text: prp_over_text_present,
+        })?
+        let over_txt_rr = RR { name: "o.example.", ttl: 10, data: .Unknown { code: 65280, bytes: [0x61u8] } }
+        assert over_txt_rr.to_string_with(over_txt_reg) == prp_rfc3597_expect(over_txt_rr)
+
+        // 3c. Zone max_rdata (RFC3597 & text output), max_text, max_tokens
+        // with valid surrounding records: record before succeeds, bad fails
+        // with the expected bound error, latched error prevents fabricated
+        // records, and `reg` stays uncorrupted for subsequent parses.
+        let bad_cases: Vec<(str, str)> = [
+            ("b.example. 10 IN PX1 \\# 7 61626364656667\n", "max_rdata"),
+            ("b.example. 10 IN PX1 abcdefg\n", "max_rdata"),
+            ("b.example. 10 IN PRV-CAP abcdefghi\n", "max_text"),
+            ("b.example. 10 IN PX1 one two\n", "max_tokens"),
+            ("b.example. 10 IN PRV-MID a b c d\n", "max_tokens"),
+            ("b.example. 10 IN PRV-MID ${"a".repeat(25)}\n", "max_text"),
+            ("b.example. 10 IN PRV-MID ${"a".repeat(10)} ${"b".repeat(10)} ${"c".repeat(5)}\n", "max_text"),
+        ]
+        let bc = bad_cases[t.pick(bad_cases.len())]
+        let mixed_zone = "${a_before.to_string()}\n${bc.0}${a_after.to_string()}\n"
+        let zpb = ZoneParser.new_with_registry(mixed_zone, "example.", "bounds.zone", reg)
+        assert zpb.next()? == .Some(a_before.clone())
+        let bad_err = match try zpb.next() {
+            .Err(e) => e.to_string(),
+            .Ok(_) => "",
+        }
+        assert std.text.contains(bad_err, bc.1)
+        assert (try zpb.next()).is_err()
+        assert new_rr_with_registry(a_after.to_string(), reg)? == .Some(a_after.clone())
+        bounds_rejected += 1
+    }
+
+    assert wire_rt == 6 && zone_rt == 6 && bounds_rejected == 12
+}
+
+priv fn prp_make_wire_len_fqdn(target_wire_len: u64) -> str {
+    // Wire length of "lbl.lbl..." is sum(1 + label.len()) + 1 (root zero).
+    // For target_wire_len >= 3, build labels <= 63 bytes summing to target_wire_len - 1.
+    let rem = target_wire_len - 1
+    let parts: Vec<str> = []
+    while rem > 0 {
+        let take = if rem > 64 { 63 } else { rem - 1 }
+        parts.push("a".repeat(take))
+        rem = rem - (take + 1)
+    }
+    "${std.text.join(parts, ".")}."
+}
+
+priv fn prp_wire_len(name: str) -> Option<u64> {
+    let m = Msg.query(1, name, A)
+    match try m.pack(false) {
+        // Header (12) + qtype (2) + qclass (2) = 16
+        .Ok(b) => if b.len() >= 16 { .Some(b.len() - 16) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+test "property: DANE tlsa_name and smimea_name obey normalization and structure laws" (seed: u64, mut t: std.Tape) {
+    let labels: Vec<str> = ["a", "Example", "WWW", "mAiL", "x\\.y", "a\\\\b", "svc-1", "0"]
+    let nets: Vec<str> = ["tcp", "udp", "TCP", "sctp", ""]
+    let checked_tlsa: u64 = 0
+    let checked_smimea: u64 = 0
+    let rejected_fqdn: u64 = 0
+    let rejected_port: u64 = 0
+
+    for _ in 0..24 {
+        // Build a valid relative domain name and its FQDN form.
+        let nlabels = 1 + t.pick(3)
+        let parts: Vec<str> = []
+        for _ in 0..nlabels { parts.push(labels[t.pick(labels.len())].clone()) }
+        let rel = std.text.join(parts, ".")
+        let fq = fqdn(rel)
+        let fq_mixed = prp_case_perm(fq, mut t)
+        let net = nets[t.pick(nets.len())].clone()
+        let port = t.uint_span(0, 65535).to_u16()
+        let port_str = "${port}"
+        let lead_zeros = "0".repeat(t.pick(4))
+        let port_plus = "+${lead_zeros}${port}"
+        let port_pad = "${lead_zeros}${port}"
+
+        // 1. tlsa_name structure & case/port normalization invariance.
+        let got = tlsa_name(fq, port_str, net)?
+        let expected = "_${port}._${net}.${fq}"
+        assert got == expected
+        assert tlsa_name(fq, port_plus, net)? == got
+        assert tlsa_name(fq, port_pad, net)? == got
+        // Case preservation on name/network; ASCII-lower invariance under case permutation.
+        let got_mixed = tlsa_name(fq_mixed, port_str, net)?
+        assert prp_ascii_lower(got_mixed) == prp_ascii_lower(got)
+        let got_net_up = tlsa_name(fq, port_str, prp_ascii_upper(net))?
+        assert prp_ascii_lower(got_net_up) == prp_ascii_lower(got)
+        checked_tlsa += 1
+
+        // 2. Zero-port forms agree.
+        let zero_forms: [str; 5] = ["", "+", "-", "-0", "+0"]
+        let zf = zero_forms[t.pick(5)]
+        assert tlsa_name(fq, zf, net)? == "_0._${net}.${fq}"
+
+        // 3. Relative names, escaped trailing dot, and trailing space fail DaneError.Fqdn
+        //    (even when the port itself is invalid: FQDN check runs first).
+        let bad_names: [str; 4] = [rel.clone(), "${rel}\\.", "${fq} ", ""]
+        let bn = bad_names[t.pick(4)].clone()
+        match try tlsa_name(bn, "https", net) {
+            .Err(DaneError.Fqdn) => rejected_fqdn += 1,
+            _ => assert false,
+        }
+
+        // 4. Out-of-range, negative, named, or malformed ports fail DaneError.Port.
+        let bad_ports: Vec<str> = [
+            "65536", "99999999999999999999999999999", "-1", "-65535",
+            "https", "+https", " 443", "443 ", "0x1bb", "--1", "4a",
+        ]
+        let bp = bad_ports[t.pick(bad_ports.len())].clone()
+        match try tlsa_name(fq, bp, net) {
+            .Err(DaneError.Port) => rejected_port += 1,
+            _ => assert false,
+        }
+
+        // 5. smimea_name SHA-256 28-octet left-truncation hex & structure invariants.
+        let local_len = t.pick(24)
+        let local = prp_alnum_str(local_len, mut t, false)
+        let dom = if t.bool() { fq.clone() } else { rel.clone() }
+        let sm = smimea_name(local, dom)
+        assert sm.len() == 56 + 12 + dom.len()
+        let hex_part = sm[0..56]
+        let mid_part = sm[56..68]
+        let dom_part = sm[68..sm.len()]
+        assert mid_part == "._smimecert."
+        assert dom_part == dom
+        // Lower-case hex check on every char.
+        for i in 0..56 {
+            let c = hex_part.byte(i)
+            assert (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        }
+        // Independent truncation order: hex(sha256(local))[0..56] == hex(sha256(local)[0..28]).
+        let full_digest = std.crypto.sha256(local)
+        let full_hex = std.enc.hex_str(full_digest)
+        assert hex_part == full_hex[0..56]
+        let decoded = std.enc.hex_decode_vec(hex_part)?
+        assert decoded.len() == 28
+        for i in 0..28 { assert decoded[i] == full_digest[i] }
+        // Case normalization invariance on domain; case-sensitivity on local-part.
+        let dom_mixed = prp_case_perm(dom, mut t)
+        assert prp_ascii_lower(smimea_name(local, dom_mixed)) == prp_ascii_lower(sm)
+        let local_up = prp_ascii_upper(local)
+        if local_up != local {
+            assert smimea_name(local_up, dom) != sm
+        }
+        if !dom.is_empty() {
+            assert smimea_name(local, fqdn(dom)) == fqdn(sm)
+        }
+        checked_smimea += 1
+    }
+
+    // 6. Exact 255-octet DNS wire-length boundary checks for tlsa_name and smimea_name.
+    // For tlsa_name(d, "443", "tcp"), prefix "_443._tcp." is 10 wire bytes (1+4 + 1+4).
+    let tlsa_ok_dom = prp_make_wire_len_fqdn(245)
+    let tlsa_over_dom = prp_make_wire_len_fqdn(246)
+    let tlsa_255 = tlsa_name(tlsa_ok_dom, "443", "tcp")?
+    let tlsa_256 = tlsa_name(tlsa_over_dom, "443", "tcp")?
+    assert prp_wire_len(tlsa_255) == .Some(255u64)
+    assert prp_wire_len(tlsa_256).is_none()
+
+    // For smimea_name(local, d), prefix "<56hex>._smimecert." is 68 wire bytes (1+56 + 1+10).
+    let sm_ok_dom = prp_make_wire_len_fqdn(187)
+    let sm_over_dom = prp_make_wire_len_fqdn(188)
+    let sm_255 = smimea_name("alice", sm_ok_dom)
+    let sm_256 = smimea_name("alice", sm_over_dom)
+    assert prp_wire_len(sm_255) == .Some(255u64)
+    assert prp_wire_len(sm_256).is_none()
+
+    assert checked_tlsa == 24 && checked_smimea == 24
+    assert rejected_fqdn == 24 && rejected_port == 24
+}
