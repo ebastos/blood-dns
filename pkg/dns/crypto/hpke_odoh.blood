@@ -103,7 +103,9 @@ priv fn slice_to_arr12(b: [u8]) -> [u8; 12] fails { HpkeOdohError } {
 pub fn hpke_x25519_derive_keypair(ikm: [u8]) -> ([u8; 32], [u8; 32]) fails { HpkeOdohError } {
     let sid = kem_suite_id_x25519()
     let dkp_prk = hpke_labeled_extract(sid[..],[],"dkp_prk",ikm)
+    defer std.mem.volatile_zero(mut dkp_prk)
     let sk_vec = hpke_labeled_expand(sid[..],dkp_prk[..],"sk",[],32)?
+    defer std.crypto.Wipe.wipe_in_place(mut sk_vec)
     let sk = slice_to_arr32(sk_vec.view_of())?
     let pk = std.crypto.x25519_public(sk)
     (sk, pk)
@@ -115,7 +117,9 @@ priv fn dhkem_extract_and_expand(dh: [u8; 32], enc: [u8; 32], pk_r: [u8; 32]) ->
     kem_ctx.push_bytes(enc[..])
     kem_ctx.push_bytes(pk_r[..])
     let eae_prk = hpke_labeled_extract(sid[..],[],"eae_prk",dh[..])
+    defer std.mem.volatile_zero(mut eae_prk)
     let ss_vec = hpke_labeled_expand(sid[..],eae_prk[..],"shared_secret",kem_ctx.view_of(),32)?
+    defer std.crypto.Wipe.wipe_in_place(mut ss_vec)
     slice_to_arr32(ss_vec.view_of())?
 }
 
@@ -124,6 +128,7 @@ priv fn dhkem_extract_and_expand(dh: [u8; 32], enc: [u8; 32], pk_r: [u8; 32]) ->
 pub fn hpke_x25519_encap_deterministic(pk_r: [u8; 32], sk_e: [u8; 32]) -> ([u8; 32], [u8; 32]) fails { HpkeOdohError } {
     let enc = std.crypto.x25519_public(sk_e)
     let dh = std.crypto.x25519_shared(sk_e,pk_r) catch { _ => fail .InvalidPublicKey }
+    defer std.mem.volatile_zero(mut dh)
     let ss = dhkem_extract_and_expand(dh,enc,pk_r)?
     (ss, enc)
 }
@@ -131,6 +136,7 @@ pub fn hpke_x25519_encap_deterministic(pk_r: [u8; 32], sk_e: [u8; 32]) -> ([u8; 
 /// RFC 9180 §4.1 `Decap(enc, skR)` for `DHKEM(X25519, HKDF-SHA256)`.
 pub fn hpke_x25519_decap(enc: [u8; 32], sk_r: [u8; 32]) -> [u8; 32] fails { HpkeOdohError } {
     let dh = std.crypto.x25519_shared(sk_r,enc) catch { _ => fail .DecapFailed }
+    defer std.mem.volatile_zero(mut dh)
     let pk_r = std.crypto.x25519_public(sk_r)
     dhkem_extract_and_expand(dh,enc,pk_r)?
 }
@@ -145,7 +151,7 @@ pub fn hpke_aead_lengths(aead_id: u16) -> (u64, u64) fails { HpkeOdohError } {
 }
 
 /// RFC 9180 §5.1–5.3 HPKE encryption/decryption and secret-export context.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct HpkeContext {
     pub kem_id: u16,
     pub kdf_id: u16,
@@ -154,6 +160,19 @@ pub struct HpkeContext {
     pub base_nonce: [u8; 12],
     pub exporter_secret: [u8; 32],
     pub seq: u64,
+}
+
+impl std.Show for HpkeContext {
+    fn show(x: HpkeContext, mut s: str) {
+        s.push("HpkeContext { kem_id: ${x.kem_id}, kdf_id: ${x.kdf_id}, aead_id: ${x.aead_id}, key: <redacted>, base_nonce: <redacted>, exporter_secret: <redacted>, seq: ${x.seq} }")
+    }
+}
+
+/// Zeroize all secret key material, base nonce, and exporter secret in place.
+pub fn HpkeContext.wipe(mut ctx: HpkeContext) {
+    std.crypto.Wipe.wipe_in_place(mut ctx.key)
+    std.mem.volatile_zero(mut ctx.base_nonce)
+    std.mem.volatile_zero(mut ctx.exporter_secret)
 }
 
 priv fn validate_hpke_ciphersuite(kem_id: u16, kdf_id: u16, aead_id: u16) -> (u64, u64) fails { HpkeOdohError } {
@@ -172,6 +191,18 @@ priv fn build_hpke_ks_context(sid: [u8], info: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move ks_ctx)
 }
 
+priv fn hpke_expand_arr12(sid: [u8], secret: [u8], label: str, ks_ctx: [u8]) -> [u8; 12] fails { HpkeOdohError } {
+    let v = hpke_labeled_expand(sid,secret,label,ks_ctx,12)?
+    defer std.crypto.Wipe.wipe_in_place(mut v)
+    slice_to_arr12(v.view_of())?
+}
+
+priv fn hpke_expand_arr32(sid: [u8], secret: [u8], label: str, ks_ctx: [u8]) -> [u8; 32] fails { HpkeOdohError } {
+    let v = hpke_labeled_expand(sid,secret,label,ks_ctx,32)?
+    defer std.crypto.Wipe.wipe_in_place(mut v)
+    slice_to_arr32(v.view_of())?
+}
+
 /// RFC 9180 §5.1 `KeySchedule(mode_base, shared_secret, info, "", "")`.
 pub fn hpke_key_schedule_base(
     kem_id: u16,
@@ -184,13 +215,14 @@ pub fn hpke_key_schedule_base(
     let sid = hpke_suite_id(kem_id,kdf_id,aead_id)
     let ks_ctx = build_hpke_ks_context(sid[..],info)
     let secret = hpke_labeled_extract(sid[..],shared_secret[..],"secret",[])
-    let key = if nk > 0 { hpke_labeled_expand(sid[..],secret[..],"key",ks_ctx.view_of(),nk)? } else { [] }
+    defer std.mem.volatile_zero(mut secret)
     let base_nonce = if nn > 0 {
-        slice_to_arr12(hpke_labeled_expand(sid[..],secret[..],"base_nonce",ks_ctx.view_of(),12)?.view_of())?
+        hpke_expand_arr12(sid[..],secret[..],"base_nonce",ks_ctx.view_of())?
     } else {
         [0u8; 12]
     }
-    let exporter_secret = slice_to_arr32(hpke_labeled_expand(sid[..],secret[..],"exp",ks_ctx.view_of(),32)?.view_of())?
+    let exporter_secret = hpke_expand_arr32(sid[..],secret[..],"exp",ks_ctx.view_of())?
+    let key = if nk > 0 { hpke_labeled_expand(sid[..],secret[..],"key",ks_ctx.view_of(),nk)? } else { [] }
     HpkeContext { kem_id, kdf_id, aead_id, key, base_nonce, exporter_secret, seq: 0 }
 }
 
@@ -203,6 +235,7 @@ pub fn hpke_setup_base_sender_with_ske(
     sk_e: [u8; 32],
 ) -> ([u8; 32], HpkeContext) fails { HpkeOdohError } {
     let (ss, enc) = hpke_x25519_encap_deterministic(pk_r,sk_e)?
+    defer std.mem.volatile_zero(mut ss)
     let ctx = hpke_key_schedule_base(HPKE_KEM_X25519_HKDF_SHA256,HPKE_KDF_HKDF_SHA256,aead_id,ss,info)?
     (enc, ctx)
 }
@@ -215,6 +248,7 @@ pub fn hpke_setup_base_recipient(
     info: [u8],
 ) -> HpkeContext fails { HpkeOdohError } {
     let ss = hpke_x25519_decap(enc,sk_r)?
+    defer std.mem.volatile_zero(mut ss)
     hpke_key_schedule_base(HPKE_KEM_X25519_HKDF_SHA256,HPKE_KDF_HKDF_SHA256,aead_id,ss,info)?
 }
 
@@ -243,6 +277,7 @@ pub fn hpke_aead_seal_raw(
     }
     if aead_id == HPKE_AEAD_CHACHA20_POLY1305 {
         let k32 = slice_to_arr32(key)?
+        defer std.mem.volatile_zero(mut k32)
         std.crypto.chacha20_poly1305_seal(k32,nonce,aad,pt,mut out) catch { _ => fail .SealFailed }
         return std.bytes.Bytes.into_vec(move out)
     }
@@ -264,6 +299,7 @@ pub fn hpke_aead_open_raw(
     }
     if aead_id == HPKE_AEAD_CHACHA20_POLY1305 {
         let k32 = slice_to_arr32(key)?
+        defer std.mem.volatile_zero(mut k32)
         std.crypto.chacha20_poly1305_open(k32,nonce,aad,ct,mut out) catch { _ => fail .OpenFailed }
         return std.bytes.Bytes.into_vec(move out)
     }
@@ -464,10 +500,22 @@ pub fn decode_odoh_plaintext(plain: [u8]) -> Vec<u8> fails { HpkeOdohError } {
 }
 
 /// State retained by an ODoH client between sealing a query and opening the target's response.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct OdohClientQueryContext {
     pub hpke_ctx: HpkeContext,
     pub query_plaintext: Vec<u8>,
+}
+
+impl std.Show for OdohClientQueryContext {
+    fn show(x: OdohClientQueryContext, mut s: str) {
+        s.push("OdohClientQueryContext { hpke_ctx: ${x.hpke_ctx}, query_plaintext: <redacted> }")
+    }
+}
+
+/// Zeroize the inner HPKE context and retained query plaintext in place.
+pub fn OdohClientQueryContext.wipe(mut qctx: OdohClientQueryContext) {
+    qctx.hpke_ctx.wipe()
+    std.crypto.Wipe.wipe_in_place(mut qctx.query_plaintext)
 }
 
 priv fn odoh_query_info_and_aad(key_id: [u8]) -> (Vec<u8>, Vec<u8>) {
@@ -494,8 +542,15 @@ pub fn odoh_seal_query(
     let kid = odoh_key_id(cfg)?
     let q_plain = encode_odoh_plaintext(dns_query_wire,padding_len)?
     let (info, aad) = odoh_query_info_and_aad(kid.view_of())
-    let (enc, ctx) = hpke_setup_base_sender_with_ske(cfg.aead_id,cfg.public_key,info.view_of(),ephemeral_sk)?
-    let ct = hpke_context_seal(mut ctx,aad.view_of(),q_plain.view_of())?
+    let (enc, ctx) = hpke_setup_base_sender_with_ske(cfg.aead_id,cfg.public_key,info.view_of(),ephemeral_sk) catch { e => {
+        std.crypto.Wipe.wipe_in_place(mut q_plain)
+        fail e
+    } }
+    let ct = hpke_context_seal(mut ctx,aad.view_of(),q_plain.view_of()) catch { e => {
+        ctx.wipe()
+        std.crypto.Wipe.wipe_in_place(mut q_plain)
+        fail e
+    } }
     let em = std.bytes.Bytes.with_capacity(32 + ct.len())
     em.push_bytes(enc[..])
     em.push_bytes(ct.view_of())
@@ -504,7 +559,33 @@ pub fn odoh_seal_query(
         key_id: kid,
         encrypted_message: std.bytes.Bytes.into_vec(move em),
     }
-    (encode_odoh_message(msg)?, OdohClientQueryContext { hpke_ctx: ctx, query_plaintext: q_plain })
+    let wire = encode_odoh_message(msg) catch { e => {
+        ctx.wipe()
+        std.crypto.Wipe.wipe_in_place(mut q_plain)
+        fail e
+    } }
+    (wire, OdohClientQueryContext { hpke_ctx: ctx, query_plaintext: q_plain })
+}
+
+priv fn odoh_open_query_with_kid(
+    cfg: OdohKeyConfig,
+    target_sk: [u8; 32],
+    expected_kid: [u8],
+    enc: [u8; 32],
+    ct: [u8],
+) -> (Vec<u8>, OdohClientQueryContext) fails { HpkeOdohError } {
+    let (info, aad) = odoh_query_info_and_aad(expected_kid)
+    let ctx = hpke_setup_base_recipient(cfg.aead_id,enc,target_sk,info.view_of())?
+    let q_plain = hpke_context_open(mut ctx,aad.view_of(),ct) catch { e => {
+        ctx.wipe()
+        fail e
+    } }
+    let dns_wire = decode_odoh_plaintext(q_plain.view_of()) catch { e => {
+        ctx.wipe()
+        std.crypto.Wipe.wipe_in_place(mut q_plain)
+        fail e
+    } }
+    (dns_wire, OdohClientQueryContext { hpke_ctx: ctx, query_plaintext: q_plain })
 }
 
 /// Target-side RFC 9230 §6.1 ODoH query decryption (`decrypt_query_body`).
@@ -521,16 +602,13 @@ pub fn odoh_open_query(
     if msg.encrypted_message.len() < 32 + 16 { fail .MalformedMessage }
     let enc = slice_to_arr32(msg.encrypted_message.view_of()[0..32])?
     let ct = msg.encrypted_message.view_of()[32..msg.encrypted_message.len()]
-    let (info, aad) = odoh_query_info_and_aad(expected_kid.view_of())
-    let ctx = hpke_setup_base_recipient(cfg.aead_id,enc,target_sk,info.view_of())?
-    let q_plain = hpke_context_open(mut ctx,aad.view_of(),ct)?
-    let dns_wire = decode_odoh_plaintext(q_plain.view_of())?
-    (dns_wire, OdohClientQueryContext { hpke_ctx: ctx, query_plaintext: q_plain })
+    odoh_open_query_with_kid(cfg,target_sk,expected_kid.view_of(),enc,ct)?
 }
 
 priv fn build_odoh_response_prk(qctx: OdohClientQueryContext, response_nonce: [u8], nk: u64) -> [u8; 32] fails { HpkeOdohError } {
     let exp_label: [u8] = "odoh response"
     let secret = hpke_context_export(qctx.hpke_ctx,exp_label,nk)?
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
     let salt = std.bytes.Bytes.with_capacity(qctx.query_plaintext.len() + 2 + response_nonce.len())
     salt.push_bytes(qctx.query_plaintext.view_of())
     salt.push_u16_be(response_nonce.len().to_u16())
@@ -546,15 +624,18 @@ priv fn odoh_derive_response_aead(
     let resp_len = if nk > nn { nk } else { nn }
     if response_nonce.len() != resp_len { fail .MalformedMessage }
     let prk = build_odoh_response_prk(qctx,response_nonce,nk)?
-    let key_label: [u8] = "odoh key"
+    defer std.mem.volatile_zero(mut prk)
     let nonce_label: [u8] = "odoh nonce"
-    let key = std.crypto.hkdf_sha256_expand(prk[..],key_label,nk) catch { _ => fail .KdfFailure }
     let nv = std.crypto.hkdf_sha256_expand(prk[..],nonce_label,12) catch { _ => fail .KdfFailure }
+    defer std.crypto.Wipe.wipe_in_place(mut nv)
+    let nonce = slice_to_arr12(nv.view_of())?
+    let key_label: [u8] = "odoh key"
+    let key = std.crypto.hkdf_sha256_expand(prk[..],key_label,nk) catch { _ => fail .KdfFailure }
     let aad = std.bytes.Bytes.with_capacity(3 + response_nonce.len())
     aad.push_byte(ODOH_MSG_RESPONSE)
     aad.push_u16_be(response_nonce.len().to_u16())
     aad.push_bytes(response_nonce)
-    (key, slice_to_arr12(nv.view_of())?, std.bytes.Bytes.into_vec(move aad))
+    (key, nonce, std.bytes.Bytes.into_vec(move aad))
 }
 
 /// Required byte length `max(Nk, Nn)` of `response_nonce` for `aead_id` (RFC 9230 §6.2).
@@ -572,7 +653,9 @@ pub fn odoh_seal_response(
     response_nonce: [u8],
 ) -> Vec<u8> fails { HpkeOdohError } {
     let r_plain = encode_odoh_plaintext(dns_response_wire,padding_len)?
+    defer std.crypto.Wipe.wipe_in_place(mut r_plain)
     let (key, nonce, aad) = odoh_derive_response_aead(qctx,response_nonce)?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
     let ct = hpke_aead_seal_raw(qctx.hpke_ctx.aead_id,key.view_of(),nonce,aad.view_of(),r_plain.view_of())?
     let msg = OdohMessage {
         msg_type: ODOH_MSG_RESPONSE,
@@ -591,6 +674,8 @@ pub fn odoh_open_response(
     let msg = decode_odoh_message(odoh_response_wire)?
     if msg.msg_type != ODOH_MSG_RESPONSE { fail .MalformedMessage }
     let (key, nonce, aad) = odoh_derive_response_aead(qctx,msg.key_id.view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
     let r_plain = hpke_aead_open_raw(qctx.hpke_ctx.aead_id,key.view_of(),nonce,aad.view_of(),msg.encrypted_message.view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut r_plain)
     decode_odoh_plaintext(r_plain.view_of())?
 }

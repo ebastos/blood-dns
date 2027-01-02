@@ -80,7 +80,7 @@ pub struct DohHttpResponse {
     pub body: Vec<u8>,
 }
 
-priv fn doh_error_resp(status: u16, detail: str) -> DohHttpResponse {
+priv fn doh_http_error(status: u16, detail: str) -> DohHttpResponse {
     DohHttpResponse {
         status,
         content_type: "text/plain; charset=utf-8",
@@ -91,27 +91,20 @@ priv fn doh_error_resp(status: u16, detail: str) -> DohHttpResponse {
 
 priv fn extract_single_dns_query_param(path_and_query: str) -> Result<str, DohHttpResponse> {
     let .Ok(qmark) = (try path_and_query.find("?")) else {
-        return .Err(doh_error_resp(400,"missing ?dns= query parameter"))
+        return .Err(doh_http_error(400,"missing ?dns= query parameter"))
     }
     let query_str = path_and_query[(qmark + 1)..path_and_query.len()].clone()
     let found: Option<str> = .None
     for pair in query_str.split("&") {
         if pair.starts_with("dns=") {
-            if found.is_some() { return .Err(doh_error_resp(400,"duplicate dns query parameter")) }
+            if found.is_some() { return .Err(doh_http_error(400,"duplicate dns query parameter")) }
             found = .Some(pair[4..pair.len()].clone())
         }
     }
     match found {
         .Some(v) if !v.is_empty() => .Ok(v)
-        _ => .Err(doh_error_resp(400,"missing or empty dns query parameter"))
+        _ => .Err(doh_http_error(400,"missing or empty dns query parameter"))
     }
-}
-
-priv fn check_doh_media_header(hdr: Option<str>) -> bool {
-    let .Some(ct) = hdr else { return false }
-    let semi = ct.find(";") ?? ct.len()
-    let base = ct[0..semi].trim()
-    std.text.eq_ignore_ascii_case(base,DOH_MEDIA_TYPE)
 }
 
 priv fn extract_doh_get_payload(path_and_query: str) -> Result<Vec<u8>, DohHttpResponse> {
@@ -120,18 +113,22 @@ priv fn extract_doh_get_payload(path_and_query: str) -> Result<Vec<u8>, DohHttpR
         .Err(resp) => return .Err(resp)
     }
     let decoded = doh_decode_dns_param(param) catch {
-        _ => return .Err(doh_error_resp(400,"invalid base64url dns parameter"))
+        _ => return .Err(doh_http_error(400,"invalid base64url dns parameter"))
     }
-    if decoded.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_error_resp(413,"DNS message exceeds 65535 bytes")) }
+    if decoded.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_http_error(413,"DNS message exceeds 65535 bytes")) }
     .Ok(decoded)
 }
 
 priv fn extract_doh_post_payload(req: DohHttpRequest) -> Result<Vec<u8>, DohHttpResponse> {
-    if !check_doh_media_header(req.content_type) {
-        return .Err(doh_error_resp(415,"Content-Type must be application/dns-message"))
+    let ct_ok = match req.content_type {
+        .Some(ct) => media_type_matches(ct,DOH_MEDIA_TYPE)
+        .None => false
     }
-    if req.body.is_empty() { return .Err(doh_error_resp(400,"empty DoH POST body")) }
-    if req.body.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_error_resp(413,"DNS message exceeds 65535 bytes")) }
+    if !ct_ok {
+        return .Err(doh_http_error(415,"Content-Type must be application/dns-message"))
+    }
+    if req.body.is_empty() { return .Err(doh_http_error(400,"empty DoH POST body")) }
+    if req.body.len() > DOH_MAX_RESPONSE_BYTES { return .Err(doh_http_error(413,"DNS message exceeds 65535 bytes")) }
     .Ok(req.body.clone())
 }
 
@@ -142,7 +139,7 @@ priv fn extract_doh_wire_payload(req: DohHttpRequest) -> Result<Vec<u8>, DohHttp
     if std.text.eq_ignore_ascii_case(req.method,"POST") {
         return extract_doh_post_payload(req)
     }
-    .Err(doh_error_resp(405,"only GET and POST are supported by RFC 8484"))
+    .Err(doh_http_error(405,"only GET and POST are supported by RFC 8484"))
 }
 
 /// Process an incoming RFC 8484 DoH HTTP request (`GET` with `?dns=` or `POST`
@@ -157,18 +154,18 @@ pub fn handle_doh_http_request(req: DohHttpRequest, handler: Msg -> Msg) -> DohH
         .Err(resp) => return resp
     }
     let .Ok(query) = (try unpack(wire_in.view_of())) else {
-        return doh_error_resp(400,"malformed DNS wire query")
+        return doh_http_error(400,"malformed DNS wire query")
     }
     if query.is_response() {
-        return doh_error_resp(400,"DoH request must have QR=0")
+        return doh_http_error(400,"DoH request must have QR=0")
     }
     let padded = query.has_edns_option(EDNS0PADDING)
     let reply = handler(query)
     if padded && (try reply.pad_to_block(468)).is_err() {
-        return doh_error_resp(500,"failed to pad DNS response")
+        return doh_http_error(500,"failed to pad DNS response")
     }
     let .Ok(wire_out) = (try reply.pack()) else {
-        return doh_error_resp(500,"failed to pack DNS response")
+        return doh_http_error(500,"failed to pack DNS response")
     }
     DohHttpResponse {
         status: 200,

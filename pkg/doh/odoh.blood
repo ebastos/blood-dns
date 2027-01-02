@@ -41,18 +41,11 @@ pub fn build_odoh_proxy_url(proxy_endpoint: str, target_host: str, target_path: 
     "${proxy_endpoint}${sep}targethost=${th}&targetpath=${tp}"
 }
 
-priv fn is_odoh_media_type(ct: str) -> bool {
-    let semi = ct.find(";") ?? ct.len()
-    let media = ct[0..semi].trim()
-    std.text.eq_ignore_ascii_case(media,ODOH_MEDIA_TYPE)
-}
-
 /// Fetch and decode supported RFC 9230 `OdohKeyConfig` entries from an HTTPS
 /// `/.well-known/odohconfigs` endpoint via `http.Client`.
 pub fn fetch_odoh_configs(configs_url: str, timeout_ms: u32 = 5000) -> Vec<OdohKeyConfig>
     needs { http.Client } fails { TransportError } {
-    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
-    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let timeout = doh_client_timeout(timeout_ms)
     let req = http.ClientRequest.get(configs_url).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
     let resp = http.Client.execute(req) catch {
         http.ClientError.Request { kind: .Timeout { .. }, .. } => fail .Timeout
@@ -68,14 +61,14 @@ pub fn fetch_odoh_configs(configs_url: str, timeout_ms: u32 = 5000) -> Vec<OdohK
 
 priv fn random_ephemeral_sk32() -> [u8; 32] needs { std.sys.Random } fails { TransportError } {
     let raw = std.sys.Random.bytes(32) catch { _ => fail .Random }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
     let out: [u8; 32] = [0; 32]
     for i in 0..32u64 { out[i] = raw[i] }
     out
 }
 
 priv fn build_odoh_post_request(url: str, move body: Vec<u8>, timeout_ms: u32) -> http.ClientRequest fails { TransportError } {
-    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
-    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let timeout = doh_client_timeout(timeout_ms)
     let r0 = http.ClientRequest.post(url).with_bytes_body(move body).with_timeout(timeout).with_max_response_bytes(DOH_MAX_RESPONSE_BYTES)
     let r1 = r0.with_header("Content-Type",ODOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "invalid ODoH Content-Type" } }
     let r2 = r1.with_header("Accept",ODOH_MEDIA_TYPE) catch { _ => fail .Http { status: 0, detail: "invalid ODoH Accept" } }
@@ -94,7 +87,7 @@ priv fn execute_odoh_http_call(url: str, move body: Vec<u8>, timeout_ms: u32) ->
         fail .Http { status: resp.status, detail: "ODoH proxy/target returned error status" }
     }
     if resp.header("content-type") is .Some(ct) {
-        if !is_odoh_media_type(ct) {
+        if !media_type_matches(ct,ODOH_MEDIA_TYPE) {
             fail .Http { status: resp.status, detail: "unexpected ODoH Content-Type: $ct" }
         }
     }
@@ -119,9 +112,11 @@ pub fn exchange_odoh(
     wire_query.id = 0
     let q_wire = wire_query.pack() catch { e => fail .Wire(e) }
     let eph_sk = random_ephemeral_sk32()?
+    defer std.mem.volatile_zero(mut eph_sk)
     let (odoh_req_wire, qctx) = odoh_seal_query(key_cfg,q_wire.view_of(),0,eph_sk) catch {
         _ => fail .Protocol { detail: "failed to HPKE-seal ODoH query" }
     }
+    defer qctx.wipe()
     let url = build_odoh_proxy_url(proxy_endpoint,target_host,target_path)
     let resp_bytes = execute_odoh_http_call(url,move odoh_req_wire,timeout_ms)?
     let r_wire = odoh_open_response(qctx,resp_bytes.view_of()) catch {
@@ -146,25 +141,16 @@ pub layer OdohTransport(
     }
 }
 
-priv fn odoh_http_err(status: u16, detail: str) -> DohHttpResponse {
-    DohHttpResponse {
-        status,
-        content_type: "text/plain; charset=utf-8",
-        cache_control: "no-store",
-        body: std.bytes.of_str(detail),
-    }
-}
-
 priv fn validate_odoh_target_req(req: DohHttpRequest) -> Option<DohHttpResponse> {
     if !std.text.eq_ignore_ascii_case(req.method,"POST") {
-        return .Some(odoh_http_err(405,"ODoH target requires POST"))
+        return .Some(doh_http_error(405,"ODoH target requires POST"))
     }
     let ct_ok = match req.content_type {
-        .Some(ct) => is_odoh_media_type(ct)
+        .Some(ct) => media_type_matches(ct,ODOH_MEDIA_TYPE)
         .None => false
     }
     if !ct_ok {
-        return .Some(odoh_http_err(415,"Content-Type must be application/oblivious-dns-message"))
+        return .Some(doh_http_error(415,"Content-Type must be application/oblivious-dns-message"))
     }
     .None
 }
@@ -174,16 +160,21 @@ priv fn decrypt_odoh_target_query(
     target_sk: [u8; 32],
     body: [u8],
 ) -> Result<(Msg, OdohClientQueryContext), DohHttpResponse> {
-    let (q_wire, qctx) = match (try odoh_open_query(cfg,target_sk,body)) {
-        .Ok(pair) => pair
-        .Err(.KeyIdMismatch) => return .Err(odoh_http_err(401,"unknown ODoH key_id"))
-        .Err(_) => return .Err(odoh_http_err(400,"invalid ODoH encrypted query"))
+    let (q_wire, qctx) = odoh_open_query(cfg,target_sk,body) catch {
+        HpkeOdohError.KeyIdMismatch => return .Err(doh_http_error(401,"unknown ODoH key_id"))
+        _ => return .Err(doh_http_error(400,"invalid ODoH encrypted query"))
     }
     let query = unpack(q_wire.view_of()) catch {
-        _ => return .Err(odoh_http_err(400,"malformed inner DNS query"))
+        _ => {
+            qctx.wipe()
+            return .Err(doh_http_error(400,"malformed inner DNS query"))
+        }
     }
-    if query.is_response() { return .Err(odoh_http_err(400,"inner DNS message has QR=1")) }
-    .Ok((query, qctx.clone()))
+    if query.is_response() {
+        qctx.wipe()
+        return .Err(doh_http_error(400,"inner DNS message has QR=1"))
+    }
+    .Ok((query, qctx))
 }
 
 /// Target-side RFC 9230 §4.2 ODoH HTTP `POST` handler:
@@ -205,12 +196,13 @@ pub fn handle_odoh_target_http(
         .Ok(pair) => pair
         .Err(err_resp) => return err_resp
     }
+    defer qctx.wipe()
     let reply = handler(query)
     let .Ok(r_wire) = (try reply.pack()) else {
-        return odoh_http_err(500,"failed to pack inner DNS reply")
+        return doh_http_error(500,"failed to pack inner DNS reply")
     }
     let .Ok(sealed) = (try odoh_seal_response(qctx,r_wire.view_of(),response_padding,response_nonce)) else {
-        return odoh_http_err(500,"failed to seal ODoH response")
+        return doh_http_error(500,"failed to seal ODoH response")
     }
     DohHttpResponse { status: 200, content_type: ODOH_MEDIA_TYPE, cache_control: "no-store", body: sealed }
 }

@@ -32,12 +32,17 @@ pub fn doh_decode_dns_param(param: str) -> Vec<u8> fails { TransportError } {
     }
 }
 
-// Whether a Content-Type header value names the DNS media type: the
-// type before any ';' parameters, trimmed, ASCII case-insensitively.
-priv fn is_dns_media_type(ct: str) -> bool {
+// Whether a Content-Type header value names `expected`: the media type
+// before any ';' parameters, trimmed, ASCII case-insensitively.
+priv fn media_type_matches(ct: str, expected: str) -> bool {
     let semi = ct.find(";") ?? ct.len()
     let media: view str = ct[0..semi]
-    std.text.eq_ignore_ascii_case(media.trim(),DOH_MEDIA_TYPE)
+    std.text.eq_ignore_ascii_case(media.trim(),expected)
+}
+
+priv fn doh_client_timeout(timeout_ms: u32) -> http.ClientTimeout {
+    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
 }
 
 /// One DNS over HTTPS (RFC 8484) exchange (a Blood extra) through the
@@ -54,8 +59,7 @@ pub fn exchange_doh(endpoint: str, method: DohMethod, query: Msg, timeout_ms: u3
     let wire_query = query.clone()
     wire_query.id = 0
     let wire = wire_query.pack() catch { e => fail .Wire(e) }
-    let ms: u64 = if timeout_ms == 0 { 5000 } else { timeout_ms.to_u64() }
-    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let timeout = doh_client_timeout(timeout_ms)
     let req = match method {
         .Post => {
             let body: Vec<u8> = wire.clone()
@@ -77,7 +81,7 @@ pub fn exchange_doh(endpoint: str, method: DohMethod, query: Msg, timeout_ms: u3
         fail .Http { status: resp.status, detail: "DoH server returned an error status" }
     }
     if resp.header("content-type") is .Some(ct) {
-        if !is_dns_media_type(ct) {
+        if !media_type_matches(ct,DOH_MEDIA_TYPE) {
             fail .Http { status: resp.status, detail: "unexpected DoH Content-Type: $ct" }
         }
     }
