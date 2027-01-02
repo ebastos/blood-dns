@@ -257,12 +257,14 @@ priv fn prp_pad_or_trim(base: str, target: u64, fill_a: str, fill_b: str, mut t:
 }
 
 priv fn prp_gen_short(mut t: std.Tape, seq: u64) -> str {
-    let pool_short: Vec<str> = ["A", "Z9", "P-1", "ALPH", "BETA", "PREX"]
-    if t.pick(3) == 0 {
+    let pool_short: Vec<str> = ["Z9", "P-1", "ALPH", "BETA", "PREX"]
+    if seq >= 10 && t.pick(3) == 0 {
         pool_short[t.pick(pool_short.len())].clone()
     } else {
-        let len = 1 + t.pick(6)
-        prp_pad_or_trim("S${seq}", len, "Z", "-", mut t)
+        let base = "S${seq}"
+        let min_len = if base.len() > 6 { 6 } else { base.len() }
+        let len = min_len + t.pick(7 - min_len)
+        prp_pad_or_trim(base, len, "Z", "-", mut t)
     }
 }
 
