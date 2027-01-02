@@ -1,0 +1,724 @@
+namespace dns
+
+// Authoritative DNS Zone Store & RFC-Compliant Query Engine:
+// - RFC 1034/1035/2181/6672 zone load validation (1 apex SOA, >= 1 apex NS,
+//   no apex CNAME/DNAME, CNAME exclusivity, no NS->CNAME targets)
+// - Zone cuts & referrals with RFC 9471 mandatory in-bailiwick glue (+ TC=1)
+// - RFC 6672 DNAME subtree CNAME synthesis (+ YXDOMAIN overflow protection)
+// - RFC 4592 closest-encloser wildcard synthesis (never matching ENTs!)
+// - RFC 8482 minimal ANY HINFO, RFC 2308 negative-TTL SOA, DO=1 DNSSEC RRs
+// - RFC 4892 CHAOS (`version.bind.`, `hostname.bind.`, `id.server.`),
+//   RFC 5001 NSID, RFC 9567 Report-Channel, RFC 9660 ZONEVERSION,
+//   RFC 10029 MQTYPE, RFC 7873/9018 Server Cookies, RFC 9824 NXNAME FORMERR+EDE 30.
+
+/// Zone load validation errors for [[AuthoritativeZone]].
+@derive(Eq, Show)
+pub enum ZoneValidationError {
+    Wire(Error),
+    MissingApexSoa,
+    MultipleApexSoa,
+    MissingApexNs,
+    OutOfZone { owner: str },
+    ClassMismatch { owner: str, got: u16, expected: u16 },
+    CnameAtApex,
+    CnameWithOtherData { owner: str },
+    DnameAtApex,
+    DnameConflict { owner: str },
+    NsTargetIsCname { ns_target: str },
+}
+
+/// One historical IXFR delta recorded by [[AuthoritativeZone]].
+@derive(Eq)
+pub struct IxfrDelta {
+    pub from_serial: u32,
+    pub to_serial: u32,
+    pub deleted: Vec<RR>,
+    pub added: Vec<RR>,
+}
+
+/// One active RFC 9664 Dynamic DNS Update Lease on an RRset.
+@derive(Eq)
+pub struct UpdateLeaseEntry {
+    pub owner: str,
+    pub rtype: u16,
+    pub expires_at: u64,
+}
+
+/// Server-level options for [[AuthoritativeZone.query]].
+pub struct AuthoritativeQueryOptions {
+    pub udp_max_size: Option<u16> = .None,
+    pub client_ip: Option<std.sys.IpAddr> = .None,
+    pub now_epoch: u32 = 0,
+    pub nsid: Option<Vec<u8>> = .None,
+    pub report_channel: Option<str> = .None,
+    pub cookie_secret: Option<std.crypto.SipKey> = .None,
+    pub require_server_cookie: bool = false,
+    pub minimal_any_rfc8482: bool = true,
+    pub version_bind: str = "blood-dns",
+    pub hostname_bind: str = "localhost",
+}
+
+pub fn AuthoritativeQueryOptions.default() -> AuthoritativeQueryOptions {
+    AuthoritativeQueryOptions {}
+}
+
+/// In-memory authoritative DNS zone store with IXFR journal and DDNS lease table.
+@derive(Eq)
+pub struct AuthoritativeZone {
+    pub origin: str,
+    pub class: u16,
+    pub records: Vec<RR>,
+    pub journal: Vec<IxfrDelta> = [],
+    pub max_journal_entries: u64 = 64,
+    pub leases: Vec<UpdateLeaseEntry> = [],
+}
+
+priv fn dedup_normalized_zone_rrs(raw: [RR]) -> Vec<RR> fails { ZoneValidationError } {
+    let work: Vec<RR> = []
+    for rr in raw {
+        if is_meta_type(rr.rtype()) { continue }
+        let norm_name = normalize_name(rr.name) catch { e => fail .Wire(e) }
+        let copy = RR { name: norm_name, class: rr.class, ttl: rr.ttl, data: rr.data.clone() }
+        if !is_duplicate_in_list(work.view_of(),copy) { work.push(copy) }
+    }
+    let _ = normalize_rrset_ttls(mut work)
+    work
+}
+
+priv fn is_duplicate_in_list(existing: [RR], candidate: RR) -> bool {
+    for r in existing {
+        if is_duplicate(r,candidate) { return true }
+    }
+    false
+}
+
+priv fn check_apex_soa_and_ns(origin_canon: str, rrs: [RR]) -> u16 fails { ZoneValidationError } {
+    let soa_count: u64 = 0
+    let ns_count: u64 = 0
+    let zone_class: u16 = IN
+    for rr in rrs {
+        if canonical_name(rr.name) != origin_canon { continue }
+        if rr.rtype() == SOA {
+            soa_count += 1
+            zone_class = rr.class
+        }
+        if rr.rtype() == NS { ns_count += 1 }
+    }
+    if soa_count == 0 { fail .MissingApexSoa }
+    if soa_count > 1 { fail .MultipleApexSoa }
+    if ns_count == 0 { fail .MissingApexNs }
+    zone_class
+}
+
+priv fn check_bailiwick_and_class(origin_canon: str, zone_class: u16, rrs: [RR]) fails { ZoneValidationError } {
+    for rr in rrs {
+        let o = canonical_name(rr.name)
+        if !is_sub_domain(origin_canon,o) { fail .OutOfZone { owner: o } }
+        if rr.class != zone_class {
+            fail .ClassMismatch { owner: o, got: rr.class, expected: zone_class }
+        }
+    }
+}
+
+priv fn is_cname_coexisting_dnssec(rt: u16) -> bool {
+    rt == RRSIG || rt == NSEC
+}
+
+priv fn record_alias_owner(origin_canon: str, rr: RR, mut cnames: Vec<str>, mut dnames: Vec<str>) fails { ZoneValidationError } {
+    let o = canonical_name(rr.name)
+    if rr.rtype() == CNAME {
+        if o == origin_canon { fail .CnameAtApex }
+        if !cnames.contains(o) { cnames.push(o) }
+    } else if rr.rtype() == DNAME {
+        if o == origin_canon { fail .DnameAtApex }
+        if !dnames.contains(o) { dnames.push(o) }
+    }
+}
+
+priv fn check_cname_dname_invariants(origin_canon: str, rrs: [RR]) fails { ZoneValidationError } {
+    let cname_owners: Vec<str> = []
+    let dname_owners: Vec<str> = []
+    for rr in rrs { record_alias_owner(origin_canon,rr,mut cname_owners,mut dname_owners)? }
+    check_owner_exclusivity(cname_owners.view_of(),dname_owners.view_of(),rrs)?
+}
+
+priv fn check_owner_exclusivity(cnames: [str], dnames: [str], rrs: [RR]) fails { ZoneValidationError } {
+    for rr in rrs {
+        let o = canonical_name(rr.name)
+        let rt = rr.rtype()
+        if slice_has_str(cnames,o) && rt != CNAME && !is_cname_coexisting_dnssec(rt) {
+            fail .CnameWithOtherData { owner: o }
+        }
+        if slice_has_str(dnames,o) && rt == CNAME {
+            fail .DnameConflict { owner: o }
+        }
+        if rr.data is .Ns { name } && slice_has_str(cnames,canonical_name(name)) {
+            fail .NsTargetIsCname { ns_target: canonical_name(name) }
+        }
+    }
+}
+
+/// Build and validate an [[AuthoritativeZone]] from `records` under `origin`.
+pub fn AuthoritativeZone.from_records(origin: str, records: [RR]) -> AuthoritativeZone fails { ZoneValidationError } {
+    let norm_origin = normalize_name(origin) catch { e => fail .Wire(e) }
+    let origin_canon = canonical_name(norm_origin)
+    let clean = dedup_normalized_zone_rrs(records)?
+    let zone_class = check_apex_soa_and_ns(origin_canon,clean.view_of())?
+    check_bailiwick_and_class(origin_canon,zone_class,clean.view_of())?
+    check_cname_dname_invariants(origin_canon,clean.view_of())?
+    AuthoritativeZone { origin: origin_canon, class: zone_class, records: clean }
+}
+
+/// Parse master-file `zone_text` under `origin` into a validated [[AuthoritativeZone]].
+pub fn AuthoritativeZone.from_zone_text(origin: str, zone_text: str) -> AuthoritativeZone fails { ParseError, ZoneValidationError } {
+    let parsed = parse_zone_records(zone_text,origin)?
+    AuthoritativeZone.from_records(origin,parsed.view_of())?
+}
+
+/// The zone's current apex `SOA` record.
+pub fn AuthoritativeZone.soa_rr(z: AuthoritativeZone) -> RR {
+    for rr in z.records {
+        if canonical_name(rr.name) == z.origin && rr.rtype() == SOA { return rr.clone() }
+    }
+    RR {
+        name: z.origin.clone(),
+        class: z.class,
+        ttl: 0,
+        data: .Soa(Soa { ns: ".", mbox: ".", serial: 0, refresh: 0, retry: 0, expire: 0, minimum: 0 }),
+    }
+}
+
+/// The zone's current `Soa` RDATA.
+pub fn AuthoritativeZone.soa(z: AuthoritativeZone) -> Soa {
+    let rr = z.soa_rr()
+    match rr.data {
+        .Soa(s) => s
+        _ => Soa { ns: ".", mbox: ".", serial: 0, refresh: 0, retry: 0, expire: 0, minimum: 0 }
+    }
+}
+
+/// Negative-caching SOA record with TTL clamped to `min(soa_rr.ttl, soa.minimum)`
+/// as required by RFC 2308 sections 3 and 5.
+pub fn AuthoritativeZone.negative_soa_rr(z: AuthoritativeZone) -> RR {
+    let rr = z.soa_rr()
+    let min_field = z.soa().minimum
+    rr.ttl = std.num.min(rr.ttl,min_field)
+    rr
+}
+
+// --- Authoritative Query Lookup Helpers ---
+
+/// Respond to RFC 4892 `CH` (CHAOS) server identification queries
+/// (`version.bind.`, `hostname.bind.`, `id.server.`).
+pub fn handle_chaos_bind_query(request: Msg, version_bind: str, hostname_bind: str) -> Option<Msg> {
+    if request.question.is_empty() { return .None }
+    let q = request.question[0]
+    if q.qclass != CH { return .None }
+    let qn = canonical_name(q.name)
+    let val = if qn == "version.bind." || qn == "version.server." {
+        version_bind
+    } else if qn == "hostname.bind." || qn == "id.server." {
+        hostname_bind
+    } else {
+        return .Some(Msg.reply(request,REFUSED))
+    }
+    let reply = Msg.reply(request,NOERROR)
+    reply.flags = reply.flags | AA
+    if q.qtype == TXT || q.qtype == ANY {
+        reply.answer.push(RR {
+            name: q.name.clone(),
+            class: CH,
+            ttl: 0,
+            data: .Txt { chunks: [std.bytes.of_str(val)] },
+        })
+    }
+    .Some(reply)
+}
+
+priv fn find_deepest_cut(z: AuthoritativeZone, qname_canon: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_lc: u64 = 0
+    for rr in z.records {
+        if rr.rtype() != NS { continue }
+        let o = canonical_name(rr.name)
+        if o == z.origin || !is_sub_domain(o,qname_canon) { continue }
+        let lc = count_label(o)
+        if best.is_none() || lc > best_lc {
+            best = .Some(o)
+            best_lc = lc
+        }
+    }
+    best
+}
+
+priv fn find_deepest_dname(z: AuthoritativeZone, qname_canon: str, cut: Option<str>) -> Option<RR> {
+    let best: Option<RR> = .None
+    let best_lc: u64 = 0
+    for rr in z.records {
+        if rr.rtype() != DNAME { continue }
+        let o = canonical_name(rr.name)
+        if cut is .Some(c) && is_sub_domain(c,o) { continue }
+        if !is_strict_descendant(o,qname_canon) { continue }
+        let lc = count_label(o)
+        if best.is_none() || lc > best_lc {
+            best = .Some(rr.clone())
+            best_lc = lc
+        }
+    }
+    best
+}
+
+priv fn rr_matches_type_or_sig(rr: RR, rtype: u16, want_do: bool) -> bool {
+    if rr.rtype() == rtype { return true }
+    if !want_do { return false }
+    match rr.data {
+        .Rrsig(s) => s.type_covered == rtype
+        _ => false
+    }
+}
+
+priv fn push_rrset_and_sigs(
+    mut dest: Vec<RR>,
+    all_rrs: [RR],
+    owner_canon: str,
+    rtype: u16,
+    want_do: bool,
+    synth_owner: Option<str>,
+) {
+    for rr in all_rrs {
+        if canonical_name(rr.name) != owner_canon { continue }
+        if !rr_matches_type_or_sig(rr,rtype,want_do) { continue }
+        let c = rr.clone()
+        if synth_owner is .Some(so) { c.name = so.clone() }
+        dest.push(c)
+    }
+}
+
+priv fn push_denial_rrs_to_authority(mut reply: Msg, z: AuthoritativeZone, want_do: bool) {
+    if !want_do { return }
+    for rr in z.records {
+        let rt = rr.rtype()
+        let is_denial = rt == NSEC || rt == NSEC3
+        let is_denial_sig = match rr.data {
+            .Rrsig(s) => s.type_covered == NSEC || s.type_covered == NSEC3
+            _ => false
+        }
+        if is_denial || is_denial_sig { reply.authority.push(rr.clone()) }
+    }
+}
+
+priv fn build_referral_response(
+    z: AuthoritativeZone,
+    request: Msg,
+    cut_canon: str,
+    want_do: bool,
+) -> (Msg, bool) {
+    let reply = Msg.reply(request,NOERROR)
+    // Referrals are NEVER authoritative (AA = 0, RFC 1034 §4.3.2).
+    let ns_targets: Vec<str> = []
+    for rr in z.records {
+        if canonical_name(rr.name) == cut_canon && rr.data is .Ns { name } {
+            reply.authority.push(rr.clone())
+            ns_targets.push(canonical_name(name))
+        }
+    }
+    push_rrset_and_sigs(mut reply.authority,z.records.view_of(),cut_canon,DS,want_do,.None)
+    if want_do {
+        push_rrset_and_sigs(mut reply.authority,z.records.view_of(),cut_canon,NSEC,true,.None)
+    }
+    let has_in_domain_glue = false
+    for target in ns_targets {
+        // RFC 9471: mandatory glue applies to NS targets at or below the delegated zone cut (`is_sub_domain(cut_canon, target)`),
+        // and available in-zone glue is included from `z.records`.
+        if is_sub_domain(cut_canon,target) { has_in_domain_glue = true }
+        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),target,A,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),target,AAAA,want_do,.None)
+    }
+    (reply, has_in_domain_glue)
+}
+
+/// Synthesize the RFC 6672 target name for `qname` below `dname_owner -> dname_target`.
+/// Fails `.InvalidName` if the synthesized target exceeds 255 wire octets (caller maps to `YXDOMAIN`).
+pub fn synthesize_dname_target(qname: str, dname_owner: str, dname_target: str) -> str fails { Error } {
+    let q_parts = split_domain_name(qname)
+    let o_lc = count_label(dname_owner)
+    if q_parts.len() <= o_lc { fail .InvalidName }
+    let prefix = std.text.join(q_parts.slice(0,q_parts.len() - o_lc),".")
+    let tgt = fqdn(dname_target)
+    let combined = if tgt == "." { "$prefix." } else { "$prefix.$tgt" }
+    normalize_name(combined)?
+}
+
+priv fn node_exists_or_is_ent(z: AuthoritativeZone, name_canon: str, cut: Option<str>) -> (bool, bool) {
+    let exact = false
+    let ent = false
+    for rr in z.records {
+        let o = canonical_name(rr.name)
+        if cut is .Some(c) && is_sub_domain(c,o) && o != c { continue }
+        if o == name_canon { exact = true }
+        if is_strict_descendant(name_canon,o) { ent = true }
+    }
+    (exact, ent)
+}
+
+priv fn find_wildcard_source(z: AuthoritativeZone, qname_canon: str, cut: Option<str>) -> Option<str> {
+    // RFC 4592 §2.2.1: a query whose leftmost label is literal `*` does not match wildcards beyond exact match.
+    let q_parts = split_domain_name(qname_canon)
+    if !q_parts.is_empty() && q_parts[0] == "*" { return .None }
+    for (ce, nc) in encloser_pairs(qname_canon,z.origin) {
+        let (nc_exact, nc_ent) = node_exists_or_is_ent(z,nc,cut)
+        // Walk from deepest ancestor upward; skip ancestors until we reach the closest existing encloser!
+        if nc_exact || nc_ent { return .None }
+        let (ce_exact, ce_ent) = node_exists_or_is_ent(z,ce,cut)
+        if ce_exact || ce_ent {
+            let wc = canonical_name("*.$ce")
+            let (wc_exact, _) = node_exists_or_is_ent(z,wc,cut)
+            return if wc_exact { .Some(wc) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn find_cname_at_owner(z: AuthoritativeZone, owner_canon: str) -> Option<str> {
+    for rr in z.records {
+        if canonical_name(rr.name) == owner_canon && rr.data is .Cname { name } {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn target_domain_of_rdata(d: Data) -> Option<str> {
+    match d {
+        .Mx { exchange, .. } => .Some(canonical_name(exchange))
+        .Srv { target, .. } => .Some(canonical_name(target))
+        .Ns { name } => .Some(canonical_name(name))
+        .Kx { exchanger, .. } => .Some(canonical_name(exchanger))
+        .Rt { host, .. } => .Some(canonical_name(host))
+        _ => .None
+    }
+}
+
+priv fn append_additional_target_glue(mut reply: Msg, z: AuthoritativeZone, want_do: bool) {
+    let targets: Vec<str> = []
+    for rr in reply.answer {
+        let .Some(t) = target_domain_of_rdata(rr.data) else { continue }
+        if t != "." && is_sub_domain(z.origin,t) && !targets.contains(t) { targets.push(t) }
+    }
+    for t in targets {
+        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),t,A,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),t,AAAA,want_do,.None)
+    }
+}
+
+priv fn push_any_rrs_at_owner(mut dest: Vec<RR>, all_rrs: [RR], source_owner: str, synth: Option<str>, want_do: bool) {
+    for rr in all_rrs {
+        if canonical_name(rr.name) != source_owner { continue }
+        if rr.rtype() == RRSIG && !want_do { continue }
+        let c = rr.clone()
+        if synth is .Some(so) { c.name = so.clone() }
+        dest.push(c)
+    }
+}
+
+priv fn answer_authoritative_owner(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    source_owner: str,
+    display_owner: str,
+    qtype: u16,
+    want_do: bool,
+) -> Option<str> {
+    let synth: Option<str> = if source_owner == display_owner { .None } else { .Some(display_owner.clone()) }
+    if qtype != CNAME && qtype != RRSIG && find_cname_at_owner(z,source_owner) is .Some(cname_tgt) {
+        push_rrset_and_sigs(mut reply.answer,z.records.view_of(),source_owner,CNAME,want_do,synth)
+        return .Some(cname_tgt)
+    }
+    if qtype == ANY {
+        push_any_rrs_at_owner(mut reply.answer,z.records.view_of(),source_owner,synth,want_do)
+        return .None
+    }
+    push_rrset_and_sigs(mut reply.answer,z.records.view_of(),source_owner,qtype,want_do,synth)
+    .None
+}
+
+priv fn populate_nodata_or_nxdomain(mut reply: Msg, z: AuthoritativeZone, rcode: u16, want_do: bool) {
+    reply.set_rcode(rcode)
+    reply.authority.push(z.negative_soa_rr())
+    push_denial_rrs_to_authority(mut reply,z,want_do)
+}
+
+priv fn attach_mqtype_additionals(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    primary_qtype: u16,
+    extra_qtypes: [u16],
+    q_owner_canon: str,
+    want_do: bool,
+) {
+    let answered_extra: Vec<u16> = []
+    for qt in extra_qtypes {
+        if is_meta_type(qt) || qt == primary_qtype { continue }
+        let before = reply.additional.len()
+        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),q_owner_canon,qt,want_do,.None)
+        if reply.additional.len() > before { answered_extra.push(qt) }
+    }
+    if !answered_extra.is_empty() { reply.set_mqtype_response(answered_extra.view_of()) }
+}
+
+priv fn attach_edns_server_tags(mut reply: Msg, z: AuthoritativeZone, request: Msg, opts: AuthoritativeQueryOptions) {
+    if opts.nsid is .Some(nsid_bytes) && request.nsid().is_some() {
+        reply.set_edns_option(.Nsid(nsid_bytes.clone()))
+    }
+    if request.requests_zone_version() {
+        reply.set_zone_version(ZoneVersion.from_soa_serial(z.origin,z.soa().serial))
+    }
+    if opts.report_channel is .Some(agent) {
+        let _ = (try reply.set_report_channel(agent)).ok()
+    }
+}
+
+priv fn attach_edns_meta_and_mqtype(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    request: Msg,
+    q_owner_canon: str,
+    want_do: bool,
+    opts: AuthoritativeQueryOptions,
+) {
+    if request.opt_index().is_none() { return }
+    let prev_rc = reply.rcode()
+    reply.set_edns(1232,want_do)
+    reply.set_rcode(prev_rc)
+    attach_edns_server_tags(mut reply,z,request,opts)
+    if prev_rc == NOERROR && request.mqtype_query() is .Some(extra_qtypes) {
+        attach_mqtype_additionals(mut reply,z,request.question[0].qtype,extra_qtypes.view_of(),q_owner_canon,want_do)
+    }
+}
+
+priv fn make_badcookie_reply(request: Msg, response_cookie: Vec<u8>) -> Msg {
+    let r = Msg.reply(request,BADCOOKIE)
+    r.set_cookie(response_cookie)
+    r
+}
+
+priv fn status_to_cookie_decision(
+    request: Msg,
+    status: ServerCookieStatus,
+    enforce_udp: bool,
+) -> (Option<Msg>, Option<Vec<u8>>) {
+    match status {
+        .MalformedLength => (.Some(Msg.reply(request,FORMERR)), .None)
+        .Invalid { response_cookie } => (.Some(make_badcookie_reply(request,response_cookie.clone())), .None)
+        .ClientOnly { response_cookie } => {
+            if enforce_udp { return (.Some(make_badcookie_reply(request,response_cookie.clone())), .None) }
+            (.None, .Some(response_cookie.clone()))
+        }
+        .Valid { response_cookie } => (.None, .Some(response_cookie.clone()))
+    }
+}
+
+priv fn check_query_server_cookie(
+    request: Msg,
+    opts: AuthoritativeQueryOptions,
+) -> (Option<Msg>, Option<Vec<u8>>) {
+    let .Some(secret) = opts.cookie_secret else { return (.None, .None) }
+    let .Some(cip) = opts.client_ip else { return (.None, .None) }
+    let .Some(raw_cookie) = request.cookie() else { return (.None, .None) }
+    let st = verify_server_cookie_rfc9018(raw_cookie.view_of(),cip,opts.now_epoch,secret)
+    status_to_cookie_decision(request,st,opts.require_server_cookie && opts.udp_max_size.is_some())
+}
+
+priv fn apply_dname_step(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    dname_rr: RR,
+    cur_display: str,
+    qtype: u16,
+    want_do: bool,
+) -> Option<str> {
+    let .Dname { name: dtgt } = dname_rr.data else { return .None }
+    push_rrset_and_sigs(mut reply.answer,z.records.view_of(),canonical_name(dname_rr.name),DNAME,want_do,.None)
+    let .Ok(synth_tgt) = try synthesize_dname_target(cur_display,dname_rr.name,dtgt) else {
+        reply.set_rcode(YXDOMAIN)
+        return .None
+    }
+    reply.answer.push(RR { name: cur_display.clone(), class: z.class, ttl: dname_rr.ttl, data: .Cname { name: synth_tgt.clone() } })
+    if qtype == CNAME { .None } else { .Some(synth_tgt) }
+}
+
+priv fn finish_owner_lookup(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    source_owner: str,
+    cur_display: str,
+    qtype: u16,
+    want_do: bool,
+) -> Option<str> {
+    match answer_authoritative_owner(mut reply,z,source_owner,cur_display,qtype,want_do) {
+        .Some(next_tgt) => .Some(next_tgt)
+        .None => {
+            if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NOERROR,want_do) }
+            .None
+        }
+    }
+}
+
+priv fn step_wildcard_or_nxdomain(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    cur_canon: str,
+    cur_display: str,
+    cut: Option<str>,
+    qtype_do: (u16, bool),
+) -> Option<str> {
+    if find_wildcard_source(z,cur_canon,cut) is .Some(wc_owner) {
+        if qtype_do.1 { push_denial_rrs_to_authority(mut reply,z,true) }
+        return finish_owner_lookup(mut reply,z,wc_owner,cur_display,qtype_do.0,qtype_do.1)
+    }
+    if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NXDOMAIN,qtype_do.1) }
+    .None
+}
+
+priv fn step_in_zone_chase(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    cur_display: str,
+    qtype: u16,
+    want_do: bool,
+) -> Option<str> {
+    let cur_canon = canonical_name(cur_display)
+    if !is_sub_domain(z.origin,cur_canon) { return .None }
+    let cut = find_deepest_cut(z,cur_canon)
+    if cut is .Some(c) && !(c == cur_canon && qtype == DS) { return .None }
+    if find_deepest_dname(z,cur_canon,cut) is .Some(dname_rr) {
+        return apply_dname_step(mut reply,z,dname_rr,cur_display,qtype,want_do)
+    }
+    let (exact, ent) = node_exists_or_is_ent(z,cur_canon,cut)
+    if exact { return finish_owner_lookup(mut reply,z,cur_canon,cur_display,qtype,want_do) }
+    if ent {
+        if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NOERROR,want_do) }
+        return .None
+    }
+    step_wildcard_or_nxdomain(mut reply,z,cur_canon,cur_display,cut,(qtype, want_do))
+}
+
+priv fn resolve_in_zone_chase(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    initial_qname: str,
+    qtype: u16,
+    want_do: bool,
+) {
+    let cur = initial_qname.clone()
+    for _ in 0..8u64 {
+        match step_in_zone_chase(mut reply,z,cur,qtype,want_do) {
+            .Some(next_name) => cur = next_name
+            .None => return
+        }
+    }
+}
+
+priv fn finalize_udp_and_cookie(
+    mut reply: Msg,
+    request: Msg,
+    opts: AuthoritativeQueryOptions,
+    resp_cookie: Option<Vec<u8>>,
+    mandatory_glue: bool,
+) {
+    if resp_cookie is .Some(ck) { reply.set_cookie(ck) }
+    if opts.udp_max_size is .Some(srv_cap) {
+        let client_cap = if request.opt_index().is_some() { request.advertised_udp_size() } else { 512 }
+        let budget = std.num.min(srv_cap,client_cap).to_u64()
+        let _ = (try reply.truncate_rrset(budget,mandatory_glue)).ok()
+    }
+}
+
+priv fn reply_with_optional_ede(request: Msg, rcode: u16, ede: u16, text: str) -> Msg {
+    let r = Msg.reply(request,rcode)
+    if request.opt_index().is_some() {
+        r.set_edns(1232,request.dnssec_ok())
+        r.add_extended_error(ede,text)
+    }
+    r
+}
+
+priv fn preflight_question_in_zone(z: AuthoritativeZone, request: Msg, q: Question) -> Option<Msg> {
+    if q.qtype == NXNAME {
+        return .Some(reply_with_optional_ede(request,FORMERR,EDE_INVALID_QUERY_TYPE,"NXNAME is not a valid query type (RFC 9824)"))
+    }
+    if q.qclass != z.class && q.qclass != ANY { return .Some(Msg.reply(request,REFUSED)) }
+    if !is_sub_domain(z.origin,canonical_name(q.name)) {
+        return .Some(reply_with_optional_ede(request,REFUSED,EDE_NOT_AUTHORITATIVE,"not authoritative for zone"))
+    }
+    .None
+}
+
+priv fn preflight_authoritative_query(
+    z: AuthoritativeZone,
+    request: Msg,
+    opts: AuthoritativeQueryOptions,
+) -> Option<Msg> {
+    if !request.validate_rfc9619() || request.question.is_empty() { return .Some(Msg.reply(request,FORMERR)) }
+    if edns_check_version(request) is .Some(badvers) { return .Some(badvers) }
+    if handle_chaos_bind_query(request,opts.version_bind,opts.hostname_bind) is .Some(ch_msg) {
+        return .Some(ch_msg)
+    }
+    preflight_question_in_zone(z,request,request.question[0])
+}
+
+priv fn finish_authoritative_reply(
+    move reply: Msg,
+    z: AuthoritativeZone,
+    request: Msg,
+    opts: AuthoritativeQueryOptions,
+    resp_cookie: Option<Vec<u8>>,
+    mandatory_glue: bool,
+) -> Msg {
+    let q_canon = canonical_name(request.question[0].name)
+    attach_edns_meta_and_mqtype(mut reply,z,request,q_canon,request.dnssec_ok(),opts)
+    finalize_udp_and_cookie(mut reply,request,opts,resp_cookie,mandatory_glue)
+    reply
+}
+
+priv fn build_authoritative_data_reply(
+    z: AuthoritativeZone,
+    request: Msg,
+    q: Question,
+    cut: Option<str>,
+    minimal_any: bool,
+) -> Msg {
+    let q_canon = canonical_name(q.name)
+    let want_do = request.dnssec_ok()
+    let (exact, _) = node_exists_or_is_ent(z,q_canon,cut)
+    if q.qtype == ANY && minimal_any && exact {
+        return rfc8482_minimal_any_reply(request,3600)
+    }
+    let reply = Msg.reply(request,NOERROR)
+    reply.flags = reply.flags | AA
+    resolve_in_zone_chase(mut reply,z,q.name,q.qtype,want_do)
+    if reply.rcode() == NOERROR && !reply.answer.is_empty() {
+        append_additional_target_glue(mut reply,z,want_do)
+    }
+    reply
+}
+
+/// Answer an incoming `QUERY` message authoritatively from `z`.
+pub fn AuthoritativeZone.query(
+    z: AuthoritativeZone,
+    request: Msg,
+    opts: AuthoritativeQueryOptions = AuthoritativeQueryOptions {},
+) -> Msg {
+    if preflight_authoritative_query(z,request,opts) is .Some(early) { return early }
+    let (cookie_abort, resp_cookie) = check_query_server_cookie(request,opts)
+    if cookie_abort is .Some(ab) { return ab }
+    let q = request.question[0]
+    let q_canon = canonical_name(q.name)
+    let cut = find_deepest_cut(z,q_canon)
+    if cut is .Some(c) && !(c == q_canon && q.qtype == DS) {
+        let (ref_reply, has_glue) = build_referral_response(z,request,c,request.dnssec_ok())
+        return finish_authoritative_reply(move ref_reply,z,request,opts,resp_cookie,has_glue)
+    }
+    let reply = build_authoritative_data_reply(z,request,q,cut,opts.minimal_any_rfc8482)
+    finish_authoritative_reply(move reply,z,request,opts,resp_cookie,false)
+}

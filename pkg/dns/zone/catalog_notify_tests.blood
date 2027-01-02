@@ -1,0 +1,52 @@
+namespace dns
+
+test "RFC 1996 Secondary NOTIFY source authorization and RFC 9432 Catalog Zone v2 parse, emit, and diff" {
+    let primary_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let attacker_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 99]))
+    let served: Vec<(str, Vec<std.sys.IpAddr>)> = [("example.org.", [primary_ip])]
+
+    let notify_msg = Msg { id: 42 }
+    notify_msg.set_notify("example.org.")
+    notify_msg.answer.push(parse_zone_records("example.org. 3600 IN SOA ns1.example.org. admin.example.org. 2027010209 1800 900 604800 300\n",".")?[0].clone())
+
+    // Spoofed source IP -> REFUSED (no amplification!).
+    match evaluate_incoming_notify(notify_msg,attacker_ip,served.view_of()) {
+        .Reject { reply } => assert reply.rcode() == REFUSED
+        _ => assert false
+    }
+
+    // Authorized primary IP -> TriggerSoaCheck + empty AA NOERROR NOTIFY ack!
+    match evaluate_incoming_notify(notify_msg,primary_ip,served.view_of()) {
+        .TriggerSoaCheck { reply, zone, hinted_serial } => {
+            assert reply.rcode() == NOERROR && reply.opcode() == NOTIFY && (reply.flags & AA) != 0
+            assert zone == "example.org." && hinted_serial == .Some(2027010209u32)
+        }
+        _ => assert false
+    }
+
+    // RFC 9432 Catalog Zone round-trip + diff.
+    let cat1 = CatalogZone {
+        catalog_origin: "cat.invalid.",
+        serial: 1,
+        members: [
+            CatalogMember { unique_id: "m1", zone: "alpha.example.", groups: ["tier1"] },
+            CatalogMember { unique_id: "m2", zone: "beta.example." },
+        ],
+    }
+    let rrs1 = cat1.to_records()?
+    let parsed1 = CatalogZone.from_records("cat.invalid.",rrs1.view_of())?
+    assert parsed1 == cat1
+
+    let cat2 = CatalogZone {
+        catalog_origin: "cat.invalid.",
+        serial: 2,
+        members: [
+            CatalogMember { unique_id: "m1", zone: "alpha.example.", coo: .Some("newcat.invalid."), groups: ["tier1"] },
+            CatalogMember { unique_id: "m3", zone: "gamma.example." },
+        ],
+    }
+    let diff = diff_catalog_zones(parsed1,cat2)
+    assert diff.added.len() == 1 && diff.added[0].zone == "gamma.example."
+    assert diff.removed.len() == 1 && diff.removed[0].zone == "beta.example."
+    assert diff.updated.len() == 1 && diff.updated[0].coo == .Some("newcat.invalid.")
+}

@@ -1,0 +1,91 @@
+namespace dns
+
+test "AuthoritativeZone load validation: apex CNAME/DNAME, CNAME exclusivity, and NS->CNAME rejection" {
+    let base_soa_ns = "example. 3600 IN SOA ns1.example. admin.example. 1 1800 900 604800 300\nexample. 3600 IN NS ns1.example.\nns1.example. 3600 IN A 192.0.2.1\n"
+    let _ = AuthoritativeZone.from_zone_text("example.",base_soa_ns)?
+
+    // Apex CNAME rejected.
+    let apex_cn = parse_zone_records("${base_soa_ns}example. 300 IN CNAME other.net.\n","example.")?
+    assert (try AuthoritativeZone.from_records("example.",apex_cn.view_of())) is .Err(ZoneValidationError.CnameAtApex)
+
+    // Apex DNAME rejected (RFC 6672 §2.4).
+    let apex_dn = parse_zone_records("${base_soa_ns}example. 300 IN DNAME other.net.\n","example.")?
+    assert (try AuthoritativeZone.from_records("example.",apex_dn.view_of())) is .Err(ZoneValidationError.DnameAtApex)
+
+    // CNAME + other data rejected (RFC 2181 §10.1).
+    let cn_other = parse_zone_records("${base_soa_ns}www.example. 300 IN CNAME app.example.\nwww.example. 300 IN A 192.0.2.2\n","example.")?
+    assert (try AuthoritativeZone.from_records("example.",cn_other.view_of())) is .Err(ZoneValidationError.CnameWithOtherData { .. })
+
+    // NS target pointing to an in-zone CNAME rejected (RFC 2181 §10.3).
+    let ns_cn = parse_zone_records("example. 3600 IN SOA ns1.example. admin.example. 1 1800 900 604800 300\nexample. 3600 IN NS alias-ns.example.\nalias-ns.example. 300 IN CNAME real-ns.example.\nreal-ns.example. 300 IN A 192.0.2.1\n","example.")?
+    assert (try AuthoritativeZone.from_records("example.",ns_cn.view_of())) is .Err(ZoneValidationError.NsTargetIsCname { .. })
+}
+
+test "AuthoritativeZone query semantics: ENTs vs RFC 4592 wildcards, RFC 6672 DNAME, RFC 9471 glue, RFC 8482 ANY, CHAOS, and NXNAME" {
+    let zone_txt = """
+example.            3600 IN SOA   ns1.example. admin.example. 2027010205 1800 900 604800 300
+example.            3600 IN NS    ns1.example.
+ns1.example.        3600 IN A     192.0.2.1
+www.example.        600  IN A     192.0.2.10
+www.example.        600  IN AAAA  2001:db8::10
+alias.example.      600  IN CNAME www.example.
+*.example.          600  IN TXT   "root-wildcard"
+leaf.a.ent.example. 600  IN A     192.0.2.20
+old.example.        600  IN DNAME new.example.
+host.new.example.   600  IN A     192.0.2.30
+sub.example.        3600 IN NS    ns1.sub.example.
+ns1.sub.example.    3600 IN A     198.51.100.53
+"""
+    let z = AuthoritativeZone.from_zone_text("example.",zone_txt)?
+
+    // 1. Exact A + MQTYPE-Query (RFC 10029) + ZONEVERSION (RFC 9660) + NSID (RFC 5001).
+    let q1 = Msg.query(1,"WWW.Example.",A)
+    q1.set_edns(1232,false)
+    q1.request_nsid()
+    q1.request_zone_version()
+    q1.set_mqtype_query([AAAA])
+    let r1 = z.query(q1,AuthoritativeQueryOptions { nsid: .Some(std.bytes.of_str("auth-1")) })
+    assert r1.rcode() == NOERROR && (r1.flags & AA) != 0
+    assert r1.question[0].name == "WWW.Example."
+    assert r1.answer.len() == 1 && r1.answer[0].rtype() == A
+    assert r1.nsid() == .Some(std.bytes.of_str("auth-1"))
+    assert r1.zone_version().unwrap_or(ZoneVersion { label_count: 0, version_type: 1, version: [] }).soa_serial() == .Some(2027010205u32)
+    assert r1.mqtype_response() == .Some([AAAA])
+
+    // 2. Empty Non-Terminal (`ent.example.` and `a.ent.example.`) MUST return NODATA (NOERROR + negative SOA TTL=300), NEVER `*.example.` wildcard!
+    let r_ent = z.query(Msg.query(2,"ent.example.",TXT))
+    assert r_ent.rcode() == NOERROR && r_ent.answer.is_empty()
+    assert r_ent.authority.len() == 1 && r_ent.authority[0].rtype() == SOA && r_ent.authority[0].ttl == 300
+
+    // 3. Nonexistent sibling (`wildhit.example.`) DOES synthesize from `*.example.`!
+    let r_wc = z.query(Msg.query(3,"wildhit.example.",TXT))
+    assert r_wc.rcode() == NOERROR && r_wc.answer.len() == 1 && r_wc.answer[0].name == "wildhit.example."
+
+    // 4. Literal `*` query (`*.subwild.example.`) MUST NOT match `*.example.` (RFC 4592 §2.2.1 -> NXDOMAIN)!
+    let r_lit = z.query(Msg.query(4,"*.subwild.example.",TXT))
+    assert r_lit.rcode() == NXDOMAIN
+
+    // 5. RFC 6672 DNAME (`host.old.example.`) synthesizes `CNAME host.new.example.` and chases `A 192.0.2.30`!
+    let r_dn = z.query(Msg.query(5,"host.old.example.",A))
+    assert r_dn.rcode() == NOERROR && r_dn.answer.len() == 3
+    assert r_dn.answer[0].rtype() == DNAME && r_dn.answer[1].rtype() == CNAME && r_dn.answer[2].rtype() == A
+
+    // 6. Delegation referral (`app.sub.example.`) has AA=0, NS in authority, and mandatory in-bailiwick glue in additional!
+    let r_ref = z.query(Msg.query(6,"app.sub.example.",A))
+    assert r_ref.rcode() == NOERROR && (r_ref.flags & AA) == 0
+    assert r_ref.authority.len() == 1 && r_ref.authority[0].rtype() == NS
+    assert r_ref.additional.len() == 1 && r_ref.additional[0].rtype() == A
+
+    // 7. RFC 8482 minimal ANY -> HINFO "RFC8482" ""; CHAOS `version.bind.` -> TXT; NXNAME query -> FORMERR + EDE 30!
+    let r_any = z.query(Msg.query(7,"www.example.",ANY))
+    assert r_any.answer.len() == 1 && is_rfc8482_hinfo(r_any.answer[0])
+
+    let q_ch = Msg { id: 8, flags: RD, question: [Question { name: "version.bind.", qtype: TXT, qclass: CH }] }
+    let r_ch = z.query(q_ch,AuthoritativeQueryOptions { version_bind: "blood-dns/1.0" })
+    assert r_ch.rcode() == NOERROR && r_ch.answer.len() == 1 && r_ch.answer[0].txt_joined() == .Some("blood-dns/1.0")
+
+    let q_nxn = Msg.query(9,"www.example.",NXNAME)
+    q_nxn.set_edns(1232,false)
+    let r_nxn = z.query(q_nxn)
+    assert r_nxn.rcode() == FORMERR && r_nxn.extended_errors()[0].0 == EDE_INVALID_QUERY_TYPE
+}

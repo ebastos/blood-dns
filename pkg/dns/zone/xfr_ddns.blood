@@ -1,0 +1,613 @@
+namespace dns
+
+// AXFR (RFC 5936) & IXFR (RFC 1995) Server/Client Engines, RFC 2136 Dynamic
+// Update (DDNS) Server, RFC 3007 Secure Dynamic Update Re-signing, and
+// RFC 9664 Dynamic DNS Update Leases.
+
+priv fn chunk_rr_list(rrs: [RR], max_per_batch: u64) -> Vec<Vec<RR>> {
+    let step = std.num.max(1u64,max_per_batch)
+    let out: Vec<Vec<RR>> = []
+    let pos: u64 = 0
+    while pos < rrs.len() {
+        let end = std.num.min(pos + step,rrs.len())
+        out.push(rrs[pos..end].to_vec())
+        pos = end
+    }
+    out
+}
+
+/// Build an RFC 5936 AXFR record stream partitioned into `max_per_batch`-RR batches.
+pub fn AuthoritativeZone.axfr_batches(z: AuthoritativeZone, max_per_batch: u64 = 64) -> Vec<Vec<RR>> {
+    let soa = z.soa_rr()
+    let stream: Vec<RR> = Vec.with_capacity(z.records.len() + 1)
+    stream.push(soa.clone())
+    for rr in z.records {
+        if !(canonical_name(rr.name) == z.origin && rr.rtype() == SOA) {
+            stream.push(rr.clone())
+        }
+    }
+    stream.push(soa)
+    chunk_rr_list(stream.view_of(),max_per_batch)
+}
+
+priv fn find_next_delta_step(journal: [IxfrDelta], cur: u32) -> Option<IxfrDelta> {
+    for d in journal {
+        if d.from_serial == cur && serial_lt(d.from_serial,d.to_serial) { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn find_contiguous_deltas(journal: [IxfrDelta], from_serial: u32, to_serial: u32) -> Option<Vec<IxfrDelta>> {
+    let chain: Vec<IxfrDelta> = []
+    let cur = from_serial
+    for _ in 0..journal.len() {
+        if cur == to_serial { return .Some(chain) }
+        let .Some(step) = find_next_delta_step(journal,cur) else { return .None }
+        cur = step.to_serial
+        chain.push(step)
+    }
+    if cur == to_serial { .Some(chain) } else { .None }
+}
+
+priv fn soa_with_serial(template: RR, serial: u32) -> RR {
+    let out = template.clone()
+    if out.data is .Soa(s) {
+        let copy = s.clone()
+        copy.serial = serial
+        out.data = .Soa(copy)
+    }
+    out
+}
+
+/// Build an RFC 1995 IXFR response stream from `client_serial` to `z`'s current serial.
+pub fn AuthoritativeZone.ixfr_batches(z: AuthoritativeZone, client_serial: u32, max_per_batch: u64 = 64) -> Vec<Vec<RR>> {
+    let cur_soa_rr = z.soa_rr()
+    let cur_serial = z.soa().serial
+    if serial_ge(client_serial,cur_serial) { return [[cur_soa_rr]] }
+    let .Some(deltas) = find_contiguous_deltas(z.journal.view_of(),client_serial,cur_serial) else {
+        return z.axfr_batches(max_per_batch)
+    }
+    let stream: Vec<RR> = [cur_soa_rr.clone()]
+    for d in deltas {
+        stream.push(soa_with_serial(cur_soa_rr,d.from_serial))
+        for del_rr in d.deleted { stream.push(del_rr.clone()) }
+        stream.push(soa_with_serial(cur_soa_rr,d.to_serial))
+        for add_rr in d.added { stream.push(add_rr.clone()) }
+    }
+    stream.push(cur_soa_rr)
+    chunk_rr_list(stream.view_of(),max_per_batch)
+}
+
+/// Outcome of processing an IXFR or AXFR response stream on a secondary client.
+@derive(Eq)
+pub enum IxfrClientOutcome {
+    UpToDate { serial: u32 },
+    FullReplace { zone: AuthoritativeZone, serial: u32 },
+    Incremental { zone: AuthoritativeZone, serial: u32, deltas_applied: u64 },
+}
+
+priv fn soa_serial_of(rr: RR) -> Option<u32> {
+    match rr.data {
+        .Soa(s) => .Some(s.serial)
+        _ => .None
+    }
+}
+
+priv fn count_soa_rrs(stream: [RR]) -> u64 {
+    let n: u64 = 0
+    for rr in stream { if rr.rtype() == SOA { n += 1 } }
+    n
+}
+
+priv fn remove_duplicate_rr(mut rrs: Vec<RR>, target: RR) {
+    let kept: Vec<RR> = Vec.with_capacity(rrs.len())
+    let removed = false
+    for r in rrs {
+        if !removed && is_duplicate(r,target) {
+            removed = true
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    rrs = kept
+}
+
+priv fn consume_delta_deletes(mut working: Vec<RR>, stream: [RR], start: u64, end_limit: u64) -> u64 {
+    let pos = start
+    while pos < end_limit && stream[pos].rtype() != SOA {
+        remove_duplicate_rr(mut working,stream[pos])
+        pos += 1
+    }
+    pos
+}
+
+priv fn consume_delta_adds(mut working: Vec<RR>, stream: [RR], start: u64, end_limit: u64) -> u64 {
+    let pos = start
+    while pos < end_limit && stream[pos].rtype() != SOA {
+        if !is_duplicate_in_list(working.view_of(),stream[pos]) { working.push(stream[pos].clone()) }
+        pos += 1
+    }
+    pos
+}
+
+priv fn apply_one_ixfr_delta_pair(
+    mut working: Vec<RR>,
+    stream: [RR],
+    start_pos: u64,
+) -> Option<(u64, u32)> {
+    let end_limit = stream.len() - 1
+    if start_pos >= end_limit { return .None }
+    let del_serial = soa_serial_of(stream[start_pos]) ?? return .None
+    let mid_pos = consume_delta_deletes(mut working,stream,start_pos + 1,end_limit)
+    if mid_pos >= end_limit { return .None }
+    let add_serial = soa_serial_of(stream[mid_pos]) ?? return .None
+    if !serial_lt(del_serial,add_serial) { return .None }
+    let next_pos = consume_delta_adds(mut working,stream,mid_pos + 1,end_limit)
+    .Some((next_pos, add_serial))
+}
+
+priv fn replace_apex_soa(mut working: Vec<RR>, origin_canon: str, final_soa: RR) {
+    let out: Vec<RR> = [final_soa.clone()]
+    for r in working {
+        if !(canonical_name(r.name) == origin_canon && r.rtype() == SOA) { out.push(r.clone()) }
+    }
+    working = out
+}
+
+priv fn verify_zone_and_optional_md(
+    origin: str,
+    records: [RR],
+    check_zonemd: bool,
+) -> AuthoritativeZone fails { ZonemdError, ZoneValidationError } {
+    if check_zonemd { let _ = verify_zonemd(origin,records)? }
+    AuthoritativeZone.from_records(origin,records)?
+}
+
+priv fn run_all_ixfr_deltas(
+    mut working: Vec<RR>,
+    stream: [RR],
+    start_serial: u32,
+    head_serial: u32,
+) -> u64 fails { ZoneValidationError } {
+    let pos: u64 = 1
+    let deltas: u64 = 0
+    let last_serial = start_serial
+    while pos < stream.len() - 1 {
+        let .Some((next_pos, reached)) = apply_one_ixfr_delta_pair(mut working,stream,pos) else {
+            fail ZoneValidationError.MultipleApexSoa
+        }
+        if deltas > 0 && !serial_le(last_serial,reached) { fail ZoneValidationError.MultipleApexSoa }
+        last_serial = reached
+        pos = next_pos
+        deltas += 1
+    }
+    if last_serial != head_serial { fail ZoneValidationError.MultipleApexSoa }
+    deltas
+}
+
+priv fn check_ixfr_stream_framing(stream: [RR]) -> (u32, bool) fails { ZoneValidationError } {
+    if stream.is_empty() { fail ZoneValidationError.MissingApexSoa }
+    let head_serial = soa_serial_of(stream[0]) ?? fail ZoneValidationError.MissingApexSoa
+    if stream.len() == 1 { return (head_serial, true) }
+    let tail_serial = soa_serial_of(stream[stream.len() - 1]) ?? fail ZoneValidationError.MissingApexSoa
+    if tail_serial != head_serial { fail ZoneValidationError.MultipleApexSoa }
+    (head_serial, false)
+}
+
+/// Apply an RFC 1995 IXFR (or AXFR-fallback) response RR stream on a client.
+pub fn apply_ixfr_response(
+    current: AuthoritativeZone,
+    stream: [RR],
+    check_zonemd: bool = false,
+) -> IxfrClientOutcome fails { ZonemdError, ZoneValidationError } {
+    let (head_serial, single_soa) = check_ixfr_stream_framing(stream)?
+    if single_soa { return .UpToDate { serial: head_serial } }
+    if count_soa_rrs(stream) == 2 {
+        let new_zone = verify_zone_and_optional_md(current.origin,stream[0..stream.len() - 1],check_zonemd)?
+        return .FullReplace { zone: new_zone, serial: head_serial }
+    }
+    let working = current.records.clone()
+    let deltas = run_all_ixfr_deltas(mut working,stream,current.soa().serial,head_serial)?
+    replace_apex_soa(mut working,current.origin,stream[stream.len() - 1].clone())
+    let new_zone = verify_zone_and_optional_md(current.origin,working.view_of(),check_zonemd)?
+    .Incremental { zone: new_zone, serial: head_serial, deltas_applied: deltas }
+}
+
+// --- RFC 2136 Dynamic Update (DDNS), RFC 3007 Re-Signing & RFC 9664 Update-Lease ---
+
+priv fn rr_has_empty_rdata(rr: RR) -> bool {
+    if rr.data is .Empty { return true }
+    let generic = (try rr.to_rfc3597()).ok() ?? return false
+    match generic.data {
+        .Unknown { bytes, .. } => bytes.is_empty()
+        _ => false
+    }
+}
+
+priv fn owner_has_any_rr(records: [RR], owner_canon: str) -> bool {
+    for r in records {
+        if canonical_name(r.name) == owner_canon { return true }
+    }
+    false
+}
+
+priv fn owner_has_rrset(records: [RR], owner_canon: str, rtype: u16) -> bool {
+    for r in records {
+        if canonical_name(r.name) == owner_canon && r.rtype() == rtype { return true }
+    }
+    false
+}
+
+priv fn exact_rrset_matches(records: [RR], want_rrs: [RR], owner_canon: str, rtype: u16) -> bool {
+    let zone_rrs: Vec<RR> = []
+    for r in records {
+        if canonical_name(r.name) == owner_canon && r.rtype() == rtype { zone_rrs.push(r.clone()) }
+    }
+    if zone_rrs.len() != want_rrs.len() { return false }
+    for w in want_rrs {
+        if !is_duplicate_in_list(zone_rrs.view_of(),w) { return false }
+    }
+    true
+}
+
+priv fn check_any_type_prereq(records: [RR], owner_canon: str, pclass: u16) -> u16 {
+    let exists = owner_has_any_rr(records,owner_canon)
+    if pclass == ANY {
+        if exists { NOERROR } else { NXDOMAIN }
+    } else {
+        if !exists { NOERROR } else { YXDOMAIN }
+    }
+}
+
+priv fn check_specific_type_prereq(records: [RR], owner_canon: str, rtype: u16, pclass: u16) -> u16 {
+    let exists = owner_has_rrset(records,owner_canon,rtype)
+    if pclass == ANY {
+        if exists { NOERROR } else { NXRRSET }
+    } else {
+        if !exists { NOERROR } else { YXRRSET }
+    }
+}
+
+priv fn check_single_indep_prereq(records: [RR], pr: RR) -> u16 {
+    let o = canonical_name(pr.name)
+    let rt = pr.rtype()
+    if rt == ANY { return check_any_type_prereq(records,o,pr.class) }
+    check_specific_type_prereq(records,o,rt,pr.class)
+}
+
+priv fn push_value_dep_prereq(mut groups: Vec<(str, u16, Vec<RR>)>, pr: RR) {
+    let o = canonical_name(pr.name)
+    let rt = pr.rtype()
+    for i in 0..groups.len() {
+        if groups[i].0 == o && groups[i].1 == rt {
+            if !is_duplicate_in_list(groups[i].2.view_of(),pr) { groups[i].2.push(pr.clone()) }
+            return
+        }
+    }
+    groups.push((o, rt, [pr.clone()]))
+}
+
+priv fn check_value_dep_prereqs(records: [RR], dep_prereqs: [RR]) -> u16 {
+    let groups: Vec<(str, u16, Vec<RR>)> = []
+    for pr in dep_prereqs { push_value_dep_prereq(mut groups,pr) }
+    for (o, rt, want) in groups {
+        if !exact_rrset_matches(records,want.view_of(),o,rt) { return NXRRSET }
+    }
+    NOERROR
+}
+
+priv fn evaluate_one_prereq(z: AuthoritativeZone, pr: RR, mut value_dep: Vec<RR>) -> u16 {
+    if pr.ttl != 0 { return FORMERR }
+    if !is_sub_domain(z.origin,canonical_name(pr.name)) { return NOTZONE }
+    if pr.class == ANY || pr.class == NONE {
+        if !rr_has_empty_rdata(pr) { return FORMERR }
+        return check_single_indep_prereq(z.records.view_of(),pr)
+    }
+    if pr.class == z.class && !is_qtype_only(pr.rtype()) {
+        value_dep.push(pr.clone())
+        return NOERROR
+    }
+    FORMERR
+}
+
+priv fn evaluate_update_prerequisites(z: AuthoritativeZone, prereqs: [RR]) -> u16 {
+    let value_dep: Vec<RR> = []
+    for pr in prereqs {
+        let rc = evaluate_one_prereq(z,pr,mut value_dep)
+        if rc != NOERROR { return rc }
+    }
+    check_value_dep_prereqs(z.records.view_of(),value_dep.view_of())
+}
+
+priv fn prescan_class_any_or_none(up: RR) -> bool {
+    if up.ttl != 0 { return false }
+    let rt = up.rtype()
+    if up.class == ANY {
+        return rr_has_empty_rdata(up) && (!is_qtype_only(rt) || rt == ANY)
+    }
+    !rr_has_empty_rdata(up) && !is_qtype_only(rt)
+}
+
+priv fn prescan_one_update_rr(z: AuthoritativeZone, up: RR) -> u16 {
+    if !is_sub_domain(z.origin,canonical_name(up.name)) { return NOTZONE }
+    if up.class == z.class {
+        return if is_qtype_only(up.rtype()) { FORMERR } else { NOERROR }
+    }
+    if up.class == ANY || up.class == NONE {
+        return if prescan_class_any_or_none(up) { NOERROR } else { FORMERR }
+    }
+    FORMERR
+}
+
+priv fn prescan_update_section(z: AuthoritativeZone, updates: [RR]) -> u16 {
+    for up in updates {
+        let rc = prescan_one_update_rr(z,up)
+        if rc != NOERROR { return rc }
+    }
+    NOERROR
+}
+
+priv fn count_owner_rtype(records: [RR], owner_canon: str, rtype: u16) -> u64 {
+    let n: u64 = 0
+    for r in records {
+        if canonical_name(r.name) == owner_canon && r.rtype() == rtype { n += 1 }
+    }
+    n
+}
+
+priv fn apply_add_soa_rr(mut staging: Vec<RR>, origin_canon: str, o: str, up: RR) -> bool {
+    if o != origin_canon { return false }
+    let .Soa(new_s) = up.data else { return false }
+    for i in 0..staging.len() {
+        if canonical_name(staging[i].name) == origin_canon && staging[i].data is .Soa(cur_s) {
+            if !serial_gt(new_s.serial,cur_s.serial) { return false }
+            staging[i] = up.clone()
+            return true
+        }
+    }
+    false
+}
+
+priv fn owner_has_non_cname_data(staging: [RR], o: str) -> bool {
+    for r in staging {
+        if canonical_name(r.name) == o && r.rtype() != CNAME && !is_cname_coexisting_dnssec(r.rtype()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_add_cname_rr(
+    mut staging: Vec<RR>,
+    origin_canon: str,
+    o: str,
+    up: RR,
+    mut touched_leases: Vec<(str, u16)>,
+) -> bool {
+    if o == origin_canon || owner_has_non_cname_data(staging.view_of(),o) { return false }
+    let kept: Vec<RR> = []
+    for r in staging {
+        if !(canonical_name(r.name) == o && r.rtype() == CNAME) { kept.push(r.clone()) }
+    }
+    kept.push(up.clone())
+    staging = kept
+    touched_leases.push((o.clone(), CNAME))
+    true
+}
+
+priv fn apply_update_add_rr(
+    mut staging: Vec<RR>,
+    origin_canon: str,
+    up: RR,
+    mut touched_leases: Vec<(str, u16)>,
+) -> bool {
+    let o = canonical_name(up.name)
+    let rt = up.rtype()
+    if rt == SOA { return apply_add_soa_rr(mut staging,origin_canon,o,up) }
+    if rt == CNAME { return apply_add_cname_rr(mut staging,origin_canon,o,up,mut touched_leases) }
+    if owner_has_rrset(staging.view_of(),o,CNAME) && !is_cname_coexisting_dnssec(rt) { return false }
+    for i in 0..staging.len() {
+        if canonical_name(staging[i].name) == o && staging[i].rtype() == rt { staging[i].ttl = up.ttl }
+    }
+    touched_leases.push((o, rt))
+    if is_duplicate_in_list(staging.view_of(),up) { return false }
+    staging.push(up.clone())
+    true
+}
+
+priv fn delete_all_rrsets_at_owner(mut staging: Vec<RR>, origin_canon: str, o: str) {
+    let kept: Vec<RR> = []
+    for r in staging {
+        let keep_apex = o == origin_canon && (r.rtype() == SOA || r.rtype() == NS)
+        if canonical_name(r.name) != o || keep_apex { kept.push(r.clone()) }
+    }
+    staging = kept
+}
+
+priv fn delete_typed_rrset_at_owner(mut staging: Vec<RR>, origin_canon: str, o: str, rt: u16) {
+    if o == origin_canon && (rt == SOA || rt == NS) { return }
+    let kept: Vec<RR> = []
+    for r in staging {
+        if !(canonical_name(r.name) == o && r.rtype() == rt) { kept.push(r.clone()) }
+    }
+    staging = kept
+}
+
+priv fn apply_update_delete_op(mut staging: Vec<RR>, origin_canon: str, up: RR) {
+    let o = canonical_name(up.name)
+    let rt = up.rtype()
+    if up.class == ANY && rt == ANY { return delete_all_rrsets_at_owner(mut staging,origin_canon,o) }
+    if up.class == ANY { return delete_typed_rrset_at_owner(mut staging,origin_canon,o,rt) }
+    if rt == SOA { return }
+    if o == origin_canon && rt == NS && count_owner_rtype(staging.view_of(),origin_canon,NS) <= 1 { return }
+    remove_duplicate_rr(mut staging,up)
+}
+
+priv fn diff_rr_sets(before: [RR], after: [RR]) -> (Vec<RR>, Vec<RR>) {
+    let deleted: Vec<RR> = []
+    let added: Vec<RR> = []
+    for b in before {
+        if b.rtype() != SOA && !is_duplicate_in_list(after,b) { deleted.push(b.clone()) }
+    }
+    for a in after {
+        if a.rtype() != SOA && !is_duplicate_in_list(before,a) { added.push(a.clone()) }
+    }
+    (deleted, added)
+}
+
+priv fn bump_or_read_staging_serial(mut staging: Vec<RR>, origin_canon: str, old_serial: u32, explicit_soa: bool) -> u32 {
+    if explicit_soa {
+        for r in staging {
+            if canonical_name(r.name) == origin_canon && r.data is .Soa(s) { return s.serial }
+        }
+        return old_serial
+    }
+    let next_s = serial_add(old_serial,1) ?? old_serial.wrapping_add(1)
+    for i in 0..staging.len() {
+        if canonical_name(staging[i].name) == origin_canon && staging[i].data is .Soa(s) {
+            let bumped = s.clone()
+            bumped.serial = next_s
+            staging[i].data = .Soa(bumped)
+        }
+    }
+    next_s
+}
+
+priv fn commit_journal_and_serial(mut z: AuthoritativeZone, move staging: Vec<RR>, explicit_soa: bool) {
+    let old_serial = z.soa().serial
+    let (deleted, added) = diff_rr_sets(z.records.view_of(),staging.view_of())
+    if deleted.is_empty() && added.is_empty() && !explicit_soa { return }
+    let work = staging
+    let new_serial = bump_or_read_staging_serial(mut work,z.origin,old_serial,explicit_soa)
+    z.records = work
+    if serial_lt(old_serial,new_serial) {
+        z.journal.push(IxfrDelta { from_serial: old_serial, to_serial: new_serial, deleted, added })
+        if z.journal.len() > z.max_journal_entries {
+            let _ = (try z.journal.remove(0)).ok()
+        }
+    }
+}
+
+priv fn upsert_one_lease(mut leases: Vec<UpdateLeaseEntry>, owner: str, rtype: u16, exp: u64) {
+    for i in 0..leases.len() {
+        if leases[i].owner == owner && leases[i].rtype == rtype {
+            leases[i].expires_at = exp
+            return
+        }
+    }
+    leases.push(UpdateLeaseEntry { owner: owner.clone(), rtype, expires_at: exp })
+}
+
+priv fn record_update_leases(
+    mut z: AuthoritativeZone,
+    req: Msg,
+    mut reply: Msg,
+    touched: [(str, u16)],
+    now_epoch: u64,
+) {
+    let .Some(.Ul { lease, key_lease }) = req.edns_option(EDNS0UL) else { return }
+    if lease > 0 {
+        let exp = now_epoch + lease.to_u64()
+        for (owner, rtype) in touched { upsert_one_lease(mut z.leases,owner,rtype,exp) }
+    }
+    reply.set_edns_option(.Ul { lease, key_lease })
+}
+
+priv fn matches_expired_rrset(expired: [(str, u16)], o: str, rt: u16) -> bool {
+    for (eo, ert) in expired {
+        if eo == o && ert == rt { return true }
+    }
+    false
+}
+
+priv fn partition_expired_leases(leases: [UpdateLeaseEntry], now_epoch: u64) -> (Vec<(str, u16)>, Vec<UpdateLeaseEntry>) {
+    let expired: Vec<(str, u16)> = []
+    let kept: Vec<UpdateLeaseEntry> = []
+    for l in leases {
+        if now_epoch >= l.expires_at {
+            expired.push((l.owner.clone(), l.rtype))
+        } else {
+            kept.push(l.clone())
+        }
+    }
+    (expired, kept)
+}
+
+/// Garbage-collect expired RFC 9664 Update-Lease RRsets at `now_epoch`.
+pub fn AuthoritativeZone.gc_expired_leases(mut z: AuthoritativeZone, now_epoch: u64) -> u64 {
+    let (expired, kept) = partition_expired_leases(z.leases.view_of(),now_epoch)
+    z.leases = kept
+    if expired.is_empty() { return 0 }
+    let staging: Vec<RR> = []
+    for r in z.records {
+        let o = canonical_name(r.name)
+        let rt = r.rtype()
+        let keep_apex = o == z.origin && (rt == SOA || rt == NS)
+        if !matches_expired_rrset(expired.view_of(),o,rt) || keep_apex { staging.push(r.clone()) }
+    }
+    commit_journal_and_serial(mut z,move staging,false)
+    expired.len()
+}
+
+priv fn validate_update_header(z: AuthoritativeZone, req: Msg) -> u16 {
+    if req.opcode() != UPDATE || req.is_response() || req.question.len() != 1 { return FORMERR }
+    let zq = req.question[0]
+    if zq.qtype != SOA { return FORMERR }
+    if canonical_name(zq.name) != z.origin || zq.qclass != z.class { return NOTZONE }
+    let pre_rc = evaluate_update_prerequisites(z,req.answer.view_of())
+    if pre_rc != NOERROR { return pre_rc }
+    prescan_update_section(z,req.authority.view_of())
+}
+
+priv fn execute_staged_updates(
+    z: AuthoritativeZone,
+    updates: [RR],
+) -> Result<(Vec<RR>, bool, Vec<(str, u16)>), u16> {
+    let staging = z.records.clone()
+    let explicit_soa = false
+    let touched: Vec<(str, u16)> = []
+    for up in updates {
+        let .Ok(norm_owner) = try normalize_name(up.name) else { return .Err(FORMERR) }
+        let clean_up = RR { name: norm_owner, class: up.class, ttl: up.ttl, data: up.data.clone() }
+        if clean_up.class == z.class {
+            let changed = apply_update_add_rr(mut staging,z.origin,clean_up,mut touched)
+            if changed && clean_up.rtype() == SOA { explicit_soa = true }
+        } else {
+            apply_update_delete_op(mut staging,z.origin,clean_up)
+        }
+    }
+    if (try AuthoritativeZone.from_records(z.origin,staging.view_of())).is_err() {
+        return .Err(REFUSED)
+    }
+    .Ok((staging, explicit_soa, touched))
+}
+
+/// Process an RFC 2136 Dynamic Update (`OPCODE == UPDATE`) request atomically.
+pub fn AuthoritativeZone.apply_update(mut z: AuthoritativeZone, req: Msg, now_epoch: u64 = 0) -> Msg {
+    let hdr_rc = validate_update_header(z,req)
+    if hdr_rc != NOERROR { return Msg.reply(req,hdr_rc) }
+    let (staging, explicit_soa, touched) = match execute_staged_updates(z,req.authority.view_of()) {
+        .Ok(res) => res
+        .Err(rc) => return Msg.reply(req,rc)
+    }
+    commit_journal_and_serial(mut z,move staging,explicit_soa)
+    let reply = Msg.reply(req,NOERROR)
+    record_update_leases(mut z,req,mut reply,touched.view_of(),now_epoch)
+    reply
+}
+
+/// RFC 3007 Secure Dynamic Update helper: applies `req` atomically and re-signs `z`.
+pub fn AuthoritativeZone.apply_signed_update(
+    mut z: AuthoritativeZone,
+    req: Msg,
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    sign_cfg: ZoneSignConfig,
+    now_epoch: u64 = 0,
+) -> Msg fails { DnssecError, ZonemdError, Error } {
+    let reply = z.apply_update(req,now_epoch)
+    if reply.rcode() == NOERROR {
+        z.records = sign_zone(z.records.view_of(),zsk_dnskey,zsk_priv,sign_cfg)?
+    }
+    reply
+}

@@ -1,0 +1,211 @@
+namespace dns
+
+// RFC 1996 Secondary NOTIFY Verification & RFC 9432 DNS Catalog Zones.
+
+/// Secondary server decision for an incoming `NOTIFY` request (RFC 1996 §3.7–3.10).
+@derive(Eq)
+pub enum NotifyDecision {
+    NotNotify,
+    Reject { reply: Msg },
+    /// Authenticated/authorized NOTIFY: `reply` is the empty opcode-4 `NOERROR`
+    /// acknowledgment to send immediately, while the caller schedules an
+    /// asynchronous SOA check + IXFR/AXFR for `zone`.
+    TriggerSoaCheck { reply: Msg, zone: str, hinted_serial: Option<u32> },
+}
+
+priv fn find_authorized_primaries(
+    zone_canon: str,
+    served_zones: [(str, Vec<std.sys.IpAddr>)],
+) -> Option<Vec<std.sys.IpAddr>> {
+    for (z, primaries) in served_zones {
+        if canonical_name(z) == zone_canon { return .Some(primaries.clone()) }
+    }
+    .None
+}
+
+priv fn extract_notify_hint_serial(zone_canon: str, answer: [RR]) -> Option<u32> {
+    for rr in answer {
+        if canonical_name(rr.name) == zone_canon && rr.data is .Soa(s) {
+            return .Some(s.serial)
+        }
+    }
+    .None
+}
+
+/// Evaluate an incoming RFC 1996 `NOTIFY` message from `source_ip` against
+/// `served_zones` (`(zone_origin, allowed_primary_ips)`): rejects unknown zones
+/// or unauthorized source IPs to prevent spoofed-NOTIFY transfer amplification.
+pub fn evaluate_incoming_notify(
+    req: Msg,
+    source_ip: std.sys.IpAddr,
+    served_zones: [(str, Vec<std.sys.IpAddr>)],
+) -> NotifyDecision {
+    if req.opcode() != NOTIFY || req.is_response() { return .NotNotify }
+    if req.question.len() != 1 { return .Reject { reply: Msg.reply(req,FORMERR) } }
+    let z_canon = canonical_name(req.question[0].name)
+    let .Some(primaries) = find_authorized_primaries(z_canon,served_zones) else {
+        return .Reject { reply: Msg.reply(req,NOTAUTH) }
+    }
+    if !primaries.is_empty() && !primaries.contains(source_ip) {
+        return .Reject { reply: Msg.reply(req,REFUSED) }
+    }
+    let ack = Msg.reply(req,NOERROR)
+    ack.flags = ack.flags | AA
+    let hinted = extract_notify_hint_serial(z_canon,req.answer.view_of())
+    .TriggerSoaCheck { reply: ack, zone: z_canon, hinted_serial: hinted }
+}
+
+// --- RFC 9432 DNS Catalog Zones ---
+
+/// One member zone entry inside an RFC 9432 Catalog Zone.
+@derive(Eq)
+pub struct CatalogMember {
+    pub unique_id: str,
+    pub zone: str,
+    /// Optional Change of Ownership (`coo.<id>.zones.<catalog> PTR <new-catalog>`).
+    pub coo: Option<str> = .None,
+    /// Optional group labels (`group.<id>.zones.<catalog> TXT "<group>"`).
+    pub groups: Vec<str> = [],
+}
+
+/// An RFC 9432 DNS Catalog Zone (schema version `"2"`).
+@derive(Eq)
+pub struct CatalogZone {
+    pub catalog_origin: str,
+    pub serial: u32,
+    pub members: Vec<CatalogMember> = [],
+}
+
+/// Provisioning delta between two [[CatalogZone]] snapshots.
+@derive(Eq)
+pub struct CatalogDiff {
+    pub added: Vec<CatalogMember>,
+    pub removed: Vec<CatalogMember>,
+    pub updated: Vec<CatalogMember>,
+}
+
+priv fn emit_catalog_groups(mut out: Vec<RR>, base: str, groups: [str]) fails { Error } {
+    if groups.is_empty() { return }
+    let grp_owner = normalize_name("group.$base")?
+    for g in groups {
+        out.push(RR { name: grp_owner.clone(), class: IN, ttl: 0, data: .Txt { chunks: [std.bytes.of_str(g)] } })
+    }
+}
+
+priv fn emit_catalog_member_rrs(mut out: Vec<RR>, origin: str, m: CatalogMember) fails { Error } {
+    if m.unique_id.is_empty() || m.unique_id.contains(".") { fail .InvalidName }
+    let base = normalize_name("${m.unique_id}.zones.$origin")?
+    let member_zone = canonical_name(normalize_name(m.zone)?)
+    out.push(RR { name: base.clone(), class: IN, ttl: 0, data: .Ptr { name: member_zone } })
+    if m.coo is .Some(new_cat) {
+        let coo_owner = normalize_name("coo.$base")?
+        let coo_target = canonical_name(normalize_name(new_cat)?)
+        out.push(RR { name: coo_owner, class: IN, ttl: 0, data: .Ptr { name: coo_target } })
+    }
+    emit_catalog_groups(mut out,base,m.groups.view_of())?
+}
+
+/// Emit an RFC 9432 schema-version-2 Catalog Zone as resource records.
+pub fn CatalogZone.to_records(cat: CatalogZone, ttl: u32 = 3600) -> Vec<RR> fails { Error } {
+    let origin = canonical_name(normalize_name(cat.catalog_origin)?)
+    let out: Vec<RR> = [
+        RR {
+            name: origin.clone(),
+            class: IN,
+            ttl,
+            data: .Soa(Soa { ns: "invalid.", mbox: "invalid.", serial: cat.serial, refresh: 3600, retry: 600, expire: 86400, minimum: 0 }),
+        },
+        RR { name: origin.clone(), class: IN, ttl: 0, data: .Ns { name: "invalid." } },
+        RR { name: normalize_name("version.$origin")?, class: IN, ttl: 0, data: .Txt { chunks: [std.bytes.of_str("2")] } },
+    ]
+    for m in cat.members { emit_catalog_member_rrs(mut out,origin,m)? }
+    out
+}
+
+priv fn check_catalog_version_2(origin_canon: str, records: [RR]) -> u32 fails { Error } {
+    let ver_owner = canonical_name("version.$origin_canon")
+    let saw_v2 = false
+    let serial: u32 = 0
+    for rr in records {
+        let o = canonical_name(rr.name)
+        if o == origin_canon && rr.data is .Soa(s) { serial = s.serial }
+        if o == ver_owner && rr.rtype() == TXT {
+            if rr.txt_joined() == .Some("2") { saw_v2 = true } else { fail .InvalidRecord }
+        }
+    }
+    if !saw_v2 { fail .InvalidRecord }
+    serial
+}
+
+priv fn update_catalog_subprop(prop: str, rr: RR, mut cur: CatalogMember) {
+    if prop == "coo" && rr.data is .Ptr { name } {
+        cur.coo = .Some(canonical_name(name))
+    } else if prop == "group" && rr.txt_joined() is .Some(g) && !cur.groups.contains(g) {
+        cur.groups.push(g)
+    }
+}
+
+priv fn apply_catalog_property_rr(
+    rel_labels: [str],
+    rr: RR,
+    mut members: std.Map<str, CatalogMember>,
+) {
+    if rel_labels.len() == 2 && rel_labels[1] == "zones" && rr.data is .Ptr { name } {
+        let uid = rel_labels[0].clone()
+        let cur = members.lookup(uid.clone()) ?? CatalogMember { unique_id: uid.clone(), zone: "" }
+        cur.zone = canonical_name(name)
+        members.insert(uid,cur)
+    } else if rel_labels.len() == 3 && rel_labels[2] == "zones" {
+        let uid = rel_labels[1].clone()
+        let cur = members.lookup(uid.clone()) ?? CatalogMember { unique_id: uid.clone(), zone: "" }
+        update_catalog_subprop(rel_labels[0],rr,mut cur)
+        members.insert(uid,cur)
+    }
+}
+
+/// Parse an RFC 9432 schema-version-2 [[CatalogZone]] from `records`.
+pub fn CatalogZone.from_records(catalog_origin: str, records: [RR]) -> CatalogZone fails { Error } {
+    let origin = canonical_name(normalize_name(catalog_origin)?)
+    let serial = check_catalog_version_2(origin,records)?
+    let origin_lc = count_label(origin)
+    let map: std.Map<str, CatalogMember> = std.Map.new()
+    for rr in records {
+        let o = canonical_name(rr.name)
+        if !is_strict_descendant(origin,o) { continue }
+        let parts = split_domain_name(o)
+        if parts.len() <= origin_lc { continue }
+        let rel = parts.slice(0,parts.len() - origin_lc)
+        apply_catalog_property_rr(rel.view_of(),rr,mut map)
+    }
+    let members: Vec<CatalogMember> = []
+    for k in map.keys_view() {
+        if map.lookup(k.clone()) is .Some(m) && !m.zone.is_empty() { members.push(m) }
+    }
+    CatalogZone { catalog_origin: origin, serial, members }
+}
+
+priv fn find_member_by_zone(members: [CatalogMember], zone_canon: str) -> Option<CatalogMember> {
+    for m in members {
+        if canonical_name(m.zone) == zone_canon { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Compute added, removed, and property-updated member zones between `old_cat` and `new_cat`.
+pub fn diff_catalog_zones(old_cat: CatalogZone, new_cat: CatalogZone) -> CatalogDiff {
+    let added: Vec<CatalogMember> = []
+    let removed: Vec<CatalogMember> = []
+    let updated: Vec<CatalogMember> = []
+    for nm in new_cat.members {
+        match find_member_by_zone(old_cat.members.view_of(),canonical_name(nm.zone)) {
+            .None => added.push(nm.clone())
+            .Some(om) => if om != nm { updated.push(nm.clone()) }
+        }
+    }
+    for om in old_cat.members {
+        if find_member_by_zone(new_cat.members.view_of(),canonical_name(om.zone)).is_none() {
+            removed.push(om.clone())
+        }
+    }
+    CatalogDiff { added, removed, updated }
+}

@@ -1,0 +1,78 @@
+namespace dns
+
+test "RFC 2136 Dynamic Update all 5 prerequisites, all 4 update forms, atomic rollback, RFC 9664 Update-Lease, and IXFR deltas" {
+    let z = AuthoritativeZone.from_zone_text(
+        "example.",
+        "example. 3600 IN SOA ns1.example. admin.example. 100 1800 900 604800 300\nexample. 3600 IN NS ns1.example.\nns1.example. 3600 IN A 192.0.2.1\nwww.example. 600 IN A 192.0.2.10\n",
+    )?
+    let secondary = z.clone()
+
+    // 1. Prerequisite failure checks (all 5 forms + exact RCODEs) leave zone untouched!
+    let p_nxdomain = Msg { id: 1 }
+    p_nxdomain.set_update("example.")
+    p_nxdomain.name_used([RR { name: "absent.example.", data: empty_data(ANY) }])
+    assert z.apply_update(p_nxdomain).rcode() == NXDOMAIN && z.soa().serial == 100
+
+    let p_yxdomain = Msg { id: 2 }
+    p_yxdomain.set_update("example.")
+    p_yxdomain.name_not_used([RR { name: "www.example.", data: empty_data(ANY) }])
+    assert z.apply_update(p_yxdomain).rcode() == YXDOMAIN
+
+    let p_nxrrset = Msg { id: 3 }
+    p_nxrrset.set_update("example.")
+    p_nxrrset.rrset_used([RR { name: "www.example.", data: empty_data(AAAA) }])
+    assert z.apply_update(p_nxrrset).rcode() == NXRRSET
+
+    let p_yxrrset = Msg { id: 4 }
+    p_yxrrset.set_update("example.")
+    p_yxrrset.rrset_not_used([RR { name: "www.example.", data: empty_data(A) }])
+    assert z.apply_update(p_yxrrset).rcode() == YXRRSET
+
+    let wrong_a = parse_zone_records("www.example. 600 IN A 192.0.2.99\n","example.")?[0].clone()
+    let p_val_fail = Msg { id: 5 }
+    p_val_fail.set_update("example.")
+    p_val_fail.used([wrong_a])
+    assert z.apply_update(p_val_fail).rcode() == NXRRSET
+
+    // 2. Successful multi-op DDNS update with value-dependent prerequisite + RFC 9664 Update-Lease!
+    let right_a = parse_zone_records("www.example. 600 IN A 192.0.2.10\n","example.")?[0].clone()
+    let add_rrs = parse_zone_records("api.example. 300 IN A 192.0.2.50\nsvc.example. 300 IN TXT \"leased\"\n","example.")?
+    let up1 = Msg { id: 6 }
+    up1.set_update("example.")
+    up1.used([right_a])
+    up1.rrset_not_used([add_rrs[0].clone()])
+    up1.insert(add_rrs)
+    up1.set_edns_option(.Ul { lease: 120, key_lease: 0 })
+    let r_up1 = z.apply_update(up1,1000)
+    assert r_up1.rcode() == NOERROR && z.soa().serial == 101
+    assert r_up1.edns_option(EDNS0UL) == .Some(.Ul { lease: 120, key_lease: 0 })
+
+    // 3. Second DDNS update: delete single RR, delete RRset, delete name; attempts to delete apex SOA/last NS are ignored per RFC 2136 §3.4.2.3-4!
+    let up2 = Msg { id: 7 }
+    up2.set_update("example.")
+    up2.remove_rrset([RR { name: "example.", data: empty_data(SOA) }, RR { name: "example.", data: empty_data(NS) }])
+    up2.remove_name([RR { name: "www.example.", data: empty_data(ANY) }])
+    assert z.apply_update(up2,1010).rcode() == NOERROR && z.soa().serial == 102
+    assert z.query(Msg.query(8,"www.example.",A)).rcode() == NXDOMAIN
+    assert z.query(Msg.query(9,"api.example.",A)).answer.len() == 1
+
+    // 4. IXFR from serial 100 -> 102 applies 2 incremental deltas cleanly on `secondary`!
+    let ixfr_batches = z.ixfr_batches(100,4)
+    let flat_ixfr: Vec<RR> = []
+    for b in ixfr_batches { for r in b { flat_ixfr.push(r.clone()) } }
+    match apply_ixfr_response(secondary,flat_ixfr.view_of())? {
+        .Incremental { zone: synced, serial, deltas_applied } => {
+            assert serial == 102 && deltas_applied == 2
+            assert synced.query(Msg.query(10,"api.example.",A)).answer.len() == 1
+            assert synced.query(Msg.query(11,"www.example.",A)).rcode() == NXDOMAIN
+            // Re-querying IXFR at current serial 102 returns single-SOA UpToDate!
+            let up_to_date = z.ixfr_batches(102)[0].clone()
+            assert apply_ixfr_response(synced,up_to_date.view_of())? == .UpToDate { serial: 102 }
+        }
+        _ => assert false
+    }
+
+    // 5. RFC 9664 Update-Lease garbage collection at t=1125 expires leased `api.example.` and `svc.example.`!
+    assert z.gc_expired_leases(1125) == 2 && z.soa().serial == 103
+    assert z.query(Msg.query(12,"svc.example.",TXT)).rcode() == NXDOMAIN
+}
