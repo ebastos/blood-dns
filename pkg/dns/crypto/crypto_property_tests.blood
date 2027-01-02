@@ -1,0 +1,629 @@
+namespace dns
+
+// Property-based tests (std.Tape) for v0.5.1 fixed-width crypto and TSIG
+// streams: RSA-2048 32-limb Karatsuba/block-Montgomery vs generic CIOS/SOS
+// Montgomery, Ed25519 4-limb safegcd + 5-bit comb vs std.crypto and cached
+// PrivateKey signing, and TsigStream multi-envelope MAC chain verification.
+
+priv const CPROP_RSA_K256: str = "AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk="
+priv const CPROP_RSA_S256: str = "kRCOH6u7l0QGy9qpC9l1sLncJcOKFLJ7GhiUOibu4teYp5VE9RncriShZNz85mwlMgNEacFYK/lPtPiVYP4bwg=="
+
+priv const CPROP_ED_P0: u64 = 0xffffffffffffffedu64
+priv const CPROP_ED_P1: u64 = 0xffffffffffffffffu64
+priv const CPROP_ED_P2: u64 = 0xffffffffffffffffu64
+priv const CPROP_ED_P3: u64 = 0x7fffffffffffffffu64
+
+priv fn cprop_edge_word(mut t: std.Tape) -> u64 {
+    match t.pick(8) {
+        0 => 0u64,
+        1 => 1u64,
+        2 => 0xffffffffffffffffu64,
+        3 => 0x8000000000000000u64,
+        4 => 0x7fffffffffffffffu64,
+        5 => 0xfffffffffffffffeu64,
+        _ => t.pick_any(),
+    }
+}
+
+priv fn cprop_draw32(mut t: std.Tape, mode: u64) -> [u64; 32] {
+    let out: [u64; 32] = [0u64; 32]
+    match mode {
+        0 => {
+            let v = cprop_edge_word(mut t)
+            for i in 0..32 { out[i] = v }
+        }
+        1 => {
+            let a = cprop_edge_word(mut t)
+            let b = cprop_edge_word(mut t)
+            for i in 0..32 { out[i] = if (i & 1) == 0 { a } else { b } }
+        }
+        2 => {
+            for i in 0..32 { out[i] = cprop_edge_word(mut t) }
+        }
+        _ => {
+            for i in 0..32 { out[i] = t.pick_any() }
+        }
+    }
+    out
+}
+
+priv fn cprop_expand64(a: [u64; 32]) -> [u64; 64] {
+    let out: [u64; 64] = [0u64; 64]
+    for i in 0..32 { out[i] = a[i] }
+    out
+}
+
+priv fn cprop_prefix32(a: [u64; 64]) -> [u64; 32] {
+    let out: [u64; 32] = [0u64; 32]
+    for i in 0..32 { out[i] = a[i] }
+    out
+}
+
+@overflow(wrap)
+priv fn cprop_reduce_lt32(x: [u64; 32], n: [u64; 32]) -> [u64; 32] {
+    let cur = x
+    if cur[31] >= n[31] {
+        cur[31] = cur[31] % n[31]
+    }
+    cur
+}
+
+@overflow(wrap)
+priv fn cprop_sub_one32(n: [u64; 32]) -> [u64; 32] {
+    let out = n
+    let bw = true
+    for i in 0..32 {
+        if !bw { break }
+        let (d, nb) = std.u64.borrowing_sub(out[i],0u64,bw)
+        out[i] = d
+        bw = nb
+    }
+    out
+}
+
+// Generic k=32 CIOS/SOS Montgomery modpow (bypasses rsa_modpow_limbs' k==32 dispatch).
+@overflow(wrap)
+priv fn cprop_generic_modpow32(base: [u64; 32], e: u64, n: [u64; 32]) -> [u64; 32] {
+    let n64 = cprop_expand64(n)
+    let b64 = cprop_expand64(base)
+    let n0 = rsa_mont_n0(n[0])
+    let rr: [u64; 64] = [0u64; 64]
+    rsa_compute_rr(n64,n0,32,mut rr)
+    let base_m: [u64; 64] = [0u64; 64]
+    rsa_mont_mul(b64,rr,n64,n0,32,mut base_m)
+    let r = base_m
+    let tmp: [u64; 64] = [0u64; 64]
+    let bits = 64 - e.leading_zeros()
+    let i = bits - 1
+    while i > 0 {
+        i -= 1
+        rsa_mont_sqr(r,n64,n0,32,mut tmp)
+        if ((e >> i) & 1) == 1 {
+            rsa_mont_mul(tmp,base_m,n64,n0,32,mut r)
+        } else {
+            for j in 0..32 { r[j] = tmp[j] }
+        }
+    }
+    let out: [u64; 64] = [0u64; 64]
+    rsa_mont_from(r,n64,n0,32,mut out)
+    cprop_prefix32(out)
+}
+
+priv fn cprop_b64(b: [u8]) -> str { std.enc.base64_str(b,.Standard) }
+
+priv fn cprop_rsa_verify_outcome(alg: u8, key_bytes: [u8], sig_bytes: [u8], ip: str) -> str fails { ParseError, std.Malformed } {
+    let key_b64 = cprop_b64(key_bytes)
+    let sig_b64 = cprop_b64(sig_bytes)
+    let k = rr_of("example.net. 3600 IN DNSKEY 256 3 $alg $key_b64")?
+    let tag = tag_of(k)?
+    let s = rr_of("www.example.net. 3600 IN RRSIG A $alg 3 3600 20300101000000 20000101000000 $tag example.net. $sig_b64")?
+    outcome(s,k,[rr_of("www.example.net. 3600 IN A $ip")?])
+}
+
+test "property: RSA-2048 32-limb Karatsuba and Hensel block-Montgomery match generic CIOS/SOS Montgomery" (seed: u64, mut t: std.Tape) {
+    let msb_high: u64 = 0
+    let msb_low: u64 = 0
+    let wide_checked: u64 = 0
+    let ring_checked: u64 = 0
+    let neg_one16: [u64; 16] = [0xffffffffffffffffu64; 16]
+    let exps: [u64; 5] = [3u64, 5u64, 17u64, 257u64, 65537u64]
+
+    for trial in 0..4 {
+        let n = cprop_draw32(mut t,trial % 4)
+        n[0] |= 1u64
+        if (trial & 1) == 0 {
+            n[31] |= 0x8000000000000000u64
+            if trial == 0 && t.pick(4) == 0 { n[31] = 0x8000000000000000u64 }
+            if trial == 2 && t.pick(4) == 0 { n[31] = 0xffffffffffffffffu64 }
+            msb_high += 1
+        } else {
+            n[31] &= 0x7fffffffffffffffu64
+            if n[31] == 0 { n[31] = 1u64 }
+            msb_low += 1
+        }
+        let n0 = rsa_mont_n0(n[0])
+        let n_lo: [u64; 16] = [0u64; 16]
+        let n_hi: [u64; 16] = [0u64; 16]
+        for i in 0..16 { n_lo[i] = n[i]; n_hi[i] = n[16 + i] }
+        let np = rsa2048_inv16(n,n0)
+        // Hensel lifting identity: n * np == -1 (mod 2^1024).
+        assert k_mul16_lo(n_lo,np) == neg_one16
+
+        let n64 = cprop_expand64(n)
+        let rr64: [u64; 64] = [0u64; 64]
+        rsa_compute_rr(n64,n0,32,mut rr64)
+
+        let raw_a = cprop_draw32(mut t,t.pick(4))
+        let raw_b = cprop_draw32(mut t,t.pick(4))
+        let raw_c = cprop_draw32(mut t,t.pick(4))
+        // Unreduced full-width Karatsuba identity: sqr_wide(a) == mul_wide(a, a) and commutativity.
+        assert rsa2048_sqr_wide(raw_a) == rsa2048_mul_wide(raw_a,raw_a)
+        assert rsa2048_mul_wide(raw_a,raw_b) == rsa2048_mul_wide(raw_b,raw_a)
+        wide_checked += 1
+
+        let a = match trial {
+            0 => cprop_sub_one32(n),
+            _ => cprop_reduce_lt32(raw_a,n),
+        }
+        let b = cprop_reduce_lt32(raw_b,n)
+        let c = cprop_reduce_lt32(raw_c,n)
+
+        let a64 = cprop_expand64(a)
+        let b64 = cprop_expand64(b)
+        let gen_mul: [u64; 64] = [0u64; 64]
+        let gen_sqr: [u64; 64] = [0u64; 64]
+        let gen_from: [u64; 64] = [0u64; 64]
+        rsa_mont_mul(a64,b64,n64,n0,32,mut gen_mul)
+        rsa_mont_sqr(a64,n64,n0,32,mut gen_sqr)
+        rsa_mont_from(a64,n64,n0,32,mut gen_from)
+
+        let sp_mul = rsa2048_mont_mul(a,b,n,n_lo,n_hi,np)
+        let sp_sqr = rsa2048_mont_sqr(a,n,n_lo,n_hi,np)
+        let sp_from = rsa2048_mont_from(a,n,n_lo,n_hi,np)
+        assert sp_mul == cprop_prefix32(gen_mul)
+        assert sp_sqr == cprop_prefix32(gen_sqr)
+        assert sp_from == cprop_prefix32(gen_from)
+
+        // Algebraic ring laws in Montgomery domain.
+        assert sp_sqr == rsa2048_mont_mul(a,a,n,n_lo,n_hi,np)
+        let ab = sp_mul
+        let bc = rsa2048_mont_mul(b,c,n,n_lo,n_hi,np)
+        assert rsa2048_mont_mul(ab,c,n,n_lo,n_hi,np) == rsa2048_mont_mul(a,bc,n,n_lo,n_hi,np)
+        assert rsa2048_mont_mul(b,a,n,n_lo,n_hi,np) == ab
+        ring_checked += 1
+
+        if (n[31] >> 63) != 0 {
+            let gen_to: [u64; 64] = [0u64; 64]
+            rsa_mont_mul(a64,rr64,n64,n0,32,mut gen_to)
+            assert rsa2048_to_mont(a,n) == cprop_prefix32(gen_to)
+            assert rsa2048_mont_from(rsa2048_to_mont(a,n),n,n_lo,n_hi,np) == a
+        }
+
+        // End-to-end 2048-bit modpow matches generic k=32 CIOS/SOS loop.
+        let e = exps[t.pick(5)]
+        assert rsa2048_modpow(a,e,n) == cprop_generic_modpow32(a,e,n)
+    }
+
+    // Extreme boundary operands: 0, 1, and n-1 with all-ones odd modulus.
+    let max_n: [u64; 32] = [0xffffffffffffffffu64; 32]
+    let max_n_lo: [u64; 16] = [0xffffffffffffffffu64; 16]
+    let max_n_hi: [u64; 16] = [0xffffffffffffffffu64; 16]
+    let max_np = rsa2048_inv16(max_n,rsa_mont_n0(max_n[0]))
+    let max_n64 = cprop_expand64(max_n)
+    let max_n0 = rsa_mont_n0(max_n[0])
+    let zero32: [u64; 32] = [0u64; 32]
+    let one32: [u64; 32] = [0u64; 32]
+    one32[0] = 1u64
+    let nm1 = cprop_sub_one32(max_n)
+    for x in [zero32, one32, nm1] {
+        let g_sq: [u64; 64] = [0u64; 64]
+        rsa_mont_sqr(cprop_expand64(x),max_n64,max_n0,32,mut g_sq)
+        assert rsa2048_mont_sqr(x,max_n,max_n_lo,max_n_hi,max_np) == cprop_prefix32(g_sq)
+        assert rsa2048_mont_sqr(x,max_n,max_n_lo,max_n_hi,max_np) == rsa2048_mont_mul(x,x,max_n,max_n_lo,max_n_hi,max_np)
+    }
+
+    // RSA RRSIG verification tamper rejection across signature, modulus, exponent, and RRset.
+    let key_bytes = std.enc.base64_decode_vec(CPROP_RSA_K256,.Standard)?
+    let sig_bytes = std.enc.base64_decode_vec(CPROP_RSA_S256,.Standard)?
+    assert cprop_rsa_verify_outcome(RSASHA256,key_bytes.view_of(),sig_bytes.view_of(),"192.0.2.91")? == "ok"
+
+    let tamper_sig: u64 = 0
+    let tamper_mod: u64 = 0
+    let tamper_exp: u64 = 0
+    let tamper_rr: u64 = 0
+    for _ in 0..3 {
+        let bs = sig_bytes.clone()
+        let si = t.pick(bs.len())
+        bs[si] ^= (1u64 << t.pick(8)).to_u8()
+        assert cprop_rsa_verify_outcome(RSASHA256,key_bytes.view_of(),bs.view_of(),"192.0.2.91")? == "crypto/rsa: verification error"
+        tamper_sig += 1
+
+        let bm = key_bytes.clone()
+        let mi = 4 + t.pick(bm.len() - 4)
+        bm[mi] ^= (1u64 << t.pick(8)).to_u8()
+        assert cprop_rsa_verify_outcome(RSASHA256,bm.view_of(),sig_bytes.view_of(),"192.0.2.91")? != "ok"
+        tamper_mod += 1
+
+        let be = key_bytes.clone()
+        let ei = 1 + t.pick(3)
+        be[ei] ^= (1u64 << t.pick(8)).to_u8()
+        assert cprop_rsa_verify_outcome(RSASHA256,be.view_of(),sig_bytes.view_of(),"192.0.2.91")? != "ok"
+        tamper_exp += 1
+
+        let oct: [u8; 4] = [192u8, 0u8, 2u8, 91u8]
+        let oi = t.pick(4)
+        oct[oi] ^= (1u64 << t.pick(8)).to_u8()
+        let bad_ip = "${oct[0]}.${oct[1]}.${oct[2]}.${oct[3]}"
+        assert cprop_rsa_verify_outcome(RSASHA256,key_bytes.view_of(),sig_bytes.view_of(),bad_ip)? == "crypto/rsa: verification error"
+        tamper_rr += 1
+    }
+
+    assert msb_high > 0 && msb_low > 0
+    assert wide_checked == 4 && ring_checked == 4
+    assert tamper_sig == 3 && tamper_mod == 3 && tamper_exp == 3 && tamper_rr == 3
+}
+
+priv fn cprop_fixed_bytes(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { out.push(t.pick(256).to_u8()) }
+    out
+}
+
+priv fn cprop_draw_fe(mut t: std.Tape, case: u64) -> [u64; 4] {
+    match case {
+        0 => [0u64, 0u64, 0u64, 0u64],
+        1 => [CPROP_ED_P0 - 1u64, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p - 1
+        2 => [0xffffffffffffffd9u64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p - 1
+        3 => [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64], // 2^255 - 1
+        4 => [CPROP_ED_P0, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p (== 0 mod p)
+        5 => [0xffffffffffffffdau64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p (== 0 mod p)
+        6 => {
+            let z: [u64; 4] = [0u64; 4]
+            let bit = t.pick(256)
+            z[bit / 64] = 1u64 << (bit % 64)
+            z
+        }
+        _ => [t.pick_any(), t.pick_any(), t.pick_any(), t.pick_any()],
+    }
+}
+
+test "property: Ed25519 constant-time 4-limb safegcd and 5-bit comb match std.crypto and cached PrivateKey" (seed: u64, mut t: std.Tape) {
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let zero: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let zero_mod_p: u64 = 0
+    let nonzero_inv: u64 = 0
+    let invol_checked: u64 = 0
+
+    // Fixed edge cases + Tape-drawn single-bit and arbitrary 4-limb values.
+    for i in 0..12 {
+        let z = if i < 6 {
+            cprop_draw_fe(mut t,i)
+        } else if i < 8 {
+            cprop_draw_fe(mut t,6)
+        } else {
+            cprop_draw_fe(mut t,7)
+        }
+        let zc = ed_fe_canonical(z)
+        let inv = ed_fe_invert(z)
+        if zc == zero {
+            assert inv == zero
+            zero_mod_p += 1
+        } else {
+            assert ed_fe_canonical(ed_fe_mul(z,inv)) == one
+            if i == 1 || i == 9 {
+                assert ed_fe_canonical(ed_fe_invert(inv)) == zc
+                invol_checked += 1
+            }
+            nonzero_inv += 1
+        }
+    }
+    assert zero_mod_p >= 3 && nonzero_inv >= 7 && invol_checked >= 1
+
+    // Differential test of ed25519_sign_expanded vs std.crypto.ed25519_sign_slice
+    // across message lengths 0..=300 (always hitting 0 and > 128).
+    let msgs_checked: u64 = 0
+    let hit_empty: bool = false
+    let hit_long: bool = false
+    for trial in 0..3 {
+        let ed_seed: [u8; 32] = t.draw<[u8; 32]>()
+        let expanded: [u8; 64] = [0u8; 64]
+        let pub_key = ed25519_expand_seed(ed_seed[0..32],mut expanded)
+        let mlen: u64 = match trial {
+            0 => 0u64,
+            1 => 129u64 + t.pick(172),
+            _ => t.pick(301),
+        }
+        if mlen == 0 { hit_empty = true }
+        if mlen > 128 { hit_long = true }
+        let msg = cprop_fixed_bytes(mut t,mlen)
+        let sig = ed25519_sign_expanded(expanded[0..64],pub_key,msg.view_of())
+        let want = std.crypto.ed25519_sign_slice(ed_seed[0..32],msg.view_of())
+        assert sig == want
+        assert std.crypto.ed25519_verify_bytes(pub_key,msg.view_of(),sig[0..64]) is .Valid
+        msgs_checked += 1
+    }
+    assert msgs_checked == 3 && hit_empty && hit_long
+
+    // Cached PrivateKey signs multiple distinct RRsets deterministically,
+    // verifies under RRSIG.verify, and rejects any 1-bit tamper.
+    let key_seed: [u8; 32] = t.draw<[u8; 32]>()
+    let key = PrivateKey.from_seed(mut key_seed)
+    defer key.wipe()
+    let dk = Dnskey { flags: 257, protocol: 3, algorithm: ED25519, public_key: key.public_key() }
+    let tag = dk.key_tag()
+    let key_rr = RR { name: "example.com.", ttl: 3600, data: .Dnskey(dk.clone()) }
+
+    let rrsets_signed: u64 = 0
+    let tampers_rejected: u64 = 0
+    let n_sets = 2 + t.pick(2)
+    for si in 0..n_sets {
+        let owner = "s$si.example.com."
+        let rrset: Vec<RR> = []
+        match si % 3 {
+            0 => {
+                let ip = t.uint_span(0,0xffffffff).to_u32()
+                rrset.push(RR { name: owner.clone(), ttl: 60 + si.to_u32(), data: .A(std.sys.Ipv4Addr.from_bits(ip)) })
+            }
+            1 => {
+                let payload = Vec.filled(1 + t.pick(64),(65 + (si % 26)).to_u8())
+                rrset.push(RR { name: owner.clone(), ttl: 120, data: .Txt([payload]) })
+            }
+            _ => {
+                let oct: [u8; 16] = t.draw<[u8; 16]>()
+                rrset.push(RR { name: owner.clone(), ttl: 300, data: .Aaaa(std.sys.Ipv6Addr.from_octets(oct)) })
+            }
+        }
+        let tmpl = Rrsig { type_covered: 0, algorithm: ED25519, labels: 0, orig_ttl: 0,
+            expiration: 1440021600, inception: 1438207200, key_tag: tag, signer_name: "example.com.", signature: Vec.new() }
+        let sig1 = RR { name: owner.clone(), ttl: 3600, data: .Rrsig(tmpl.clone()) }
+        sig1.sign(key,rrset)?
+        if si == 0 {
+            let sig2 = RR { name: owner.clone(), ttl: 3600, data: .Rrsig(tmpl) }
+            sig2.sign(key,rrset)?
+            assert sig1 == sig2
+        }
+        assert outcome(sig1,key_rr,rrset) == "ok"
+        rrsets_signed += 1
+
+        // 1-bit flip in signature.
+        let rrs = match sig1.data { .Rrsig(x) => x.clone(), _ => fail std.Malformed { at: 0 } }
+        let s_pos = t.pick(rrs.signature.len())
+        rrs.signature[s_pos] ^= (1u64 << t.pick(8)).to_u8()
+        let bad_sig = RR { name: sig1.name.clone(), class: sig1.class, ttl: sig1.ttl, data: .Rrsig(rrs) }
+        assert outcome(bad_sig,key_rr,rrset) == "dns: bad signature"
+        tampers_rejected += 1
+
+        // 1-bit flip in public key.
+        let bad_dk = dk.clone()
+        let k_pos = t.pick(bad_dk.public_key.len())
+        bad_dk.public_key[k_pos] ^= (1u64 << t.pick(8)).to_u8()
+        let bad_key_rr = RR { name: "example.com.", ttl: 3600, data: .Dnskey(bad_dk) }
+        assert outcome(sig1,bad_key_rr,rrset) != "ok"
+        tampers_rejected += 1
+    }
+    assert rrsets_signed == n_sets && tampers_rejected == 2 * n_sets
+}
+
+priv fn cprop_tsig_verify_text(mut s: TsigStream, w: [u8], now: u64) -> str needs { dns.TsigProvider } {
+    try { let m = s.verify(w,now)?; if m.tsig().is_some() { "ok" } else { "unsigned" } } catch {
+        TsigError.Sig => TsigError.Sig.to_string(),
+        TsigError.Time => TsigError.Time.to_string(),
+        TsigError.KeyAlg => TsigError.KeyAlg.to_string(),
+        TsigError.NoSig => TsigError.NoSig.to_string(),
+        TsigError.Auth => TsigError.Auth.to_string(),
+        TsigError.NotLast => TsigError.NotLast.to_string(),
+        TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
+        TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
+        TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
+        TsigError.Secret => TsigError.Secret.to_string(),
+        TsigError.BadKey => TsigError.BadKey.to_string(),
+        TsigError.Refused => TsigError.Refused.to_string(),
+        e => "unpack $e",
+    }
+}
+
+priv fn cprop_tsig_mac_len(alg: str) -> u64 {
+    if alg == HMAC_SHA384 { 48u64 } else if alg == HMAC_SHA512 { 64u64 } else { 32u64 }
+}
+
+priv fn cprop_find_4(hay: [u8], needle: [u8; 4]) -> Option<u64> {
+    if hay.len() < 4 { return .None }
+    for i in 12..hay.len() - 3 {
+        if hay[i] == needle[0] && hay[i + 1] == needle[1] && hay[i + 2] == needle[2] && hay[i + 3] == needle[3] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "property: TsigStream multi-envelope MAC chain verifies valid transfers and rejects reorder drop or tamper" (seed: u64, mut t: std.Tape) {
+    let algs: Vec<str> = [HMAC_SHA256, HMAC_SHA384, HMAC_SHA512]
+    let sha256_hits: u64 = 0
+    let sha384_hits: u64 = 0
+    let sha512_hits: u64 = 0
+    let unsigned_mid_hits: u64 = 0
+    let drop_hits: u64 = 0
+    let swap_hits: u64 = 0
+    let mac_tamper_hits: u64 = 0
+    let body_tamper_hits: u64 = 0
+    let time_hits: u64 = 0
+
+    for trial in 0..6 {
+        let alg = algs[trial % 3].clone()
+        if alg == HMAC_SHA256 { sha256_hits += 1 }
+        else if alg == HMAC_SHA384 { sha384_hits += 1 }
+        else { sha512_hits += 1 }
+
+        let key_len = 16 + t.pick(49)
+        let secret = cprop_fixed_bytes(mut t,key_len)
+        let key = TsigKey.new(move secret)?
+        defer key.wipe()
+
+        let base_time = t.uint_span(1000000u64,1900000000u64)
+        let fudge = if trial == 0 { 0u16 } else { t.uint_span(1u64,600u64).to_u16() }
+        let eff_fudge: u64 = if fudge == 0 { TSIG_FUDGE.to_u64() } else { fudge.to_u64() }
+        let req_mac_len = if t.bool() { 0u64 } else { 20 + t.pick(45) }
+        let req_mac = if req_mac_len == 0 { [] } else { cprop_fixed_bytes(mut t,req_mac_len) }
+
+        let n = 2 + t.pick(9)
+        if trial < 3 && n < 3 { n = 3 }
+        let msgs: Vec<Msg> = []
+        let signed_flags: Vec<bool> = []
+        let ips: Vec<[u8; 4]> = []
+        let has_unsigned_mid = false
+        for i in 0..n {
+            let is_signed = if i == 0 || i == n - 1 {
+                true
+            } else if trial < 3 && i == 1 {
+                false
+            } else {
+                t.pick(3) != 0
+            }
+            if !is_signed { has_unsigned_mid = true }
+            signed_flags.push(is_signed)
+            let m = Msg { id: (7 + i).to_u16(), flags: 0x8400, question: [Question { name: "example.com.", qtype: AXFR }] }
+            let ip_bits = 0xc0000200u32 + (trial * 32 + i).to_u32()
+            let v4 = std.sys.Ipv4Addr.from_bits(ip_bits)
+            ips.push(v4.octets())
+            m.answer.push(RR { name: "h$i.example.com.", ttl: 60, data: .A(v4) })
+            if is_signed { m.set_tsig("streamkey.",alg,fudge,base_time) }
+            msgs.push(m)
+        }
+        if has_unsigned_mid { unsigned_mid_hits += 1 }
+
+        // Sign stream.
+        let signer = TsigStream.new(req_mac.view_of())
+        let wires: Vec<Vec<u8>> = []
+        provide { dns.TsigProvider.Hmac(key) } {
+            for m in msgs.view_of() { wires.push(signer.sign(m,base_time)?) }
+        }
+        assert signer.unsigned_run() == 0
+
+        // Valid transfer verifies end-to-end and tracks unsigned_run() accurately.
+        let verifier = TsigStream.new(req_mac.view_of())
+        let model_run: u64 = 0
+        provide { dns.TsigProvider.Hmac(key) } {
+            for i in 0..n {
+                let res = cprop_tsig_verify_text(mut verifier,wires[i].view_of(),base_time)
+                if signed_flags[i] {
+                    assert res == "ok"
+                    model_run = 0
+                } else {
+                    assert res == "unsigned"
+                    model_run += 1
+                }
+                assert verifier.unsigned_run() == model_run
+            }
+        }
+        assert verifier.unsigned_run() == 0
+
+        // Collect signed indices.
+        let s_idx: Vec<u64> = []
+        for i in 0..n { if signed_flags[i] { s_idx.push(i) } }
+        assert s_idx.len() >= 2
+
+        // Drop a non-last signed envelope -> next signed envelope breaks chain.
+        let drop_at = s_idx[t.pick(s_idx.len() - 1)]
+        let dropped: Vec<Vec<u8>> = []
+        for i in 0..n { if i != drop_at { dropped.push(wires[i].clone()) } }
+        let vs_drop = TsigStream.new(req_mac.view_of())
+        let drop_failed = false
+        provide { dns.TsigProvider.Hmac(key) } {
+            for w in dropped.view_of() {
+                let r = cprop_tsig_verify_text(mut vs_drop,w.view_of(),base_time)
+                if r != "ok" && r != "unsigned" {
+                    assert r == "dns: bad signature"
+                    drop_failed = true
+                    break
+                }
+            }
+        }
+        assert drop_failed
+        drop_hits += 1
+
+        // Swap two distinct signed envelopes -> breaks chain.
+        let sa = t.pick(s_idx.len())
+        let sb = (sa + 1 + t.pick(s_idx.len() - 1)) % s_idx.len()
+        let ia = s_idx[sa]
+        let ib = s_idx[sb]
+        let swapped = wires.clone()
+        let tmp = swapped[ia].clone()
+        swapped[ia] = swapped[ib].clone()
+        swapped[ib] = tmp
+        let vs_swap = TsigStream.new(req_mac.view_of())
+        let swap_failed = false
+        provide { dns.TsigProvider.Hmac(key) } {
+            for w in swapped.view_of() {
+                let r = cprop_tsig_verify_text(mut vs_swap,w.view_of(),base_time)
+                if r != "ok" && r != "unsigned" {
+                    assert r == "dns: bad signature"
+                    swap_failed = true
+                    break
+                }
+            }
+        }
+        assert swap_failed
+        swap_hits += 1
+
+        // Flip 1 bit in a signed envelope's MAC -> TsigError.Sig.
+        let ti = s_idx[t.pick(s_idx.len())]
+        let mac_len = cprop_tsig_mac_len(alg)
+        let mac_start = wires[ti].len() - 6 - mac_len
+        let bad_mac_wires = wires.clone()
+        let m_at = mac_start + t.pick(mac_len)
+        bad_mac_wires[ti][m_at] ^= (1u64 << t.pick(8)).to_u8()
+        let vs_mac = TsigStream.new(req_mac.view_of())
+        let mac_failed = false
+        provide { dns.TsigProvider.Hmac(key) } {
+            for w in bad_mac_wires.view_of() {
+                let r = cprop_tsig_verify_text(mut vs_mac,w.view_of(),base_time)
+                if r != "ok" && r != "unsigned" {
+                    assert r == "dns: bad signature"
+                    mac_failed = true
+                    break
+                }
+            }
+        }
+        assert mac_failed
+        mac_tamper_hits += 1
+
+        // Flip 1 bit in a signed envelope's A-record RDATA -> TsigError.Sig.
+        let bi = s_idx[t.pick(s_idx.len())]
+        let ip_pos = cprop_find_4(wires[bi].view_of(),ips[bi]) ?? return assert false
+        let bad_body_wires = wires.clone()
+        bad_body_wires[bi][ip_pos + t.pick(4)] ^= (1u64 << t.pick(8)).to_u8()
+        let vs_body = TsigStream.new(req_mac.view_of())
+        let body_failed = false
+        provide { dns.TsigProvider.Hmac(key) } {
+            for w in bad_body_wires.view_of() {
+                let r = cprop_tsig_verify_text(mut vs_body,w.view_of(),base_time)
+                if r != "ok" && r != "unsigned" {
+                    assert r == "dns: bad signature"
+                    body_failed = true
+                    break
+                }
+            }
+        }
+        assert body_failed
+        body_tamper_hits += 1
+
+        // Exact fudge boundary verifies; out-of-fudge fails with TsigError.Time.
+        let delta = 1 + t.pick(1000)
+        provide { dns.TsigProvider.Hmac(key) } {
+            let v_hi_ok = TsigStream.new(req_mac.view_of())
+            assert cprop_tsig_verify_text(mut v_hi_ok,wires[0].view_of(),base_time + eff_fudge) == "ok"
+            let v_lo_ok = TsigStream.new(req_mac.view_of())
+            assert cprop_tsig_verify_text(mut v_lo_ok,wires[0].view_of(),base_time - eff_fudge) == "ok"
+            let v_hi_bad = TsigStream.new(req_mac.view_of())
+            assert cprop_tsig_verify_text(mut v_hi_bad,wires[0].view_of(),base_time + eff_fudge + delta) == "dns: bad time"
+            let v_lo_bad = TsigStream.new(req_mac.view_of())
+            assert cprop_tsig_verify_text(mut v_lo_bad,wires[0].view_of(),base_time - eff_fudge - delta) == "dns: bad time"
+        }
+        time_hits += 1
+    }
+
+    assert sha256_hits == 2 && sha384_hits == 2 && sha512_hits == 2
+    assert unsigned_mid_hits >= 3
+    assert drop_hits == 6 && swap_hits == 6
+    assert mac_tamper_hits == 6 && body_tamper_hits == 6 && time_hits == 6
+}
