@@ -1,0 +1,184 @@
+namespace dns
+
+// Tape-driven property tests for RFC 1982 serial arithmetic, RFC 4034/6840
+// canonical ordering, RFC 2181 TTL clamping & RRset uniformity, RFC 9018
+// interoperable DNS cookies, RFC 3597 zone emit/parse round-trips, and
+// RFC 9180/9230 HPKE + ODoH query-bound encryption (TEST-7).
+// Zero `pub` declarations: TestApiMap enforces docs/API.md parity.
+
+priv fn prop_invert_ord(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater
+        .Equal => .Equal
+        .Greater => .Less
+    }
+}
+
+priv fn prop_rand_u32(mut t: std.Tape) -> u32 {
+    let hi = t.uint_span(0, 65535).to_u32()
+    let lo = t.uint_span(0, 65535).to_u32()
+    (hi << 16) | lo
+}
+
+test "property: RFC 1982 serial arithmetic antisymmetry, undefined midpoint, and serial_add monotonicity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..32u64 {
+        let s = prop_rand_u32(mut t)
+        assert serial_cmp(s,s) == .Some(.Equal)
+        let midpoint = s.wrapping_add(0x80000000u32)
+        assert serial_cmp(s,midpoint) == .None
+
+        let delta = 1u32 + (prop_rand_u32(mut t) & 0x7ffffffeu32)
+        let next = serial_add(s,delta) ?? s
+        assert serial_gt(next,s) && serial_lt(s,next)
+        assert !serial_gt(s,next) && !serial_lt(next,s)
+
+        let b = prop_rand_u32(mut t)
+        match (serial_cmp(s,b), serial_cmp(b,s)) {
+            (.Some(o1), .Some(o2)) => assert o1 == prop_invert_ord(o2)
+            (.None, .None) => ()
+            _ => assert false
+        }
+    }
+}
+
+priv fn prop_rand_label(mut t: std.Tape) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+    let n = 1 + t.pick(8)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let idx = if i == 0 || i + 1 == n { t.pick(62) } else { t.pick(alphabet.len()) }
+        out.push_byte(alphabet.byte(idx))
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn prop_rand_fqdn(mut t: std.Tape) -> str {
+    let depth = t.pick(4)
+    if depth == 0 { return "." }
+    let labels: Vec<str> = Vec.with_capacity(depth)
+    for _ in 0..depth { labels.push(prop_rand_label(mut t)) }
+    "${std.text.join(labels,".")}."
+}
+
+priv fn prop_ord_le(o: Ordering) -> bool {
+    o == .Less || o == .Equal
+}
+
+test "property: RFC 4034 canonical_compare total order and RFC 6840 NSEC/RRSIG case rules" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..24u64 {
+        let a = prop_rand_fqdn(mut t)
+        let b = prop_rand_fqdn(mut t)
+        let c = prop_rand_fqdn(mut t)
+        let mask: [u8; 8] = [t.uint_span(0,255).to_u8(), t.uint_span(0,255).to_u8(), 0x5a, 0xa5, 0x33, 0xcc, 0x0f, 0xf0]
+        let a_0x20 = randomize_case_0x20(a,mask[..])
+        assert matches_case_0x20(a_0x20,a_0x20)
+        assert canonical_compare(a,a_0x20)? == .Equal
+
+        let ab = canonical_compare(a,b)?
+        let ba = canonical_compare(b,a)?
+        assert ab == prop_invert_ord(ba)
+
+        let bc = canonical_compare(b,c)?
+        let ac = canonical_compare(a,c)?
+        if prop_ord_le(ab) && prop_ord_le(bc) { assert prop_ord_le(ac) }
+    }
+    // RFC 6840 §5.1: NSEC next domain name is NOT lowercased, RRSIG signer IS lowercased
+    let nsec_rr = RR { name: "Alpha.EXAMPLE.", ttl: 60, data: .Nsec { next: "Beta.EXAMPLE.", types: [A, RRSIG, NSEC] } }
+    let canon_nsec = nsec_rr.canonical_rfc6840()
+    assert canon_nsec.name == "alpha.example."
+    if canon_nsec.data is .Nsec { next, .. } { assert next == "Beta.EXAMPLE." } else { assert false }
+}
+
+test "property: RFC 2181 TTL clamping and RRset TTL normalization idempotence and uniformity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..20u64 {
+        let raw_ttl = prop_rand_u32(mut t)
+        let clamped = clamp_ttl_rfc2181(raw_ttl)
+        assert clamped <= MAX_TTL_RFC2181
+        assert clamp_ttl_rfc2181(clamped) == clamped
+
+        let t1 = prop_rand_u32(mut t)
+        let t2 = prop_rand_u32(mut t)
+        let t3 = prop_rand_u32(mut t)
+        let rrs: Vec<RR> = [
+            RR { name: "WWW.Example.ORG.", ttl: t1, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) },
+            RR { name: "www.example.org.", ttl: t2, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) },
+            RR { name: "www.example.org.", ttl: t3, data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST) },
+        ]
+        let _ = normalize_rrset_ttls(mut rrs)
+        assert rrsets_have_uniform_ttl(rrs.view_of())
+        let want_a_ttl = std.num.min(clamp_ttl_rfc2181(t1), clamp_ttl_rfc2181(t2))
+        assert rrs[0].ttl == want_a_ttl && rrs[1].ttl == want_a_ttl
+        assert rrs[2].ttl == clamp_ttl_rfc2181(t3)
+        let snap = rrs.clone()
+        assert normalize_rrset_ttls(mut rrs)
+        assert rrs == snap
+    }
+}
+
+priv fn prop_rand_sip_key(mut t: std.Tape) -> std.crypto.SipKey {
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16u64 { k[i] = t.uint_span(0,255).to_u8() }
+    std.crypto.SipKey.from_bytes(k)
+}
+
+test "property: RFC 9018 DNS client and server cookies verify within window and reject IP or time tampering" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..20u64 {
+        let c_key = prop_rand_sip_key(mut t)
+        let s_key = prop_rand_sip_key(mut t)
+        let client_ip: std.sys.IpAddr = if t.bool() {
+            .V4(std.sys.Ipv4Addr.from_bits(prop_rand_u32(mut t)))
+        } else {
+            .V6(std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, t.uint_span(1,254).to_u8()]))
+        }
+        let srv_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc6336401))
+        let cc = generate_client_cookie(client_ip,srv_ip,c_key)
+        let issued_ts: u32 = 1700000000u32 + (prop_rand_u32(mut t) & 0x000fffffu32)
+        let full_cookie = build_full_cookie_rfc9018(cc,client_ip,issued_ts,s_key)
+        let skew = t.uint_span(0, 3500).to_u32()
+        assert verify_server_cookie_rfc9018(full_cookie.view_of(),client_ip,issued_ts + skew,s_key,.None,COOKIE_MAX_PAST_SECS) is .Valid { .. }
+        assert verify_server_cookie_rfc9018(full_cookie.view_of(),srv_ip,issued_ts + skew,s_key,.None,COOKIE_MAX_PAST_SECS) is .Invalid { .. }
+        assert verify_server_cookie_rfc9018(full_cookie.view_of(),client_ip,issued_ts + 4000,s_key,.None,COOKIE_MAX_PAST_SECS) is .Invalid { .. }
+    }
+}
+
+test "property: RFC 3597 zone emitter round-trip and RFC 9230 ODoH query-bound encryption round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for i in 0..8u64 {
+        let unk_len = 1 + t.pick(12)
+        let unk_bytes: Vec<u8> = Vec.with_capacity(unk_len)
+        for _ in 0..unk_len { unk_bytes.push(t.uint_span(0,255).to_u8()) }
+        let zone_rrs: Vec<RR> = [
+            RR {
+                name: "example.org.",
+                ttl: 3600,
+                data: .Soa(Soa { ns: "ns1.example.org.", mbox: "hostmaster.example.org.", serial: 2027010200 + i.to_u32(), refresh: 3600, retry: 600, expire: 86400, minimum: 300 }),
+            },
+            RR { name: "example.org.", ttl: 3600, data: .Ns("ns1.example.org.") },
+            RR { name: "ns1.example.org.", ttl: 600, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201 + i.to_u32())) },
+            RR { name: "custom.example.org.", ttl: 120, data: .Unknown { code: 65400, bytes: unk_bytes } },
+        ]
+        let emitted = format_zone(zone_rrs.view_of(),ZoneEmitOptions { origin: .Some("example.org."), default_ttl: .Some(3600), relative_owners: true })
+        let reparsed = parse_zone_records(emitted,"example.org.")?
+        assert reparsed == zone_rrs
+
+        // RFC 9230 ODoH round-trip with random query ID and padding
+        let ikm: [u8; 32] = [t.uint_span(1,250).to_u8(); 32]
+        let (sk_t, pk_t) = hpke_x25519_derive_keypair(ikm[..])?
+        let cfg = OdohKeyConfig { kem_id: HPKE_KEM_X25519_HKDF_SHA256, kdf_id: HPKE_KDF_HKDF_SHA256, aead_id: HPKE_AEAD_AES_128_GCM, public_key: pk_t }
+        let q = Msg.query(0,"host${i}.example.org.",AAAA)
+        let q_wire = q.pack()?
+        let eph: [u8; 32] = [t.uint_span(1,250).to_u8(); 32]
+        let q_pad = t.uint_span(0, 64).to_u16()
+        let (oq, c_ctx) = odoh_seal_query(cfg,q_wire.view_of(),q_pad,eph)?
+        let (got_qw, t_ctx) = odoh_open_query(cfg,sk_t,oq.view_of())?
+        assert got_qw == q_wire
+        let r_wire = q.reply(NOERROR).pack()?
+        let r_nonce: Vec<u8> = Vec.filled(16, (i + 1).to_u8())
+        let or_wire = odoh_seal_response(t_ctx,r_wire.view_of(),t.uint_span(0,64).to_u16(),r_nonce.view_of())?
+        assert odoh_open_response(c_ctx,or_wire.view_of())? == r_wire
+    }
+}

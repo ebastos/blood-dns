@@ -45,6 +45,7 @@ property-fuzz:
 		pkg/dns/wire/wire_property_tests.blood \
 		pkg/dns/crypto/crypto_property_tests.blood \
 		pkg/dns/private_property_tests.blood \
+		pkg/dns/rfc_property_tests.blood \
 		pkg/net/net_property_tests.blood \
 		--fuzz $${PROP_FUZZ_N:-100}
 

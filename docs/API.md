@@ -1916,6 +1916,135 @@ declare, or a not-ported row without a reason fails the suite. See
   `dns.tsig_generate_packed` and `dns.tsig_sign_body` (the signing
   halves of `Msg.tsig_generate`), and `dns.client_compress(m, compress)`
   (whether a client packs an UPDATE compressed: never).
+- RFC completeness extensions (all Blood extras across `dns`, `dns.net`,
+  `dns.dot`, and `dns.doh`; see `docs/RFCs/06-master-checklist.md`):
+  - **Core invariants, January 2027 IANA registry & IDNA2008 (`pkg/dns/serial.blood`, `pkg/dns/idna.blood`, `pkg/dns/wire/iana.blood`, `pkg/dns/wire/truncate_rrset.blood`)**:
+    `dns.serial_cmp`, `dns.serial_lt`, `dns.serial_le`, `dns.serial_gt`,
+    `dns.serial_ge`, `dns.serial_add` (RFC 1982); `dns.MAX_TTL_RFC2181`,
+    `dns.clamp_ttl_rfc2181`, `dns.rrsets_have_uniform_ttl`,
+    `dns.normalize_rrset_ttls` (RFC 2181 sections 5.2 and 8);
+    `Msg.validate_rfc9619`, `Msg.z_bit`, `Msg.clear_z`,
+    `dns.is_qtype_only`, `dns.is_meta_type`, `dns.randomize_case_0x20`,
+    `dns.matches_case_0x20`; `Msg.truncate_rrset` (RFC 2181 section 9 /
+    RFC 4035 section 3.1.4 RRset-and-RRSIG-atomic truncation);
+    `dns.iana_type_to_string`, `dns.iana_string_to_type`,
+    `dns.iana_opcode_to_string`, `dns.iana_string_to_opcode`,
+    `dns.iana_rcode_to_string`, `dns.iana_string_to_rcode`,
+    `dns.iana_ede_to_string` (including `DSO`, `DSOTYPENI`, `DELEG`,
+    `DELEGPARAM`, `DSYNC`, `HHIT`, `BRID`, `NXNAME`, `RESINFO`, `WALLET`,
+    `CLA`, `IPN`, `AIDISCA`, `AIINDEX`, EDE `26..35`, SVCB keys `8..12`);
+    `dns.IdnaConfig`, `dns.punycode_encode`, `dns.punycode_decode`,
+    `dns.idna_to_ascii`, `dns.idna_to_ascii_with`, `dns.idna_to_unicode`,
+    `dns.idna_to_unicode_with` (RFC 3492 / RFC 5890-5893 / UTS #46).
+  - **Extended resource records, EDNS options, DNS Cookies, DNS-in-JSON & DSO (`pkg/dns/rr/ext_rr.blood`, `pkg/dns/wire/edns_ext.blood`, `pkg/dns/wire/json_dso.blood`, `pkg/dns/zone/emit.blood`)**:
+    `dns.Isdn`, `dns.DhcidInfo`, `dns.Dsync`, `dns.Hhit`, `dns.Brid`,
+    `dns.Resinfo`, `dns.openpgpkey_name` (RFC 7929), `dns.CaaIssue`,
+    `dns.parse_caa_issue` (RFC 8659/8657), `RR.txt_joined`,
+    `RR.txt_joined_bytes`, `dns.rfc8482_hinfo_rr`,
+    `dns.rfc8482_minimal_any_reply`, `dns.is_rfc8482_hinfo` (RFC 8482),
+    `dns.validate_svcb_rfc9460`, `dns.select_svcb_endpoints` (RFC 9460/9461);
+    `RR.opt_do`, `RR.set_opt_do`, `Msg.dnssec_ok`, `Msg.edns_version`,
+    `Msg.advertised_udp_size`, `Msg.has_edns_option`,
+    `dns.edns_check_version`, `Msg.pad_to_block` (RFC 7830/8467),
+    `Msg.chain_trust_point`/`set_chain_trust_point` (RFC 7901),
+    `Msg.edns_key_tags`/`set_edns_key_tags` (RFC 8145),
+    `Msg.report_channel`/`set_report_channel` and
+    `dns.build_error_report_qname` (RFC 9567),
+    `Msg.zoneversion`/`set_zoneversion` (RFC 9660),
+    `Msg.mqtype_query`/`set_mqtype_query` and
+    `Msg.mqtype_response`/`set_mqtype_response` (RFC 10029),
+    `dns.generate_client_cookie`, `dns.generate_server_cookie_rfc9018`,
+    `dns.build_full_cookie_rfc9018`, `dns.verify_server_cookie_rfc9018`,
+    `dns.CookieJar` (RFC 7873/9018); `dns.ZoneEmitOptions`,
+    `dns.format_zone`, `dns.parse_zone_records` (RFC 1035/3597);
+    `Msg.to_rfc8427_json`, `dns.msg_from_rfc8427_json` (RFC 8427);
+    `dns.DsoTlv`, `dns.DsoMsg`, `dns.pack_dso`, `dns.unpack_dso`,
+    `dns.DsoSessionState` (RFC 8490 / RFC 8765).
+  - **Complete DNSSEC validation, signing, ZONEMD & trust anchors (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,validate}.blood`, `pkg/dns/resolver/validate_chain.blood`)**:
+    `RR.canonical_rfc6840`, `dns.canonical_wire_rfc6840`,
+    `dns.compute_zonemd`, `dns.verify_zonemd` (RFC 8976);
+    `dns.iana_root_trust_anchors`, `dns.TrustAnchorStore` (RFC 9718 XML
+    and DS/DNSKEY loaders, RFC 7646 Negative Trust Anchors),
+    `dns.evaluate_root_key_sentinel` (RFC 8509), `dns.Rfc5011Tracker`
+    (RFC 5011 30-day hold-down, revocation & JSON persistence),
+    `dns.zsk_prepublish_schedule`, `dns.ksk_double_ds_schedule` (RFC
+    7583); `dns.ZoneSignConfig`, `dns.sign_zone`,
+    `dns.sign_zone_with_ksk` (NSEC, NSEC3 Opt-Out, RFC 8901 multi-signer,
+    signed ZONEMD), `dns.epsilon_successor_name` (RFC 4470),
+    `dns.synthesize_compact_denial_nsec` (RFC 9824),
+    `dns.TsigProvider.HmacRfc8945`, `dns.check_tsig_truncation_policy`
+    (RFC 4868/8945); `dns.ValidationState`, `dns.ValidationOutcome`,
+    `Rrsig.validity_period_rfc1982`, `dns.verify_rrset_signatures`,
+    `dns.validate_dnskey_rrset`, `dns.verify_nsec_nxdomain`,
+    `dns.verify_nsec_nodata`, `dns.verify_nsec3_nxdomain`,
+    `dns.verify_nsec3_nodata`, `dns.validate_zone_response`,
+    `dns.apply_validation_to_response`,
+    `dns.validate_chain_with_transport`, `dns.is_cds_delete_record`,
+    `dns.is_cdnskey_delete_record`, `dns.dsboot_signal_qname`, and
+    `dns.verify_multi_ns_cds_consistency` (RFC 4035/5155/6840/8078/9276/9615/9824/9975).
+  - **Authoritative zone engine, AXFR/IXFR deltas, DDNS, NOTIFY & catalog zones (`pkg/dns/zone/{store,xfr_ddns,catalog_notify}.blood`)**:
+    `dns.AuthoritativeZone`, `dns.AuthoritativeQueryOptions`,
+    `AuthoritativeZone.from_records`, `AuthoritativeZone.from_zone_text`,
+    `AuthoritativeZone.query` (RFC 1034/4592/6672/8482/9471/9619/9824),
+    `AuthoritativeZone.axfr_batches` (RFC 5936),
+    `AuthoritativeZone.ixfr_batches` and `dns.apply_ixfr_response` (RFC
+    1995), `AuthoritativeZone.apply_update`,
+    `AuthoritativeZone.gc_expired_leases`, and
+    `AuthoritativeZone.apply_signed_update`
+    (RFC 2136/3007/9664), `dns.evaluate_incoming_notify` (RFC 1996), and
+    `dns.CatalogZone` (`to_records`, `from_records`,
+    `dns.diff_catalog_zones`, RFC 9432).
+  - **Iterative recursive resolver, RFC cache & special-use zones (`pkg/dns/resolver/{rfc_cache,special_names,recursor}.blood`, `pkg/net/transport.blood`)**:
+    `dns.RfcCache`, `dns.RfcCacheConfig` (RFC 2308 negative caching, RFC
+    8020 `NXDOMAIN` cut, RFC 9520 failure caching and `>=30s` throttle,
+    RFC 8767 `lookup_stale` with `TTL=30` and `EDE 3`/`19`, RFC 7871 ECS
+    prefix scoping, RFC 8198/9077 aggressive NSEC synthesis with `EDE
+    29`), `dns.exchange_with_0x20_fallback`,
+    `dns.resolve_svcb_endpoints_with_transport`;
+    `dns.classify_special_domain`, `dns.answer_special_or_local_zone`
+    (RFC 6761/6303/7686/7793/8375), `dns.rfc2317_subzone_name`,
+    `dns.rfc2317_parent_cnames` (RFC 2317); `dns.NameserverTransport`,
+    `dns.SystemNameserverTransport` (`dns.net`), `dns.iana_root_hints`,
+    `dns.prime_root_nameservers` (RFC 9609), `dns.Recursor`,
+    `dns.RecursorConfig`, `dns.QnameMinimization` (RFC 9156),
+    `Recursor.set_local_root` (RFC 8806), `Recursor.resolve`,
+    `dns.OpportunisticProbeTable` (RFC 9539), `dns.synthesize_dns64_aaaa`,
+    `dns.extract_dns64_prefix_rfc7050` (RFC 6147/7050),
+    `dns.sort_addresses_rfc6724`, `dns.interleave_happy_eyeballs` (RFC
+    6724/8305), `dns.build_ddr_svcb_rr` (RFC 9462),
+    `dns.split_horizon_claim_qname` (RFC 9704), and
+    `dns.sanitize_proxy_forward_query` (RFC 5625).
+  - **DoT pooling & profiles, DoH server, pure-Blood HPKE + ODoH, and DoQ/DoC/DNR/mDNS/DNS-SD (`pkg/dot/dot_pool.blood`, `pkg/doh/{doh_server,odoh}.blood`, `pkg/dns/crypto/hpke_odoh.blood`, `pkg/dns/wire/modern_transports.blood`)**:
+    `dns.DotClientConn` (`connect`, `exchange`, `exchange_pipelined`,
+    `close`), `dns.DotClientOptions`, `dns.DotPrivacyProfile`,
+    `dns.DotProfileEndpoint`, `dns.exchange_dot_with_profile` (RFC
+    7858/8310/7828/8467); `dns.expand_doh_uri_template`,
+    `dns.doh_cache_control_header`, `dns.parse_http_cache_freshness`,
+    `dns.DohHttpRequest`, `dns.DohHttpResponse`,
+    `dns.handle_doh_http_request` (RFC 6570/8484);
+    `dns.hpke_x25519_derive_keypair`,
+    `dns.hpke_x25519_encap_deterministic`, `dns.hpke_x25519_decap`,
+    `dns.hpke_key_schedule_base`, `dns.hpke_setup_base_sender_with_ske`,
+    `dns.hpke_setup_base_recipient`, `dns.hpke_context_seal`,
+    `dns.hpke_context_open`, `dns.hpke_context_export`,
+    `dns.OdohKeyConfig`, `dns.encode_odoh_configs`,
+    `dns.decode_odoh_configs`, `dns.odoh_seal_query`,
+    `dns.odoh_open_query`, `dns.odoh_seal_response`,
+    `dns.odoh_open_response`, `dns.build_odoh_proxy_url`,
+    `dns.fetch_odoh_configs`, `dns.exchange_odoh`, `dns.OdohTransport`,
+    `dns.handle_odoh_target_http` (RFC 9180/9230);
+    `dns.pack_doq_stream_msg`, `dns.unpack_doq_stream_msg`,
+    `dns.doq_is_0rtt_safe`, `dns.doq_reject_0rtt_too_early` (RFC 9250);
+    `dns.DocCoapMessage`, `dns.pack_doc_coap`, `dns.unpack_doc_coap`,
+    `dns.pack_doc_fetch_query`, `dns.pack_doc_response`,
+    `dns.dns_response_min_cache_ttl` (RFC 9953); `dns.DnrInstance`,
+    `dns.encode_dnr_v6_option_data`, `dns.decode_dnr_v6_option_data`
+    (RFC 9463); `dns.mdns_ipv4_socket_addr`, `dns.mdns_ipv6_socket_addr`,
+    `dns.is_mdns_local_domain`, `dns.mdns_question_wants_unicast`,
+    `dns.mdns_question_base_class`, `dns.mdns_with_unicast_bit`,
+    `dns.dnssd_service_type_name`, `dns.dnssd_instance_name`,
+    `dns.dnssd_service_enum_name`, `dns.encode_dnssd_txt_pairs`, and
+    `dns.decode_dnssd_txt_pairs` (RFC 6762/6763).
 
 ### Message API map
 
@@ -2362,6 +2491,50 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.tsig_generate_packed`,           |
 |                                | `dns.tsig_sign_body`,                 |
 |                                | `dns.client_compress`                 |
+| (none)                         | `dns.serial_cmp`,                     |
+|                                | `dns.clamp_ttl_rfc2181`,              |
+|                                | `dns.normalize_rrset_ttls`,           |
+|                                | `dns.idna_to_ascii`,                  |
+|                                | `dns.idna_to_unicode`,                |
+|                                | `dns.Msg.truncate_rrset`              |
+| (none)                         | `dns.format_zone`,                    |
+|                                | `dns.parse_zone_records`,             |
+|                                | `dns.Msg.to_rfc8427_json`,            |
+|                                | `dns.msg_from_rfc8427_json`,          |
+|                                | `dns.DsoMsg`, `dns.pack_dso`,         |
+|                                | `dns.unpack_dso`                      |
+| (none)                         | `dns.compute_zonemd`,                 |
+|                                | `dns.verify_zonemd`,                  |
+|                                | `dns.TrustAnchorStore`,               |
+|                                | `dns.Rfc5011Tracker`,                 |
+|                                | `dns.sign_zone`,                      |
+|                                | `dns.validate_zone_response`,         |
+|                                | `dns.validate_chain_with_transport`   |
+| (none)                         | `dns.AuthoritativeZone`,              |
+|                                | `dns.apply_ixfr_response`,            |
+|                                | `dns.AuthoritativeZone.apply_signed_update`, |
+|                                | `dns.evaluate_incoming_notify`,       |
+|                                | `dns.CatalogZone`                     |
+| (none)                         | `dns.RfcCache`, `dns.Recursor`,       |
+|                                | `dns.NameserverTransport`,            |
+|                                | `dns.SystemNameserverTransport`,      |
+|                                | `dns.answer_special_or_local_zone`    |
+| (none)                         | `dns.DotClientConn`,                  |
+|                                | `dns.DotPrivacyProfile`,              |
+|                                | `dns.exchange_dot_with_profile`       |
+| (none)                         | `dns.expand_doh_uri_template`,        |
+|                                | `dns.handle_doh_http_request`,        |
+|                                | `dns.OdohKeyConfig`,                  |
+|                                | `dns.exchange_odoh`,                  |
+|                                | `dns.OdohTransport`,                  |
+|                                | `dns.handle_odoh_target_http`         |
+| (none)                         | `dns.pack_doq_stream_msg`,            |
+|                                | `dns.unpack_doq_stream_msg`,          |
+|                                | `dns.pack_doc_fetch_query`,           |
+|                                | `dns.pack_doc_response`,              |
+|                                | `dns.encode_dnr_v6_option_data`,      |
+|                                | `dns.decode_dnr_v6_option_data`,      |
+|                                | `dns.dnssd_service_type_name`         |
 
 ### Server API map
 
