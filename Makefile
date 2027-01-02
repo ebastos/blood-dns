@@ -35,12 +35,18 @@ fuzz:
 	blood build oracle.main -o interop/oracle
 	cd interop && DNS_FUZZ_N=$${DNS_FUZZ_N:-300000} go test -count=1 -timeout=600s -run 'Fuzz' -v .
 
-# Longer runs of the Tape property tests in property_tests.blood
+# Longer runs of the Tape property test suites
 # (PROP_FUZZ_N candidates per property, 100 by default). For one
 # property, pass -k to blood test directly:
 #   blood test pkg/dns/property_tests.blood -k 'pack/unpack' --fuzz 100
 property-fuzz:
-	blood test pkg/dns/property_tests.blood --fuzz $${PROP_FUZZ_N:-100}
+	blood test \
+		pkg/dns/property_tests.blood \
+		pkg/dns/wire/wire_property_tests.blood \
+		pkg/dns/crypto/crypto_property_tests.blood \
+		pkg/dns/private_property_tests.blood \
+		pkg/net/net_property_tests.blood \
+		--fuzz $${PROP_FUZZ_N:-100}
 
 # Benchmarks, reported and never gated: Blood's core set (bench/bench.blood),
 # then miekg v1.1.57's on the same inputs (interop/bench_test.go).

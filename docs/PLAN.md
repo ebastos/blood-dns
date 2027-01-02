@@ -111,6 +111,14 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## History
 
+- 0.5.2: bug fixes from `std.Tape` property-based fuzzing — drain
+  pre-buffered `Conn.rx` frames in `Pipeline.next` and `Pipeline.read`
+  across `Pipeline.new` handoff, remove replaced `PrivateRegistry`
+  entries before inserting a renamed mnemonic (with single-probe lookup),
+  add four new property test suites (wire codecs, crypto/`TsigStream`,
+  `PrivateRegistry`/DANE, `Conn`/`Pipeline`) wired into
+  `make property-fuzz`, and add Hickory DNS v0.26.4 comparison columns
+  to `docs/BENCHMARKS.md`.
 - 0.5.1: pure-Blood performance release — stack-buffered LUT domain
   decoding and bounded RR pre-allocation, 3-level Karatsuba + 16-limb
   block Montgomery RSA-2048 verification, constant-time Ed25519 signing

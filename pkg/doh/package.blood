@@ -6,7 +6,7 @@
 /// carry grants).
 Package {
     name: "dns.doh"
-    version: "0.5.1"
+    version: "0.5.2"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [

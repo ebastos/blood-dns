@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.2 (2027-01-02)
+
+Bug-fix release driven by new `std.Tape` property-based test suites,
+plus Hickory DNS v0.26.4 columns in `docs/BENCHMARKS.md`. The public DNS
+API, capability lists and dependencies are unchanged.
+
+- **TCP pipeline handoff (`pkg/net/pipeline.blood`,
+  `pkg/net/pipeline_tests.blood`)**: drain complete frames already
+  buffered in `Conn.rx` across `Pipeline.new` handoff inside
+  `Pipeline.next` and before EOF checks in `Pipeline.read`, instead of
+  blocking in `recv_upto` until deadline or returning `UnexpectedEof`.
+- **Private registry replace (`pkg/dns/private.blood`,
+  `pkg/dns/private_tests.blood`)**: under `.Replace`, remove the old
+  entry from both `entries` and the name index before inserting a
+  renamed mnemonic so an index rebuild cannot resurrect the stale name;
+  also replace the `contains` + `get_view` double lookup with a single
+  `get_view` probe.
+- **Property-based tests (`Makefile`, `docs/TESTING.md`)**: add four
+  `std.Tape` property test suites and run all five under
+  `make property-fuzz`: standalone wire codecs, `RR.len` and
+  `PacketWriter` rollback (`pkg/dns/wire/wire_property_tests.blood`);
+  RSA-2048 Karatsuba/Hensel, Ed25519 `safegcd` and `TsigStream`
+  (`pkg/dns/crypto/crypto_property_tests.blood`); `PrivateRegistry` and
+  DANE (`pkg/dns/private_property_tests.blood`); and `Conn` TCP framing
+  and `Pipeline` (`pkg/net/net_property_tests.blood`).
+- **Benchmarks (`docs/BENCHMARKS.md`)**: add Hickory DNS v0.26.4
+  comparison columns alongside the 280 paired Blood/miekg baseline
+  measurements.
+
 ## 0.5.1 (2027-01-02)
 
 Pure-Blood performance release across wire decoding, RSA-2048

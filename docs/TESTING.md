@@ -14,7 +14,7 @@ make check      # both suites, type checking, lint, example and dig build
 make urubu      # project baseline and metadata review against HEAD
 make integration # live resolver checks (tools/dig/checks.txt, network)
 make fuzz       # longer fuzz runs: DNS_FUZZ_N cases, 300000 by default
-make property-fuzz # longer Tape runs of property_tests.blood: PROP_FUZZ_N, 100 by default
+make property-fuzz # longer Tape runs of all property test suites: PROP_FUZZ_N, 100 by default
 make bench      # Blood benchmarks, then miekg's on the same inputs
 make bench-report # Validate fixtures, then print the complete paired Markdown report
 make bench-pipeline # Simulated TCP pipeline windows, not a performance gate
@@ -92,16 +92,23 @@ agrees with miekg on what it accepts:
 - fuzz_tests.blood runs the same kinds of input through `unpack` (what
   packs must unpack to the same message and text), `ZoneParser` and
   `new_rr` in Blood alone.
-- property_tests.blood holds the Tape property tests catalogued in
+- Five `std.Tape` property test files run under `make check` (seeds 0-7
+  each) and `make property-fuzz` (`PROP_FUZZ_N` candidates per property,
+  100 by default): `pkg/dns/property_tests.blood` (core laws catalogued in
   `agony/property-catalog.md`: pack/unpack round-trip and exact `len`
-  (including messages past the 16 KiB compression-pointer limit),
-  truncation bounds and double-truncate monotonicity, rcode round-trip,
-  name/label laws, `is_duplicate`/`dedup` laws, RR text round-trip, EDNS
-  option helper idempotence, Ed25519 sign/verify with tamper rejection,
-  resolv.conf bounds and `reverse_addr`. `make check` runs seeds 0-7 for
-  each; `make property-fuzz` runs `PROP_FUZZ_N` candidates per property
-  (100 by default), or run one with
-  `blood test pkg/dns/property_tests.blood -k '<name>' --fuzz <n>`.
+  including messages past the 16 KiB compression-pointer limit, truncation
+  bounds and double-truncate monotonicity, rcode round-trip, name/label
+  laws, `is_duplicate`/`dedup` laws, RR text round-trip, EDNS option
+  helper idempotence, Ed25519 sign/verify with tamper rejection,
+  resolv.conf bounds, `reverse_addr`, cache TTL clamp/countdown and SRV
+  ordering), `pkg/dns/wire/wire_property_tests.blood` (standalone wire
+  codecs, `RR.len` and `PacketWriter` rollback),
+  `pkg/dns/crypto/crypto_property_tests.blood` (RSA-2048
+  Karatsuba/Hensel, Ed25519 `safegcd` and `TsigStream`),
+  `pkg/dns/private_property_tests.blood` (`PrivateRegistry` and DANE), and
+  `pkg/net/net_property_tests.blood` (`Conn` TCP framing and `Pipeline`).
+  Run one property with
+  `blood test <file> -k '<name>' --fuzz <n>`.
 
 `TestApiMap` holds the API map to miekg v1.1.57 and the Blood source:
 all 1182 exports of `dns` and `dnsutil` must be covered, with a Blood
