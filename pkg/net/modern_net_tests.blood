@@ -1,0 +1,88 @@
+namespace dns
+
+priv fn doc_udp_server_task(started: std.sync.Channel<std.sys.SocketAddr>, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = match (try std.sys.bind_udp(std.sys.SocketAddr.localhost(0))) {
+        .Ok(f) => f
+        .Err(_) => { let _ = started.send(std.sys.SocketAddr.localhost(0)).is_ok(); return 0 }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = started.send(std.sys.SocketAddr.localhost(port)).is_ok()
+    let served: u64 = 0
+    for _ in 0..count {
+        let ok = try serve_doc_udp_once(fd,5000,{ q => {
+            let r = q.reply(NOERROR)
+            if q.question.len() == 1 && canonical_name(q.question[0].name) == "alias.example.org." {
+                r.answer.push(RR { name: q.question[0].name.clone(), ttl: 120, data: .Cname("iot.example.org.") })
+            } else {
+                r.answer.push(RR { name: "iot.example.org.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000288)) })
+            }
+            r
+        } })
+        if ok == .Ok(true) { served += 1 }
+    }
+    served
+}
+
+priv fn doc_udp_client_chase(addr: std.sys.SocketAddr) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let cfg = Config { timeout_ms: 3000 }
+    provide { DocUdpTransport(addr,"/dns-query",3000) } {
+        let m = resolve_with_transport("alias.example.org",A,cfg)?
+        "${m.answer.len()}:${std.text.join(m.addresses(),",")}"
+    }
+}
+
+test "Live RFC 9953 DNS over CoAP (DoC) UDP client, server, and DocUdpTransport CNAME chase" {
+    let out = provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = std.sync.Channel.new<std.sys.SocketAddr>(1)
+        let summary = ""
+        scope {
+            let srv = fork { doc_udp_server_task(started,2) }
+            let addr = started.recv() ?? std.sys.SocketAddr.localhost(0)
+            let got = match (try doc_udp_client_chase(addr)) {
+                .Ok(s) => s
+                .Err(e) => "err:${TransportError.to_string(e)}"
+            }
+            let n = srv.join_ok()
+            summary = "${got}:srv=${n}"
+        }
+        started.close_drain({ move _x => () })
+        summary
+    }
+    assert out == "2:192.0.2.136:srv=2"
+}
+
+priv fn doq_test_handler(q: Msg) -> Msg {
+    let r = q.reply(NOERROR)
+    r.answer.push(RR { name: "doq.example.org.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000299)) })
+    r
+}
+
+priv layer MockDoqQuicLayer(reject_0rtt: bool, calls: std.sync.Channel<bool>): DoqQuicStream fails { TransportError } {
+    fn open_bi(alpn: str, use_0rtt: bool, req_frame: [u8]) -> Result<Vec<u8>, u64> fails { TransportError } {
+        let _ = calls.send(use_0rtt).is_ok()
+        let opts = DoqServerStreamOpts { is_0rtt: use_0rtt, reject_0rtt }
+        serve_doq_bi_stream(alpn,opts,req_frame,{ q => doq_test_handler(q) })
+    }
+}
+
+test "RFC 9250 DoQ stream exchange automatically retries 1-RTT on EDE 26 Too Early and rejects keepalive" {
+    let calls = std.sync.Channel.new<bool>(8)
+    defer calls.close_drain({ move _x => () })
+    provide { MockDoqQuicLayer(true, calls), DoqStreamTransport(true) } {
+        // Server rejects 0-RTT with REFUSED + EDE 26; client automatically retries in 1-RTT and restores ID 0x7777!
+        let reply = exchange_doq(Msg.query(0x7777,"doq.example.org.",A),true)?
+        assert reply.id == 0x7777 && reply.rcode() == NOERROR
+        assert reply.addresses() == ["192.0.2.153"]
+        assert calls.try_recv() == .Ok(true)
+        assert calls.try_recv() == .Ok(false)
+        assert calls.try_recv().is_err()
+
+        // Forbidden edns-tcp-keepalive option fails immediately before opening stream
+        let bad_q = Msg.query(1,"doq.example.org.",A)
+        bad_q.additional.push(RR { name: ".", class: 1232, ttl: 0, data: .Opt([.TcpKeepalive { timeout: 100 }]) })
+        assert (try exchange_doq(bad_q,false)).is_err()
+    }
+}

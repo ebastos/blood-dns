@@ -1,0 +1,322 @@
+namespace dns
+
+// Live RFC 9953 DNS over CoAP (DoC) UDP socket client, server, and
+// `DocUdpTransport` layer, plus the zero-FFI RFC 9250 DNS over QUIC (DoQ)
+// bidirectional-stream client, server, `DoqStreamTransport` layer, and
+// automatic 0-RTT `EDE 26 (Too Early)` -> 1-RTT retry engine (Blood extras).
+
+// ============================================================================
+// RFC 9953: Live DNS over CoAP (DoC) over UDP Sockets
+// ============================================================================
+
+priv const DOC_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 7 }
+
+priv fn map_doc_io_err(e: std.sys.IoError) -> TransportError {
+    .Io(std.sys.IoError { kind: e.kind, path: e.path.clone() })
+}
+
+priv fn doc_udp_deadline(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
+    let ms: u64 = if timeout_ms == 0 { 2000 } else { timeout_ms.to_u64() }
+    std.u64.saturating_add(std.sys.Clock.now(),ms * 1000000)
+}
+
+priv fn open_doc_poller(fd: std.os.Fd) -> std.sys.Poller
+    needs { std.sys.Poll } fails { TransportError } {
+    let poller = std.sys.Poll.open() catch { e => fail map_doc_io_err(e) }
+    std.sys.Poll.register_fd(mut poller,fd.borrow(),DOC_POLL_TOKEN,std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail map_doc_io_err(e)
+        }
+    }
+    poller
+}
+
+priv fn wait_doc_readable(mut poller: std.sys.Poller, deadline_ns: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        if std.tasks.scope_cancelled() { fail .Canceled }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { fail .Timeout }
+        let got = std.sys.Poll.wait(mut poller,mut events,.Some(deadline_ns - now)) catch {
+            e => fail map_doc_io_err(e)
+        }
+        if got > 0 { return }
+        events.clear()
+    }
+}
+
+priv fn validate_doc_coap_reply(
+    coap_resp: DocCoapMessage,
+    want_token: [u8],
+    zero_query: Msg,
+    orig_id: u16,
+) -> Option<Msg> fails { TransportError } {
+    if coap_resp.token != want_token { return .None }
+    if coap_resp.code != COAP_CODE_CONTENT {
+        fail .Protocol { detail: "DoC CoAP server returned error code ${coap_resp.code}" }
+    }
+    if coap_resp.content_format is .Some(cf) && cf != DOC_CONTENT_FORMAT_DNS_MESSAGE {
+        fail .Protocol { detail: "unexpected DoC CoAP Content-Format ${cf}" }
+    }
+    let reply = unpack(coap_resp.payload.view_of()) catch { e => fail .Wire(e) }
+    if !response_matches(zero_query,reply) { fail .Mismatch }
+    if orig_id != 0 { reply.id = orig_id }
+    .Some(reply)
+}
+
+priv fn recv_matching_doc_reply(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+    addr: std.sys.SocketAddr,
+    want_token: [u8],
+    zero_and_id: (Msg, u16),
+) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        wait_doc_readable(mut poller,deadline_ns)?
+        buf.clear()
+        let info = std.sys.Net.recv_from(fd,mut buf,65535) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail map_doc_io_err(e)
+        }
+        if info.addr != addr { continue }
+        let .Ok(coap_resp) = (try unpack_doc_coap(buf.view_of())) else { continue }
+        if validate_doc_coap_reply(coap_resp,want_token,zero_and_id.0,zero_and_id.1)? is .Some(ans) {
+            return ans
+        }
+    }
+}
+
+priv fn build_doc_udp_request(
+    query: Msg,
+    docpath: str,
+) -> (Vec<u8>, Vec<u8>, Msg, u16) needs { std.sys.Random } fails { TransportError } {
+    let .Ok(rnd) = (try std.sys.Random.bytes(6)) else { fail .Random }
+    let token = rnd.view_of()[0..4].to_vec()
+    let coap_mid = (rnd[4].to_u16() << 8) | rnd[5].to_u16()
+    let orig_id = query.id
+    let zero_q = query.clone()
+    zero_q.id = 0
+    let req_wire = pack_doc_fetch_query(zero_q,docpath,token.view_of(),coap_mid) catch { e => fail .Wire(e) }
+    (req_wire, token, zero_q, orig_id)
+}
+
+/// Execute one live RFC 9953 DNS over CoAP (`FETCH` `0.05`, `Content-Format: 553`)
+/// exchange over UDP to `addr` at `docpath` within `timeout_ms` (`0` = `2000ms`):
+/// - Zeros the wire DNS `ID` for CoAP cache friendliness and restores `query.id`.
+/// - Generates a random 4-octet CoAP Token and 16-bit CoAP Message-ID.
+/// - Verifies peer address, CoAP Token, `2.05 Content`, `Content-Format: 553`,
+///   and `response_matches`.
+pub fn exchange_doc_udp(
+    addr: std.sys.SocketAddr,
+    docpath: str,
+    query: Msg,
+    timeout_ms: u32 = 2000,
+) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let (req_wire, token, zero_q, orig_id) = build_doc_udp_request(query,docpath)?
+    let deadline = doc_udp_deadline(timeout_ms)
+    let fd = std.sys.Net.socket(addr.family(),.Datagram) catch { e => fail map_doc_io_err(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd,true) catch { e => fail map_doc_io_err(e) }
+    let poller = open_doc_poller(fd)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let _ = std.sys.Net.send_to(fd,addr,req_wire.view_of()) catch { e => fail map_doc_io_err(e) }
+    recv_matching_doc_reply(fd,mut poller,deadline,addr,token.view_of(),(zero_q, orig_id))?
+}
+
+/// [[QueryTransport]] layer over live UDP RFC 9953 DNS over CoAP (DoC).
+pub layer DocUdpTransport(addr: std.sys.SocketAddr, docpath: str, timeout_ms: u32): QueryTransport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        exchange_doc_udp(addr,docpath,query,timeout_ms)?
+    }
+}
+
+priv fn build_doc_coap_error_packet(req: DocCoapMessage, err_code: u8) -> Vec<u8> fails { Error } {
+    pack_doc_coap(DocCoapMessage {
+        msg_type: 2,
+        code: err_code,
+        message_id: req.message_id,
+        token: req.token.clone(),
+        uri_path: [],
+        content_format: .None,
+        uri_query: [],
+        max_age: .None,
+        accept: .None,
+        payload: [],
+    })?
+}
+
+priv fn process_doc_datagram(packet: [u8], handler: Msg -> Msg) -> Option<Vec<u8>> {
+    let .Ok(req) = (try unpack_doc_coap(packet)) else { return .None }
+    if req.code != COAP_CODE_FETCH && req.code != COAP_CODE_POST {
+        return (try build_doc_coap_error_packet(req,COAP_CODE_BAD_REQUEST)).ok()
+    }
+    if req.content_format != .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE) {
+        return (try build_doc_coap_error_packet(req,COAP_CODE_UNSUPPORTED_CONTENT_FORMAT)).ok()
+    }
+    let .Ok(query) = (try unpack(req.payload.view_of())) else {
+        return (try build_doc_coap_error_packet(req,COAP_CODE_BAD_REQUEST)).ok()
+    }
+    if query.is_response() || query.opcode() != QUERY {
+        return (try build_doc_coap_error_packet(req,COAP_CODE_BAD_REQUEST)).ok()
+    }
+    let reply = handler(query)
+    (try pack_doc_response(reply,req.token.view_of(),req.message_id)).ok()
+}
+
+/// Receive and answer one RFC 9953 DNS over CoAP datagram on an already-bound
+/// UDP socket `fd` within `timeout_ms`.
+pub fn serve_doc_udp_once(
+    fd: std.os.Fd,
+    timeout_ms: u32,
+    handler: Msg -> Msg,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    std.sys.Net.set_nonblocking(fd,true) catch { e => fail map_doc_io_err(e) }
+    let deadline = doc_udp_deadline(timeout_ms)
+    let poller = open_doc_poller(fd)?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        wait_doc_readable(mut poller,deadline)?
+        buf.clear()
+        let info = std.sys.Net.recv_from(fd,mut buf,65535) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail map_doc_io_err(e)
+        }
+        if process_doc_datagram(buf.view_of(),handler) is .Some(resp_bytes) {
+            let _ = std.sys.Net.send_to(fd,info.addr,resp_bytes.view_of()) catch { e => fail map_doc_io_err(e) }
+            return true
+        }
+        return false
+    }
+}
+
+// ============================================================================
+// RFC 9250: Pluggable Zero-FFI DNS over QUIC (DoQ) Stream & 0-RTT Engine
+// ============================================================================
+
+/// Pluggable QUIC bidirectional-stream service for RFC 9250 DNS over QUIC:
+/// sends `req_frame` with FIN on one dedicated bidirectional stream negotiated
+/// with `alpn == "doq"` (optionally in QUIC `0-RTT` early data) and returns
+/// `Ok(resp_frame)` or `Err(quic_app_error_code)` on peer stream reset.
+pub shareable service DoqQuicStream {
+    fn open_bi(alpn: str, use_0rtt: bool, req_frame: [u8]) -> Result<Vec<u8>, u64> fails { TransportError }
+}
+
+/// Server-side stream metadata for [[serve_doq_bi_stream]].
+@derive(Eq, Copy)
+pub struct DoqServerStreamOpts {
+    pub is_0rtt: bool = false,
+    pub reject_0rtt: bool = false,
+}
+
+priv fn reply_has_ede_too_early(m: Msg) -> bool {
+    let .Some(idx) = m.opt_index() else { return false }
+    let .Opt(opts) = m.additional[idx].data else { return false }
+    for o in opts {
+        if o is .Ede { info_code, .. } && info_code == EDE_TOO_EARLY {
+            return true
+        }
+    }
+    false
+}
+
+priv fn doq_send_one_stream(zero_q: Msg, req_frame: [u8], use_0rtt: bool) -> Msg
+    needs { DoqQuicStream } fails { TransportError } {
+    let resp_frame = match DoqQuicStream.open_bi(DOQ_ALPN,use_0rtt,req_frame)? {
+        .Ok(bytes) => bytes
+        .Err(app_code) => fail .Protocol { detail: "DoQ QUIC stream reset with error ${app_code}" }
+    }
+    let (reply, consumed) = unpack_doq_stream_msg(resp_frame.view_of()) catch {
+        e => fail .Protocol { detail: "invalid DoQ response frame: ${e}" }
+    }
+    if consumed != resp_frame.len() {
+        fail .Protocol { detail: "trailing octets after DoQ stream message" }
+    }
+    if !response_matches(zero_q,reply) { fail .Mismatch }
+    reply
+}
+
+/// Execute one RFC 9250 DNS over QUIC exchange over the active [[DoqQuicStream]]:
+/// - Uses one dedicated stream per query with ALPN `"doq"` and `ID = 0`.
+/// - Forbids `edns-tcp-keepalive` (`DOQ_PROTOCOL_ERROR`).
+/// - Sends `0-RTT` early data only when `allow_0rtt && doq_is_0rtt_safe(query)`
+///   (never for `UPDATE`), and **automatically retries over `1-RTT`** if the
+///   server rejects `0-RTT` with `EDE 26 (Too Early)` (RFC 9250 §4.5.2).
+pub fn exchange_doq(query: Msg, allow_0rtt: bool = false) -> Msg
+    needs { DoqQuicStream } fails { TransportError } {
+    let orig_id = query.id
+    let zero_q = query.clone()
+    zero_q.id = 0
+    let req_frame = pack_doq_stream_msg(zero_q) catch {
+        DoqError.KeepaliveOptionForbidden => fail .Protocol { detail: "RFC 9250 forbids edns-tcp-keepalive on DoQ" }
+        e => fail .Protocol { detail: "invalid DoQ query frame: ${e}" }
+    }
+    let try_0rtt = allow_0rtt && doq_is_0rtt_safe(zero_q)
+    let first = doq_send_one_stream(zero_q,req_frame.view_of(),try_0rtt)?
+    let final_reply = if try_0rtt && reply_has_ede_too_early(first) {
+        doq_send_one_stream(zero_q,req_frame.view_of(),false)?
+    } else {
+        first
+    }
+    if orig_id != 0 { final_reply.id = orig_id }
+    final_reply
+}
+
+/// [[QueryTransport]] layer over RFC 9250 DNS over QUIC (`DoqQuicStream`).
+pub layer DoqStreamTransport(allow_0rtt: bool): QueryTransport
+    needs { DoqQuicStream } fails { TransportError } {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        exchange_doq(query,allow_0rtt)?
+    }
+}
+
+priv fn decode_doq_client_frame(negotiated_alpn: str, req_frame: [u8]) -> Result<Msg, u64> {
+    if negotiated_alpn != DOQ_ALPN { return .Err(DOQ_PROTOCOL_ERROR) }
+    match (try unpack_doq_stream_msg(req_frame)) {
+        .Ok((query, consumed)) => {
+            if consumed != req_frame.len() || query.is_response() {
+                return .Err(DOQ_PROTOCOL_ERROR)
+            }
+            .Ok(query)
+        }
+        .Err(e) => .Err(doq_error_code(e))
+    }
+}
+
+priv fn should_reject_doq_0rtt(query: Msg, opts: DoqServerStreamOpts) -> bool {
+    if !opts.is_0rtt { return false }
+    if opts.reject_0rtt { return true }
+    !doq_is_0rtt_safe(query)
+}
+
+/// Server-side RFC 9250 DoQ bidirectional stream processor:
+/// - Validates negotiated ALPN `"doq"`, single complete frame, `ID == 0`,
+///   `QR == 0`, and absence of `edns-tcp-keepalive` (resetting with
+///   `Err(DOQ_PROTOCOL_ERROR)` on any protocol violation per RFC 9250 §4.3).
+/// - Emits `REFUSED` + `EDE 26 (Too Early)` when `opts.is_0rtt` is rejected by
+///   `opts.reject_0rtt` or carries a non-0-RTT-safe opcode (`UPDATE`).
+pub fn serve_doq_bi_stream(
+    negotiated_alpn: str,
+    opts: DoqServerStreamOpts,
+    req_frame: [u8],
+    handler: Msg -> Msg,
+) -> Result<Vec<u8>, u64> {
+    let query = match decode_doq_client_frame(negotiated_alpn,req_frame) {
+        .Ok(q) => q
+        .Err(code) => return .Err(code)
+    }
+    let reply = if should_reject_doq_0rtt(query,opts) {
+        doq_reject_0rtt_too_early(query)
+    } else {
+        handler(query)
+    }
+    match (try pack_doq_stream_msg(reply)) {
+        .Ok(frame) => .Ok(frame)
+        .Err(_) => .Err(DOQ_INTERNAL_ERROR)
+    }
+}
