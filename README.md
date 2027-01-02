@@ -37,13 +37,13 @@ The pure library is a fetched package — the whole codec, zone parser,
 DNSSEC and resolver core with no network capability:
 
 ```sh
-blood pkg add github:ebastos/blood-dns@v0.6.0 --path pkg/dns --caps Clock,Fs,Random,Scheduler
+blood pkg add github:ebastos/blood-dns@v0.6.1 --path pkg/dns --caps Clock,Fs,Random,Scheduler
 ```
 
 ```blood
 // package.blood
 deps: [
-    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.6.0", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.6.1", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
 ]
 ```
 

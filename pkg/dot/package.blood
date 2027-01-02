@@ -3,7 +3,7 @@
 /// `namespace dns` with the pure `dns` package.
 Package {
     name: "dns.dot"
-    version: "0.6.0"
+    version: "0.6.1"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [

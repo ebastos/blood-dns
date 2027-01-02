@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.6.1 (2027-01-02)
+
+Hardening, algorithmic indexing, secret-hygiene, and modular architecture
+release across the 0.6.0 authoritative engine, RFC cache, DNSSEC signer,
+wire codecs, HPKE/ODoH, and crypto tiers. Capability lists and
+dependencies are unchanged.
+
+- **Indexed `AuthoritativeZone` & targeted NSEC/NSEC3 denial proofs
+  (`pkg/dns/zone/{store,denial_index,xfr_ddns}.blood`)**: maintain a pure,
+  canonically sorted owner, delegation-cut, `DNAME`, `NSEC`, and decoded
+  raw-hash `NSEC3` index ($O(\log N)$ binary search for owners, ENTs,
+  cuts, and `DNAME`s; single-hash `NSEC3` lookup capped by
+  `max_nsec3_iterations`; $O(N \log N)$ load deduplication and IXFR diff),
+  and emit only the minimal deduplicated RFC 4035 `NSEC` (`<= 2` RRsets)
+  or RFC 5155 `NSEC3` (`<= 3` RRsets) proofs on `DO=1` `NXDOMAIN`, host /
+  ENT / Opt-Out / wildcard / CNAME-wildcard `NODATA`, wildcard expansion,
+  and unsigned referrals instead of dumping the zone's entire denial chain.
+- **Bounded `RfcCache` & HashDoS-hardened tables
+  (`pkg/dns/resolver/{rfc_cache,policy}.blood`, `pkg/dns/util.blood`,
+  `pkg/dns/{serial,wire/truncate_rrset,dnssec/validate,zone/catalog_notify}.blood`,
+  `pkg/dns/wire/edns_ext.blood`)**: switch all five `RfcCache` tables to
+  NUL-framed binary keys, add `RfcCache.len` and `RfcCache.evict_expired`,
+  and enforce `RfcCacheConfig.max_entries` with expired-first and
+  soonest-expiring eviction; migrate `CookieJar` and bounded
+  `OpportunisticProbeTable` (`new`, `with_key`, `max_entries = 4096`) onto
+  `std.SecureMap` keyed by raw IP octets; replace all remaining unseeded
+  `std.Map` + `"|"` string keys on untrusted wire and zone records with
+  deterministic `group_rrset_indices`.
+- **HPKE/ODoH secret hygiene & unified `SigningKey`
+  (`pkg/dns/crypto/{hpke_odoh,sign_math,rsa}.blood`,
+  `pkg/dns/dnssec/{signing_key,zone_signer,zonemd,tsig,anchors}.blood`,
+  `pkg/doh/{doh,doh_server,odoh}.blood`)**: replace `@derive(Show)` on
+  `HpkeContext` and `OdohClientQueryContext` with redacted `std.Show`
+  implementations, add `.wipe()` methods, and zeroize transient secrets on
+  all `defer` and error paths; introduce unified `SigningKey` (`Ed25519`,
+  `Ecdsa`, `Rsa`) with `sign_zone_with` and `sign_zone_with_ksk_key`,
+  direct 64-bit limb `BigInt` conversions, and shared `rsa_build_em`;
+  stream `ZONEMD` SHA-384/SHA-512 digests in one lazy sort pass; relocate
+  RFC 8945 truncated HMAC-TSIG into `tsig.blood`; and tighten
+  `root-anchors.xml` attribute boundary parsing.
+- **Wire strictness, `PrivateRegistry` isolation & <750-line module splits
+  (`pkg/dns/private.blood`, `pkg/dns/wire/{names,json,dso,doq,doc_coap,dnr,mdns_dnssd}.blood`,
+  `pkg/dns/rr/{svcb,ext_rr}.blood`, `pkg/dns/crypto/{ed25519_table,rsa2048}.blood`,
+  `pkg/dot/{dot,dot_pool}.blood`, `tools/dig/`)**: enforce uncompressed
+  wire names (`read_name_uncompressed`) across DSO Subscribe, EDNS
+  CHAIN/Report-Channel, `DSYNC`, and DNR ADN; encode/decode DNR
+  `SvcParams` directly via `put_svc_params`/`parse_svc_params` with
+  65,535-byte `.TooLarge` bounds; decode `Svcb` endpoints in one pass;
+  keep short private RR mnemonics (`<= 16` octets) out of `long_names`;
+  size `OPT` records via `RR.len` without temporary encoders; unify
+  `exchange_dot` onto `DotClientConn` deadline helpers; promote
+  `RR.soa_serial`; deduplicate `bdig` rcode and DO helpers; prune 24 stale
+  `urubu-baseline.json` entries; and split crypto, wire, and resolver
+  modules so every 0.6.x file stays under 750 lines.
+
 ## 0.6.0 (2027-01-02)
 
 Full RFC feature-completeness release across DNSSEC validation and
@@ -12,7 +67,7 @@ zero FFI, and capability tiers are unchanged.
 
 - **Core wire, registries, IDNA, JSON & DSO (`pkg/dns/serial.blood`,
   `idna.blood`, `wire/iana.blood`, `wire/truncate_rrset.blood`,
-  `wire/edns_ext.blood`, `wire/{json,dso}.blood`, `rr/ext_rr.blood`)**:
+  `wire/edns_ext.blood`, `wire/json_dso.blood`, `rr/ext_rr.blood`)**:
   RFC 1982 serial arithmetic, RFC 2181 TTL clamping (`<= 2^31 - 1`) and
   RRset TTL normalization, RFC 9619 `QDCOUNT > 1` -> `FORMERR`, draft-0x20
   mixed-case helpers, RRset-atomic `Msg.truncate_rrset`, complete January
@@ -24,8 +79,8 @@ zero FFI, and capability tiers are unchanged.
   IDNA2008 / UTS #46 / Punycode (`idna_to_ascii`, `idna_to_unicode`),
   RFC 8427 DNS-in-JSON, and RFC 8490/8765 DNS Stateful Operations (DSO).
 - **DNSSEC validation, trust anchors, ZONEMD & ECDSA/RSA/zone signing
-  (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,signing_key,validate}.blood`,
-  `pkg/dns/crypto/sign_math.blood`, `pkg/dns/resolver/validate_chain.blood`)**: RFC 6840 §5.1 canonical
+  (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,ecdsa_sign,validate}.blood`,
+  `pkg/dns/resolver/validate_chain.blood`)**: RFC 6840 §5.1 canonical
   form, RFC 8976 `ZONEMD` (Appendix A.1 verified), built-in IANA Root
   KSK-2017 (`20326`) & KSK-2024 (`38696`), `root-anchors.xml` loader
   (RFC 9718), RFC 5011 automated rollover with JSON persistence, RFC 7646
@@ -38,7 +93,7 @@ zero FFI, and capability tiers are unchanged.
   pure-Blood RSA-SHA256/SHA512 RRSIG signing (`RsaSigningKey`), and
   RFC 4868/8945 truncated HMAC TSIG (`TsigProvider.HmacRfc8945`).
 - **Authoritative zone engine, DDNS, IXFR & catalog zones
-  (`pkg/dns/zone/{emit,store,denial_index,xfr_ddns,catalog_notify}.blood`)**:
+  (`pkg/dns/zone/{emit,store,xfr_ddns,catalog_notify}.blood`)**:
   deterministic zone emitter (`format_zone`), `AuthoritativeZone` with
   RFC 2181 load checks, exact RFC 4592 wildcard + ENT lookup, RFC 6672
   DNAME synthesis, RFC 9471 mandatory glue `TC=1`, RFC 2136 atomic DDNS,
@@ -46,7 +101,7 @@ zero FFI, and capability tiers are unchanged.
   IXFR journal ring & client/server delta engine (`apply_ixfr_response`),
   RFC 1996 NOTIFY verification, and RFC 9432 catalog zones v2.
 - **Iterative recursive resolver & modern RFC cache
-  (`pkg/dns/resolver/{rfc_cache,special_names,recursor,policy}.blood`,
+  (`pkg/dns/resolver/{rfc_cache,special_names,recursor}.blood`,
   `pkg/net/transport.blood`)**: `RfcCache` (RFC 2308 negative caching,
   RFC 8020 `NXDOMAIN` cut, RFC 9520 `1..=300s` failure caching, RFC 8767
   serve-stale, RFC 8198 aggressive NSEC synthesis, policy-gated ECS),
@@ -57,7 +112,7 @@ zero FFI, and capability tiers are unchanged.
   DDR, RFC 9539 probe damping, and RFC 6724/8305 Happy Eyeballs).
 - **Modern encrypted transports (`pkg/dot/dot_pool.blood`,
   `pkg/doh/{doh_server,odoh}.blood`, `pkg/dns/crypto/hpke_odoh.blood`,
-  `pkg/dns/wire/{doq,doc_coap,dnr,mdns_dnssd}.blood`, `pkg/net/modern_net.blood`)**:
+  `pkg/dns/wire/modern_transports.blood`, `pkg/net/modern_net.blood`)**:
   persistent pipelined TLS 1.3 `DotClientConn` and RFC 8310
   Strict/Opportunistic profiles; RFC 8484 DoH URI templates, HTTP
   `Cache-Control` freshness, and server handler; pure-Blood RFC 9180

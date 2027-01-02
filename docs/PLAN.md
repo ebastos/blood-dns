@@ -111,6 +111,25 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## History
 
+- 0.6.1: hardening, algorithmic indexing, and modular architecture release
+  — canonically sorted `AuthoritativeZone` owner/cut/DNAME/NSEC/NSEC3
+  index (`pkg/dns/zone/denial_index.blood`) emitting minimal targeted RFC
+  4035 `NSEC` and RFC 5155 `NSEC3` denial proofs ($O(\log N)$ lookups and
+  single-hash NSEC3 queries capped by `max_nsec3_iterations`); enforced
+  `RfcCache.config.max_entries` (`len`, `evict_expired`, expired-first and
+  soonest-expiring eviction) over NUL-framed binary keys; eliminated all
+  unseeded `std.Map` usage on untrusted wire/cache/zone inputs (`CookieJar`
+  and bounded `OpportunisticProbeTable` on `std.SecureMap`, deterministic
+  `group_rrset_indices` across `serial`, `truncate_rrset`, `validate`,
+  `catalog_notify`, and `zone_signer`); redacted `Show` and added `.wipe()`
+  + `defer`/error-path secret zeroization across HPKE and ODoH; unified
+  Ed25519/ECDSA/RSA signing behind `SigningKey` (`sign_zone_with`,
+  `sign_zone_with_ksk_key`) with direct 64-bit limb `BigInt` shifts and
+  shared `rsa_build_em`; enforced uncompressed wire names in DSO Subscribe,
+  EDNS CHAIN/Report-Channel, `DSYNC`, and DNR ADN; streamed `ZONEMD`
+  digests in one lazy sort pass; promoted `RR.soa_serial`; fixed
+  `PrivateRegistry` short-name table isolation; and split modules so every
+  0.6.x source file sits below 750 lines.
 - 0.6.0: full RFC feature-completeness release (`docs/RFCs/`) — January
   2027 IANA registries, RFC 1982/2181/9619 invariants, IDNA2008 /
   Punycode, RFC 8427 DNS-in-JSON, RFC 8490/8765 DSO, RFC 9018 DNS
