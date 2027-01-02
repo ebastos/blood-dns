@@ -1,0 +1,574 @@
+namespace dns
+
+// Complete Authoritative DNSSEC Zone Signer & Extended TSIG:
+// - Authoritative zone signing (Ed25519 ZSK + optional KSK, RFC 8901 multi-signer
+//   foreign DNSKEY inclusion, delegation/occlusion exclusion, validity jitter,
+//   canonical NSEC and NSEC3/Opt-Out chain generation, optional RFC 8976 ZONEMD)
+// - RFC 4470 minimally-covering NSEC & RFC 9824 online compact denial synthesis
+// - RFC 4868 / RFC 8945 truncated TSIG algorithms (`hmac-sha256-128.`,
+//   `hmac-sha384-192.`, `hmac-sha512-256.`), `GSS_TSIG`, and `BADTRUNC` policy.
+
+/// RFC 4868 / RFC 8945 section 6 truncated HMAC TSIG algorithm names, and
+/// RFC 3645 GSS-TSIG algorithm identifier.
+pub const HMAC_SHA256_128: str = "hmac-sha256-128."
+pub const HMAC_SHA384_192: str = "hmac-sha384-192."
+pub const HMAC_SHA512_256: str = "hmac-sha512-256."
+pub const GSS_TSIG: str = "gss-tsig."
+
+priv const TSIG_RFC8945_ALGS: [(str, u64, u64); 8] = [
+    (HMAC_SHA1, 20, 20),
+    (HMAC_SHA224, 28, 28),
+    (HMAC_SHA256, 32, 32),
+    (HMAC_SHA384, 48, 48),
+    (HMAC_SHA512, 64, 64),
+    (HMAC_SHA256_128, 32, 16),
+    (HMAC_SHA384_192, 48, 24),
+    (HMAC_SHA512_256, 64, 32),
+]
+
+/// Look up `(full_hash_len, default_emit_len)` for a TSIG HMAC algorithm name.
+pub fn tsig_algorithm_lengths(algorithm: str) -> Option<(u64, u64)> {
+    let a = canonical_name(algorithm)
+    for row in TSIG_RFC8945_ALGS {
+        if row.0 == a { return .Some((row.1, row.2)) }
+    }
+    .None
+}
+
+priv fn tsig_full_hmac_bytes(alg_canon: str, k: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if alg_canon == HMAC_SHA1 { return .Some(std.crypto.hmac_sha1(k,data)[..].to_vec()) }
+    if alg_canon == HMAC_SHA224 { return .Some(hmac_sha224(k,data)[..].to_vec()) }
+    if alg_canon == HMAC_SHA256 || alg_canon == HMAC_SHA256_128 {
+        return .Some(std.crypto.hmac_sha256(k,data)[..].to_vec())
+    }
+    if alg_canon == HMAC_SHA384 || alg_canon == HMAC_SHA384_192 {
+        return .Some(std.crypto.hmac_sha384(k,data)[..].to_vec())
+    }
+    if alg_canon == HMAC_SHA512 || alg_canon == HMAC_SHA512_256 {
+        return .Some(std.crypto.hmac_sha512(k,data)[..].to_vec())
+    }
+    .None
+}
+
+/// Check an incoming TSIG record's MAC length against RFC 8945 section 5.2.2.1:
+/// returns `.Err(FORMERR)` if longer than the hash output, `.Err(BADTRUNC)` (22)
+/// if shorter than `max(10, full_len / 2)` (or below the algorithm's minimum),
+/// or `.Err(BADKEY)` if the algorithm is unknown.
+pub fn check_tsig_truncation_policy(rr: RR) -> Result<(), u16> {
+    let .Some(t) = rr.tsig() else { return .Err(FORMERR) }
+    let .Some((full_len, default_len)) = tsig_algorithm_lengths(t.algorithm) else { return .Err(BADKEY) }
+    let n = t.mac.len()
+    if n > full_len { return .Err(FORMERR) }
+    let min_len = std.num.max(10u64,std.num.min(default_len,full_len / 2))
+    if n < min_len { return .Err(BADTRUNC) }
+    .Ok(())
+}
+
+/// RFC 8945 HMAC `TsigProvider` supporting both full and truncated algorithms
+/// (`hmac-sha256-128.`, `hmac-sha384-192.`, `hmac-sha512-256.`) and RFC 8945
+/// §5.2.2.1 MAC truncation verification.
+pub layer dns.TsigProvider.HmacRfc8945(key: TsigKey): dns.TsigProvider {
+    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
+        let t = RR.tsig(rr) ?? zero_tsig()
+        let a = canonical_name(t.algorithm)
+        let (_, emit_len) = tsig_algorithm_lengths(a) ?? fail TsigError.KeyAlg
+        let full = tsig_full_hmac_bytes(a,key.expose_secret(),data) ?? fail TsigError.KeyAlg
+        full[0..emit_len].to_vec()
+    }
+    fn verify(rr: RR, data: [u8]) fails { TsigError } {
+        let t = RR.tsig(rr) ?? zero_tsig()
+        let a = canonical_name(t.algorithm)
+        let _ = tsig_algorithm_lengths(a) ?? fail TsigError.KeyAlg
+        if check_tsig_truncation_policy(rr).is_err() { fail TsigError.Sig }
+        let full = tsig_full_hmac_bytes(a,key.expose_secret(),data) ?? fail TsigError.KeyAlg
+        if !std.crypto.ct_eq(full.view_of()[0..t.mac.len()],t.mac.view_of()) { fail TsigError.Sig }
+    }
+}
+
+// --- RFC 4470 Minimally-Covering NSEC & RFC 9824 Online Compact Denial ---
+
+/// RFC 4470 section 3 immediate canonical successor of `name`: `\000.<fqdn(name)>`
+/// when within the 255-octet wire limit, else increments the final octet of
+/// the leftmost label.
+pub fn epsilon_successor_name(name: str) -> str fails { Error } {
+    let norm = normalize_name(name)?
+    let candidate = "\\000.$norm"
+    if (try normalize_name(candidate)) is .Ok(ok) { return ok }
+    let wire = pack_domain_name(norm)?
+    if wire.len() < 3 || wire[0] == 0 { fail .InvalidName }
+    let left_len = wire[0].to_u64()
+    wire[left_len] = wire[left_len].wrapping_add(1)
+    let (bumped, _) = unpack_domain_name(wire.view_of(),0)?
+    bumped
+}
+
+priv fn sorted_unique_u16(mut xs: Vec<u16>) -> Vec<u16> {
+    xs.sort()
+    let out: Vec<u16> = Vec.with_capacity(xs.len())
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}
+
+/// Synthesize an RFC 9824 Compact Denial of Existence `NSEC` record at `qname`.
+/// When `existing_types` is empty (nonexistent name), emits type bitmap
+/// `[RRSIG, NSEC, NXNAME]` (RFC 9824 §3.2); otherwise emits `existing_types U {RRSIG, NSEC}`.
+pub fn synthesize_compact_denial_nsec(qname: str, existing_types: [u16], ttl: u32 = 300) -> RR fails { Error } {
+    let owner = normalize_name(qname)?
+    let next = epsilon_successor_name(owner)?
+    let types: Vec<u16> = [RRSIG, NSEC]
+    if existing_types.is_empty() {
+        types.push(NXNAME)
+    } else {
+        for t in existing_types {
+            if !is_meta_type(t) { types.push(t) }
+        }
+    }
+    RR { name: owner, class: IN, ttl, data: .Nsec { next, types: sorted_unique_u16(mut types) } }
+}
+
+// --- Complete Offline/Authoritative Zone Signer ---
+
+/// Authenticated denial chain mode for [[sign_zone]].
+@derive(Eq)
+pub enum DenialMode {
+    Nsec,
+    Nsec3 { iterations: u16, salt: Vec<u8>, opt_out: bool },
+}
+
+/// Configuration for [[sign_zone]].
+@derive(Eq)
+pub struct ZoneSignConfig {
+    pub zone: str,
+    pub inception: u32,
+    pub expiration: u32,
+    /// Subtracted from `inception` to absorb validator clock skew (RFC 6781 §4.5).
+    pub inception_jitter_secs: u32 = 3600,
+    pub denial: DenialMode = .Nsec,
+    /// Optional RFC 8976 hash algorithm (`ZONEMD_HASH_ALG_SHA384` or `SHA512`)
+    /// to compute and sign over the signed zone (RFC 8976 §4.2.2).
+    pub emit_zonemd: Option<u8> = .None,
+    /// Foreign operator DNSKEYs to include in the signed apex DNSKEY RRset
+    /// (RFC 8901 Multi-Signer DNSSEC Model 2).
+    pub additional_dnskeys: Vec<Dnskey> = [],
+}
+
+priv fn is_strict_descendant(parent_canon: str, child_canon: str) -> bool {
+    child_canon != parent_canon && is_sub_domain(parent_canon,child_canon)
+}
+
+priv fn below_any_name(ancestors: [str], owner_canon: str) -> bool {
+    for anc in ancestors {
+        if is_strict_descendant(anc,owner_canon) { return true }
+    }
+    false
+}
+
+priv fn collect_zone_cuts(zone_canon: str, records: [RR]) -> (Vec<str>, Vec<str>) {
+    let cuts: Vec<str> = []
+    let dnames: Vec<str> = []
+    for rr in records {
+        let o = canonical_name(rr.name)
+        if rr.rtype() == NS && o != zone_canon && !cuts.contains(o) { cuts.push(o.clone()) }
+        if rr.rtype() == DNAME && !dnames.contains(o) { dnames.push(o) }
+    }
+    (cuts, dnames)
+}
+
+priv fn slice_has_str(xs: [str], target: str) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+priv fn rr_is_signed_in_zone(zone_canon: str, cuts: [str], dnames: [str], rr: RR) -> bool {
+    let rt = rr.rtype()
+    if is_meta_type(rt) || rt == RRSIG { return false }
+    let o = canonical_name(rr.name)
+    if !is_sub_domain(zone_canon,o) { return false }
+    if below_any_name(cuts,o) || below_any_name(dnames,o) { return false }
+    if slice_has_str(cuts,o) { return rt == DS || rt == NSEC }
+    true
+}
+
+priv fn rr_visible_in_parent_nsec(zone_canon: str, cuts: [str], dnames: [str], rr: RR) -> bool {
+    let rt = rr.rtype()
+    if is_meta_type(rt) || rt == RRSIG || rt == NSEC || rt == NSEC3 { return false }
+    let o = canonical_name(rr.name)
+    if !is_sub_domain(zone_canon,o) { return false }
+    if below_any_name(cuts,o) || below_any_name(dnames,o) { return false }
+    if slice_has_str(cuts,o) { return rt == NS || rt == DS }
+    true
+}
+
+priv fn collect_nsec_owner_types(
+    zone_canon: str,
+    records: [RR],
+    cuts: [str],
+    dnames: [str],
+) -> std.Map<str, Vec<u16>> {
+    let owner_types: std.Map<str, Vec<u16>> = std.Map.new()
+    for rr in records {
+        if !rr_visible_in_parent_nsec(zone_canon,cuts,dnames,rr) { continue }
+        let o = canonical_name(rr.name)
+        let cur = owner_types.lookup(o.clone()) ?? [RRSIG, NSEC]
+        cur.push(rr.rtype())
+        owner_types.insert(o,cur)
+    }
+    owner_types
+}
+
+priv fn sorted_canonical_keys(owner_types: std.Map<str, Vec<u16>>) -> Vec<str> {
+    let owners: Vec<str> = []
+    for k in owner_types.keys_view() { owners.push(k.clone()) }
+    owners.sort_by({ a, b => (try canonical_compare(a,b)).ok() ?? a.cmp(b) })
+    owners
+}
+
+priv fn generate_nsec_chain(
+    zone_canon: str,
+    zone_class: u16,
+    nsec_ttl: u32,
+    records: [RR],
+    cuts: [str],
+    dnames: [str],
+) -> Vec<RR> {
+    let owner_types = collect_nsec_owner_types(zone_canon,records,cuts,dnames)
+    let owners = sorted_canonical_keys(owner_types)
+    let out: Vec<RR> = Vec.with_capacity(owners.len())
+    for i in 0..owners.len() {
+        let cur_owner = owners[i].clone()
+        let next_owner = if i + 1 < owners.len() { owners[i + 1].clone() } else { owners[0].clone() }
+        let raw_types = owner_types.lookup(cur_owner.clone()) ?? [RRSIG, NSEC]
+        out.push(RR {
+            name: cur_owner,
+            class: zone_class,
+            ttl: nsec_ttl,
+            data: .Nsec { next: next_owner, types: sorted_unique_u16(mut raw_types) },
+        })
+    }
+    out
+}
+
+priv fn add_ent_ancestors(zone_canon: str, owner_canon: str, mut map: std.Map<str, Vec<u16>>) {
+    let labels = split_domain_name(owner_canon)
+    let zone_labels = count_label(zone_canon)
+    for start in 1..labels.len() {
+        if labels.len() - start < zone_labels { break }
+        let joined = std.text.join(labels.slice(start,labels.len()),".")
+        let anc = canonical_name("$joined.")
+        if !map.contains(anc.clone()) { map.insert(anc,[]) }
+    }
+}
+
+priv fn finalize_nsec3_owner_entry(
+    zone_canon: str,
+    o: str,
+    cuts: [str],
+    opt_out: bool,
+    mut owner_types: std.Map<str, Vec<u16>>,
+) {
+    let ts = owner_types.lookup(o.clone()) ?? []
+    let is_cut = slice_has_str(cuts,o)
+    if opt_out && is_cut && !ts.contains(DS) {
+        let _ = owner_types.remove(o)
+        return
+    }
+    if !is_cut || ts.contains(DS) { ts.push(RRSIG) }
+    owner_types.insert(o.clone(),ts)
+    add_ent_ancestors(zone_canon,o,mut owner_types)
+}
+
+priv fn collect_nsec3_owner_bitmaps(
+    zone_canon: str,
+    records: [RR],
+    cuts: [str],
+    dnames: [str],
+    opt_out: bool,
+) -> std.Map<str, Vec<u16>> {
+    let owner_types: std.Map<str, Vec<u16>> = std.Map.new()
+    for rr in records {
+        if !rr_visible_in_parent_nsec(zone_canon,cuts,dnames,rr) { continue }
+        let o = canonical_name(rr.name)
+        let cur = owner_types.lookup(o.clone()) ?? []
+        cur.push(rr.rtype())
+        owner_types.insert(o,cur)
+    }
+    let present_owners: Vec<str> = []
+    for k in owner_types.keys_view() { present_owners.push(k.clone()) }
+    for o in present_owners {
+        finalize_nsec3_owner_entry(zone_canon,o,cuts,opt_out,mut owner_types)
+    }
+    owner_types
+}
+
+priv struct HashedNsec3Node {
+    pub raw_hash: Vec<u8>,
+    pub b32_label: str,
+    pub types: Vec<u16>,
+}
+
+priv fn build_nsec3_nodes(
+    owner_types: std.Map<str, Vec<u16>>,
+    iterations: u16,
+    salt: [u8],
+) -> Vec<HashedNsec3Node> fails { Error } {
+    let nodes: Vec<HashedNsec3Node> = []
+    for owner in owner_types.keys_view() {
+        let b32 = hash_name(owner,SHA1,iterations,salt) ?? fail .InvalidName
+        let raw = std.enc.base32_decode_vec(std.bytes.of_str(b32).view_of(),.HexNoPad) catch { _ => fail .InvalidRecord }
+        let ts = owner_types.lookup(owner.clone()) ?? []
+        nodes.push(HashedNsec3Node { raw_hash: raw, b32_label: std.text.ascii_lower_str(b32), types: sorted_unique_u16(mut ts) })
+    }
+    nodes.sort_by({ a, b => std.bytes.cmp(a.raw_hash.view_of(),b.raw_hash.view_of()) })
+    nodes
+}
+
+priv fn format_nsec3_owner(b32_label: str, zone_canon: str) -> str {
+    if zone_canon == "." { "${b32_label}." } else { "${b32_label}.$zone_canon" }
+}
+
+priv fn make_nsec3_rr_from_node(
+    node: HashedNsec3Node,
+    next_raw: [u8],
+    zone_canon: str,
+    class_ttl: (u16, u32),
+    flags_iter: (u8, u16),
+    salt: [u8],
+) -> RR {
+    RR {
+        name: format_nsec3_owner(node.b32_label,zone_canon),
+        class: class_ttl.0,
+        ttl: class_ttl.1,
+        data: .Nsec3(Nsec3 {
+            hash: SHA1,
+            flags: flags_iter.0,
+            iterations: flags_iter.1,
+            salt: salt.to_vec(),
+            next_hashed: next_raw.to_vec(),
+            types: node.types.clone(),
+        }),
+    }
+}
+
+priv fn generate_nsec3_chain(
+    zone_canon: str,
+    zone_class: u16,
+    nsec_ttl: u32,
+    records: [RR],
+    cuts_and_dnames: (Vec<str>, Vec<str>),
+    params: (u16, Vec<u8>, bool),
+) -> Vec<RR> fails { Error } {
+    let (iterations, salt, opt_out) = params
+    let flags: u8 = if opt_out { 1 } else { 0 }
+    let out: Vec<RR> = [RR {
+        name: zone_canon.clone(),
+        class: zone_class,
+        ttl: nsec_ttl,
+        data: .Nsec3param(Nsec3param { hash: SHA1, flags: 0, iterations, salt: salt.clone() }),
+    }]
+    let owner_types = collect_nsec3_owner_bitmaps(zone_canon,records,cuts_and_dnames.0.view_of(),cuts_and_dnames.1.view_of(),opt_out)
+    let salt_view = salt.view_of()
+    let nodes = build_nsec3_nodes(owner_types,iterations,salt_view)?
+    for i in 0..nodes.len() {
+        let next_idx = if i + 1 < nodes.len() { i + 1 } else { 0 }
+        out.push(make_nsec3_rr_from_node(nodes[i],nodes[next_idx].raw_hash.view_of(),zone_canon,(zone_class, nsec_ttl),(flags, iterations),salt_view))
+    }
+    out
+}
+
+priv fn sign_one_rrset(
+    rrset: [RR],
+    zone_canon: str,
+    dk: Dnskey,
+    priv_k: PrivateKey,
+    window: (u32, u32),
+) -> RR fails { DnssecError, Error } {
+    let sig = RR {
+        name: rrset[0].name.clone(),
+        class: rrset[0].class,
+        ttl: rrset[0].ttl,
+        data: .Rrsig(Rrsig {
+            type_covered: rrset[0].rtype(),
+            algorithm: dk.algorithm,
+            labels: 0,
+            orig_ttl: rrset[0].ttl,
+            expiration: window.1,
+            inception: window.0,
+            key_tag: dk.key_tag(),
+            signer_name: zone_canon.clone(),
+            signature: [],
+        }),
+    }
+    sig.sign(priv_k,rrset.to_vec())?
+    sig
+}
+
+priv fn group_signable_rrsets(zone_canon: str, cuts: [str], dnames: [str], records: [RR]) -> Vec<Vec<RR>> {
+    let groups: Vec<Vec<RR>> = []
+    let idx_map: std.Map<str, u64> = std.Map.new()
+    for rr in records {
+        if !rr_is_signed_in_zone(zone_canon,cuts,dnames,rr) { continue }
+        let k = "${canonical_name(rr.name)}|${rr.class}|${rr.rtype()}"
+        match idx_map.lookup(k.clone()) {
+            .Some(slot) => groups[slot].push(rr.clone())
+            .None => {
+                idx_map.insert(k,groups.len())
+                groups.push([rr.clone()])
+            }
+        }
+    }
+    groups
+}
+
+priv fn append_dnskey_records(
+    mut base: Vec<RR>,
+    zone_canon: str,
+    zone_class: u16,
+    ttl: u32,
+    own_keys: [Dnskey],
+    foreign_keys: [Dnskey],
+) {
+    for k in own_keys {
+        let rr = RR { name: zone_canon.clone(), class: zone_class, ttl, data: .Dnskey(k.clone()) }
+        if !base.contains(rr) { base.push(rr) }
+    }
+    for fk in foreign_keys {
+        let rr = RR { name: zone_canon.clone(), class: zone_class, ttl, data: .Dnskey(fk.clone()) }
+        if !base.contains(rr) { base.push(rr) }
+    }
+}
+
+priv fn find_zone_soa_meta(zone_canon: str, records: [RR]) -> (u16, u32, u32) fails { ZonemdError } {
+    for rr in records {
+        if canonical_name(rr.name) == zone_canon && rr.data is .Soa(s) {
+            let neg_ttl = std.num.min(rr.ttl,s.minimum)
+            return (rr.class, rr.ttl, neg_ttl)
+        }
+    }
+    fail .MissingSoa
+}
+
+priv struct ZoneCutLayout {
+    pub zone_canon: str,
+    pub zone_class: u16,
+    pub soa_ttl: u32,
+    pub nsec_ttl: u32,
+    pub cuts: Vec<str>,
+    pub dnames: Vec<str>,
+}
+
+priv fn sign_all_zone_rrsets(
+    mut work: Vec<RR>,
+    layout: ZoneCutLayout,
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    window: (u32, u32),
+) fails { DnssecError, Error } {
+    let rrsets = group_signable_rrsets(layout.zone_canon,layout.cuts.view_of(),layout.dnames.view_of(),work.view_of())
+    for grp in rrsets {
+        work.push(sign_one_rrset(grp.view_of(),layout.zone_canon,zsk_dnskey,zsk_priv,window)?)
+    }
+}
+
+priv fn prepare_unsigned_zone_work(
+    zone_canon: str,
+    records: [RR],
+    own_dks: [Dnskey],
+) -> (Vec<RR>, ZoneCutLayout) fails { ZonemdError } {
+    let (zone_class, soa_ttl, nsec_ttl) = find_zone_soa_meta(zone_canon,records)?
+    let work: Vec<RR> = []
+    for rr in records {
+        let rt = rr.rtype()
+        let is_apex_md = rt == ZONEMD && canonical_name(rr.name) == zone_canon
+        if rt != RRSIG && rt != NSEC && rt != NSEC3 && rt != NSEC3PARAM && !is_apex_md {
+            work.push(rr.clone())
+        }
+    }
+    append_dnskey_records(mut work,zone_canon,zone_class,soa_ttl,own_dks,[])
+    let _ = normalize_rrset_ttls(mut work)
+    let (cuts, dnames) = collect_zone_cuts(zone_canon,work.view_of())
+    let layout = ZoneCutLayout { zone_canon: zone_canon.clone(), zone_class, soa_ttl, nsec_ttl, cuts, dnames }
+    (work, layout)
+}
+
+priv fn attach_denial_and_sigs(
+    mut work: Vec<RR>,
+    layout: ZoneCutLayout,
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    cfg: ZoneSignConfig,
+) fails { DnssecError, Error } {
+    let denial_rrs = match cfg.denial {
+        .Nsec => generate_nsec_chain(
+            layout.zone_canon,layout.zone_class,layout.nsec_ttl,work.view_of(),layout.cuts.view_of(),layout.dnames.view_of(),
+        )
+        .Nsec3 { iterations, salt, opt_out } => generate_nsec3_chain(
+            layout.zone_canon,layout.zone_class,layout.nsec_ttl,work.view_of(),
+            (layout.cuts.clone(), layout.dnames.clone()),(iterations, salt.clone(), opt_out),
+        )?
+    }
+    for dr in denial_rrs { work.push(dr.clone()) }
+    let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
+    sign_all_zone_rrsets(mut work,layout,zsk_dnskey,zsk_priv,window)?
+}
+
+priv fn maybe_append_signed_zonemd(
+    mut work: Vec<RR>,
+    layout: ZoneCutLayout,
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    cfg: ZoneSignConfig,
+) fails { DnssecError, ZonemdError, Error } {
+    let .Some(hash_alg) = cfg.emit_zonemd else { return }
+    let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
+    let md_rr = compute_zonemd(layout.zone_canon,work.view_of(),ZONEMD_SCHEME_SIMPLE,hash_alg,.Some(layout.soa_ttl))?
+    let md_sig = sign_one_rrset([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_priv,window)?
+    work.push(md_rr)
+    work.push(md_sig)
+}
+
+/// Sign an authoritative zone (`records`) with ZSK (`zsk_dnskey` / `zsk_priv`),
+/// generating canonical `NSEC` or `NSEC3` (+ Opt-Out / ENT) denial chains,
+/// preserving unsigned delegations & glue, supporting RFC 8901 multi-signer
+/// foreign DNSKEYs, and optionally computing + signing an apex RFC 8976 `ZONEMD`.
+pub fn sign_zone(
+    records: [RR],
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    cfg: ZoneSignConfig,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
+    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone()]
+    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
+    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
+    attach_denial_and_sigs(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
+    maybe_append_signed_zonemd(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
+    work
+}
+
+/// Like [[sign_zone]], additionally publishing `ksk_dnskey` and signing the
+/// apex `DNSKEY` RRset with `ksk_priv` as well as `zsk_priv`.
+pub fn sign_zone_with_ksk(
+    records: [RR],
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    ksk_dnskey: Dnskey,
+    ksk_priv: PrivateKey,
+    cfg: ZoneSignConfig,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
+    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone(), ksk_dnskey.clone()]
+    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
+    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
+    let dk_rrset: Vec<RR> = []
+    for rr in work {
+        if rr.rtype() == DNSKEY && canonical_name(rr.name) == layout.zone_canon { dk_rrset.push(rr.clone()) }
+    }
+    let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
+    let ksk_sig = sign_one_rrset(dk_rrset.view_of(),layout.zone_canon,ksk_dnskey,ksk_priv,window)?
+    attach_denial_and_sigs(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
+    work.push(ksk_sig)
+    maybe_append_signed_zonemd(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
+    work
+}

@@ -1,0 +1,239 @@
+namespace dns
+
+// Transport-driven DNSSEC Chain-of-Trust Evaluator (`TrustAnchor -> DS -> DNSKEY -> RRSIG`),
+// layered in `pkg/dns/resolver/` so `pkg/dns/dnssec/` stays completely free of
+// `QueryTransport` / resolver dependencies.
+
+priv enum ChildCutStep {
+    SignedChild(Vec<Ds>),
+    SameZone,
+    Abort(ValidationStatus),
+}
+
+priv fn fetch_validation_msg(qname: str, qtype: u16) -> Result<Msg, ValidationStatus> needs { QueryTransport } {
+    let q = Msg.query(1,qname,qtype)
+    // RFC 6840 section 5.9: set CD=1 and DO=1 on upstream validation queries.
+    q.flags = q.flags | CD
+    q.set_edns(4096,true)
+    match try QueryTransport.exchange(q) {
+        .Ok(m) => .Ok(m)
+        .Err(_) => .Err(.Bogus { ede: EDE_NETWORK_ERROR, reason: "failed to fetch DNSSEC chain record" })
+    }
+}
+
+priv fn split_type_and_rrsigs(records: [RR], want_type: u16, want_owner: str) -> (Vec<RR>, Vec<RR>) {
+    let rrs: Vec<RR> = []
+    let sigs: Vec<RR> = []
+    for rr in records {
+        if canonical_name(rr.name) != want_owner { continue }
+        if rr.rtype() == want_type { rrs.push(rr.clone()) }
+        if rr.data is .Rrsig(s) && s.type_covered == want_type { sigs.push(rr.clone()) }
+    }
+    (rrs, sigs)
+}
+
+priv fn zone_cuts_from_anchor_to_target(anchor_zone: str, target_zone: str) -> Vec<str> {
+    let a_lc = count_label(anchor_zone)
+    let t_lc = count_label(target_zone)
+    let steps: Vec<str> = [anchor_zone.clone()]
+    let lc = a_lc + 1
+    while lc <= t_lc {
+        steps.push(suffix_with_last_n_labels(target_zone,lc))
+        lc += 1
+    }
+    steps
+}
+
+priv fn nsec3_proves_unsigned_cut(child_canon: str, parent_zone: str, nsec3s: [RR], max_iter: u16) -> Option<ValidationStatus> {
+    if nsec3_exceeds_iter_cap(nsec3s,max_iter) {
+        return .Some(.Insecure { ede: .Some(EDE_UNSUPPORTED_NSEC3_ITERATIONS), reason: "NSEC3 iterations exceed cap" })
+    }
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && rr.nsec3_match_checked(child_canon,max_iter) == .Some(true) {
+            if n.types.contains(NS) && !n.types.contains(DS) && !n.types.contains(SOA) {
+                return .Some(.Insecure { ede: .None, reason: "provably unsigned NSEC3 delegation" })
+            }
+        }
+    }
+    if find_nsec3_closest_encloser(child_canon,parent_zone,nsec3s,max_iter) is .Some((_, _, cov)) {
+        if (cov.flags & 1) != 0 {
+            return .Some(.Insecure { ede: .None, reason: "provably unsigned NSEC3 Opt-Out delegation" })
+        }
+    }
+    .None
+}
+
+priv fn verify_delegation_without_ds(
+    parent_zone: str,
+    child_zone: str,
+    authority: [RR],
+    parent_keys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ChildCutStep {
+    let (nsecs, nsec3s) = match extract_authenticated_denials(authority,parent_zone,parent_keys,ctx) {
+        .Ok(pair) => pair
+        .Err(st) => return .Abort(st)
+    }
+    if verify_nsec_ds_absence(child_zone,nsecs.view_of()) {
+        return .Abort(.Insecure { ede: .None, reason: "provably unsigned NSEC delegation" })
+    }
+    let max_iter = ctx.1.max_nsec3_iterations
+    if !nsec3s.is_empty() {
+        let c_canon = canonical_name(child_zone)
+        if nsec3_proves_unsigned_cut(c_canon,parent_zone,nsec3s.view_of(),max_iter) is .Some(st) {
+            return .Abort(st)
+        }
+    }
+    let same_zone_nsec = verify_nsec_nodata(child_zone,DS,nsecs.view_of())
+    let same_zone_n3 = !nsec3s.is_empty() && verify_nsec3_nodata(child_zone,DS,parent_zone,nsec3s.view_of(),max_iter) == .Secure
+    if same_zone_nsec || same_zone_n3 { return .SameZone }
+    .Abort(.Bogus { ede: EDE_NSEC_MISSING, reason: "unauthenticated DS absence at zone cut" })
+}
+
+priv fn ds_rrs_to_values(ds_rrs: [RR]) -> Vec<Ds> {
+    let out: Vec<Ds> = []
+    for rr in ds_rrs { if rr.data is .Ds(d) { out.push(d.clone()) } }
+    out
+}
+
+priv fn step_parent_to_child_ds(
+    parent_zone: str,
+    child_zone: str,
+    parent_keys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ChildCutStep needs { QueryTransport } {
+    let ds_msg = match fetch_validation_msg(child_zone,DS) {
+        .Ok(m) => m
+        .Err(st) => return .Abort(st)
+    }
+    let (ds_rrs, ds_sigs) = split_type_and_rrsigs(ds_msg.answer.view_of(),DS,child_zone)
+    if ds_rrs.is_empty() {
+        return verify_delegation_without_ds(parent_zone,child_zone,ds_msg.authority.view_of(),parent_keys,ctx)
+    }
+    match verify_rrset_signatures(ds_rrs.view_of(),ds_sigs.view_of(),parent_zone,parent_keys,ctx) {
+        .Ok(_) => .SignedChild(ds_rrs_to_values(ds_rrs.view_of()))
+        .Err((ede, why)) => .Abort(sig_err_to_status(ede,why))
+    }
+}
+
+priv fn find_signer_zone_in_msg(response: Msg, fallback_zone: str) -> str {
+    for rr in response.answer {
+        if rr.data is .Rrsig(s) { return canonical_name(s.signer_name) }
+    }
+    for rr in response.authority {
+        if rr.data is .Rrsig(s) { return canonical_name(s.signer_name) }
+    }
+    fallback_zone.clone()
+}
+
+priv fn fetch_and_validate_zone_keys(
+    zone: str,
+    ds_list: [Ds],
+    ctx: (u32, ValidatorPolicy),
+) -> Result<Vec<RR>, ValidationStatus> needs { QueryTransport } {
+    let dk_msg = match fetch_validation_msg(zone,DNSKEY) {
+        .Ok(m) => m
+        .Err(st) => return .Err(st)
+    }
+    let (dk_rrs, dk_sigs) = split_type_and_rrsigs(dk_msg.answer.view_of(),DNSKEY,zone)
+    let dk_st = validate_dnskey_rrset(zone,dk_rrs.view_of(),dk_sigs.view_of(),ds_list,ctx)
+    if dk_st != .Secure { return .Err(dk_st) }
+    .Ok(dk_rrs)
+}
+
+priv fn advance_one_chain_step(
+    cur_zone: str,
+    cur_keys: [RR],
+    candidate: str,
+    ctx: (u32, ValidatorPolicy),
+) -> Result<Option<(str, Vec<RR>)>, ValidationStatus> needs { QueryTransport } {
+    match step_parent_to_child_ds(cur_zone,candidate,cur_keys,ctx) {
+        .SameZone => .Ok(.None)
+        .Abort(st) => .Err(st)
+        .SignedChild(next_ds) => match fetch_and_validate_zone_keys(candidate,next_ds.view_of(),ctx) {
+            .Ok(next_keys) => .Ok(.Some((candidate.clone(), next_keys)))
+            .Err(st) => .Err(st)
+        }
+    }
+}
+
+priv fn walk_chain_to_zone(
+    zones: [str],
+    initial_ds: Vec<Ds>,
+    ctx: (u32, ValidatorPolicy),
+) -> Result<(str, Vec<RR>), ValidationStatus> needs { QueryTransport } {
+    let cur_zone = zones[0].clone()
+    let cur_keys = match fetch_and_validate_zone_keys(cur_zone,initial_ds.view_of(),ctx) {
+        .Ok(k) => k
+        .Err(st) => return .Err(st)
+    }
+    for i in 1..zones.len() {
+        match advance_one_chain_step(cur_zone,cur_keys.view_of(),zones[i],ctx) {
+            .Ok(.Some((nz, nk))) => { cur_zone = nz; cur_keys = nk }
+            .Ok(.None) => ()
+            .Err(st) => return .Err(st)
+        }
+    }
+    .Ok((cur_zone, cur_keys))
+}
+
+priv fn apply_sentinel_override(
+    q: Question,
+    qname: str,
+    store: TrustAnchorStore,
+    now_epoch: u64,
+    msg_st: ValidationStatus,
+) -> ValidationStatus {
+    if msg_st != .Secure { return msg_st.clone() }
+    if evaluate_root_key_sentinel(qname,q.qtype,store.root_key_tags(now_epoch).view_of()) == .ForceServfail {
+        return .Bogus { ede: EDE_OTHER, reason: "RFC 8509 Root Key Sentinel synthetic SERVFAIL" }
+    }
+    .Secure
+}
+
+priv fn resolve_chain_anchor_and_cuts(
+    qname: str,
+    response: Msg,
+    store: TrustAnchorStore,
+    now_epoch: u64,
+) -> Result<(str, Vec<str>), ValidationStatus> {
+    if store.active_nta_for(qname,now_epoch) is .Some(nta_z) {
+        return .Err(.Insecure { ede: .None, reason: "covered by negative trust anchor $nta_z" })
+    }
+    let .Some(anchor_zone) = store.closest_anchor_zone(qname,now_epoch) else {
+        return .Err(.Indeterminate { ede: EDE_DNSSEC_INDETERMINATE, reason: "no trust anchor above query" })
+    }
+    let target_zone = find_signer_zone_in_msg(response,qname.clone())
+    if !is_sub_domain(anchor_zone,target_zone) || !is_sub_domain(target_zone,qname) {
+        return .Err(.Bogus { ede: EDE_DNSSEC_BOGUS, reason: "RRSIG signer out of bailiwick" })
+    }
+    let cuts = zone_cuts_from_anchor_to_target(anchor_zone.clone(),target_zone)
+    .Ok((anchor_zone, cuts))
+}
+
+/// Walk the DNSSEC chain of trust from `store` down to `response`'s signing
+/// zone over `QueryTransport` (`TrustAnchor -> DS -> DNSKEY -> RRSIG/NSEC/NSEC3`),
+/// enforcing RFC 7646 NTAs, RFC 8509 Root Key Sentinel, and RFC 6840 §5.2 downgrade rules.
+pub fn validate_chain_with_transport(
+    request: Msg,
+    response: Msg,
+    store: TrustAnchorStore,
+    now_epoch: u64,
+    policy: ValidatorPolicy = ValidatorPolicy {},
+) -> ValidationStatus needs { QueryTransport } {
+    if request.question.is_empty() { return .Bogus { ede: EDE_OTHER, reason: "missing question" } }
+    let q = request.question[0]
+    let qname = canonical_name(q.name)
+    let (anchor_zone, zones) = match resolve_chain_anchor_and_cuts(qname,response,store,now_epoch) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    let ctx = ((now_epoch & 0xffffffff).to_u32(), policy)
+    match walk_chain_to_zone(zones.view_of(),store.anchors_for_zone(anchor_zone,now_epoch),ctx) {
+        .Err(st) => st
+        .Ok((auth_zone, cur_keys)) => {
+            let msg_st = validate_zone_response(request,response,auth_zone,cur_keys.view_of(),ctx)
+            apply_sentinel_override(q,qname,store,now_epoch,msg_st)
+        }
+    }
+}

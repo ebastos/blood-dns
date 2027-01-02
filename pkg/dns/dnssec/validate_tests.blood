@@ -1,0 +1,149 @@
+namespace dns
+
+priv fn v_extract_keys_and_type(signed_zone: [RR], owner: str, rtype: u16) -> (Vec<RR>, Vec<RR>, Vec<RR>) {
+    let dks: Vec<RR> = []
+    let rrs: Vec<RR> = []
+    let sigs: Vec<RR> = []
+    let want = canonical_name(owner)
+    for rr in signed_zone {
+        if rr.rtype() == DNSKEY { dks.push(rr.clone()) }
+        if canonical_name(rr.name) == want && rr.rtype() == rtype { rrs.push(rr.clone()) }
+        if canonical_name(rr.name) == want && rr.data is .Rrsig(s) && s.type_covered == rtype {
+            sigs.push(rr.clone())
+        }
+    }
+    (dks, rrs, sigs)
+}
+
+test "RFC 1982 RRSIG wrap-around time window (EDE 7 / EDE 8), DS agility, and unknown algorithm Insecure downgrade" {
+    let sig = Rrsig {
+        type_covered: A,
+        algorithm: ED25519,
+        labels: 2,
+        orig_ttl: 300,
+        inception: 0xfffffff0,
+        expiration: 0x00000020,
+        key_tag: 1,
+        signer_name: "example.",
+        signature: [],
+    }
+    assert sig.validity_period_rfc1982(0xfffffff8) == .Ok(())
+    assert sig.validity_period_rfc1982(0x00000010) == .Ok(())
+    assert sig.validity_period_rfc1982(0xffffff00) == .Err(EDE_SIGNATURE_NOT_YET_VALID)
+    assert sig.validity_period_rfc1982(0x00000050) == .Err(EDE_SIGNATURE_EXPIRED)
+
+    let unknown_alg_ds = Ds { key_tag: 100, algorithm: 200, digest_type: SHA256, digest: [1, 2, 3, 4] }
+    let st_alg = validate_dnskey_rrset("example.",[],[],[unknown_alg_ds],(1700000000, ValidatorPolicy.default()))
+    assert st_alg is .Insecure { ede: .Some(EDE_UNSUPPORTED_DNSKEY_ALGORITHM), .. }
+
+    let unknown_dig_ds = Ds { key_tag: 100, algorithm: ED25519, digest_type: 99, digest: [1, 2, 3, 4] }
+    let st_dig = validate_dnskey_rrset("example.",[],[],[unknown_dig_ds],(1700000000, ValidatorPolicy.default()))
+    assert st_dig is .Insecure { ede: .Some(EDE_UNSUPPORTED_DS_DIGEST_TYPE), .. }
+}
+
+test "End-to-end NSEC, NSEC3, wildcard, RFC 9824 compact denial, RFC 9276 iteration cap, and CD/AD response rules" {
+    let zone_src = """
+example.       3600 IN SOA ns1.example. admin.example. 1 1800 900 604800 300
+example.       3600 IN NS  ns1.example.
+ns1.example.   3600 IN A   192.0.2.1
+www.example.   600  IN A   192.0.2.10
+*.wild.example. 600 IN TXT "wildcard-ok"
+"""
+    let raw = parse_zone_records(zone_src,"example.")?
+    let (zsk, zsk_p) = make_test_ksk(0x71,ZONE)
+    let (ksk, ksk_p) = make_test_ksk(0x72,ZONE | SEP)
+    defer zsk_p.wipe()
+    defer ksk_p.wipe()
+
+    let now: u32 = 1700010000
+    let signed = sign_zone_with_ksk(raw.view_of(),zsk.clone(),zsk_p,ksk.clone(),ksk_p,ZoneSignConfig {
+        zone: "example.", inception: now, expiration: now + 86400, denial: .Nsec,
+    })?
+    let (dks, www_rrs, www_sigs) = v_extract_keys_and_type(signed.view_of(),"www.example.",A)
+
+    let ksk_rr = RR { name: "example.", class: IN, ttl: 3600, data: .Dnskey(ksk) }
+    let ds_rr = ksk_rr.to_ds(SHA256) ?? fail Error.InvalidRecord
+    let ds = match ds_rr.data { .Ds(d) => d, _ => fail Error.InvalidRecord }
+    let (_, _, dk_sigs) = v_extract_keys_and_type(signed.view_of(),"example.",DNSKEY)
+    let ctx = (now, ValidatorPolicy.default())
+    assert validate_dnskey_rrset("example.",dks.view_of(),dk_sigs.view_of(),[ds],ctx) == .Secure
+
+    let q_www = Msg.query(10,"www.example.",A)
+    q_www.set_edns(1232,true)
+    let resp_www = Msg.reply(q_www,NOERROR)
+    for r in www_rrs { resp_www.answer.push(r.clone()) }
+    for s in www_sigs { resp_www.answer.push(s.clone()) }
+    assert validate_zone_response(q_www,resp_www,"example.",dks.view_of(),ctx) == .Secure
+    let ad_resp = apply_validation_to_response(q_www,resp_www,.Secure)
+    assert (ad_resp.flags & AD) != 0
+
+    let expired_st = validate_zone_response(q_www,resp_www,"example.",dks.view_of(),(now + 200000, ValidatorPolicy.default()))
+    assert expired_st is .Bogus { ede: EDE_SIGNATURE_EXPIRED, .. }
+    let sf_resp = apply_validation_to_response(q_www,resp_www,expired_st.clone())
+    let edes = sf_resp.extended_errors()
+    assert sf_resp.rcode() == SERVFAIL && !edes.is_empty() && edes[0].0 == EDE_SIGNATURE_EXPIRED
+    let q_cd = q_www.clone()
+    q_cd.flags = q_cd.flags | CD
+    let cd_resp = apply_validation_to_response(q_cd,resp_www,expired_st)
+    assert cd_resp.rcode() == NOERROR && (cd_resp.flags & AD) == 0
+
+    let q_nx = Msg.query(11,"zzz.example.",A)
+    let resp_nx = Msg.reply(q_nx,NXDOMAIN)
+    for rr in signed {
+        if rr.rtype() == NSEC || (rr.data is .Rrsig(s) && s.type_covered == NSEC) {
+            resp_nx.authority.push(rr.clone())
+        }
+    }
+    assert validate_zone_response(q_nx,resp_nx,"example.",dks.view_of(),ctx) == .Secure
+
+    let compact_nsec = synthesize_compact_denial_nsec("ghost.example.",[])?
+    let compact_sig = RR {
+        name: "ghost.example.", class: IN, ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: NSEC, algorithm: ED25519, labels: 2, orig_ttl: 300,
+            expiration: now + 3600, inception: now - 60, key_tag: zsk.key_tag(),
+            signer_name: "example.", signature: [],
+        }),
+    }
+    compact_sig.sign(zsk_p,[compact_nsec.clone()])?
+    let q_ghost = Msg.query(12,"ghost.example.",A)
+    let resp_ghost = Msg.reply(q_ghost,NOERROR)
+    resp_ghost.authority.push(compact_nsec)
+    resp_ghost.authority.push(compact_sig)
+    assert validate_zone_response(q_ghost,resp_ghost,"example.",dks.view_of(),ctx) == .Secure
+
+    let (z3, z3_p) = make_test_ksk(0x73,ZONE)
+    defer z3_p.wipe()
+    let signed_n3 = sign_zone(raw.view_of(),z3,z3_p,ZoneSignConfig {
+        zone: "example.", inception: now, expiration: now + 86400,
+        denial: .Nsec3 { iterations: 50, salt: [0xab, 0xcd], opt_out: false },
+    })?
+    let (dks3, _, _) = v_extract_keys_and_type(signed_n3.view_of(),"example.",DNSKEY)
+    let resp_n3 = Msg.reply(q_nx,NXDOMAIN)
+    for rr in signed_n3 {
+        if rr.rtype() == NSEC3 || (rr.data is .Rrsig(s) && s.type_covered == NSEC3) {
+            resp_n3.authority.push(rr.clone())
+        }
+    }
+    assert validate_zone_response(q_nx,resp_n3,"example.",dks3.view_of(),(now, ValidatorPolicy { max_nsec3_iterations: 100 })) == .Secure
+    let capped_st = validate_zone_response(q_nx,resp_n3,"example.",dks3.view_of(),(now, ValidatorPolicy { max_nsec3_iterations: 10 }))
+    assert capped_st is .Insecure { ede: .Some(EDE_UNSUPPORTED_NSEC3_ITERATIONS), .. }
+}
+
+test "RFC 8078 CDS/CDNSKEY DELETE, RFC 9615 _dsboot signal QNAME, and RFC 9975 parental consistency" {
+    assert is_cds_delete(Ds { key_tag: 0, algorithm: 0, digest_type: 0, digest: [0] })
+    assert is_cdnskey_delete(Dnskey { flags: 0, protocol: 3, algorithm: 0, public_key: [0] })
+    assert dsboot_signal_qname("example.co.uk.","ns1.provider.net.")? == "_dsboot.example.co.uk._signal.ns1.provider.net."
+
+    let cds_a = RR { name: "child.example.", class: IN, ttl: 3600, data: .Cds(Ds { key_tag: 123, algorithm: ED25519, digest_type: SHA256, digest: [9, 9, 9, 9] }) }
+    let cds_b = RR { name: "child.example.", class: IN, ttl: 3600, data: .Cds(Ds { key_tag: 456, algorithm: ED25519, digest_type: SHA256, digest: [8, 8, 8, 8] }) }
+    let q = Msg.query(1,"child.example.",CDS)
+    let m1 = Msg.reply(q,NOERROR)
+    m1.answer.push(cds_a.clone())
+    let m2 = Msg.reply(q,NOERROR)
+    m2.answer.push(cds_a)
+    assert check_parental_rrset_consistency([m1.clone(), m2],CDS).is_ok()
+    let m3 = Msg.reply(q,NOERROR)
+    m3.answer.push(cds_b)
+    assert check_parental_rrset_consistency([m1, m3],CDS).is_err()
+}

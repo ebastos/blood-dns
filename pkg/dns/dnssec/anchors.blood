@@ -1,0 +1,563 @@
+namespace dns
+
+// DNSSEC Trust Anchor Management:
+// - IANA Root KSK-2017 (20326) & KSK-2024 (38696) & RFC 9718 root-anchors.xml
+// - RFC 7646 Negative Trust Anchors (NTAs)
+// - RFC 8509 Root Key Sentinel (`root-key-sentinel-is-ta-<id>` / `not-ta-<id>`)
+// - RFC 5011 Automated Updates of DNSSEC Trust Anchors (with JSON persistence)
+// - RFC 7583 DNSSEC Key Rollover Timing calculators
+
+pub const IANA_ROOT_KSK_2017_TAG: u16 = 20326
+pub const IANA_ROOT_KSK_2017_HEX: str = "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+pub const IANA_ROOT_KSK_2024_TAG: u16 = 38696
+pub const IANA_ROOT_KSK_2024_HEX: str = "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"
+/// 2024-07-18T00:00:00Z in UNIX epoch seconds (`validFrom` of KSK-2024 in IANA `root-anchors.xml`).
+pub const IANA_ROOT_KSK_2024_VALID_FROM: u64 = 1721260800
+
+/// RFC 5011 section 2.4.1 standard add hold-down time (30 days = 2,592,000 s).
+pub const RFC5011_ADD_HOLD_DOWN_SECS: u64 = 2592000
+
+/// One configured DNSSEC trust anchor (DS digest + optional RFC 9718 validity window).
+@derive(Eq)
+pub struct TrustAnchor {
+    pub zone: str,
+    pub ds: Ds,
+    pub valid_from: Option<u64> = .None,
+    pub valid_until: Option<u64> = .None,
+}
+
+pub fn TrustAnchor.is_active_at(ta: TrustAnchor, now_epoch: u64) -> bool {
+    if ta.valid_from is .Some(lo) && now_epoch < lo { return false }
+    if ta.valid_until is .Some(hi) && now_epoch >= hi { return false }
+    true
+}
+
+/// Built-in IANA DNSSEC Root Trust Anchors (KSK-2017 `20326` and KSK-2024 `38696`).
+pub fn iana_root_trust_anchors() -> Vec<TrustAnchor> {
+    let d2017 = (try std.enc.hex_decode_vec(IANA_ROOT_KSK_2017_HEX)).ok() ?? []
+    let d2024 = (try std.enc.hex_decode_vec(IANA_ROOT_KSK_2024_HEX)).ok() ?? []
+    [
+        TrustAnchor {
+            zone: ".",
+            ds: Ds { key_tag: IANA_ROOT_KSK_2017_TAG, algorithm: RSASHA256, digest_type: SHA256, digest: d2017 },
+            valid_from: .Some(1486003200),
+            valid_until: .None,
+        },
+        TrustAnchor {
+            zone: ".",
+            ds: Ds { key_tag: IANA_ROOT_KSK_2024_TAG, algorithm: RSASHA256, digest_type: SHA256, digest: d2024 },
+            valid_from: .Some(IANA_ROOT_KSK_2024_VALID_FROM),
+            valid_until: .None,
+        },
+    ]
+}
+
+/// An RFC 7646 Negative Trust Anchor ("treat `zone` and below as insecure until `expires_at`").
+@derive(Eq)
+pub struct NegativeTrustAnchor {
+    pub zone: str,
+    pub expires_at: u64,
+    pub reason: str = "",
+}
+
+/// Collection of positive DNSSEC Trust Anchors and RFC 7646 Negative Trust Anchors.
+pub struct TrustAnchorStore {
+    pub anchors: Vec<TrustAnchor> = [],
+    pub ntas: Vec<NegativeTrustAnchor> = [],
+}
+
+pub fn TrustAnchorStore.new() -> TrustAnchorStore {
+    TrustAnchorStore {}
+}
+
+pub fn TrustAnchorStore.with_iana_root() -> TrustAnchorStore {
+    TrustAnchorStore { anchors: iana_root_trust_anchors(), ntas: [] }
+}
+
+pub fn TrustAnchorStore.add_ds(
+    mut s: TrustAnchorStore,
+    zone: str,
+    ds: Ds,
+    valid_from: Option<u64> = .None,
+    valid_until: Option<u64> = .None,
+) fails { Error } {
+    let z = canonical_name(normalize_name(zone)?)
+    s.anchors.push(TrustAnchor { zone: z, ds: ds.clone(), valid_from, valid_until })
+}
+
+pub fn TrustAnchorStore.add_dnskey(mut s: TrustAnchorStore, zone: str, key: Dnskey) fails { Error } {
+    let z = canonical_name(normalize_name(zone)?)
+    let rr = RR { name: z.clone(), class: IN, ttl: 0, data: .Dnskey(key.clone()) }
+    let ds_rr = rr.to_ds(SHA256) ?? fail .InvalidRecord
+    if ds_rr.data is .Ds(ds) { s.anchors.push(TrustAnchor { zone: z, ds }) }
+}
+
+pub fn TrustAnchorStore.add_nta(mut s: TrustAnchorStore, zone: str, expires_at: u64, reason: str = "") fails { Error } {
+    let z = canonical_name(normalize_name(zone)?)
+    s.ntas.push(NegativeTrustAnchor { zone: z, expires_at, reason: reason.clone() })
+}
+
+/// If `name` falls at or below an unexpired RFC 7646 Negative Trust Anchor at
+/// `now_epoch`, returns the matching NTA's zone name.
+pub fn TrustAnchorStore.active_nta_for(s: TrustAnchorStore, name: str, now_epoch: u64) -> Option<str> {
+    let target = canonical_name(name)
+    for nta in s.ntas {
+        if now_epoch < nta.expires_at && is_sub_domain(nta.zone,target) {
+            return .Some(nta.zone.clone())
+        }
+    }
+    .None
+}
+
+/// Active DS trust anchors configured for `zone` at `now_epoch`.
+pub fn TrustAnchorStore.anchors_for_zone(s: TrustAnchorStore, zone: str, now_epoch: u64) -> Vec<Ds> {
+    let want = canonical_name(zone)
+    let out: Vec<Ds> = []
+    for ta in s.anchors {
+        if ta.zone == want && ta.is_active_at(now_epoch) { out.push(ta.ds.clone()) }
+    }
+    out
+}
+
+/// Deepest ancestor zone of `name` that has at least one active trust anchor.
+pub fn TrustAnchorStore.closest_anchor_zone(s: TrustAnchorStore, name: str, now_epoch: u64) -> Option<str> {
+    let target = canonical_name(name)
+    let best: Option<str> = .None
+    let best_labels: u64 = 0
+    for ta in s.anchors {
+        if !ta.is_active_at(now_epoch) || !is_sub_domain(ta.zone,target) { continue }
+        let lc = count_label(ta.zone)
+        if best.is_none() || lc > best_labels {
+            best = .Some(ta.zone.clone())
+            best_labels = lc
+        }
+    }
+    best
+}
+
+/// Key tags of all active root (`.`) trust anchors at `now_epoch` (used for
+/// RFC 8145 `edns-key-tag` and RFC 8509 Root Key Sentinel).
+pub fn TrustAnchorStore.root_key_tags(s: TrustAnchorStore, now_epoch: u64) -> Vec<u16> {
+    let tags: Vec<u16> = []
+    for ds in s.anchors_for_zone(".",now_epoch) {
+        if !tags.contains(ds.key_tag) { tags.push(ds.key_tag) }
+    }
+    tags
+}
+
+/// Load `DS` and `DNSKEY` records from master-file zone text into `s`.
+pub fn TrustAnchorStore.load_zone_text(mut s: TrustAnchorStore, text: str, origin: str = ".") -> u64 fails { ParseError, Error } {
+    let rrs = parse_zone_records(text,origin)?
+    let added: u64 = 0
+    for rr in rrs {
+        match rr.data {
+            .Ds(ds) | .Ta(ds) => {
+                s.add_ds(rr.name,ds)?
+                added += 1
+            }
+            .Dnskey(k) if (k.flags & ZONE) != 0 => {
+                s.add_dnskey(rr.name,k)?
+                added += 1
+            }
+            _ => ()
+        }
+    }
+    added
+}
+
+// --- RFC 9718 IANA `root-anchors.xml` Parser ---
+
+priv fn is_xml_tag_boundary(b: u8) -> bool {
+    b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn find_xml_open_tag(src: str, tag_name: str, from_at: u64) -> Option<(u64, u64)> {
+    let needle = "<$tag_name"
+    let pos = from_at
+    while (try src.find_from(needle,pos)) is .Ok(at) {
+        let after = at + needle.len()
+        if after < src.len() && is_xml_tag_boundary(src.byte(after)) {
+            let gt = (try src.find_from(">",after)).ok() ?? return .None
+            return .Some((at, gt))
+        }
+        pos = after
+    }
+    .None
+}
+
+priv fn xml_between(src: str, tag_name: str, from_at: u64) -> Option<(str, u64)> {
+    let (_, gt) = find_xml_open_tag(src,tag_name,from_at) ?? return .None
+    let close_tag = "</$tag_name>"
+    let end_close = (try src.find_from(close_tag,gt + 1)).ok() ?? return .None
+    .Some((src[gt + 1..end_close].trim(), end_close + close_tag.len()))
+}
+
+priv fn xml_header_attr(open_header: str, attr_name: str) -> Option<str> {
+    let needle = "$attr_name=\""
+    let at = (try open_header.find(needle)).ok() ?? return .None
+    let val_start = at + needle.len()
+    let val_end = (try open_header.find_from("\"",val_start)).ok() ?? return .None
+    .Some(open_header[val_start..val_end].clone())
+}
+
+priv fn parse_optional_rfc3339(ts_opt: Option<str>) -> Option<u64> fails { Error } {
+    let .Some(ts) = ts_opt else { return .None }
+    let parsed = std.time.parse_rfc3339(ts) catch { _ => fail .InvalidRecord }
+    if parsed.ns < 0 { return .Some(0) }
+    .Some((parsed.ns / 1000000000).to_u64())
+}
+
+priv fn xml_tag_u64(body: str, tag_name: str, max_val: u64) -> u64 fails { Error } {
+    let (val_str, _) = xml_between(body,tag_name,0) ?? fail .InvalidRecord
+    let v = std.num.parse_u64(val_str) catch { _ => fail .InvalidRecord }
+    if v > max_val { fail .InvalidRecord }
+    v
+}
+
+priv fn parse_one_key_digest_xml(zone: str, header: str, body: str) -> TrustAnchor fails { Error } {
+    let valid_from = parse_optional_rfc3339(xml_header_attr(header,"validFrom"))?
+    let valid_until = parse_optional_rfc3339(xml_header_attr(header,"validUntil"))?
+    let kt = xml_tag_u64(body,"KeyTag",65535)?.to_u16()
+    let alg = xml_tag_u64(body,"Algorithm",255)?.to_u8()
+    let dt = xml_tag_u64(body,"DigestType",255)?.to_u8()
+    let (dig_str, _) = xml_between(body,"Digest",0) ?? fail .InvalidRecord
+    let clean_hex = dig_str.replace(" ","").replace("\n","").replace("\t","")
+    let digest = std.enc.hex_decode_vec(clean_hex) catch { _ => fail .InvalidRecord }
+    TrustAnchor {
+        zone: zone.clone(),
+        ds: Ds { key_tag: kt, algorithm: alg, digest_type: dt, digest },
+        valid_from,
+        valid_until,
+    }
+}
+
+/// Parse an RFC 9718 `root-anchors.xml` document and add every `<KeyDigest>`
+/// entry (with `validFrom` and `validUntil` timestamps) into `s`.
+pub fn TrustAnchorStore.load_root_anchors_xml(mut s: TrustAnchorStore, xml: str) -> u64 fails { Error } {
+    let (raw_zone, _) = xml_between(xml,"Zone",0) ?? (".", 0u64)
+    let zone = canonical_name(normalize_name(if raw_zone.is_empty() { "." } else { raw_zone })?)
+    let pos: u64 = 0
+    let count: u64 = 0
+    while find_xml_open_tag(xml,"KeyDigest",pos) is .Some((kd_at, gt)) {
+        let close = (try xml.find_from("</KeyDigest>",gt + 1)).ok() ?? fail .InvalidRecord
+        let ta = parse_one_key_digest_xml(zone,xml[kd_at..gt + 1],xml[gt + 1..close])?
+        s.anchors.push(ta)
+        count += 1
+        pos = close + 12
+    }
+    if count == 0 { fail .InvalidRecord }
+    count
+}
+
+// --- RFC 8509 Root Key Sentinel for DNSSEC ---
+
+/// Resolver action mandated by RFC 8509 section 2.2 on a validating query.
+@derive(Copy, Eq, Show)
+pub enum SentinelDecision {
+    /// Query is not an RFC 8509 Root Key Sentinel probe; process normally.
+    NotSentinel,
+    /// Sentinel assertion matches active root trust anchors; return validated answer.
+    AllowAnswer,
+    /// Sentinel assertion contradicts active root trust anchors; return `SERVFAIL` (unauthenticated/synthetic denial).
+    ForceServfail,
+}
+
+priv fn parse_five_digit_key_tag(digits_str: str) -> Option<u16> {
+    if digits_str.len() != 5 { return .None }
+    let b: [u8] = digits_str
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+    }
+    let val = (try std.num.parse_u64(digits_str)).ok() ?? return .None
+    if val > 65535 { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn has_u16_tag(tags: [u16], want: u16) -> bool {
+    for t in tags { if t == want { return true } }
+    false
+}
+
+priv fn parse_sentinel_label(left: str) -> Option<(bool, u16)> {
+    let is_ta = "root-key-sentinel-is-ta-"
+    if left.starts_with(is_ta) {
+        let tag = parse_five_digit_key_tag(left[is_ta.len()..left.len()]) ?? return .None
+        return .Some((true, tag))
+    }
+    let not_ta = "root-key-sentinel-not-ta-"
+    if left.starts_with(not_ta) {
+        let tag = parse_five_digit_key_tag(left[not_ta.len()..left.len()]) ?? return .None
+        return .Some((false, tag))
+    }
+    .None
+}
+
+/// Evaluate an incoming `(qname, qtype)` against RFC 8509 Root Key Sentinel
+/// rules given `active_root_tags` (for validated `A`/`AAAA` responses!).
+pub fn evaluate_root_key_sentinel(qname: str, qtype: u16, active_root_tags: [u16]) -> SentinelDecision {
+    if qtype != A && qtype != AAAA { return .NotSentinel }
+    let parts = split_domain_name(qname)
+    if parts.len() < 2 { return .NotSentinel }
+    let left = std.text.ascii_lower_str(parts[0])
+    let .Some((want_present, tag)) = parse_sentinel_label(left) else { return .NotSentinel }
+    let trusted = has_u16_tag(active_root_tags,tag)
+    if trusted == want_present { .AllowAnswer } else { .ForceServfail }
+}
+
+// --- RFC 5011 Automated Trust Anchor Rollover State Machine ---
+
+/// RFC 5011 section 2.1 trust anchor lifecycle state.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Rfc5011State {
+    AddPend,
+    Valid,
+    Missing,
+    Revoked,
+}
+
+/// Persisted state of one tracked SEP DNSKEY in [[Rfc5011Tracker]].
+@derive(Eq, std.Json)
+pub struct Rfc5011Entry {
+    pub flags: u16,
+    pub protocol: u8,
+    pub algorithm: u8,
+    pub public_key_b64: str,
+    pub state: Rfc5011State,
+    pub state_since: u64,
+    pub last_seen: u64,
+}
+
+pub fn Rfc5011Entry.to_dnskey(e: Rfc5011Entry) -> Option<Dnskey> {
+    let pk = (try std.enc.base64_decode_vec(std.bytes.of_str(e.public_key_b64).view_of(),.Standard)).ok() ?? return .None
+    .Some(Dnskey { flags: e.flags, protocol: e.protocol, algorithm: e.algorithm, public_key: pk })
+}
+
+/// RFC 5011 trust-anchor state machine for a single trust point (`zone`),
+/// serializable to JSON across restarts.
+@derive(Eq, std.Json)
+pub struct Rfc5011Tracker {
+    pub zone: str,
+    pub add_hold_down_secs: u64 = RFC5011_ADD_HOLD_DOWN_SECS,
+    pub entries: Vec<Rfc5011Entry> = [],
+}
+
+pub fn Rfc5011Tracker.new(zone: str, initial_valid_keys: [Dnskey], now_epoch: u64) -> Rfc5011Tracker {
+    let z = canonical_name(zone)
+    let entries: Vec<Rfc5011Entry> = []
+    for k in initial_valid_keys {
+        entries.push(Rfc5011Entry {
+            flags: k.flags & (0xffff ^ REVOKE),
+            protocol: k.protocol,
+            algorithm: k.algorithm,
+            public_key_b64: std.enc.base64_str(k.public_key.view_of(),.Standard),
+            state: .Valid,
+            state_since: now_epoch,
+            last_seen: now_epoch,
+        })
+    }
+    Rfc5011Tracker { zone: z, entries }
+}
+
+pub fn Rfc5011Tracker.to_json(t: Rfc5011Tracker) -> str {
+    std.json.encode(t)
+}
+
+pub fn Rfc5011Tracker.from_json(s: str) -> Rfc5011Tracker fails { Error } {
+    std.json.decode<Rfc5011Tracker>(s) catch { _ => fail .InvalidRecord }
+}
+
+/// Currently trusted `Valid` DNSKEYs in `t`.
+pub fn Rfc5011Tracker.valid_dnskeys(t: Rfc5011Tracker) -> Vec<Dnskey> {
+    let out: Vec<Dnskey> = []
+    for e in t.entries {
+        if e.state == .Valid && e.to_dnskey() is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+priv fn rrset_signed_by_key(zone: str, key: Dnskey, dnskey_rrs: [RR], rrsig_rrs: [RR], now_u32: u32) -> bool {
+    let key_rr = RR { name: zone.clone(), class: IN, ttl: 0, data: .Dnskey(key.clone()) }
+    let vec_keys = dnskey_rrs.to_vec()
+    for sig_rr in rrsig_rrs {
+        if sig_rr.data is .Rrsig(s) {
+            if serial_le(s.inception,now_u32) && serial_le(now_u32,s.expiration) {
+                let ok: Option<()> = try sig_rr.verify(key_rr,vec_keys)
+                if ok.is_some() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn tracker_authenticates_rrset(t: Rfc5011Tracker, dnskey_rrs: [RR], rrsig_rrs: [RR], now_u32: u32) -> bool {
+    for k in t.valid_dnskeys() {
+        if rrset_signed_by_key(t.zone,k,dnskey_rrs,rrsig_rrs,now_u32) { return true }
+    }
+    false
+}
+
+priv fn find_entry_by_pubkey(entries: [Rfc5011Entry], alg: u8, b64: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].algorithm == alg && entries[i].public_key_b64 == b64 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mark_entry_revoked(mut entry: Rfc5011Entry, flags: u16, now_epoch: u64) {
+    if entry.state == .Valid || entry.state == .Missing {
+        entry.state = .Revoked
+        entry.flags = flags
+        entry.state_since = now_epoch
+        entry.last_seen = now_epoch
+    }
+}
+
+priv fn apply_revocations(mut t: Rfc5011Tracker, dnskey_rrs: [RR], rrsig_rrs: [RR], now_epoch: u64) {
+    let now_u32 = (now_epoch & 0xffffffff).to_u32()
+    for rr in dnskey_rrs {
+        let .Dnskey(k) = rr.data else { continue }
+        if (k.flags & REVOKE) == 0 || (k.flags & SEP) == 0 { continue }
+        if !rrset_signed_by_key(t.zone,k,dnskey_rrs,rrsig_rrs,now_u32) { continue }
+        let b64 = std.enc.base64_str(k.public_key.view_of(),.Standard)
+        if find_entry_by_pubkey(t.entries.view_of(),k.algorithm,b64) is .Some(idx) {
+            mark_entry_revoked(mut t.entries[idx],k.flags,now_epoch)
+        }
+    }
+}
+
+priv fn upsert_one_sep_key(mut t: Rfc5011Tracker, k: Dnskey, b64: str, now_epoch: u64) {
+    match find_entry_by_pubkey(t.entries.view_of(),k.algorithm,b64.clone()) {
+        .Some(idx) => {
+            t.entries[idx].last_seen = now_epoch
+            let ready = t.entries[idx].state == .AddPend && now_epoch >= t.entries[idx].state_since + t.add_hold_down_secs
+            if t.entries[idx].state == .Missing || ready {
+                t.entries[idx].state = .Valid
+                t.entries[idx].state_since = now_epoch
+            }
+        }
+        .None => t.entries.push(Rfc5011Entry {
+            flags: k.flags, protocol: k.protocol, algorithm: k.algorithm, public_key_b64: b64.clone(),
+            state: .AddPend, state_since: now_epoch, last_seen: now_epoch,
+        })
+    }
+}
+
+priv fn seen_has_pubkey(seen_b64: [(u8, str)], alg: u8, b64: str) -> bool {
+    for s in seen_b64 {
+        if s.0 == alg && s.1 == b64 { return true }
+    }
+    false
+}
+
+priv fn step_unseen_entry(e: Rfc5011Entry, present: bool, now_epoch: u64) -> Option<Rfc5011Entry> {
+    if present || e.state == .Revoked { return .Some(e.clone()) }
+    if e.state == .Valid {
+        let m = e.clone()
+        m.state = .Missing
+        m.state_since = now_epoch
+        return .Some(m)
+    }
+    if e.state == .Missing { return .Some(e.clone()) }
+    .None
+}
+
+priv fn prune_unseen_entries(mut t: Rfc5011Tracker, seen_b64: [(u8, str)], now_epoch: u64) {
+    let kept: Vec<Rfc5011Entry> = []
+    for e in t.entries {
+        let present = seen_has_pubkey(seen_b64,e.algorithm,e.public_key_b64)
+        if step_unseen_entry(e,present,now_epoch) is .Some(next_e) { kept.push(next_e) }
+    }
+    t.entries = kept
+}
+
+priv fn apply_present_and_missing(mut t: Rfc5011Tracker, dnskey_rrs: [RR], now_epoch: u64) {
+    let seen_b64: Vec<(u8, str)> = []
+    for rr in dnskey_rrs {
+        let .Dnskey(k) = rr.data else { continue }
+        if (k.flags & ZONE) == 0 || (k.flags & SEP) == 0 || (k.flags & REVOKE) != 0 { continue }
+        let b64 = std.enc.base64_str(k.public_key.view_of(),.Standard)
+        seen_b64.push((k.algorithm, b64.clone()))
+        upsert_one_sep_key(mut t,k,b64,now_epoch)
+    }
+    prune_unseen_entries(mut t,seen_b64.view_of(),now_epoch)
+}
+
+/// Process a `DNSKEY` response (`dnskey_rrs` + `rrsig_rrs`) at `now_epoch` per
+/// RFC 5011: requires a valid signature from at least one currently `Valid`
+/// trust anchor before updating hold-down (`AddPend` -> `Valid`), `Missing`,
+/// or self-signed `Revoked` states. Returns `true` if the RRset authenticated.
+pub fn Rfc5011Tracker.process_dnskey_response(
+    mut t: Rfc5011Tracker,
+    dnskey_rrs: [RR],
+    rrsig_rrs: [RR],
+    now_epoch: u64,
+) -> bool {
+    if dnskey_rrs.is_empty() { return false }
+    for rr in dnskey_rrs {
+        if canonical_name(rr.name) != t.zone || rr.rtype() != DNSKEY { return false }
+    }
+    let now_u32 = (now_epoch & 0xffffffff).to_u32()
+    if !tracker_authenticates_rrset(t,dnskey_rrs,rrsig_rrs,now_u32) { return false }
+    apply_revocations(mut t,dnskey_rrs,rrsig_rrs,now_epoch)
+    apply_present_and_missing(mut t,dnskey_rrs,now_epoch)
+    true
+}
+
+/// RFC 5011 section 2.3 active refresh query interval in seconds.
+pub fn rfc5011_refresh_interval_secs(dnskey_ttl: u32, rrsig_expiration: u32, now_epoch: u32) -> u64 {
+    let half_ttl = std.num.max(3600u64,dnskey_ttl.to_u64() / 2)
+    let rem_exp: u64 = if serial_gt(rrsig_expiration,now_epoch) {
+        rrsig_expiration.wrapping_sub(now_epoch).to_u64()
+    } else {
+        120
+    }
+    std.num.min(half_ttl,std.num.max(60u64,rem_exp / 2))
+}
+
+// --- RFC 7583 DNSSEC Key Rollover Timing ---
+
+/// Zone TTL and propagation parameters for RFC 7583 key rollover scheduling.
+@derive(Copy, Eq)
+pub struct KeyTimingParams {
+    pub dnskey_ttl: u64 = 3600,
+    pub ds_ttl: u64 = 86400,
+    pub max_zone_ttl: u64 = 86400,
+    pub propagation_delay: u64 = 300,
+    pub publish_safety: u64 = 3600,
+    pub retire_safety: u64 = 3600,
+}
+
+/// Computed timestamps (`publish`, `activate`, `inactivate`, `remove`) for a key rollover.
+@derive(Copy, Eq, Show)
+pub struct KeyRolloverSchedule {
+    pub new_publish: u64,
+    pub new_activate: u64,
+    pub old_inactivate: u64,
+    pub old_remove: u64,
+}
+
+/// RFC 7583 section 3.2.1 ZSK Pre-Publication rollover schedule starting at `start_epoch`.
+pub fn zsk_prepublish_schedule(start_epoch: u64, p: KeyTimingParams) -> KeyRolloverSchedule {
+    let i_pub = p.dnskey_ttl + p.propagation_delay + p.publish_safety
+    let i_ret = p.max_zone_ttl + p.propagation_delay + p.retire_safety
+    let activate = start_epoch + i_pub
+    KeyRolloverSchedule {
+        new_publish: start_epoch,
+        new_activate: activate,
+        old_inactivate: activate,
+        old_remove: activate + i_ret,
+    }
+}
+
+/// RFC 7583 section 3.3.2 KSK Double-DS / Double-Signature rollover schedule starting at `start_epoch`.
+pub fn ksk_double_ds_schedule(start_epoch: u64, p: KeyTimingParams) -> KeyRolloverSchedule {
+    let i_pub = p.dnskey_ttl + p.propagation_delay + p.publish_safety
+    let i_ret = p.ds_ttl + p.propagation_delay + p.retire_safety
+    let activate = start_epoch + i_pub
+    KeyRolloverSchedule {
+        new_publish: start_epoch,
+        new_activate: activate,
+        old_inactivate: activate + i_ret,
+        old_remove: activate + i_ret + p.dnskey_ttl + p.propagation_delay,
+    }
+}

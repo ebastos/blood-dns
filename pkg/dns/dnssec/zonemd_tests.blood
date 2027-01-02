@@ -1,0 +1,83 @@
+namespace dns
+
+test "RFC 8976 Appendix A.1 official SIMPLE SHA-384 ZONEMD vector and SHA-512" {
+    let zone_txt = """
+example.      86400  IN  SOA     ns1.example. admin.example. 2018031900 1800 900 604800 86400
+example.      86400  IN  NS      ns1.example.
+example.      86400  IN  NS      ns2.example.
+example.      86400  IN  ZONEMD  2018031900 1 1 c68090d90a7aed716bc459f9340e3d7c1370d4d24b7e2fc3a1ddc0b9a87153b9a9713b3c9ae5cc27777f98b8e730044c
+ns1.example.  3600   IN  A       203.0.113.63
+ns2.example.  3600   IN  AAAA    2001:db8::63
+"""
+    let rrs = parse_zone_records(zone_txt,"example.")?
+    let verified = verify_zonemd("example.",rrs.view_of())?
+    let want_hex = "c68090d90a7aed716bc459f9340e3d7c1370d4d24b7e2fc3a1ddc0b9a87153b9a9713b3c9ae5cc27777f98b8e730044c"
+    match verified.data {
+        .Zonemd { digest, serial, scheme, hash } => {
+            assert serial == 2018031900 && scheme == 1 && hash == 1
+            assert std.enc.hex_str(digest.view_of()) == want_hex
+        }
+        _ => assert false
+    }
+
+    // Computing fresh over shuffled records gives the exact RFC 8976 digest.
+    let shuffled = rrs.clone()
+    shuffled.reverse()
+    let computed = compute_zonemd("example.",shuffled.view_of())?
+    assert computed == verified
+
+    // SHA-512 round-trip and tamper detection.
+    let md512 = compute_zonemd("example.",rrs[0..3],ZONEMD_SCHEME_SIMPLE,ZONEMD_HASH_ALG_SHA512)?
+    let with512 = rrs[0..3].to_vec()
+    with512.push(md512)
+    let _ = verify_zonemd("example.",with512.view_of())?
+    with512.push(rrs[4].clone())
+    assert (try verify_zonemd("example.",with512.view_of())) == .Err(ZonemdError.DigestMismatch)
+}
+
+test "RFC 6840 section 5.1 canonical_rfc6840 RRSIG signer lowercasing and ZONEMD rejections" {
+    let sig_rr = RR {
+        name: "Sub.Example.ORG.",
+        class: IN,
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: ED25519,
+            labels: 3,
+            orig_ttl: 300,
+            expiration: 2000,
+            inception: 1000,
+            key_tag: 1234,
+            signer_name: "Example.ORG.",
+            signature: [1, 2, 3, 4],
+        }),
+    }
+    let canon_sig = sig_rr.canonical_rfc6840()
+    assert canon_sig.name == "sub.example.org."
+    match canon_sig.data {
+        .Rrsig(s) => assert s.signer_name == "example.org."
+        _ => assert false
+    }
+
+    // NSEC.next MUST NOT be lowercased under RFC 6840 section 5.1.
+    let nsec_rr = RR {
+        name: "Alpha.Example.ORG.",
+        class: IN,
+        ttl: 300,
+        data: .Nsec { next: "Beta.Example.ORG.", types: [A, RRSIG, NSEC] },
+    }
+    let canon_nsec = nsec_rr.canonical_rfc6840()
+    assert canon_nsec.name == "alpha.example.org."
+    match canon_nsec.data {
+        .Nsec { next, .. } => assert next == "Beta.Example.ORG."
+        _ => assert false
+    }
+
+    // Out-of-zone and duplicate RR rejection in compute_zonemd.
+    let base = parse_zone_records("example. 3600 IN SOA ns1.example. admin.example. 1 1800 900 604800 86400\n","example.")?
+    let dup: Vec<RR> = [base[0].clone(), base[0].clone()]
+    assert (try compute_zonemd("example.",dup.view_of())) is .Err(ZonemdError.DuplicateRecord { .. })
+    let ooz_rr = parse_zone_records("other.net. 60 IN A 192.0.2.1\n",".")?[0].clone()
+    let ooz: Vec<RR> = [base[0].clone(), ooz_rr]
+    assert (try compute_zonemd("example.",ooz.view_of())) is .Err(ZonemdError.OutOfZone { .. })
+}

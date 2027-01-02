@@ -1,0 +1,114 @@
+namespace dns
+
+test "Authoritative sign_zone with NSEC, NSEC3 Opt-Out + ENTs, delegation exclusion, multi-signer, and signed ZONEMD" {
+    let zone_src = """
+example.          3600 IN SOA ns1.example. admin.example. 2027010201 1800 900 604800 300
+example.          3600 IN NS  ns1.example.
+ns1.example.      3600 IN A   192.0.2.53
+www.example.      1800 IN A   192.0.2.80
+a.b.ent.example.  1800 IN TXT "deep leaf under empty non-terminals"
+sub.example.      3600 IN NS  ns1.sub.example.
+ns1.sub.example.  3600 IN A   198.51.100.1
+"""
+    let raw = parse_zone_records(zone_src,"example.")?
+    let (zsk, zsk_p) = make_test_ksk(0x31,ZONE)
+    let (ksk, ksk_p) = make_test_ksk(0x42,ZONE | SEP)
+    let (foreign_zsk, foreign_p) = make_test_ksk(0x53,ZONE)
+    defer zsk_p.wipe()
+    defer ksk_p.wipe()
+    defer foreign_p.wipe()
+
+    // 1. Sign with NSEC + ZONEMD + RFC 8901 foreign DNSKEY.
+    let cfg_nsec = ZoneSignConfig {
+        zone: "example.",
+        inception: 1700003600,
+        expiration: 1700090000,
+        denial: .Nsec,
+        emit_zonemd: .Some(ZONEMD_HASH_ALG_SHA384),
+        additional_dnskeys: [foreign_zsk],
+    }
+    let signed_nsec = sign_zone_with_ksk(raw.view_of(),zsk,zsk_p,ksk,ksk_p,cfg_nsec)?
+    // ZONEMD over the entire signed zone must verify!
+    let _ = verify_zonemd("example.",signed_nsec.view_of())?
+    // Delegation NS (`sub.example.`) and glue (`ns1.sub.example.`) MUST NOT have RRSIGs!
+    for rr in signed_nsec {
+        if rr.data is .Rrsig(s) {
+            assert !(canonical_name(rr.name) == "sub.example." && s.type_covered == NS)
+            assert canonical_name(rr.name) != "ns1.sub.example."
+        }
+    }
+    // Foreign DNSKEY must be present in apex DNSKEY RRset (3 DNSKEYs total: ZSK, KSK, foreign ZSK).
+    let dk_count: u64 = 0
+    for rr in signed_nsec { if rr.rtype() == DNSKEY { dk_count += 1 } }
+    assert dk_count == 3
+
+    // 2. Sign with NSEC3 + Opt-Out (includes ENT NSEC3s for `ent.example.` and `b.ent.example.`, skips unsigned `sub.example.`).
+    let (zsk2, zsk_p2) = make_test_ksk(0x61,ZONE)
+    defer zsk_p2.wipe()
+    let cfg_nsec3 = ZoneSignConfig {
+        zone: "example.",
+        inception: 1700003600,
+        expiration: 1700090000,
+        denial: .Nsec3 { iterations: 0, salt: [], opt_out: true },
+        emit_zonemd: .Some(ZONEMD_HASH_ALG_SHA512),
+    }
+    let signed_nsec3 = sign_zone(raw.view_of(),zsk2,zsk_p2,cfg_nsec3)?
+    let _ = verify_zonemd("example.",signed_nsec3.view_of())?
+    let has_ent_nsec3 = false
+    let has_sub_nsec3 = false
+    for rr in signed_nsec3 {
+        if rr.rtype() == NSEC3 {
+            if rr.nsec3_match("ent.example.") { has_ent_nsec3 = true }
+            if rr.nsec3_match("sub.example.") { has_sub_nsec3 = true }
+        }
+    }
+    assert has_ent_nsec3 && !has_sub_nsec3
+}
+
+test "RFC 4868 truncated TSIG, BADTRUNC check, and RFC 9824 online compact denial NSEC synthesis" {
+    let secret = TsigKey.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])?
+    defer secret.wipe()
+
+    let q = Msg.query(99,"example.org.",A)
+    q.set_tsig("tsig-key.example.org.",HMAC_SHA256_128,300,1700000000)
+    let (wire, mac) = provide { dns.TsigProvider.HmacRfc8945(secret) } {
+        q.tsig_generate_with([],false,1700000000)?
+    }
+    assert mac.len() == 16
+    let verified_tsig = provide { dns.TsigProvider.HmacRfc8945(secret) } {
+        tsig_verify_with(wire.view_of(),[],false,1700000010)?
+    }
+    assert check_tsig_truncation_policy(verified_tsig) == .Ok(())
+
+    // A 6-octet MAC violates the RFC 8945 10-octet minimum -> BADTRUNC (22).
+    let short_tsig = RR {
+        name: "tsig-key.example.org.",
+        class: ANY,
+        ttl: 0,
+        data: .Tsig(Tsig {
+            algorithm: HMAC_SHA256,
+            time_signed: 1700000000,
+            fudge: 300,
+            mac: [1, 2, 3, 4, 5, 6],
+            orig_id: 99,
+            error: 0,
+            other: [],
+        }),
+    }
+    assert check_tsig_truncation_policy(short_tsig) == .Err(BADTRUNC)
+
+    // RFC 9824 compact denial NSEC synthesis.
+    let nx_nsec = synthesize_compact_denial_nsec("missing.example.org.",[])?
+    match nx_nsec.data {
+        .Nsec { next, types } => {
+            assert next == "\\000.missing.example.org."
+            assert types == [RRSIG, NSEC, NXNAME]
+        }
+        _ => assert false
+    }
+    let nodata_nsec = synthesize_compact_denial_nsec("www.example.org.",[A])?
+    match nodata_nsec.data {
+        .Nsec { types, .. } => assert types == [A, RRSIG, NSEC]
+        _ => assert false
+    }
+}

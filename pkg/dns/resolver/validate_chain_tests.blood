@@ -1,0 +1,104 @@
+namespace dns
+
+priv layer ChainTestTransport(answers: Vec<(str, u16, Msg)>): QueryTransport {
+    fn exchange(query: Msg) -> Msg fails { TransportError } {
+        let q = query.question[0]
+        let qn = canonical_name(q.name)
+        for (name, qt, m) in answers {
+            if name == qn && qt == q.qtype {
+                let r = m.clone()
+                r.id = query.id
+                return r
+            }
+        }
+        fail .Timeout
+    }
+}
+
+test "Full chain-of-trust validation (root -> child DS -> child DNSKEY -> RRSIG) and provably unsigned delegation" {
+    let now: u32 = 1700010000
+    let (root_k, root_p) = make_test_ksk(0x81,ZONE | SEP)
+    let (child_k, child_p) = make_test_ksk(0x82,ZONE | SEP)
+    defer root_p.wipe()
+    defer child_p.wipe()
+
+    let child_raw = parse_zone_records(
+        "child. 3600 IN SOA ns1.child. admin.child. 1 1800 900 604800 300\nchild. 3600 IN NS ns1.child.\nns1.child. 3600 IN A 192.0.2.9\napp.child. 600 IN A 192.0.2.44\n",
+        "child.",
+    )?
+    let child_signed = sign_zone(child_raw.view_of(),child_k.clone(),child_p,ZoneSignConfig {
+        zone: "child.", inception: now, expiration: now + 86400, denial: .Nsec,
+    })?
+    let child_k_rr = RR { name: "child.", class: IN, ttl: 3600, data: .Dnskey(child_k) }
+    let child_ds = child_k_rr.to_ds(SHA256) ?? fail Error.InvalidRecord
+
+    let root_raw = parse_zone_records(
+        ". 3600 IN SOA a.root. admin.root. 1 1800 900 604800 300\n. 3600 IN NS a.root.\na.root. 3600 IN A 192.0.2.1\nchild. 3600 IN NS ns1.child.\nunsigned. 3600 IN NS ns1.unsigned.\n",
+        ".",
+    )?
+    root_raw.push(child_ds)
+    let root_signed = sign_zone(root_raw.view_of(),root_k.clone(),root_p,ZoneSignConfig {
+        zone: ".", inception: now, expiration: now + 86400, denial: .Nsec,
+    })?
+
+    let store = TrustAnchorStore.new()
+    store.add_dnskey(".",root_k)?
+
+    let (root_dks, _, root_dk_sigs) = v_extract_keys_and_type(root_signed.view_of(),".",DNSKEY)
+    let m_root_dk = Msg.reply(Msg.query(1,".",DNSKEY),NOERROR)
+    for r in root_dks { m_root_dk.answer.push(r.clone()) }
+    for s in root_dk_sigs { m_root_dk.answer.push(s.clone()) }
+
+    let (_, ds_rrs, ds_sigs) = v_extract_keys_and_type(root_signed.view_of(),"child.",DS)
+    let m_child_ds = Msg.reply(Msg.query(1,"child.",DS),NOERROR)
+    for r in ds_rrs { m_child_ds.answer.push(r.clone()) }
+    for s in ds_sigs { m_child_ds.answer.push(s.clone()) }
+
+    let (child_dks, _, child_dk_sigs) = v_extract_keys_and_type(child_signed.view_of(),"child.",DNSKEY)
+    let m_child_dk = Msg.reply(Msg.query(1,"child.",DNSKEY),NOERROR)
+    for r in child_dks { m_child_dk.answer.push(r.clone()) }
+    for s in child_dk_sigs { m_child_dk.answer.push(s.clone()) }
+
+    let m_unsigned_ds = Msg.reply(Msg.query(1,"unsigned.",DS),NOERROR)
+    for rr in root_signed {
+        if canonical_name(rr.name) == "unsigned." && (rr.rtype() == NSEC || (rr.data is .Rrsig(s) && s.type_covered == NSEC)) {
+            m_unsigned_ds.authority.push(rr.clone())
+        }
+    }
+
+    let m_app_ds = Msg.reply(Msg.query(1,"app.child.",DS),NOERROR)
+    for rr in child_signed {
+        if canonical_name(rr.name) == "app.child." && (rr.rtype() == NSEC || (rr.data is .Rrsig(s) && s.type_covered == NSEC)) {
+            m_app_ds.authority.push(rr.clone())
+        }
+    }
+
+    let table: Vec<(str, u16, Msg)> = [
+        (".", DNSKEY, m_root_dk),
+        ("child.", DS, m_child_ds),
+        ("child.", DNSKEY, m_child_dk),
+        ("app.child.", DS, m_app_ds),
+        ("unsigned.", DS, m_unsigned_ds),
+    ]
+
+    let q_app = Msg.query(55,"app.child.",A)
+    let resp_app = Msg.reply(q_app,NOERROR)
+    let (_, app_rrs, app_sigs) = v_extract_keys_and_type(child_signed.view_of(),"app.child.",A)
+    for r in app_rrs { resp_app.answer.push(r.clone()) }
+    for s in app_sigs { resp_app.answer.push(s.clone()) }
+
+    provide { ChainTestTransport(table) } {
+        assert validate_chain_with_transport(q_app,resp_app,store,now.to_u64()) == .Secure
+
+        let stripped = Msg.reply(q_app,NOERROR)
+        for r in app_rrs { stripped.answer.push(r.clone()) }
+        let st_stripped = validate_chain_with_transport(q_app,stripped,store,now.to_u64())
+        assert st_stripped is .Bogus { ede: EDE_RRSIGS_MISSING, .. }
+
+        let q_uns = Msg.query(56,"www.unsigned.",A)
+        let resp_uns = Msg.reply(q_uns,NOERROR)
+        resp_uns.answer.push(parse_zone_records("www.unsigned. 60 IN A 198.51.100.7\n",".")?[0].clone())
+        let st_uns = validate_chain_with_transport(q_uns,resp_uns,store,now.to_u64())
+        assert st_uns is .Insecure { .. }
+    }
+}

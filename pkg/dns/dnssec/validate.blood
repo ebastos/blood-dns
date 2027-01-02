@@ -1,0 +1,722 @@
+namespace dns
+
+// Complete RFC 4035 / RFC 6840 / RFC 5155 / RFC 9276 / RFC 9824 DNSSEC
+// Validator, CD/AD & EDE Response Filter, and RFC 7344/8078/9615/9975
+// Parental CDS/CDNSKEY/DSBOOT Helpers. Transport-driven chain-of-trust
+// walking lives in `pkg/dns/resolver/validate_chain.blood`.
+
+/// Outcome of DNSSEC validation (RFC 4033 section 5, RFC 4035 section 4.3).
+@derive(Eq, Show)
+pub enum ValidationStatus {
+    /// Cryptographically validated back to an active trust anchor.
+    Secure,
+    /// Provably unsigned delegation, unknown algorithm/digest (RFC 6840 §5.2),
+    /// excess NSEC3 iterations (RFC 9276 §3.2), or active NTA (RFC 7646).
+    Insecure { ede: Option<u16>, reason: str },
+    /// Signature, DS chain, time window, or authenticated denial check failed.
+    Bogus { ede: u16, reason: str },
+    /// No trust anchor configured above the queried name.
+    Indeterminate { ede: u16, reason: str },
+}
+
+/// Configurable policy parameters for DNSSEC validation.
+@derive(Copy, Eq)
+pub struct ValidatorPolicy {
+    pub min_rsa_bits: u64 = 1024,
+    pub max_nsec3_iterations: u16 = 100,
+    pub allow_sha1_signatures: bool = true,
+    pub clock_skew_secs: u32 = 0,
+}
+
+pub fn ValidatorPolicy.default() -> ValidatorPolicy {
+    ValidatorPolicy {}
+}
+
+/// RFC 4034 section 3.1.5 / RFC 1982 wrap-safe 32-bit RRSIG validity check.
+pub fn Rrsig.validity_period_rfc1982(s: Rrsig, now_epoch: u32, skew_secs: u32 = 0) -> Result<(), u16> {
+    if !serial_le(s.inception,s.expiration) { return .Err(EDE_DNSSEC_BOGUS) }
+    let capped_skew = std.num.min(skew_secs,86400u32)
+    let lo = s.inception.wrapping_sub(capped_skew)
+    let hi = s.expiration.wrapping_add(capped_skew)
+    if serial_lt(now_epoch,lo) { return .Err(EDE_SIGNATURE_NOT_YET_VALID) }
+    if serial_gt(now_epoch,hi) { return .Err(EDE_SIGNATURE_EXPIRED) }
+    .Ok(())
+}
+
+/// Whether `policy` supports cryptographic validation for DNSKEY `algorithm`.
+pub fn validator_supports_algorithm(algorithm: u8, policy: ValidatorPolicy) -> bool {
+    match algorithm {
+        ED25519 | ECDSAP256SHA256 | ECDSAP384SHA384 | RSASHA256 | RSASHA512 => true
+        RSASHA1 | RSASHA1NSEC3SHA1 => policy.allow_sha1_signatures
+        _ => false
+    }
+}
+
+/// Whether `digest_type` is a supported DS hash (`SHA1`, `SHA256`, `SHA384`).
+pub fn validator_supports_ds_digest(digest_type: u8) -> bool {
+    digest_type == SHA1 || digest_type == SHA256 || digest_type == SHA384
+}
+
+priv fn prefer_stronger_ds_digests(usable: [Ds]) -> Vec<Ds> {
+    let has_sha2_or_3 = for ds in usable {
+        if ds.digest_type == SHA256 || ds.digest_type == SHA384 { break true }
+    } else {
+        false
+    }
+    if !has_sha2_or_3 { return usable.to_vec() }
+    let out: Vec<Ds> = []
+    for ds in usable {
+        if ds.digest_type != SHA1 { out.push(ds.clone()) }
+    }
+    out
+}
+
+/// Filter `ds_list` per RFC 6840 section 5.2 and RFC 4509 section 3.
+pub fn select_usable_ds_records(ds_list: [Ds], policy: ValidatorPolicy) -> Result<Vec<Ds>, (u16, str)> {
+    let usable: Vec<Ds> = []
+    let saw_supported_digest = false
+    for ds in ds_list {
+        if !validator_supports_ds_digest(ds.digest_type) { continue }
+        saw_supported_digest = true
+        if validator_supports_algorithm(ds.algorithm,policy) { usable.push(ds.clone()) }
+    }
+    if usable.is_empty() {
+        let code = if saw_supported_digest { EDE_UNSUPPORTED_DNSKEY_ALGORITHM } else { EDE_UNSUPPORTED_DS_DIGEST_TYPE }
+        return .Err((code, "no DS record with supported digest and algorithm"))
+    }
+    .Ok(prefer_stronger_ds_digests(usable.view_of()))
+}
+
+priv fn key_passes_policy(k: Dnskey, policy: ValidatorPolicy) -> Result<(), (u16, str)> {
+    if (k.flags & REVOKE) != 0 { return .Err((EDE_DNSSEC_BOGUS, "DNSKEY is revoked")) }
+    if (k.flags & ZONE) == 0 { return .Err((EDE_NO_ZONE_KEY_BIT_SET, "DNSKEY lacks ZONE flag bit")) }
+    if k.protocol != 3 { return .Err((EDE_DNSSEC_BOGUS, "DNSKEY protocol != 3")) }
+    if k.rsa_bits() is .Some(bits) && bits < policy.min_rsa_bits {
+        return .Err((EDE_DNSSEC_BOGUS, "RSA DNSKEY below minimum modulus bits"))
+    }
+    .Ok(())
+}
+
+priv fn try_sig_with_keys(
+    sig_rr: RR,
+    s: Rrsig,
+    rrset: [RR],
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> Result<(), (u16, str)> {
+    if s.validity_period_rfc1982(ctx.0,ctx.1.clock_skew_secs) is .Err(time_ede) {
+        return .Err((time_ede, "RRSIG outside validity period"))
+    }
+    let last_err: (u16, str) = (EDE_DNSKEY_MISSING, "no matching DNSKEY for RRSIG")
+    let vec_rrset = rrset.to_vec()
+    for key_rr in dnskeys {
+        let .Dnskey(k) = key_rr.data else { continue }
+        if k.algorithm != s.algorithm || k.key_tag() != s.key_tag { continue }
+        match key_passes_policy(k,ctx.1) {
+            .Err(pe) => { last_err = pe; continue }
+            .Ok(_) => ()
+        }
+        let ok: Option<()> = try sig_rr.verify(key_rr,vec_rrset)
+        if ok.is_some() { return .Ok(()) }
+        last_err = (EDE_DNSSEC_BOGUS, "cryptographic RRSIG verification failed")
+    }
+    .Err(last_err)
+}
+
+priv fn matching_covering_rrsig(
+    sig_rr: RR,
+    owner_canon: str,
+    rclass: u16,
+    rtype: u16,
+    zone_canon: str,
+) -> Option<Rrsig> {
+    let .Rrsig(s) = sig_rr.data else { return .None }
+    if s.type_covered != rtype || sig_rr.class != rclass { return .None }
+    if canonical_name(sig_rr.name) != owner_canon || canonical_name(s.signer_name) != zone_canon { return .None }
+    .Some(s.clone())
+}
+
+priv fn check_covering_rrsigs(
+    rrset: [RR],
+    rrsigs: [RR],
+    owner_canon: str,
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> Result<Rrsig, (u16, str)> {
+    let owner_labels = count_label(owner_canon)
+    let saw_covering = false
+    let saw_supported = false
+    let best_err: (u16, str) = (EDE_RRSIGS_MISSING, "no RRSIG covering RRset")
+    for sig_rr in rrsigs {
+        let .Some(s) = matching_covering_rrsig(sig_rr,owner_canon,rrset[0].class,rrset[0].rtype(),zone_canon) else { continue }
+        saw_covering = true
+        if s.labels.to_u64() > owner_labels {
+            best_err = (EDE_DNSSEC_BOGUS, "RRSIG labels count exceeds owner labels")
+            continue
+        }
+        if !validator_supports_algorithm(s.algorithm,ctx.1) { continue }
+        saw_supported = true
+        match try_sig_with_keys(sig_rr,s,rrset,dnskeys,ctx) {
+            .Ok(_) => return .Ok(s)
+            .Err(e) => best_err = e
+        }
+    }
+    if saw_covering && !saw_supported {
+        return .Err((EDE_UNSUPPORTED_DNSKEY_ALGORITHM, "all covering RRSIGs use unsupported algorithms"))
+    }
+    .Err(best_err)
+}
+
+/// Verify that `rrset` is validly signed by at least one `RRSIG` in `rrsigs`
+/// under `zone_canon`'s `dnskeys`.
+pub fn verify_rrset_signatures(
+    rrset: [RR],
+    rrsigs: [RR],
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> Result<Rrsig, (u16, str)> {
+    if rrset.is_empty() { return .Err((EDE_DNSSEC_BOGUS, "empty RRset")) }
+    let owner_canon = canonical_name(rrset[0].name)
+    if !is_sub_domain(zone_canon,owner_canon) {
+        return .Err((EDE_DNSSEC_BOGUS, "RRset owner outside signer bailiwick"))
+    }
+    check_covering_rrsigs(rrset,rrsigs,owner_canon,zone_canon,dnskeys,ctx)
+}
+
+priv fn key_matches_any_ds(key_rr: RR, usable_ds: [Ds]) -> bool {
+    for ds in usable_ds {
+        if key_rr.to_ds(ds.digest_type) is .Some(computed_rr) {
+            if computed_rr.data is .Ds(got) && got == ds { return true }
+        }
+    }
+    false
+}
+
+priv fn filter_ds_matched_dnskeys(zone_canon: str, dnskey_rrs: [RR], usable_ds: [Ds]) -> Vec<RR> {
+    let out: Vec<RR> = []
+    for kr in dnskey_rrs {
+        if canonical_name(kr.name) == zone_canon && kr.rtype() == DNSKEY && key_matches_any_ds(kr,usable_ds) {
+            out.push(kr.clone())
+        }
+    }
+    out
+}
+
+priv fn sig_err_to_status(ede: u16, why: str) -> ValidationStatus {
+    if ede == EDE_UNSUPPORTED_DNSKEY_ALGORITHM {
+        .Insecure { ede: .Some(ede), reason: why.clone() }
+    } else {
+        .Bogus { ede, reason: why.clone() }
+    }
+}
+
+priv fn find_anchored_zone_keys(zone: str, dnskey_rrs: [RR], usable_ds: [Ds]) -> Result<Vec<RR>, ValidationStatus> {
+    if dnskey_rrs.is_empty() {
+        return .Err(.Bogus { ede: EDE_DNSKEY_MISSING, reason: "DNSKEY RRset missing" })
+    }
+    let zone_canon = canonical_name(zone)
+    let anchored = filter_ds_matched_dnskeys(zone_canon,dnskey_rrs,usable_ds)
+    if anchored.is_empty() {
+        return .Err(.Bogus { ede: EDE_DNSKEY_MISSING, reason: "no DNSKEY matches DS digest" })
+    }
+    .Ok(anchored)
+}
+
+priv fn resolve_anchored_keys(
+    zone: str,
+    dnskey_rrs: [RR],
+    ds_list: [Ds],
+    policy: ValidatorPolicy,
+) -> Result<Vec<RR>, ValidationStatus> {
+    if ds_list.is_empty() {
+        return .Err(.Insecure { ede: .None, reason: "no DS records" })
+    }
+    match select_usable_ds_records(ds_list,policy) {
+        .Ok(u) => find_anchored_zone_keys(zone,dnskey_rrs,u.view_of())
+        .Err((ede, why)) => .Err(.Insecure { ede: .Some(ede), reason: why })
+    }
+}
+
+/// Authenticate a zone's `DNSKEY` RRset against parent `ds_list` (or trust
+/// anchors) per RFC 4035 section 5.2 and RFC 6840 section 5.2.
+pub fn validate_dnskey_rrset(
+    zone: str,
+    dnskey_rrs: [RR],
+    rrsig_rrs: [RR],
+    ds_list: [Ds],
+    ctx: (u32, ValidatorPolicy),
+) -> ValidationStatus {
+    match resolve_anchored_keys(zone,dnskey_rrs,ds_list,ctx.1) {
+        .Err(st) => st
+        .Ok(anchored_keys) => match verify_rrset_signatures(dnskey_rrs,rrsig_rrs,canonical_name(zone),anchored_keys.view_of(),ctx) {
+            .Ok(_) => .Secure
+            .Err((ede, why)) => sig_err_to_status(ede,why)
+        }
+    }
+}
+
+// --- Authenticated Denial of Existence (NSEC, NSEC3, Wildcard, Compact Denial) ---
+
+priv fn suffix_with_last_n_labels(name_canon: str, n_labels: u64) -> str {
+    if n_labels == 0 { return "." }
+    let parts = split_domain_name(name_canon)
+    if n_labels >= parts.len() { return name_canon.clone() }
+    let start = parts.len() - n_labels
+    let joined = std.text.join(parts.slice(start,parts.len()),".")
+    canonical_name("$joined.")
+}
+
+priv fn encloser_pairs(qname_canon: str, zone_canon: str) -> Vec<(str, str)> {
+    let q_lc = count_label(qname_canon)
+    let z_lc = count_label(zone_canon)
+    let out: Vec<(str, str)> = []
+    if q_lc <= z_lc { return out }
+    let cur_lc = q_lc - 1
+    while cur_lc >= z_lc {
+        let ce = suffix_with_last_n_labels(qname_canon,cur_lc)
+        let nc = suffix_with_last_n_labels(qname_canon,cur_lc + 1)
+        out.push((ce, nc))
+        if cur_lc == 0 { break }
+        cur_lc -= 1
+    }
+    out
+}
+
+priv fn bitmap_has_type(types: [u16], want: u16) -> bool {
+    for t in types { if t == want { return true } }
+    false
+}
+
+priv fn nsec_is_parent_delegation_only(types: [u16]) -> bool {
+    bitmap_has_type(types,NS) && !bitmap_has_type(types,SOA)
+}
+
+priv fn bitmap_allows_nodata(types: [u16], qtype: u16) -> bool {
+    if bitmap_has_type(types,qtype) || bitmap_has_type(types,CNAME) || bitmap_has_type(types,NXNAME) {
+        return false
+    }
+    !(nsec_is_parent_delegation_only(types) && qtype != DS)
+}
+
+/// Verify an RFC 4035 section 5.4 NSEC NODATA proof for `(qname, qtype)`.
+pub fn verify_nsec_nodata(qname: str, qtype: u16, nsecs: [RR]) -> bool {
+    let q_canon = canonical_name(qname)
+    for rr in nsecs {
+        let .Nsec { next, types } = rr.data else { continue }
+        if rr.nsec_match(q_canon) { return bitmap_allows_nodata(types.view_of(),qtype) }
+        if rr.nsec_cover(q_canon) && is_strict_descendant(q_canon,canonical_name(next)) { return true }
+    }
+    false
+}
+
+priv fn nsec_proves_no_wildcard_for_qname(qname_canon: str, zone_canon: str, nsecs: [RR]) -> bool {
+    for (ce, nc) in encloser_pairs(qname_canon,zone_canon) {
+        let nc_covered = for rr in nsecs {
+            if rr.nsec_cover(nc) || rr.nsec_match(ce) { break true }
+        } else {
+            false
+        }
+        if !nc_covered { continue }
+        let wc = "*.$ce"
+        for rr in nsecs {
+            if rr.nsec_cover(wc) { return true }
+        }
+    }
+    false
+}
+
+/// Verify an RFC 4035 section 5.4 NSEC Name Error (`NXDOMAIN`) proof for `qname`.
+pub fn verify_nsec_nxdomain(qname: str, zone: str, nsecs: [RR]) -> bool {
+    let q_canon = canonical_name(qname)
+    let z_canon = canonical_name(zone)
+    let name_covered = for rr in nsecs {
+        if rr.data is .Nsec { next, .. } {
+            if rr.nsec_cover(q_canon) && !is_strict_descendant(q_canon,canonical_name(next)) { break true }
+        }
+    } else {
+        false
+    }
+    name_covered && nsec_proves_no_wildcard_for_qname(q_canon,z_canon,nsecs)
+}
+
+/// Verify an RFC 4035 section 5.3.4 NSEC wildcard expansion proof.
+pub fn verify_nsec_wildcard(qname: str, sig_labels: u8, nsecs: [RR]) -> bool {
+    let q_canon = canonical_name(qname)
+    if sig_labels.to_u64() >= count_label(q_canon) { return true }
+    let next_closer = suffix_with_last_n_labels(q_canon,sig_labels.to_u64() + 1)
+    for rr in nsecs {
+        if rr.nsec_cover(next_closer) { return true }
+    }
+    false
+}
+
+/// Verify an NSEC proof of insecure delegation (`NS` present, `DS` and `SOA` absent).
+pub fn verify_nsec_ds_absence(child_zone: str, nsecs: [RR]) -> bool {
+    let c_canon = canonical_name(child_zone)
+    for rr in nsecs {
+        if rr.data is .Nsec { types, .. } && rr.nsec_match(c_canon) {
+            return types.contains(NS) && !types.contains(DS) && !types.contains(SOA)
+        }
+    }
+    false
+}
+
+/// Verify an RFC 9824 Compact Denial of Existence `NOERROR` response (`NXNAME` in bitmap).
+pub fn verify_compact_denial_nxname(qname: str, nsecs: [RR], nsec3s: [RR], max_iter: u16) -> bool {
+    let q_canon = canonical_name(qname)
+    for rr in nsecs {
+        if rr.data is .Nsec { types, .. } && rr.nsec_match(q_canon) && types.contains(NXNAME) { return true }
+    }
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && rr.nsec3_match_checked(q_canon,max_iter) == .Some(true) && n.types.contains(NXNAME) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nsec3_exceeds_iter_cap(nsec3s: [RR], max_iter: u16) -> bool {
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && n.iterations > max_iter { return true }
+    }
+    false
+}
+
+priv fn nsec3_matches_valid_encloser(ce: str, nsec3s: [RR], max_iter: u16) -> bool {
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && rr.nsec3_match_checked(ce,max_iter) == .Some(true) {
+            if !n.types.contains(DNAME) && !nsec_is_parent_delegation_only(n.types.view_of()) { return true }
+        }
+    }
+    false
+}
+
+priv fn nsec3_covering_record(name: str, nsec3s: [RR], max_iter: u16) -> Option<Nsec3> {
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && rr.nsec3_cover_checked(name,max_iter) == .Some(true) {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_nsec3_closest_encloser(
+    qname_canon: str,
+    zone_canon: str,
+    nsec3s: [RR],
+    max_iter: u16,
+) -> Option<(str, str, Nsec3)> {
+    for (ce, nc) in encloser_pairs(qname_canon,zone_canon) {
+        if !nsec3_matches_valid_encloser(ce,nsec3s,max_iter) { continue }
+        if nsec3_covering_record(nc,nsec3s,max_iter) is .Some(cov) {
+            return .Some((ce.clone(), nc.clone(), cov))
+        }
+    }
+    .None
+}
+
+/// Verify an RFC 5155 section 7.2.2 NSEC3 `NXDOMAIN` proof, enforcing `max_iter` (RFC 9276).
+pub fn verify_nsec3_nxdomain(qname: str, zone: str, nsec3s: [RR], max_iter: u16) -> ValidationStatus {
+    if nsec3_exceeds_iter_cap(nsec3s,max_iter) {
+        return .Insecure { ede: .Some(EDE_UNSUPPORTED_NSEC3_ITERATIONS), reason: "NSEC3 iterations exceed cap" }
+    }
+    let q_canon = canonical_name(qname)
+    let z_canon = canonical_name(zone)
+    let .Some((ce, _, _)) = find_nsec3_closest_encloser(q_canon,z_canon,nsec3s,max_iter) else {
+        return .Bogus { ede: EDE_NSEC_MISSING, reason: "incomplete NSEC3 closest-encloser proof" }
+    }
+    if nsec3_covering_record("*.$ce",nsec3s,max_iter).is_some() { return .Secure }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "missing NSEC3 wildcard cover proof for NXDOMAIN" }
+}
+
+priv fn nsec3_opt_out_ds_status(q_canon: str, zone: str, nsec3s: [RR], max_iter: u16) -> Option<ValidationStatus> {
+    let z_canon = canonical_name(zone)
+    let .Some((_, _, cov)) = find_nsec3_closest_encloser(q_canon,z_canon,nsec3s,max_iter) else { return .None }
+    if (cov.flags & 1) == 0 { return .None }
+    .Some(.Insecure { ede: .None, reason: "NSEC3 Opt-Out unsigned delegation" })
+}
+
+/// Verify an RFC 5155 section 7.2.3–7.2.7 NSEC3 `NODATA` (or Opt-Out `DS` absence) proof.
+pub fn verify_nsec3_nodata(qname: str, qtype: u16, zone: str, nsec3s: [RR], max_iter: u16) -> ValidationStatus {
+    if nsec3_exceeds_iter_cap(nsec3s,max_iter) {
+        return .Insecure { ede: .Some(EDE_UNSUPPORTED_NSEC3_ITERATIONS), reason: "NSEC3 iterations exceed cap" }
+    }
+    let q_canon = canonical_name(qname)
+    for rr in nsec3s {
+        if rr.data is .Nsec3(n) && rr.nsec3_match_checked(q_canon,max_iter) == .Some(true) {
+            if !bitmap_allows_nodata(n.types.view_of(),qtype) {
+                return .Bogus { ede: EDE_DNSSEC_BOGUS, reason: "NSEC3 bitmap contradicts NODATA" }
+            }
+            return .Secure
+        }
+    }
+    if qtype == DS && nsec3_opt_out_ds_status(q_canon,zone,nsec3s,max_iter) is .Some(st) { return st }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "missing NSEC3 NODATA proof" }
+}
+
+/// Verify an RFC 5155 section 7.2.6 NSEC3 wildcard answer proof.
+pub fn verify_nsec3_wildcard(qname: str, sig_labels: u8, nsec3s: [RR], max_iter: u16) -> ValidationStatus {
+    if nsec3_exceeds_iter_cap(nsec3s,max_iter) {
+        return .Insecure { ede: .Some(EDE_UNSUPPORTED_NSEC3_ITERATIONS), reason: "NSEC3 iterations exceed cap" }
+    }
+    let q_canon = canonical_name(qname)
+    if sig_labels.to_u64() >= count_label(q_canon) { return .Secure }
+    let next_closer = suffix_with_last_n_labels(q_canon,sig_labels.to_u64() + 1)
+    if nsec3_covering_record(next_closer,nsec3s,max_iter).is_some() { return .Secure }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "missing NSEC3 next-closer cover for wildcard" }
+}
+
+// --- End-to-End Signed Message Validation ---
+
+priv fn split_data_and_sigs(records: [RR]) -> (Vec<Vec<RR>>, Vec<RR>) {
+    let groups: Vec<Vec<RR>> = []
+    let idx: std.Map<str, u64> = std.Map.new()
+    let sigs: Vec<RR> = []
+    for rr in records {
+        let rt = rr.rtype()
+        if is_meta_type(rt) { continue }
+        if rt == RRSIG {
+            sigs.push(rr.clone())
+            continue
+        }
+        let key = "${canonical_name(rr.name)}|${rr.class}|$rt"
+        match idx.lookup(key.clone()) {
+            .Some(slot) => groups[slot].push(rr.clone())
+            .None => {
+                idx.insert(key,groups.len())
+                groups.push([rr.clone()])
+            }
+        }
+    }
+    (groups, sigs)
+}
+
+priv fn push_denial_group(rt: u16, grp: [RR], mut nsecs: Vec<RR>, mut nsec3s: Vec<RR>) {
+    for rr in grp {
+        if rt == NSEC { nsecs.push(rr.clone()) } else { nsec3s.push(rr.clone()) }
+    }
+}
+
+priv fn extract_authenticated_denials(
+    authority: [RR],
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> Result<(Vec<RR>, Vec<RR>), ValidationStatus> {
+    let (groups, sigs) = split_data_and_sigs(authority)
+    let nsecs: Vec<RR> = []
+    let nsec3s: Vec<RR> = []
+    for grp in groups {
+        let rt = grp[0].rtype()
+        if rt != NSEC && rt != NSEC3 { continue }
+        match verify_rrset_signatures(grp.view_of(),sigs.view_of(),zone_canon,dnskeys,ctx) {
+            .Ok(_) => push_denial_group(rt,grp.view_of(),mut nsecs,mut nsec3s)
+            .Err((ede, why)) => return .Err(sig_err_to_status(ede,why))
+        }
+    }
+    .Ok((nsecs, nsec3s))
+}
+
+priv fn verify_wildcard_if_needed(
+    owner: str,
+    sig_labels: u8,
+    authority: [RR],
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ValidationStatus {
+    if sig_labels.to_u64() >= count_label(owner) { return .Secure }
+    let (nsecs, nsec3s) = match extract_authenticated_denials(authority,zone_canon,dnskeys,ctx) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    if !nsecs.is_empty() && verify_nsec_wildcard(owner,sig_labels,nsecs.view_of()) { return .Secure }
+    if !nsec3s.is_empty() { return verify_nsec3_wildcard(owner,sig_labels,nsec3s.view_of(),ctx.1.max_nsec3_iterations) }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "wildcard RRSIG lacks authenticated closer-match denial" }
+}
+
+priv fn validate_positive_answer(
+    response: Msg,
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ValidationStatus {
+    let (groups, sigs) = split_data_and_sigs(response.answer.view_of())
+    if groups.is_empty() {
+        return .Bogus { ede: EDE_RRSIGS_MISSING, reason: "answer carries only RRSIGs with no data RRset" }
+    }
+    for grp in groups {
+        if !is_sub_domain(zone_canon,canonical_name(grp[0].name)) { continue }
+        match verify_rrset_signatures(grp.view_of(),sigs.view_of(),zone_canon,dnskeys,ctx) {
+            .Ok(rrsig) => {
+                let wc_st = verify_wildcard_if_needed(
+                    grp[0].name,rrsig.labels,response.authority.view_of(),zone_canon,dnskeys,ctx,
+                )
+                if wc_st != .Secure { return wc_st }
+            }
+            .Err((ede, why)) => return sig_err_to_status(ede,why)
+        }
+    }
+    .Secure
+}
+
+priv fn judge_nxdomain_denials(qname: str, zone_canon: str, nsecs: [RR], nsec3s: [RR], max_iter: u16) -> ValidationStatus {
+    if !nsecs.is_empty() && verify_nsec_nxdomain(qname,zone_canon,nsecs) { return .Secure }
+    if !nsec3s.is_empty() { return verify_nsec3_nxdomain(qname,zone_canon,nsec3s,max_iter) }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "NSEC/NSEC3 records do not prove NXDOMAIN" }
+}
+
+priv fn judge_nodata_denials(q: Question, zone_canon: str, nsecs: [RR], nsec3s: [RR], max_iter: u16) -> ValidationStatus {
+    if verify_compact_denial_nxname(q.name,nsecs,nsec3s,max_iter) { return .Secure }
+    if !nsecs.is_empty() && verify_nsec_nodata(q.name,q.qtype,nsecs) { return .Secure }
+    if !nsec3s.is_empty() { return verify_nsec3_nodata(q.name,q.qtype,zone_canon,nsec3s,max_iter) }
+    .Bogus { ede: EDE_NSEC_MISSING, reason: "NSEC/NSEC3 records do not prove NODATA" }
+}
+
+priv fn validate_negative_answer(
+    q: Question,
+    rcode: u16,
+    authority: [RR],
+    zone_canon: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ValidationStatus {
+    let (nsecs, nsec3s) = match extract_authenticated_denials(authority,zone_canon,dnskeys,ctx) {
+        .Ok(pair) => pair
+        .Err(st) => return st
+    }
+    if nsecs.is_empty() && nsec3s.is_empty() {
+        return .Bogus { ede: EDE_NSEC_MISSING, reason: "negative response missing signed NSEC/NSEC3" }
+    }
+    let max_iter = ctx.1.max_nsec3_iterations
+    if rcode == NXDOMAIN {
+        return judge_nxdomain_denials(q.name,zone_canon,nsecs.view_of(),nsec3s.view_of(),max_iter)
+    }
+    judge_nodata_denials(q,zone_canon,nsecs.view_of(),nsec3s.view_of(),max_iter)
+}
+
+/// Validate a signed authoritative/cached DNS `response` to `request` using
+/// `zone`'s authenticated `dnskeys`.
+pub fn validate_zone_response(
+    request: Msg,
+    response: Msg,
+    zone: str,
+    dnskeys: [RR],
+    ctx: (u32, ValidatorPolicy),
+) -> ValidationStatus {
+    if request.question.is_empty() {
+        return .Bogus { ede: EDE_OTHER, reason: "empty question section" }
+    }
+    let zone_canon = canonical_name(zone)
+    let rcode = response.rcode()
+    if !response.answer.is_empty() && rcode == NOERROR {
+        return validate_positive_answer(response,zone_canon,dnskeys,ctx)
+    }
+    if rcode == NOERROR || rcode == NXDOMAIN {
+        return validate_negative_answer(request.question[0],rcode,response.authority.view_of(),zone_canon,dnskeys,ctx)
+    }
+    .Insecure { ede: .None, reason: "non-data rcode" }
+}
+
+priv fn make_bogus_servfail(request: Msg, has_edns: bool, ede: u16, reason: str) -> Msg {
+    let sf = Msg.reply(request,SERVFAIL)
+    if has_edns {
+        sf.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        sf.add_extended_error(ede,reason)
+    }
+    sf
+}
+
+priv fn maybe_attach_ede(mut out: Msg, has_edns: bool, code: Option<u16>, reason: str) {
+    if has_edns && code is .Some(c) { out.add_extended_error(c,reason) }
+}
+
+/// Apply RFC 6840 sections 5.7–5.9 `AD`/`CD` bit semantics and RFC 8914 `EDE`
+/// reporting to `response` given `request` and `status`.
+pub fn apply_validation_to_response(request: Msg, response: Msg, status: ValidationStatus) -> Msg {
+    let out = response.clone()
+    out.flags = out.flags & (0xffff ^ AD)
+    let cd_set = (request.flags & CD) != 0
+    let has_edns = request.opt_index().is_some() || out.opt_index().is_some()
+    match status {
+        .Secure => {
+            if !cd_set && (request.dnssec_ok() || (request.flags & AD) != 0) { out.flags = out.flags | AD }
+        }
+        .Insecure { ede, reason } => maybe_attach_ede(mut out,has_edns,ede,reason)
+        .Indeterminate { ede, reason } => maybe_attach_ede(mut out,has_edns,.Some(ede),reason)
+        .Bogus { ede, reason } => {
+            if !cd_set { return make_bogus_servfail(request,has_edns,ede,reason) }
+            maybe_attach_ede(mut out,has_edns,.Some(ede),reason)
+        }
+    }
+    out
+}
+
+// --- RFC 7344 / 8078 / 9615 / 9975 Parental CDS/CDNSKEY/CSYNC Helpers ---
+
+/// Whether `ds` is an RFC 8078 section 4 `CDS` DELETE signal (`algorithm == 0`).
+pub fn is_cds_delete(ds: Ds) -> bool {
+    ds.algorithm == DELETE_ALG && ds.key_tag == 0 && ds.digest_type == 0 && ds.digest == [0u8]
+}
+
+/// Whether `k` is an RFC 8078 section 4 `CDNSKEY` DELETE signal (`algorithm == 0`).
+pub fn is_cdnskey_delete(k: Dnskey) -> bool {
+    k.algorithm == DELETE_ALG && k.flags == 0 && k.protocol == 3 && k.public_key == [0u8]
+}
+
+/// Build the RFC 9615 section 3.1 authenticated DNSSEC bootstrapping signal
+/// owner name `_dsboot.<child-zone-labels>._signal.<nameserver>`.
+pub fn dsboot_signal_qname(child_zone: str, nameserver: str) -> str fails { Error } {
+    let child = normalize_name(child_zone)?
+    let ns = normalize_name(nameserver)?
+    if child == "." || ns == "." { fail .InvalidName }
+    let child_no_dot = child[0..child.len() - 1]
+    normalize_name("_dsboot.${child_no_dot}._signal.${ns}")?
+}
+
+priv fn collect_typed_rrs(records: [RR], rtype: u16) -> Vec<RR> {
+    let filtered: Vec<RR> = []
+    for rr in records {
+        if rr.rtype() == rtype { filtered.push(rr.clone()) }
+    }
+    filtered
+}
+
+priv fn canonical_rrset_fingerprint(records: [RR], rtype: u16) -> Result<(Vec<u8>, Vec<RR>), str> {
+    if records.is_empty() { return .Err("empty answer section") }
+    let filtered = collect_typed_rrs(records,rtype)
+    if filtered.is_empty() { return .Err("missing target CDS/CDNSKEY/CSYNC RRset") }
+    match try canonical_rrset(filtered.clone(),0,255) {
+        .Ok(bytes) => .Ok((bytes, filtered))
+        .Err(_) => .Err("invalid wire RRset in consistency check")
+    }
+}
+
+priv fn response_rrset_fingerprint(resp: Msg, rtype: u16) -> Result<(Vec<u8>, Vec<RR>), str> {
+    if resp.rcode() != NOERROR { return .Err("nameserver returned non-NOERROR") }
+    canonical_rrset_fingerprint(resp.answer.view_of(),rtype)
+}
+
+priv fn verify_remaining_fingerprints(responses: [Msg], rtype: u16, first_fp: [u8]) -> Option<str> {
+    for i in 1..responses.len() {
+        match response_rrset_fingerprint(responses[i],rtype) {
+            .Ok((fp, _)) => if fp.view_of() != first_fp { return .Some("inconsistent RRsets across child nameservers") }
+            .Err(why) => return .Some(why)
+        }
+    }
+    .None
+}
+
+/// RFC 9975 multi-nameserver consistency check for `CDS`, `CDNSKEY`, or `CSYNC`.
+pub fn check_parental_rrset_consistency(responses: [Msg], rtype: u16) -> Result<Vec<RR>, str> {
+    if responses.is_empty() { return .Err("no authoritative responses provided") }
+    match response_rrset_fingerprint(responses[0],rtype) {
+        .Err(why) => .Err(why)
+        .Ok((first_fp, first_rrset)) => match verify_remaining_fingerprints(responses,rtype,first_fp.view_of()) {
+            .Some(err) => .Err(err)
+            .None => .Ok(first_rrset)
+        }
+    }
+}

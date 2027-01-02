@@ -1,0 +1,242 @@
+namespace dns
+
+// RFC 8976 Message Digest for DNS Zones (ZONEMD, TYPE 63) and RFC 6840 §5.1
+// strict canonical record wire form (lowercasing RRSIG.signer_name while
+// preserving NSEC.next case).
+
+/// Errors returned by [[compute_zonemd]] and [[verify_zonemd]].
+@derive(Eq, Show)
+pub enum ZonemdError {
+    Wire(Error),
+    MissingSoa,
+    SerialMismatch { soa_serial: u32, zonemd_serial: u32 },
+    UnsupportedScheme { scheme: u8 },
+    UnsupportedHash { hash: u8 },
+    DigestLength { hash: u8, len: u64 },
+    OutOfZone { owner: str, zone: str },
+    DuplicateRecord { owner: str, rtype: u16 },
+    NoMatchingZonemd,
+    DigestMismatch,
+}
+
+/// RFC 6840 section 5.1 canonical form of `rr`: applies [[RR.canonical]] and
+/// additionally lowercases `RRSIG.signer_name` (which miekg's `RR.canonical`
+/// leaves untouched), while keeping `NSEC.next` in its original case.
+pub fn RR.canonical_rfc6840(rr: RR) -> RR {
+    let c = rr.canonical()
+    if c.data is .Rrsig(s) {
+        let fixed = s.clone()
+        fixed.signer_name = canonical_name(s.signer_name)
+        c.data = .Rrsig(fixed)
+    }
+    c
+}
+
+/// Pack `rr` in RFC 6840 section 5.1 uncompressed canonical wire form,
+/// returning `(wire_bytes, rdata_offset)`.
+pub fn canonical_wire_rfc6840(rr: RR) -> (Vec<u8>, u64) fails { Error } {
+    let c = rr.canonical_rfc6840()
+    let e = encoder_new(64,false)
+    write_name_plain(mut e.buf,c.name)?
+    let rdata_at = e.buf.len() + 10
+    e.buf.push_u16_be(c.rtype())
+    e.buf.push_u16_be(c.class)
+    e.buf.push_u32_be(c.ttl)
+    let len_at = e.buf.len()
+    e.buf.push_u16_be(0)
+    put_data(mut e,c.data)?
+    let rdlen = checked16(e.buf.len() - len_at - 2)?
+    e.buf.put_u16_be(len_at,rdlen)
+    (std.bytes.Bytes.into_vec(move e.buf), rdata_at)
+}
+
+priv struct ZonemdItem {
+    pub owner: str,
+    pub rtype: u16,
+    pub wire: Vec<u8>,
+    pub rdata_at: u64,
+}
+
+priv fn zonemd_expected_len(hash: u8) -> Option<u64> {
+    match hash {
+        ZONEMD_HASH_ALG_SHA384 => .Some(48)
+        ZONEMD_HASH_ALG_SHA512 => .Some(64)
+        _ => .None
+    }
+}
+
+priv fn zonemd_hash_bytes(hash: u8, data: [u8]) -> Vec<u8> fails { ZonemdError } {
+    match hash {
+        ZONEMD_HASH_ALG_SHA384 => std.crypto.sha384(data)[0..48].to_vec()
+        ZONEMD_HASH_ALG_SHA512 => std.crypto.sha512(data)[0..64].to_vec()
+        _ => fail .UnsupportedHash { hash }
+    }
+}
+
+priv fn find_apex_soa(zone_canon: str, records: [RR]) -> (Soa, u16, u32) fails { ZonemdError } {
+    for rr in records {
+        if canonical_name(rr.name) == zone_canon && rr.data is .Soa(s) {
+            return (s.clone(), rr.class, rr.ttl)
+        }
+    }
+    fail .MissingSoa
+}
+
+// RFC 8976 section 3.3.1: omit apex ZONEMD records and RRSIGs covering apex ZONEMD.
+priv fn omit_from_simple_scheme(zone_canon: str, owner_canon: str, rr: RR) -> bool {
+    if owner_canon != zone_canon { return false }
+    if rr.rtype() == ZONEMD { return true }
+    match rr.data {
+        .Rrsig(s) => s.type_covered == ZONEMD
+        _ => false
+    }
+}
+
+priv fn collect_zonemd_items(zone_canon: str, zone_class: u16, records: [RR]) -> Vec<ZonemdItem> fails { ZonemdError } {
+    let items: Vec<ZonemdItem> = Vec.with_capacity(records.len())
+    for rr in records {
+        let rt = rr.rtype()
+        if is_meta_type(rt) { continue }
+        let norm_owner = normalize_name(rr.name) catch { e => fail .Wire(e) }
+        let owner_canon = canonical_name(norm_owner)
+        if rr.class != zone_class || !is_sub_domain(zone_canon,owner_canon) {
+            fail .OutOfZone { owner: owner_canon, zone: zone_canon.clone() }
+        }
+        if omit_from_simple_scheme(zone_canon,owner_canon,rr) { continue }
+        let (wire, rdata_at) = canonical_wire_rfc6840(rr) catch { e => fail .Wire(e) }
+        items.push(ZonemdItem { owner: owner_canon, rtype: rt, wire, rdata_at })
+    }
+    items
+}
+
+priv fn zonemd_item_cmp(a: ZonemdItem, b: ZonemdItem) -> Ordering {
+    let name_ord = (try canonical_compare(a.owner,b.owner)).ok() ?? a.owner.cmp(b.owner)
+    if name_ord != .Equal { return name_ord }
+    if a.rtype != b.rtype { return a.rtype.cmp(b.rtype) }
+    compare_from(a.wire.view_of(),a.rdata_at,b.wire.view_of(),b.rdata_at)
+}
+
+priv fn hash_sorted_zonemd_items(items: [ZonemdItem], hash: u8) -> Vec<u8> fails { ZonemdError } {
+    let stream = std.bytes.Bytes.with_capacity(items.len() * 64)
+    for i in 0..items.len() {
+        if i > 0 && items[i].wire == items[i - 1].wire {
+            fail .DuplicateRecord { owner: items[i].owner.clone(), rtype: items[i].rtype }
+        }
+        stream.push_bytes(items[i].wire.view_of())
+    }
+    zonemd_hash_bytes(hash,stream.view_of())?
+}
+
+/// Compute an RFC 8976 `ZONEMD` record over `records` for `zone` (defaulting
+/// to Scheme 1 `SIMPLE` and Hash 1 `SHA-384`). Rejects out-of-zone records,
+/// missing apex `SOA`, and duplicate RRs; omits apex `ZONEMD` and `RRSIG(ZONEMD)`.
+pub fn compute_zonemd(
+    zone: str,
+    records: [RR],
+    scheme: u8 = ZONEMD_SCHEME_SIMPLE,
+    hash: u8 = ZONEMD_HASH_ALG_SHA384,
+    ttl: Option<u32> = .None,
+) -> RR fails { ZonemdError } {
+    if scheme != ZONEMD_SCHEME_SIMPLE { fail .UnsupportedScheme { scheme } }
+    let _ = zonemd_expected_len(hash) ?? fail .UnsupportedHash { hash }
+    let norm_zone = normalize_name(zone) catch { e => fail .Wire(e) }
+    let zone_canon = canonical_name(norm_zone)
+    let (soa, soa_class, soa_ttl) = find_apex_soa(zone_canon,records)?
+    let items = collect_zonemd_items(zone_canon,soa_class,records)?
+    items.sort_by({ a, b => zonemd_item_cmp(a,b) })
+    let digest = hash_sorted_zonemd_items(items.view_of(),hash)?
+    RR {
+        name: zone_canon,
+        class: soa_class,
+        ttl: ttl.unwrap_or(soa_ttl),
+        data: .Zonemd { serial: soa.serial, scheme, hash, digest },
+    }
+}
+
+priv fn check_unique_zonemd_pairs(zone_canon: str, apex_mds: [RR]) fails { ZonemdError } {
+    let seen: Vec<(u8, u8)> = []
+    for rr in apex_mds {
+        if rr.data is .Zonemd { scheme, hash, .. } {
+            if seen.contains((scheme, hash)) {
+                fail .DuplicateRecord { owner: zone_canon.clone(), rtype: ZONEMD }
+            }
+            seen.push((scheme, hash))
+        }
+    }
+}
+
+priv fn extract_zonemd_fields(rr: RR) -> Option<(u32, u8, u8, Vec<u8>)> {
+    match rr.data {
+        .Zonemd { serial, scheme, hash, digest } => .Some((serial, scheme, hash, digest.clone()))
+        _ => .None
+    }
+}
+
+priv fn check_zonemd_header(
+    soa_serial: u32,
+    serial: u32,
+    scheme: u8,
+    hash: u8,
+    digest_len: u64,
+) -> Option<Result<(), ZonemdError>> {
+    if digest_len < 12 { return .Some(.Err(.DigestLength { hash, len: digest_len })) }
+    if scheme != ZONEMD_SCHEME_SIMPLE { return .None }
+    let .Some(want_len) = zonemd_expected_len(hash) else { return .None }
+    if digest_len != want_len { return .Some(.Err(.DigestLength { hash, len: digest_len })) }
+    if serial != soa_serial { return .Some(.Err(.SerialMismatch { soa_serial, zonemd_serial: serial })) }
+    .Some(.Ok(()))
+}
+
+priv fn digest_matches_rr(computed: RR, want: [u8]) -> bool {
+    match computed.data {
+        .Zonemd { digest, .. } => std.crypto.ct_eq(digest.view_of(),want)
+        _ => false
+    }
+}
+
+priv fn verify_one_zonemd(
+    zone_canon: str,
+    soa_serial: u32,
+    records: [RR],
+    rr: RR,
+) -> Option<Result<RR, ZonemdError>> {
+    let .Some((serial, scheme, hash, digest)) = extract_zonemd_fields(rr) else { return .None }
+    let .Some(hdr_res) = check_zonemd_header(soa_serial,serial,scheme,hash,digest.len()) else { return .None }
+    if hdr_res is .Err(e) { return .Some(.Err(e)) }
+    match try compute_zonemd(zone_canon,records,scheme,hash,.Some(rr.ttl)) {
+        .Err(e) => .Some(.Err(e))
+        .Ok(computed) => {
+            if digest_matches_rr(computed,digest.view_of()) { .Some(.Ok(rr.clone())) } else { .Some(.Err(.DigestMismatch)) }
+        }
+    }
+}
+
+priv fn collect_apex_zonemds(zone_canon: str, records: [RR]) -> Vec<RR> {
+    let out: Vec<RR> = []
+    for rr in records {
+        if canonical_name(rr.name) == zone_canon && rr.rtype() == ZONEMD { out.push(rr.clone()) }
+    }
+    out
+}
+
+/// Verify the apex `ZONEMD` RRset of `records` for `zone` per RFC 8976 §5.
+/// Ignores unknown `(scheme, hash)` combinations when a supported one is
+/// present, rejects duplicate `(scheme, hash)` pairs, serial mismatches, bad
+/// digest lengths, and mismatched digests, returning the first verified `ZONEMD` RR.
+pub fn verify_zonemd(zone: str, records: [RR]) -> RR fails { ZonemdError } {
+    let norm_zone = normalize_name(zone) catch { e => fail .Wire(e) }
+    let zone_canon = canonical_name(norm_zone)
+    let (soa, _, _) = find_apex_soa(zone_canon,records)?
+    let apex_mds = collect_apex_zonemds(zone_canon,records)
+    if apex_mds.is_empty() { fail .NoMatchingZonemd }
+    check_unique_zonemd_pairs(zone_canon,apex_mds.view_of())?
+    let first_verified: Option<RR> = .None
+    for md in apex_mds {
+        let .Some(res) = verify_one_zonemd(zone_canon,soa.serial,records,md) else { continue }
+        match res {
+            .Ok(ok_rr) => if first_verified.is_none() { first_verified = .Some(ok_rr) }
+            .Err(e) => fail e
+        }
+    }
+    first_verified ?? fail .NoMatchingZonemd
+}

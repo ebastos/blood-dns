@@ -1,0 +1,118 @@
+namespace dns
+
+test "IANA Root Trust Anchors, RFC 9718 root-anchors.xml, NTAs, and RFC 8509 Sentinel" {
+    let store = TrustAnchorStore.with_iana_root()
+    let now_2027: u64 = 1798761600
+    let tags = store.root_key_tags(now_2027)
+    assert tags.contains(20326u16) && tags.contains(38696u16)
+    assert store.closest_anchor_zone("www.example.org.",now_2027) == .Some(".")
+
+    // Before KSK-2024 validFrom (e.g. 2023), only 20326 is active.
+    let tags_2023 = store.root_key_tags(1680000000)
+    assert tags_2023 == [20326u16]
+
+    // RFC 9718 XML parser with validFrom / validUntil attributes.
+    let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<TrustAnchor id="AD42165F-3B1A-4778-8F42-D34A1D41FD93" source="http://data.iana.org/root-anchors/root-anchors.xml">
+<Zone>.</Zone>
+<KeyDigest id="Kjqmt7v" validFrom="2010-07-15T00:00:00+00:00" validUntil="2019-01-11T00:00:00+00:00">
+<KeyTag>19036</KeyTag>
+<Algorithm>8</Algorithm>
+<DigestType>2</DigestType>
+<Digest>49AAC11D7B6F6446702E54A1607371607A1A41855200FD2CE1CDDE32F24E8FB5</Digest>
+</KeyDigest>
+<KeyDigest id="Klajeyz" validFrom="2024-07-18T00:00:00+00:00">
+<KeyTag>38696</KeyTag>
+<Algorithm>8</Algorithm>
+<DigestType>2</DigestType>
+<Digest>683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16</Digest>
+</KeyDigest>
+</TrustAnchor>
+"""
+    let xml_store = TrustAnchorStore.new()
+    assert xml_store.load_root_anchors_xml(xml)? == 2
+    assert xml_store.root_key_tags(now_2027) == [38696u16]
+
+    // RFC 7646 Negative Trust Anchor expiration.
+    xml_store.add_nta("broken.example.",now_2027 + 600,"operator ticket 42")?
+    assert xml_store.active_nta_for("sub.broken.example.",now_2027) == .Some("broken.example.")
+    assert xml_store.active_nta_for("sub.broken.example.",now_2027 + 601).is_none()
+
+    // RFC 8509 Root Key Sentinel probes.
+    assert evaluate_root_key_sentinel("root-key-sentinel-is-ta-38696.example.com.",A,tags.view_of()) == .AllowAnswer
+    assert evaluate_root_key_sentinel("root-key-sentinel-is-ta-19036.example.com.",AAAA,tags.view_of()) == .ForceServfail
+    assert evaluate_root_key_sentinel("root-key-sentinel-not-ta-19036.example.com.",A,tags.view_of()) == .AllowAnswer
+    assert evaluate_root_key_sentinel("root-key-sentinel-not-ta-38696.example.com.",A,tags.view_of()) == .ForceServfail
+    assert evaluate_root_key_sentinel("root-key-sentinel-is-ta-38696.example.com.",TXT,tags.view_of()) == .NotSentinel
+    assert evaluate_root_key_sentinel("www.example.com.",A,tags.view_of()) == .NotSentinel
+}
+
+priv fn make_test_ksk(seed_byte: u8, flags: u16) -> (Dnskey, PrivateKey) {
+    let seed: [u8; 32] = [seed_byte; 32]
+    let priv_k = PrivateKey.from_seed(mut seed)
+    let pub_k = priv_k.public_key()
+    (Dnskey { flags, protocol: 3, algorithm: ED25519, public_key: pub_k }, priv_k)
+}
+
+priv fn sign_test_dnskeys(zone: str, keys: [Dnskey], signer_dk: Dnskey, signer_priv: PrivateKey, now: u32) -> (Vec<RR>, RR) fails { DnssecError, Error } {
+    let rrs: Vec<RR> = []
+    for k in keys { rrs.push(RR { name: zone.clone(), class: IN, ttl: 3600, data: .Dnskey(k.clone()) }) }
+    let sig = RR {
+        name: zone.clone(),
+        class: IN,
+        ttl: 3600,
+        data: .Rrsig(Rrsig {
+            type_covered: DNSKEY,
+            algorithm: ED25519,
+            labels: 1,
+            orig_ttl: 3600,
+            expiration: now + 86400,
+            inception: now - 3600,
+            key_tag: signer_dk.key_tag(),
+            signer_name: zone.clone(),
+            signature: [],
+        }),
+    }
+    sig.sign(signer_priv,rrs.clone())?
+    (rrs, sig)
+}
+
+test "RFC 5011 automated rollover: 30-day add hold-down, JSON persistence, and REVOKE self-signature" {
+    let (k1, p1) = make_test_ksk(0x11,ZONE | SEP)
+    let (k2, p2) = make_test_ksk(0x22,ZONE | SEP)
+    let (k1_rev, p1_rev) = make_test_ksk(0x11,ZONE | SEP | REVOKE)
+    defer p1.wipe()
+    defer p2.wipe()
+    defer p1_rev.wipe()
+
+    let t0: u64 = 1700000000
+    let tracker = Rfc5011Tracker.new("example.",[k1.clone()],t0)
+    assert tracker.valid_dnskeys().len() == 1
+
+    // Step 1: k2 appears alongside k1 (signed by k1) -> enters AddPend (NOT Valid yet).
+    let (rrs1, sig1) = sign_test_dnskeys("example.",[k1.clone(), k2.clone()],k1.clone(),p1,t0.to_u32())?
+    assert tracker.process_dnskey_response(rrs1.view_of(),[sig1],t0 + 60)
+    assert tracker.valid_dnskeys().len() == 1
+
+    // Persist across restart via JSON!
+    let restored = Rfc5011Tracker.from_json(tracker.to_json())?
+
+    // Step 2: after 30 days + 60s, k2 completes hold-down and becomes Valid!
+    let t_after = t0 + 60 + RFC5011_ADD_HOLD_DOWN_SECS
+    let (rrs2, sig2) = sign_test_dnskeys("example.",[k1.clone(), k2.clone()],k1.clone(),p1,t_after.to_u32())?
+    assert restored.process_dnskey_response(rrs2.view_of(),[sig2],t_after)
+    assert restored.valid_dnskeys().len() == 2
+
+    // Step 3: k1 publishes REVOKE bit and self-signs alongside k2's signature -> k1 becomes Revoked!
+    let t_rev = t_after + 3600
+    let (rrs3, sig3_k2) = sign_test_dnskeys("example.",[k1_rev.clone(), k2.clone()],k2.clone(),p2,t_rev.to_u32())?
+    let (_, sig3_rev) = sign_test_dnskeys("example.",[k1_rev.clone(), k2.clone()],k1_rev,p1_rev,t_rev.to_u32())?
+    assert restored.process_dnskey_response(rrs3.view_of(),[sig3_k2, sig3_rev],t_rev)
+    let final_valid = restored.valid_dnskeys()
+    assert final_valid.len() == 1 && final_valid[0].key_tag() == k2.key_tag()
+
+    // RFC 7583 key timing sanity.
+    let sched = zsk_prepublish_schedule(t0,KeyTimingParams {})
+    assert sched.new_activate > sched.new_publish && sched.old_remove > sched.old_inactivate
+}
