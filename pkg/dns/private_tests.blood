@@ -404,3 +404,68 @@ test "private registry replace rename does not resurrect old long name on stale-
     assert reg.code_for_name("LONG-OWNER-0") == .Some(65282u16)
     assert reg.len() == 2 && reg.live == 2
 }
+
+test "private registry stores only long names in names vec across replaces removals and rebuilds" {
+    let reg = PrivateRegistry.new(.Replace)
+    // Short names (<= 6 octets) live solely in their slot word.
+    assert reg.add(65280, test_codec("Q", 4))?
+    assert reg.add(65281, test_codec("FOO", 4))?
+    assert reg.add(65282, test_codec("SIXCHR", 4))?
+    assert reg.len() == 3 && reg.live == 3 && reg.names.len() == 0
+
+    // Long names (> 6 octets) append to `names`.
+    assert reg.add(65283, test_codec("SEVEN-1", 4))?
+    assert reg.add(65284, test_codec("TEN-CHAR-X", 4))?
+    assert reg.len() == 5 && reg.live == 5 && reg.names.len() == 2
+
+    // Replace short -> long appends one entry; old short name misses.
+    assert reg.add(65281, test_codec("LONG-REPLACED", 8))?
+    assert reg.len() == 5 && reg.live == 5 && reg.names.len() == 3
+    assert reg.code_for_name("FOO").is_none()
+    assert reg.code_for_name("foo").is_none()
+    assert reg.code_for_name("LONG-REPLACED") == .Some(65281u16)
+    assert reg.code_for_name("long-replaced") == .Some(65281u16)
+
+    // Replace long -> short does not append to `names`; old long name misses.
+    assert reg.add(65283, test_codec("TINY", 8))?
+    assert reg.len() == 5 && reg.live == 5 && reg.names.len() == 3
+    assert reg.code_for_name("SEVEN-1").is_none()
+    assert reg.code_for_name("seven-1").is_none()
+    assert reg.code_for_name("TINY") == .Some(65283u16)
+    assert reg.code_for_name("tiny") == .Some(65283u16)
+
+    // Remove one short and one long entry.
+    assert reg.remove(65282)
+    assert reg.remove(65284)
+    assert reg.len() == 3 && reg.live == 3
+    assert reg.code_for_name("SIXCHR").is_none()
+    assert reg.code_for_name("sixchr").is_none()
+    assert reg.code_for_name("TEN-CHAR-X").is_none()
+    assert reg.code_for_name("ten-char-x").is_none()
+
+    // Adding mixed short and long entries forces a capacity rebuild:
+    // live entries = Q, LONG-REPLACED, TINY (3: 2 short, 1 long)
+    //              + 4 short ("SX0".."SX3") + 4 long ("LONGX-0".."LONGX-3")
+    // Total live = 11 (6 short, 5 long), cap grows 32 -> 64.
+    let cap_before = reg.slots.len()
+    for i in 0..4 {
+        assert reg.add((65290 + i).to_u16(), test_codec("SX${i}", 4))?
+        assert reg.add((65300 + i).to_u16(), test_codec("LONGX-${i}", 4))?
+    }
+    assert reg.slots.len() > cap_before
+    assert reg.len() == 11 && reg.live == 11
+    assert reg.names.len() == 5
+
+    // Verify case-insensitive hits and misses after rebuild.
+    assert reg.code_for_name("q") == .Some(65280u16)
+    assert reg.code_for_name("Q") == .Some(65280u16)
+    assert reg.code_for_name("LoNg-RePlAcEd") == .Some(65281u16)
+    assert reg.code_for_name("tInY") == .Some(65283u16)
+    for i in 0..4 {
+        assert reg.code_for_name("sx${i}") == .Some((65290 + i).to_u16())
+        assert reg.code_for_name("longx-${i}") == .Some((65300 + i).to_u16())
+    }
+    for miss in ["FOO", "foo", "SIXCHR", "SEVEN-1", "TEN-CHAR-X", "LONGX-4", "SX4", "TIN"] {
+        assert reg.code_for_name(miss).is_none()
+    }
+}

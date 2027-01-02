@@ -217,9 +217,9 @@ priv fn private_index_put(mut reg: PrivateRegistry, move name: str, h: u64, code
     } else {
         // Long key: the full name lives in `names`; the slot holds a tag.
         let pos: u64 = reg.names.len()
+        reg.names.push(PrivateNameEntry { name: name, code: code })
         private_long_slot(pos, h)
     }
-    reg.names.push(PrivateNameEntry { name: name, code: code })
     let _ = reg.slots.set(at, slot) ?? ()
     reg.live = reg.live + 1
     if was_empty { reg.used = reg.used + 1 }
@@ -268,19 +268,6 @@ priv fn private_name_insert(mut reg: PrivateRegistry, move name: str, code: u16)
     private_index_put(mut reg, name, h, code)
 }
 
-// Whether the long-name candidate in slot word `s` matches the query.
-// `want` is the tag word a matching slot must carry above its position.
-priv fn private_long_hit(reg: PrivateRegistry, s: u64, want: u64, q: [u8], n: u64) -> bool {
-    if (s & 0xffffffffffff0000u64) != want { return false }
-    match reg.names.get_view((s & 0xffffu64) - 1) {
-        .Some(e) => {
-            let st: [u8] = e.name
-            st.len() == n && private_name_fold_eq(st, q)
-        },
-        .None => false,
-    }
-}
-
 // Short-key removal: the folded octets identify the slot word.
 priv fn private_short_remove(mut reg: PrivateRegistry, q: [u8], n: u64, w: u64, cap: u64) {
     let mask: u64 = cap - 1
@@ -310,7 +297,7 @@ priv fn private_long_remove(mut reg: PrivateRegistry, q: [u8], n: u64, cap: u64)
     while probes < cap {
         let s: u64 = reg.slots[at]
         if s == 0 { return }
-        if private_long_hit(reg, s, want, q, n) {
+        if private_long_entry(reg, s, want, q, n).is_some() {
             let _ = reg.slots.set(at, std.u64.MAX) ?? ()
             reg.live = reg.live - 1
             return
@@ -374,11 +361,8 @@ priv fn private_long_find(reg: PrivateRegistry, q: [u8], n: u64, cap: u64) -> Op
     while probes < cap {
         let s: u64 = reg.slots[at]
         if s == 0 { return .None }
-        if (s & 0xffffffffffff0000u64) == want {
-            match private_long_entry(reg, s, q, n) {
-                .Some(code) => return .Some(code),
-                .None => {},
-            }
+        if private_long_entry(reg, s, want, q, n) is .Some(code) {
+            return .Some(code)
         }
         at = (at + 1) & mask
         probes = probes + 1
@@ -386,8 +370,10 @@ priv fn private_long_find(reg: PrivateRegistry, q: [u8], n: u64, cap: u64) -> Op
     .None
 }
 
-// The code in the entry a long slot word points at, when it matches.
-priv fn private_long_entry(reg: PrivateRegistry, s: u64, q: [u8], n: u64) -> Option<u16> {
+// The code in the entry a long slot word points at, when its tag and name match.
+// `want` is the tag word a matching slot must carry above its position.
+priv fn private_long_entry(reg: PrivateRegistry, s: u64, want: u64, q: [u8], n: u64) -> Option<u16> {
+    if (s & 0xffffffffffff0000u64) != want { return .None }
     match reg.names.get_view((s & 0xffffu64) - 1) {
         .Some(e) => {
             let st: [u8] = e.name
