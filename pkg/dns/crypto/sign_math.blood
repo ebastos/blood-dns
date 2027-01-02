@@ -1,0 +1,336 @@
+namespace dns
+
+// Pure-Blood BigInt curve arithmetic for RFC 6605 / RFC 6979 deterministic
+// ECDSA (P-256 `ECDSAP256SHA256` and P-384 `ECDSAP384SHA384`) and RFC 3110 /
+// RFC 5702 RSA (`RSASHA256` and `RSASHA512`) signing math.
+//
+// The `std.bigint` arithmetic used here is pre-alpha and unaudited
+// (variable-length limbs are not constant-time; see SECURITY.md).
+
+priv struct EcSignCurve {
+    p: std.bigint.BigInt,
+    n: std.bigint.BigInt,
+    gx: std.bigint.BigInt,
+    gy: std.bigint.BigInt,
+    coord_len: u64,
+}
+
+priv struct EcSignPoint {
+    x: std.bigint.BigInt,
+    y: std.bigint.BigInt,
+    z: std.bigint.BigInt,
+}
+
+priv fn ec_big_hex(h: str) -> std.bigint.BigInt {
+    std.bigint.BigInt.parse_radix(h,16) ?? std.bigint.BigInt.zero()
+}
+
+priv fn ec_big_shl_add(acc: std.bigint.BigInt, bits: u64, limb: u64) -> std.bigint.BigInt {
+    let max_bits = std.bigint.MAX_LIMBS * 64
+    let shifted = if !acc.is_zero() && acc.bit_len() <= max_bits - bits {
+        acc.shl(bits)
+    } else {
+        acc
+    }
+    shifted.add(std.bigint.BigInt.from_u64(limb))
+}
+
+priv fn ec_big_from_be(b: [u8]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        acc = ec_big_shl_add(acc,64,std.bytes.load_u64_be(b,i))
+        i += 8
+    }
+    while i < b.len() {
+        acc = ec_big_shl_add(acc,8,b[i].to_u64())
+        i += 1
+    }
+    acc
+}
+
+priv fn put_u64_be_slice(mut out: [u8], off: u64, w: u64) {
+    for j in 0..8u64 { out[off + 7 - j] = ((w >> (j * 8)) & 0xff).to_u8() }
+}
+
+priv fn ec_big_to_be(x: std.bigint.BigInt, width: u64) -> Vec<u8> fails { DnssecError } {
+    if width > (std.u64.MAX / 8) || x.is_neg() || x.bit_len() > width * 8 { fail .Key }
+    let out = Vec.filled(width, 0u8)
+    let cur = x.clone()
+    let rem = width
+    while rem > 0 && !cur.is_zero() {
+        let w = cur.to_u64_wrapping()
+        if rem >= 8 {
+            rem -= 8
+            put_u64_be_slice(mut out,rem,w)
+            cur = cur.shr(64)
+        } else {
+            rem -= 1
+            out[rem] = (w & 0xff).to_u8()
+            cur = cur.shr(8)
+        }
+    }
+    out
+}
+
+priv fn ec_curve_for_alg(algorithm: u8) -> EcSignCurve fails { DnssecError } {
+    if algorithm == ECDSAP256SHA256 {
+        return EcSignCurve {
+            p: ec_big_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            n: ec_big_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+            gx: ec_big_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            gy: ec_big_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+            coord_len: 32,
+        }
+    }
+    if algorithm == ECDSAP384SHA384 {
+        return EcSignCurve {
+            p: ec_big_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            n: ec_big_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+            gx: ec_big_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: ec_big_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            coord_len: 48,
+        }
+    }
+    fail .Alg
+}
+
+priv fn ec_mod(x: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt {
+    let r = x.rem(m) ?? std.bigint.BigInt.zero()
+    if r.is_neg() { r.add(m) } else { r }
+}
+
+priv fn ec_sq_mod(x: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    ec_mod(x.mul(x),p)
+}
+
+priv fn ec_scale_mod(k: u64, x: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt {
+    ec_mod(std.bigint.BigInt.from_u64(k).mul(x),p)
+}
+
+priv fn ec_inv_mod(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { DnssecError } {
+    let old_r = ec_mod(a,m)
+    if old_r.is_zero() { fail .Key }
+    let r = m.clone()
+    let old_s = std.bigint.BigInt.one()
+    let s = std.bigint.BigInt.zero()
+    while !r.is_zero() {
+        let q = old_r.div(r) ?? fail .Key
+        let nr = old_r.sub(q.mul(r))
+        old_r = r
+        r = nr
+        let ns = old_s.sub(q.mul(s))
+        old_s = s
+        s = ns
+    }
+    ec_mod(old_s,m)
+}
+
+priv fn ec_inf() -> EcSignPoint {
+    EcSignPoint { x: std.bigint.BigInt.one(), y: std.bigint.BigInt.one(), z: std.bigint.BigInt.zero() }
+}
+
+priv fn ec_double_finish(
+    p: std.bigint.BigInt,
+    q: EcSignPoint,
+    alpha_beta: (std.bigint.BigInt, std.bigint.BigInt),
+    gamma_delta: (std.bigint.BigInt, std.bigint.BigInt),
+) -> EcSignPoint {
+    let (alpha, beta) = alpha_beta
+    let (gamma, delta) = gamma_delta
+    let eight_beta = ec_scale_mod(8,beta,p)
+    let x3 = ec_mod(ec_sq_mod(alpha,p).sub(eight_beta),p)
+    let z3 = ec_mod(ec_sq_mod(q.y.add(q.z),p).sub(gamma).sub(delta),p)
+    let four_beta = ec_scale_mod(4,beta,p)
+    let eight_g2 = ec_scale_mod(8,ec_sq_mod(gamma,p),p)
+    let y3 = ec_mod(alpha.mul(four_beta.sub(x3)).sub(eight_g2),p)
+    EcSignPoint { x: x3, y: y3, z: z3 }
+}
+
+priv fn ec_double(c: EcSignCurve, q: EcSignPoint) -> EcSignPoint {
+    if q.z.is_zero() || q.y.is_zero() { return ec_inf() }
+    let p = c.p
+    let delta = ec_sq_mod(q.z,p)
+    let gamma = ec_sq_mod(q.y,p)
+    let beta = ec_mod(q.x.mul(gamma),p)
+    let diff_sum = q.x.sub(delta).mul(q.x.add(delta))
+    let alpha = ec_scale_mod(3,diff_sum,p)
+    ec_double_finish(p,q,(alpha, beta),(gamma, delta))
+}
+
+priv fn ec_add_finish(
+    p: std.bigint.BigInt,
+    az_bz: std.bigint.BigInt,
+    u1_s1: (std.bigint.BigInt, std.bigint.BigInt),
+    h_r: (std.bigint.BigInt, std.bigint.BigInt),
+) -> EcSignPoint {
+    let (u1, s1) = u1_s1
+    let (h, r) = h_r
+    let hh = ec_sq_mod(h,p)
+    let hhh = ec_mod(hh.mul(h),p)
+    let v = ec_mod(u1.mul(hh),p)
+    let x3 = ec_mod(ec_sq_mod(r,p).sub(hhh).sub(v).sub(v),p)
+    let y3 = ec_mod(r.mul(v.sub(x3)).sub(s1.mul(hhh)),p)
+    let z3 = ec_mod(az_bz.mul(h),p)
+    EcSignPoint { x: x3, y: y3, z: z3 }
+}
+
+priv fn ec_project_pair(
+    p: std.bigint.BigInt,
+    pt: EcSignPoint,
+    other_z: std.bigint.BigInt,
+) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let zz = ec_sq_mod(other_z,p)
+    (ec_mod(pt.x.mul(zz),p), ec_mod(pt.y.mul(other_z).mul(zz),p))
+}
+
+priv fn ec_add(c: EcSignCurve, a: EcSignPoint, b: EcSignPoint) -> EcSignPoint {
+    if a.z.is_zero() { return b.clone() }
+    if b.z.is_zero() { return a.clone() }
+    let p = c.p
+    let (u1, s1) = ec_project_pair(p,a,b.z)
+    let (u2, s2) = ec_project_pair(p,b,a.z)
+    let h = ec_mod(u2.sub(u1),p)
+    let r = ec_mod(s2.sub(s1),p)
+    if h.is_zero() {
+        return if r.is_zero() { ec_double(c,a) } else { ec_inf() }
+    }
+    ec_add_finish(p,a.z.mul(b.z),(u1, s1),(h, r))
+}
+
+priv fn ec_base_mul(c: EcSignCurve, scalar_be: [u8]) -> (std.bigint.BigInt, std.bigint.BigInt) fails { DnssecError } {
+    let g = EcSignPoint { x: c.gx.clone(), y: c.gy.clone(), z: std.bigint.BigInt.one() }
+    let r0 = ec_inf()
+    let r1 = g
+    for b in scalar_be {
+        for bit_i in 0..8u64 {
+            let shift = (7 - bit_i).to_u8()
+            if ((b >> shift) & 1) == 0 {
+                r1 = ec_add(c,r0,r1)
+                r0 = ec_double(c,r0)
+            } else {
+                r0 = ec_add(c,r0,r1)
+                r1 = ec_double(c,r1)
+            }
+        }
+    }
+    if r0.z.is_zero() { fail .Key }
+    let z_inv = ec_inv_mod(r0.z,c.p)?
+    let z2 = ec_sq_mod(z_inv,c.p)
+    let z3 = ec_mod(z2.mul(z_inv),c.p)
+    (ec_mod(r0.x.mul(z2),c.p), ec_mod(r0.y.mul(z3),c.p))
+}
+
+priv fn ec_hmac(algorithm: u8, key: [u8], data: [u8]) -> Vec<u8> {
+    if algorithm == ECDSAP256SHA256 {
+        return std.crypto.hmac_sha256(key,data)[..].to_vec()
+    }
+    std.crypto.hmac_sha384(key,data)[..].to_vec()
+}
+
+priv fn ec_hash_msg(algorithm: u8, data: [u8]) -> Vec<u8> {
+    if algorithm == ECDSAP256SHA256 {
+        return std.crypto.sha256(data)[..].to_vec()
+    }
+    std.crypto.sha384(data)[..].to_vec()
+}
+
+priv fn rfc6979_hmac_step(
+    algorithm: u8,
+    k: [u8],
+    v: [u8],
+    marker: u8,
+    x_oct: [u8],
+    h1_oct: [u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let buf = std.bytes.Bytes.with_capacity(v.len() + 1 + x_oct.len() + h1_oct.len())
+    buf.push_bytes(v)
+    buf.push_byte(marker)
+    buf.push_bytes(x_oct)
+    buf.push_bytes(h1_oct)
+    let next_k = ec_hmac(algorithm,k,buf.view_of())
+    let next_v = ec_hmac(algorithm,next_k.view_of(),v)
+    (next_k, next_v)
+}
+
+priv fn rfc6979_init_kv(algorithm: u8, x_oct: [u8], h1_mod_oct: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let hlen = x_oct.len()
+    let v0 = Vec.filled(hlen, 0x01u8)
+    let k0 = Vec.filled(hlen, 0x00u8)
+    let (k1, v1) = rfc6979_hmac_step(algorithm,k0.view_of(),v0.view_of(),0x00,x_oct,h1_mod_oct)
+    rfc6979_hmac_step(algorithm,k1.view_of(),v1.view_of(),0x01,x_oct,h1_mod_oct)
+}
+
+priv fn rfc6979_try_candidate(
+    c: EcSignCurve,
+    d: std.bigint.BigInt,
+    z_int: std.bigint.BigInt,
+    t_bytes: [u8],
+) -> Option<Vec<u8>> fails { DnssecError } {
+    let k_int = ec_big_from_be(t_bytes)
+    if k_int.is_zero() || k_int >= c.n { return .None }
+    let (rx, _) = ec_base_mul(c,t_bytes)?
+    let r = ec_mod(rx,c.n)
+    if r.is_zero() { return .None }
+    let k_inv = ec_inv_mod(k_int,c.n)?
+    let s = ec_mod(k_inv.mul(z_int.add(r.mul(d))),c.n)
+    if s.is_zero() { return .None }
+    let out = std.bytes.Bytes.with_capacity(c.coord_len * 2)
+    out.push_bytes(ec_big_to_be(r,c.coord_len)?.view_of())
+    out.push_bytes(ec_big_to_be(s,c.coord_len)?.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn ecdsa_sign_raw(algorithm: u8, scalar_be: [u8], data: [u8]) -> Vec<u8> fails { DnssecError } {
+    let c = ec_curve_for_alg(algorithm)?
+    let d = ec_big_from_be(scalar_be)
+    let h1 = ec_hash_msg(algorithm,data)
+    let z_int = ec_mod(ec_big_from_be(h1.view_of()),c.n)
+    let h1_mod_oct = ec_big_to_be(z_int,c.coord_len)?
+    let (k, v) = rfc6979_init_kv(algorithm,scalar_be,h1_mod_oct.view_of())
+    for _ in 0..64u64 {
+        v = ec_hmac(algorithm,k.view_of(),v.view_of())
+        if rfc6979_try_candidate(c,d,z_int,v.view_of())? is .Some(sig_bytes) {
+            return sig_bytes
+        }
+        let (nk, nv) = rfc6979_hmac_step(algorithm,k.view_of(),v.view_of(),0x00,[],[])
+        k = nk
+        v = nv
+    }
+    fail .Sig
+}
+
+priv fn bigint_mod_exp(base: std.bigint.BigInt, exp_be: [u8], modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.one()
+    for b in exp_be {
+        for bit_i in 0..8u64 {
+            acc = ec_sq_mod(acc,modulus)
+            let shift = (7 - bit_i).to_u8()
+            if ((b >> shift) & 1) == 1 {
+                acc = ec_mod(acc.mul(base),modulus)
+            }
+        }
+    }
+    acc
+}
+
+priv fn rsa_pkcs1v15_sign_raw(
+    algorithm: u8,
+    modulus_be: [u8],
+    priv_exp_be: [u8],
+    data: [u8],
+) -> Vec<u8> fails { DnssecError } {
+    if algorithm != RSASHA256 && algorithm != RSASHA512 { fail .Alg }
+    let k_len = modulus_be.len()
+    if k_len > 512 { fail .KeySize }
+    let em: [u8; 512] = [0u8; 512]
+    match rsa_build_em(algorithm,data,k_len,mut em) {
+        .None => fail .Alg
+        .Some(false) => fail .KeySize
+        .Some(true) => ()
+    }
+    let n_int = ec_big_from_be(modulus_be)
+    let m_int = ec_big_from_be(em[0..k_len])
+    let s_int = bigint_mod_exp(m_int,priv_exp_be,n_int)
+    ec_big_to_be(s_int,k_len)?
+}

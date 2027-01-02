@@ -1,0 +1,311 @@
+namespace dns
+
+// Pure-Blood DNSSEC signing keys (`EcdsaSigningKey`, `RsaSigningKey`, and
+// unified `SigningKey`) plus RRSIG and SIG(0) signing helpers (Blood extras).
+//
+// Note: `PrivateKey` / `RR.sign` / `Dnskey.generate` remain Ed25519-only so
+// the miekg/dns v1.1.57 interop oracle (`TestSign`, `TestGenerate`,
+// `TestPrivateKey`) stays pinned.
+
+/// Linear ECDSA P-256 (`ECDSAP256SHA256`) or P-384 (`ECDSAP384SHA384`) signing key
+/// (a Blood extra; secret scalar held in `std.crypto.Secret` and wiped by `wipe`).
+pub linear struct EcdsaSigningKey {
+    pub algorithm: u8,
+    scalar: std.crypto.Secret<Vec<u8>>,
+    pub_xy: Vec<u8>,
+}
+
+/// Wipe secret scalar bytes and consume `sk`.
+pub fn EcdsaSigningKey.wipe(move sk: EcdsaSigningKey) {
+    let EcdsaSigningKey { scalar, .. } = move sk
+    scalar.wipe()
+}
+
+/// RFC 6605 DNSKEY uncompressed `X || Y` public key bytes (`64` for P-256, `96` for P-384).
+pub fn EcdsaSigningKey.public_key(sk: EcdsaSigningKey) -> Vec<u8> {
+    sk.pub_xy.clone()
+}
+
+/// Construct an `(Dnskey, EcdsaSigningKey)` pair from a big-endian private scalar
+/// (`32` bytes for `ECDSAP256SHA256`, `48` bytes for `ECDSAP384SHA384`).
+pub fn EcdsaSigningKey.from_scalar(
+    algorithm: u8,
+    flags: u16,
+    scalar_be: [u8],
+) -> (Dnskey, EcdsaSigningKey) fails { DnssecError } {
+    let c = ec_curve_for_alg(algorithm)?
+    if scalar_be.len() != c.coord_len { fail .Key }
+    let d = ec_big_from_be(scalar_be)
+    if d.is_zero() || d >= c.n { fail .Key }
+    let (qx, qy) = ec_base_mul(c,scalar_be)?
+    let pub_xy = std.bytes.Bytes.with_capacity(c.coord_len * 2)
+    pub_xy.push_bytes(ec_big_to_be(qx,c.coord_len)?.view_of())
+    pub_xy.push_bytes(ec_big_to_be(qy,c.coord_len)?.view_of())
+    let pub_vec = std.bytes.Bytes.into_vec(move pub_xy)
+    let dk = Dnskey { flags, protocol: 3, algorithm, public_key: pub_vec.clone() }
+    let sec_vec = scalar_be.to_vec()
+    let sk = EcdsaSigningKey {
+        algorithm,
+        scalar: std.crypto.Secret.from_mut(mut sec_vec),
+        pub_xy: pub_vec,
+    }
+    (dk, sk)
+}
+
+/// Generate a fresh random `(Dnskey, EcdsaSigningKey)` for `ECDSAP256SHA256` or `ECDSAP384SHA384`.
+pub fn EcdsaSigningKey.generate(
+    algorithm: u8,
+    flags: u16 = 256,
+) -> (Dnskey, EcdsaSigningKey) needs { std.sys.Random } fails { DnssecError } {
+    let c = ec_curve_for_alg(algorithm)?
+    for _ in 0..32u64 {
+        let .Ok(raw) = (try std.sys.Random.bytes(c.coord_len)) else { fail .Key }
+        defer raw.wipe_in_place()
+        let d = ec_big_from_be(raw.view_of())
+        if !d.is_zero() && d < c.n {
+            return EcdsaSigningKey.from_scalar(algorithm,flags,raw.view_of())?
+        }
+    }
+    fail .Key
+}
+
+/// Deterministic RFC 6979 + RFC 6605 raw `r || s` ECDSA signature over `data`
+/// (`64` bytes for `ECDSAP256SHA256`, `96` bytes for `ECDSAP384SHA384`).
+pub fn ecdsa_sign_message(sk: EcdsaSigningKey, data: [u8]) -> Vec<u8> fails { DnssecError } {
+    ecdsa_sign_raw(sk.algorithm,sk.scalar.expose_bytes(),data)?
+}
+
+/// Linear RSA signing key for `RSASHA256` (8) and `RSASHA512` (10) (a Blood extra).
+pub linear struct RsaSigningKey {
+    pub algorithm: u8,
+    modulus_be: Vec<u8>,
+    pub_bytes: Vec<u8>,
+    priv_exp: std.crypto.Secret<Vec<u8>>,
+}
+
+/// Wipe secret RSA private exponent and consume `sk`.
+pub fn RsaSigningKey.wipe(move sk: RsaSigningKey) {
+    let RsaSigningKey { priv_exp, .. } = move sk
+    priv_exp.wipe()
+}
+
+priv fn validate_rsa_components(algorithm: u8, n_be: [u8], e_be: [u8], d_be: [u8]) fails { DnssecError } {
+    if algorithm != RSASHA256 && algorithm != RSASHA512 { fail .Alg }
+    let min_mod: u64 = if algorithm == RSASHA512 { 128 } else { 64 }
+    let bad_mod = n_be.len() < min_mod || n_be.len() > 512
+    if bad_mod || e_be.is_empty() || d_be.is_empty() { fail .KeySize }
+    if n_be[0] == 0 { fail .Key }
+}
+
+priv fn encode_rsa_dnskey_public_bytes(e_be: [u8], n_be: [u8]) -> Vec<u8> {
+    let pub_buf = std.bytes.Bytes.with_capacity(3 + e_be.len() + n_be.len())
+    if e_be.len() <= 255 {
+        pub_buf.push_byte(e_be.len().to_u8())
+    } else {
+        pub_buf.push_byte(0)
+        pub_buf.push_u16_be(e_be.len().to_u16())
+    }
+    pub_buf.push_bytes(e_be)
+    pub_buf.push_bytes(n_be)
+    std.bytes.Bytes.into_vec(move pub_buf)
+}
+
+/// Construct `(Dnskey, RsaSigningKey)` from big-endian `(n_be, e_be, d_be)` components,
+/// encoding the RFC 3110 §2 DNSKEY public key (`len(e) || e || n`).
+pub fn RsaSigningKey.from_components(
+    algorithm: u8,
+    flags: u16,
+    n_be: [u8],
+    e_be: [u8],
+    d_be: [u8],
+) -> (Dnskey, RsaSigningKey) fails { DnssecError } {
+    validate_rsa_components(algorithm,n_be,e_be,d_be)?
+    let pub_bytes = encode_rsa_dnskey_public_bytes(e_be,n_be)
+    let dk = Dnskey {
+        flags,
+        protocol: 3,
+        algorithm,
+        public_key: pub_bytes.clone(),
+    }
+    let d_copy = d_be.to_vec()
+    let sk = RsaSigningKey {
+        algorithm,
+        modulus_be: n_be.to_vec(),
+        pub_bytes,
+        priv_exp: std.crypto.Secret.from_mut(mut d_copy),
+    }
+    (dk, sk)
+}
+
+/// Compute an RFC 8017 / RFC 5702 RSASSA-PKCS1-v1_5 signature (`RSASHA256` or `RSASHA512`).
+pub fn rsa_pkcs1v15_sign(sk: RsaSigningKey, data: [u8]) -> Vec<u8> fails { DnssecError } {
+    rsa_pkcs1v15_sign_raw(sk.algorithm,sk.modulus_be.view_of(),sk.priv_exp.expose_bytes(),data)?
+}
+
+/// Unified linear DNSSEC signing key spanning Ed25519, ECDSA (P-256 / P-384),
+/// and RSA (SHA-256 / SHA-512) (a Blood extra).
+pub linear enum SigningKey {
+    Ed25519(PrivateKey),
+    Ecdsa(EcdsaSigningKey),
+    Rsa(RsaSigningKey),
+}
+
+/// Wipe secret key material and consume `sk`.
+pub fn SigningKey.wipe(move sk: SigningKey) {
+    match move sk {
+        .Ed25519(p) => p.wipe()
+        .Ecdsa(e) => e.wipe()
+        .Rsa(r) => r.wipe()
+    }
+}
+
+/// DNSSEC algorithm number associated with `sk`.
+pub fn SigningKey.algorithm(sk: SigningKey) -> u8 {
+    match sk {
+        .Ed25519(_) => ED25519
+        .Ecdsa(e) => e.algorithm
+        .Rsa(r) => r.algorithm
+    }
+}
+
+/// DNSKEY public key bytes corresponding to `sk`.
+pub fn SigningKey.public_key(sk: SigningKey) -> Vec<u8> {
+    match sk {
+        .Ed25519(p) => p.public_key()
+        .Ecdsa(e) => e.public_key()
+        .Rsa(r) => r.pub_bytes.clone()
+    }
+}
+
+priv fn ed25519_sign_with_key(p: PrivateKey, data: [u8]) -> Vec<u8> {
+    let expanded: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut expanded)
+    let pub_key = ed25519_expand_seed(p.expose_seed(),mut expanded)
+    ed25519_sign_expanded(expanded[..],pub_key,data)[0..64].to_vec()
+}
+
+/// Produce a raw DNSSEC signature over `data` using `sk`.
+pub fn SigningKey.sign_message(sk: SigningKey, data: [u8]) -> Vec<u8> fails { DnssecError } {
+    match sk {
+        .Ed25519(p) => ed25519_sign_with_key(p,data)
+        .Ecdsa(e) => ecdsa_sign_message(e,data)?
+        .Rsa(r) => rsa_pkcs1v15_sign(r,data)?
+    }
+}
+
+priv fn build_rrsig_header_for_rrset(sig: RR, expected_alg: u8, first_rr: RR) -> Rrsig fails { DnssecError } {
+    let s = match sig.data { .Rrsig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    if s.key_tag == 0 || s.signer_name.is_empty() || s.algorithm != expected_alg {
+        fail DnssecError.Key
+    }
+    if s.orig_ttl == 0 { s.orig_ttl = first_rr.ttl }
+    s.type_covered = first_rr.rtype()
+    let lbls = (count_label(first_rr.name) & 0xff).to_u8()
+    s.labels = if first_rr.name.starts_with("*") { lbls.wrapping_sub(1) } else { lbls }
+    s
+}
+
+priv fn prepare_rrsig_signed_bytes(mut sig: RR, expected_alg: u8, rrset: [RR]) -> (Rrsig, Vec<u8>) fails { DnssecError, Error } {
+    if rrset.is_empty() { fail DnssecError.Rrset }
+    let s = build_rrsig_header_for_rrset(sig,expected_alg,rrset[0])?
+    sig.name = rrset[0].name.clone()
+    sig.class = rrset[0].class
+    let data = sig_wire(s)?
+    append_canonical_rrset(mut data,rrset,s.orig_ttl,s.labels)?
+    (s, std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn sign_rrset_with_fn(
+    mut sig: RR,
+    expected_alg: u8,
+    rrset: [RR],
+    sign_raw: [u8] -> Result<Vec<u8>, DnssecError>,
+) fails { DnssecError, Error } {
+    let (s, signed_bytes) = prepare_rrsig_signed_bytes(mut sig,expected_alg,rrset)?
+    s.signature = match sign_raw(signed_bytes.view_of()) {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    sig.data = .Rrsig(s)
+}
+
+/// Sign `rrset` into the RRSIG record `sig` using a unified [[SigningKey]].
+pub fn SigningKey.sign_rrset(sk: SigningKey, mut sig: RR, rrset: [RR]) fails { DnssecError, Error } {
+    sign_rrset_with_fn(mut sig,sk.algorithm(),rrset,{ data => try sk.sign_message(data) })?
+}
+
+/// Sign `rrset` into the RRSIG record `sig` using an [[EcdsaSigningKey]]
+/// (`ECDSAP256SHA256` or `ECDSAP384SHA384`, RFC 6605 / RFC 6979).
+pub fn sign_rrset_ecdsa(mut sig: RR, sk: EcdsaSigningKey, rrset: [RR]) fails { DnssecError, Error } {
+    sign_rrset_with_fn(mut sig,sk.algorithm,rrset,{ data => try ecdsa_sign_message(sk,data) })?
+}
+
+/// Sign `rrset` into the RRSIG record `sig` using an [[RsaSigningKey]]
+/// (`RSASHA256` or `RSASHA512`).
+pub fn sign_rrset_rsa(mut sig: RR, sk: RsaSigningKey, rrset: [RR]) fails { DnssecError, Error } {
+    sign_rrset_with_fn(mut sig,sk.algorithm,rrset,{ data => try rsa_pkcs1v15_sign(sk,data) })?
+}
+
+priv fn prepare_sig0_unsigned_rr(mut sig: RR, expected_alg: u8) -> (Rrsig, Vec<u8>) fails { DnssecError, Error } {
+    let s = match sig.data { .Sig(s) => s.clone(), _ => fail DnssecError.NoSig }
+    if s.key_tag == 0 || s.signer_name.is_empty() || s.algorithm != expected_alg {
+        fail DnssecError.Key
+    }
+    sig.name = "."
+    sig.class = ANY
+    sig.ttl = 0
+    s.orig_ttl = 0
+    s.type_covered = 0
+    s.labels = 0
+    s.signature = []
+    sig.data = .Sig(s.clone())
+    let e = encoder_new(128,false)
+    put_record(mut e,sig)?
+    (s, std.bytes.Bytes.into_vec(move e.buf))
+}
+
+priv fn assemble_sig0_signed_wire(wire: [u8], rr_wire: [u8], signature: [u8]) -> Vec<u8> fails { DnssecError } {
+    let out_buf = std.bytes.Bytes.with_capacity(wire.len() + rr_wire.len() + signature.len())
+    out_buf.push_bytes(wire)
+    out_buf.push_bytes(rr_wire)
+    out_buf.push_bytes(signature)
+    let out = std.bytes.Bytes.into_vec(move out_buf)
+    if out.len() > 65535 { fail DnssecError.Buf }
+    let n = wire.len()
+    let size = signature.len().to_u16()
+    set_u16_at(mut out,n + 9,be16(out.view_of(),n + 9) + size)
+    set_u16_at(mut out,10,be16(out.view_of(),10) + 1)
+    out
+}
+
+priv fn sig0_sign_with_fn(
+    mut sig: RR,
+    expected_alg: u8,
+    m: Msg,
+    sign_raw: [u8] -> Result<Vec<u8>, DnssecError>,
+) -> Vec<u8> fails { DnssecError, Error } {
+    let (s, rr_vec) = prepare_sig0_unsigned_rr(mut sig,expected_alg)?
+    let wire = m.pack(false)?
+    let rr = rr_vec.view_of()
+    let data = std.bytes.Bytes.with_capacity(rr.len() + wire.len())
+    data.push_bytes(rr[11..rr.len()])
+    data.push_bytes(wire.view_of())
+    let signature = match sign_raw(data.view_of()) {
+        .Ok(b) => b
+        .Err(e) => fail e
+    }
+    let out = assemble_sig0_signed_wire(wire.view_of(),rr,signature.view_of())?
+    s.signature = signature
+    sig.data = .Sig(s)
+    out
+}
+
+/// Sign an RFC 2931 SIG(0) DNS message `m` using a unified [[SigningKey]].
+pub fn SigningKey.sig0_sign(sk: SigningKey, mut sig: RR, m: Msg) -> Vec<u8> fails { DnssecError, Error } {
+    sig0_sign_with_fn(mut sig,sk.algorithm(),m,{ data => try sk.sign_message(data) })?
+}
+
+/// Sign an RFC 2931 SIG(0) DNS message `m` using an [[EcdsaSigningKey]].
+pub fn sig0_sign_ecdsa(mut sig: RR, sk: EcdsaSigningKey, m: Msg) -> Vec<u8> fails { DnssecError, Error } {
+    sig0_sign_with_fn(mut sig,sk.algorithm,m,{ data => try ecdsa_sign_message(sk,data) })?
+}

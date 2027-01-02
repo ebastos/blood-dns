@@ -149,3 +149,166 @@ test "sign_zone_ecdsa signs authoritative zone with NSEC + ZONEMD and passes ful
     let st = validate_zone_response(q,resp,"ec.example.",[zsk_rr],(1800000000u32, ValidatorPolicy.default()))
     assert st == .Secure
 }
+
+test "ec_big_from_be and ec_big_to_be handle arbitrary widths, zero, negative, and overflow" {
+    let empty: [u8] = []
+    assert ec_big_from_be(empty).is_zero()
+    assert ec_big_to_be(std.bigint.BigInt.zero(),0)? == []
+    assert ec_big_to_be(std.bigint.BigInt.zero(),5)? == [0, 0, 0, 0, 0]
+
+    // Non-multiple-of-8 width (5 bytes) and multi-limb width (11 bytes).
+    let b5: Vec<u8> = [0x01, 0x02, 0x03, 0x04, 0x05]
+    let x5 = ec_big_from_be(b5.view_of())
+    assert ec_big_to_be(x5,5)? == b5
+    assert ec_big_to_be(x5,7)? == [0, 0, 0x01, 0x02, 0x03, 0x04, 0x05]
+    assert (try ec_big_to_be(x5,4)).err() == .Some(.Key)
+
+    let b11: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd]
+    let x11 = ec_big_from_be(b11.view_of())
+    assert ec_big_to_be(x11,11)? == b11
+    assert (try ec_big_to_be(std.bigint.BigInt.from_i64(-1),4)).err() == .Some(.Key)
+    assert (try ec_big_to_be(std.bigint.BigInt.one().shl(64),8)).err() == .Some(.Key)
+}
+
+test "Unified SigningKey signs RRSIG and SIG(0) across Ed25519, ECDSA, and RSA" {
+    let rrset: Vec<RR> = [
+        RR { name: "uni.example.org.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000277)) },
+    ]
+    let q = Msg.query(123,"uni.example.org.",A)
+
+    // 1. Ed25519
+    let (ed_dk, ed_priv) = make_test_ksk(0x71,ZONE)
+    let ed_sk = SigningKey.Ed25519(move ed_priv)
+    defer ed_sk.wipe()
+    assert ed_sk.algorithm() == ED25519
+    assert ed_sk.public_key() == ed_dk.public_key
+    let ed_sig = RR {
+        name: "uni.example.org.",
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: ED25519,
+            labels: 3,
+            orig_ttl: 300,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: ed_dk.key_tag(),
+            signer_name: "example.org.",
+            signature: [],
+        }),
+    }
+    ed_sk.sign_rrset(mut ed_sig,rrset.view_of())?
+    ed_sig.verify(RR { name: "example.org.", ttl: 3600, data: .Dnskey(ed_dk.clone()) },rrset)?
+    let ed_sig0 = RR {
+        name: ".",
+        class: ANY,
+        ttl: 0,
+        data: .Sig(Rrsig {
+            type_covered: 0,
+            algorithm: ED25519,
+            labels: 0,
+            orig_ttl: 0,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: ed_dk.key_tag(),
+            signer_name: "host.example.org.",
+            signature: [],
+        }),
+    }
+    let ed_wire = ed_sk.sig0_sign(mut ed_sig0,q)?
+    assert sig0_verify_at(ed_wire.view_of(),RR { name: "host.example.org.", ttl: 3600, data: .Key(ed_dk) },1800000000)?.rtype() == SIG
+
+    // 2. ECDSA P-256
+    let priv_x = std.enc.hex_decode_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")?
+    let (ec_dk, ec_raw) = EcdsaSigningKey.from_scalar(ECDSAP256SHA256,256,priv_x.view_of())?
+    let ec_sk = SigningKey.Ecdsa(move ec_raw)
+    defer ec_sk.wipe()
+    assert ec_sk.algorithm() == ECDSAP256SHA256
+    assert ec_sk.public_key() == ec_dk.public_key
+    let ec_sig = RR {
+        name: "uni.example.org.",
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: ECDSAP256SHA256,
+            labels: 3,
+            orig_ttl: 300,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: ec_dk.key_tag(),
+            signer_name: "example.org.",
+            signature: [],
+        }),
+    }
+    ec_sk.sign_rrset(mut ec_sig,rrset.view_of())?
+    ec_sig.verify(RR { name: "example.org.", ttl: 3600, data: .Dnskey(ec_dk.clone()) },rrset)?
+    let ec_sig0 = RR {
+        name: ".",
+        class: ANY,
+        ttl: 0,
+        data: .Sig(Rrsig {
+            type_covered: 0,
+            algorithm: ECDSAP256SHA256,
+            labels: 0,
+            orig_ttl: 0,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: ec_dk.key_tag(),
+            signer_name: "host.example.org.",
+            signature: [],
+        }),
+    }
+    let ec_wire = ec_sk.sig0_sign(mut ec_sig0,q)?
+    assert sig0_verify_at(ec_wire.view_of(),RR { name: "host.example.org.", ttl: 3600, data: .Key(ec_dk) },1800000000)?.rtype() == SIG
+
+    // 3. RSA-SHA256
+    let two255 = std.bigint.BigInt.one().shl(255)
+    let p_prime = two255.sub(std.bigint.BigInt.from_u64(19))
+    let q_prime = std.bigint.BigInt.one().shl(256).sub(std.bigint.BigInt.from_u64(189))
+    let n = p_prime.mul(q_prime)
+    let phi = p_prime.sub(std.bigint.BigInt.one()).mul(q_prime.sub(std.bigint.BigInt.one()))
+    let d = ec_inv_mod(std.bigint.BigInt.from_u64(65537),phi)?
+    let n_be = ec_big_to_be(n,64)?
+    let e_be: Vec<u8> = [0x01, 0x00, 0x01]
+    let d_be = ec_big_to_be(d,64)?
+    let (rsa_dk, rsa_raw) = RsaSigningKey.from_components(RSASHA256,256,n_be.view_of(),e_be.view_of(),d_be.view_of())?
+    let rsa_sk = SigningKey.Rsa(move rsa_raw)
+    defer rsa_sk.wipe()
+    assert rsa_sk.algorithm() == RSASHA256
+    assert rsa_sk.public_key() == rsa_dk.public_key
+    let rsa_sig = RR {
+        name: "uni.example.org.",
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: RSASHA256,
+            labels: 3,
+            orig_ttl: 300,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: rsa_dk.key_tag(),
+            signer_name: "example.org.",
+            signature: [],
+        }),
+    }
+    rsa_sk.sign_rrset(mut rsa_sig,rrset.view_of())?
+    rsa_sig.verify(RR { name: "example.org.", ttl: 3600, data: .Dnskey(rsa_dk.clone()) },rrset)?
+    let rsa_sig0 = RR {
+        name: ".",
+        class: ANY,
+        ttl: 0,
+        data: .Sig(Rrsig {
+            type_covered: 0,
+            algorithm: RSASHA256,
+            labels: 0,
+            orig_ttl: 0,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: rsa_dk.key_tag(),
+            signer_name: "host.example.org.",
+            signature: [],
+        }),
+    }
+    let rsa_wire = rsa_sk.sig0_sign(mut rsa_sig0,q)?
+    assert sig0_verify_at(rsa_wire.view_of(),RR { name: "host.example.org.", ttl: 3600, data: .Key(rsa_dk) },1800000000)?.rtype() == SIG
+}

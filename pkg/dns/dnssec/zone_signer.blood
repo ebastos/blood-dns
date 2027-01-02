@@ -1,9 +1,10 @@
 namespace dns
 
 // Complete Authoritative DNSSEC Zone Signer:
-// - Authoritative zone signing (Ed25519 ZSK + optional KSK, RFC 8901 multi-signer
-//   foreign DNSKEY inclusion, delegation/occlusion exclusion, validity jitter,
-//   canonical NSEC and NSEC3/Opt-Out chain generation, optional RFC 8976 ZONEMD)
+// - Authoritative zone signing (unified `SigningKey`, Ed25519 ZSK + optional KSK,
+//   ECDSA P-256/P-384, RSA-SHA256/SHA-512, RFC 8901 multi-signer foreign DNSKEY
+//   inclusion, delegation/occlusion exclusion, validity jitter, canonical NSEC
+//   and NSEC3/Opt-Out chain generation, optional RFC 8976 ZONEMD)
 // - RFC 4470 minimally-covering NSEC & RFC 9824 online compact denial synthesis.
 
 // --- RFC 4470 Minimally-Covering NSEC & RFC 9824 Online Compact Denial ---
@@ -97,9 +98,15 @@ priv fn collect_zone_cuts(zone_canon: str, records: [RR]) -> (Vec<str>, Vec<str>
     (cuts, dnames)
 }
 
+// Retained while `pkg/dns/zone/store.blood` and `pkg/dns/resolver/recursor.blood`
+// still reference it outside this slice.
 priv fn slice_has_str(xs: [str], target: str) -> bool {
     for x in xs { if x == target { return true } }
     false
+}
+
+priv fn cmp_owner_canon(a: str, b: str) -> Ordering {
+    (try canonical_compare(a,b)).ok() ?? a.cmp(b)
 }
 
 priv fn rr_is_signed_in_zone(zone_canon: str, cuts: [str], dnames: [str], rr: RR) -> bool {
@@ -108,7 +115,7 @@ priv fn rr_is_signed_in_zone(zone_canon: str, cuts: [str], dnames: [str], rr: RR
     let o = canonical_name(rr.name)
     if !is_sub_domain(zone_canon,o) { return false }
     if below_any_name(cuts,o) || below_any_name(dnames,o) { return false }
-    if slice_has_str(cuts,o) { return rt == DS || rt == NSEC }
+    if cuts.any({ c => c == o }) { return rt == DS || rt == NSEC }
     true
 }
 
@@ -118,32 +125,51 @@ priv fn rr_visible_in_parent_nsec(zone_canon: str, cuts: [str], dnames: [str], r
     let o = canonical_name(rr.name)
     if !is_sub_domain(zone_canon,o) { return false }
     if below_any_name(cuts,o) || below_any_name(dnames,o) { return false }
-    if slice_has_str(cuts,o) { return rt == NS || rt == DS }
+    if cuts.any({ c => c == o }) { return rt == NS || rt == DS }
     true
 }
 
-priv fn collect_nsec_owner_types(
+priv struct OwnerTypePair {
+    owner: str,
+    rtype: u16,
+}
+
+priv fn collect_sorted_owner_type_pairs(
     zone_canon: str,
     records: [RR],
     cuts: [str],
     dnames: [str],
-) -> std.Map<str, Vec<u16>> {
-    let owner_types: std.Map<str, Vec<u16>> = std.Map.new()
+) -> Vec<OwnerTypePair> {
+    let pairs: Vec<OwnerTypePair> = []
     for rr in records {
         if !rr_visible_in_parent_nsec(zone_canon,cuts,dnames,rr) { continue }
-        let o = canonical_name(rr.name)
-        let cur = owner_types.lookup(o.clone()) ?? [RRSIG, NSEC]
-        cur.push(rr.rtype())
-        owner_types.insert(o,cur)
+        pairs.push(OwnerTypePair { owner: canonical_name(rr.name), rtype: rr.rtype() })
     }
-    owner_types
+    pairs.sort_by({ a, b => {
+        let c = cmp_owner_canon(a.owner,b.owner)
+        if c != .Equal { c } else { a.rtype.cmp(b.rtype) }
+    } })
+    pairs
 }
 
-priv fn sorted_canonical_keys(owner_types: std.Map<str, Vec<u16>>) -> Vec<str> {
-    let owners: Vec<str> = []
-    for k in owner_types.keys_view() { owners.push(k.clone()) }
-    owners.sort_by({ a, b => (try canonical_compare(a,b)).ok() ?? a.cmp(b) })
-    owners
+priv struct OwnerTypeGroup {
+    owner: str,
+    types: Vec<u16>,
+}
+
+priv fn fold_sorted_owner_types(pairs: [OwnerTypePair], base_types: [u16]) -> Vec<OwnerTypeGroup> {
+    let groups: Vec<OwnerTypeGroup> = []
+    let i: u64 = 0
+    while i < pairs.len() {
+        let owner = pairs[i].owner.clone()
+        let ts: Vec<u16> = base_types.to_vec()
+        while i < pairs.len() && pairs[i].owner == owner {
+            if pairs[i].rtype != 0 { ts.push(pairs[i].rtype) }
+            i += 1
+        }
+        groups.push(OwnerTypeGroup { owner, types: sorted_unique_u16(mut ts) })
+    }
+    groups
 }
 
 priv fn generate_nsec_chain(
@@ -154,73 +180,54 @@ priv fn generate_nsec_chain(
     cuts: [str],
     dnames: [str],
 ) -> Vec<RR> {
-    let owner_types = collect_nsec_owner_types(zone_canon,records,cuts,dnames)
-    let owners = sorted_canonical_keys(owner_types)
-    let out: Vec<RR> = Vec.with_capacity(owners.len())
-    for i in 0..owners.len() {
-        let cur_owner = owners[i].clone()
-        let next_owner = if i + 1 < owners.len() { owners[i + 1].clone() } else { owners[0].clone() }
-        let raw_types = owner_types.lookup(cur_owner.clone()) ?? [RRSIG, NSEC]
+    let pairs = collect_sorted_owner_type_pairs(zone_canon,records,cuts,dnames)
+    let groups = fold_sorted_owner_types(pairs.view_of(),[RRSIG, NSEC])
+    let out: Vec<RR> = Vec.with_capacity(groups.len())
+    for i in 0..groups.len() {
+        let next_idx = if i + 1 < groups.len() { i + 1 } else { 0 }
         out.push(RR {
-            name: cur_owner,
+            name: groups[i].owner.clone(),
             class: zone_class,
             ttl: nsec_ttl,
-            data: .Nsec { next: next_owner, types: sorted_unique_u16(mut raw_types) },
+            data: .Nsec { next: groups[next_idx].owner.clone(), types: groups[i].types.clone() },
         })
     }
     out
 }
 
-priv fn add_ent_ancestors(zone_canon: str, owner_canon: str, mut map: std.Map<str, Vec<u16>>) {
+priv fn push_ent_ancestor_pairs(zone_canon: str, owner_canon: str, mut pairs: Vec<OwnerTypePair>) {
     let labels = split_domain_name(owner_canon)
     let zone_labels = count_label(zone_canon)
     for start in 1..labels.len() {
         if labels.len() - start < zone_labels { break }
         let joined = std.text.join(labels.slice(start,labels.len()),".")
-        let anc = canonical_name("$joined.")
-        if !map.contains(anc.clone()) { map.insert(anc,[]) }
+        pairs.push(OwnerTypePair { owner: canonical_name("$joined."), rtype: 0 })
     }
 }
 
-priv fn finalize_nsec3_owner_entry(
-    zone_canon: str,
-    o: str,
-    cuts: [str],
-    opt_out: bool,
-    mut owner_types: std.Map<str, Vec<u16>>,
-) {
-    let ts = owner_types.lookup(o.clone()) ?? []
-    let is_cut = slice_has_str(cuts,o)
-    if opt_out && is_cut && !ts.contains(DS) {
-        let _ = owner_types.remove(o)
-        return
-    }
-    if !is_cut || ts.contains(DS) { ts.push(RRSIG) }
-    owner_types.insert(o.clone(),ts)
-    add_ent_ancestors(zone_canon,o,mut owner_types)
-}
-
-priv fn collect_nsec3_owner_bitmaps(
+priv fn collect_nsec3_owner_groups(
     zone_canon: str,
     records: [RR],
     cuts: [str],
     dnames: [str],
     opt_out: bool,
-) -> std.Map<str, Vec<u16>> {
-    let owner_types: std.Map<str, Vec<u16>> = std.Map.new()
-    for rr in records {
-        if !rr_visible_in_parent_nsec(zone_canon,cuts,dnames,rr) { continue }
-        let o = canonical_name(rr.name)
-        let cur = owner_types.lookup(o.clone()) ?? []
-        cur.push(rr.rtype())
-        owner_types.insert(o,cur)
+) -> Vec<OwnerTypeGroup> {
+    let raw_pairs = collect_sorted_owner_type_pairs(zone_canon,records,cuts,dnames)
+    let raw_groups = fold_sorted_owner_types(raw_pairs.view_of(),[])
+    let expanded: Vec<OwnerTypePair> = []
+    for g in raw_groups {
+        let is_cut = cuts.any({ c => c == g.owner })
+        let has_ds = g.types.contains(DS)
+        if opt_out && is_cut && !has_ds { continue }
+        for t in g.types { expanded.push(OwnerTypePair { owner: g.owner.clone(), rtype: t }) }
+        if !is_cut || has_ds { expanded.push(OwnerTypePair { owner: g.owner.clone(), rtype: RRSIG }) }
+        push_ent_ancestor_pairs(zone_canon,g.owner,mut expanded)
     }
-    let present_owners: Vec<str> = []
-    for k in owner_types.keys_view() { present_owners.push(k.clone()) }
-    for o in present_owners {
-        finalize_nsec3_owner_entry(zone_canon,o,cuts,opt_out,mut owner_types)
-    }
-    owner_types
+    expanded.sort_by({ a, b => {
+        let c = cmp_owner_canon(a.owner,b.owner)
+        if c != .Equal { c } else { a.rtype.cmp(b.rtype) }
+    } })
+    fold_sorted_owner_types(expanded.view_of(),[])
 }
 
 priv struct HashedNsec3Node {
@@ -230,16 +237,15 @@ priv struct HashedNsec3Node {
 }
 
 priv fn build_nsec3_nodes(
-    owner_types: std.Map<str, Vec<u16>>,
+    groups: [OwnerTypeGroup],
     iterations: u16,
     salt: [u8],
 ) -> Vec<HashedNsec3Node> fails { Error } {
-    let nodes: Vec<HashedNsec3Node> = []
-    for owner in owner_types.keys_view() {
-        let b32 = hash_name(owner,SHA1,iterations,salt) ?? fail .InvalidName
+    let nodes: Vec<HashedNsec3Node> = Vec.with_capacity(groups.len())
+    for g in groups {
+        let b32 = hash_name(g.owner,SHA1,iterations,salt) ?? fail .InvalidName
         let raw = std.enc.base32_decode_vec(std.bytes.of_str(b32).view_of(),.HexNoPad) catch { _ => fail .InvalidRecord }
-        let ts = owner_types.lookup(owner.clone()) ?? []
-        nodes.push(HashedNsec3Node { raw_hash: raw, b32_label: std.text.ascii_lower_str(b32), types: sorted_unique_u16(mut ts) })
+        nodes.push(HashedNsec3Node { raw_hash: raw, b32_label: std.text.ascii_lower_str(b32), types: g.types.clone() })
     }
     nodes.sort_by({ a, b => std.bytes.cmp(a.raw_hash.view_of(),b.raw_hash.view_of()) })
     nodes
@@ -288,9 +294,9 @@ priv fn generate_nsec3_chain(
         ttl: nsec_ttl,
         data: .Nsec3param(Nsec3param { hash: SHA1, flags: 0, iterations, salt: salt.clone() }),
     }]
-    let owner_types = collect_nsec3_owner_bitmaps(zone_canon,records,cuts_and_dnames.0.view_of(),cuts_and_dnames.1.view_of(),opt_out)
+    let groups = collect_nsec3_owner_groups(zone_canon,records,cuts_and_dnames.0.view_of(),cuts_and_dnames.1.view_of(),opt_out)
     let salt_view = salt.view_of()
-    let nodes = build_nsec3_nodes(owner_types,iterations,salt_view)?
+    let nodes = build_nsec3_nodes(groups.view_of(),iterations,salt_view)?
     for i in 0..nodes.len() {
         let next_idx = if i + 1 < nodes.len() { i + 1 } else { 0 }
         out.push(make_nsec3_rr_from_node(nodes[i],nodes[next_idx].raw_hash.view_of(),zone_canon,(zone_class, nsec_ttl),(flags, iterations),salt_view))
@@ -317,45 +323,89 @@ priv fn make_zone_rrsig_template(rrset: [RR], zone_canon: str, dk: Dnskey, windo
     }
 }
 
-priv fn sign_one_rrset(
+priv fn check_ed25519_dnskey_alg(alg: u8) fails { DnssecError } {
+    if alg == 0 { fail .Key }
+    match alg {
+        RSASHA1 | RSASHA1NSEC3SHA1 | RSASHA256 | RSASHA512 | ECDSAP256SHA256 | ECDSAP384SHA384 => {
+            fail .UnsupportedSigning
+        }
+        ED25519 => ()
+        _ => fail .Alg
+    }
+}
+
+priv fn sign_one_rrset_with(
     rrset: [RR],
     zone_canon: str,
     dk: Dnskey,
-    priv_k: PrivateKey,
+    expected_alg: u8,
     window: (u32, u32),
+    sign_raw: [u8] -> Result<Vec<u8>, DnssecError>,
 ) -> RR fails { DnssecError, Error } {
     let sig = make_zone_rrsig_template(rrset,zone_canon,dk,window)
-    sig.sign(priv_k,rrset.to_vec())?
+    sign_rrset_with_fn(mut sig,expected_alg,rrset,sign_raw)?
     sig
 }
 
-priv fn sign_one_rrset_ecdsa(
-    rrset: [RR],
-    zone_canon: str,
-    dk: Dnskey,
-    sk: EcdsaSigningKey,
-    window: (u32, u32),
-) -> RR fails { DnssecError, Error } {
-    let sig = make_zone_rrsig_template(rrset,zone_canon,dk,window)
-    sign_rrset_ecdsa(mut sig,sk,rrset)?
-    sig
+priv struct SignableKeyEntry {
+    owner: str,
+    class: u16,
+    rtype: u16,
+    idx: u64,
+}
+
+priv fn cmp_signable_entry(a: SignableKeyEntry, b: SignableKeyEntry) -> Ordering {
+    let oc = cmp_owner_canon(a.owner,b.owner)
+    if oc != .Equal { return oc }
+    let cc = a.class.cmp(b.class)
+    if cc != .Equal { return cc }
+    let tc = a.rtype.cmp(b.rtype)
+    if tc != .Equal { return tc }
+    a.idx.cmp(b.idx)
+}
+
+priv fn same_signable_rrset(a: SignableKeyEntry, b: SignableKeyEntry) -> bool {
+    a.owner == b.owner && a.class == b.class && a.rtype == b.rtype
+}
+
+priv struct SignableRrsetGroup {
+    first_idx: u64,
+    rrs: Vec<RR>,
+}
+
+priv fn collect_signable_entries(zone_canon: str, cuts: [str], dnames: [str], records: [RR]) -> Vec<SignableKeyEntry> {
+    let entries: Vec<SignableKeyEntry> = []
+    for i in 0..records.len() {
+        let rr = records[i]
+        if !rr_is_signed_in_zone(zone_canon,cuts,dnames,rr) { continue }
+        entries.push(SignableKeyEntry {
+            owner: canonical_name(rr.name),
+            class: rr.class,
+            rtype: rr.rtype(),
+            idx: i,
+        })
+    }
+    entries.sort_by({ a, b => cmp_signable_entry(a,b) })
+    entries
 }
 
 priv fn group_signable_rrsets(zone_canon: str, cuts: [str], dnames: [str], records: [RR]) -> Vec<Vec<RR>> {
-    let groups: Vec<Vec<RR>> = []
-    let idx_map: std.Map<str, u64> = std.Map.new()
-    for rr in records {
-        if !rr_is_signed_in_zone(zone_canon,cuts,dnames,rr) { continue }
-        let k = "${canonical_name(rr.name)}|${rr.class}|${rr.rtype()}"
-        match idx_map.lookup(k.clone()) {
-            .Some(slot) => groups[slot].push(rr.clone())
-            .None => {
-                idx_map.insert(k,groups.len())
-                groups.push([rr.clone()])
-            }
+    let entries = collect_signable_entries(zone_canon,cuts,dnames,records)
+    let grouped: Vec<SignableRrsetGroup> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let head = entries[i]
+        let grp: Vec<RR> = []
+        while i < entries.len() && same_signable_rrset(head,entries[i]) {
+            grp.push(records[entries[i].idx].clone())
+            i += 1
         }
+        grouped.push(SignableRrsetGroup { first_idx: head.idx, rrs: grp })
     }
-    groups
+    grouped.sort_by({ a, b => a.first_idx.cmp(b.first_idx) })
+    let out: Vec<Vec<RR>> = Vec.with_capacity(grouped.len())
+    for g in grouped { out.push(g.rrs.clone()) }
+    out
 }
 
 priv fn append_dnskey_records(
@@ -393,19 +443,6 @@ priv struct ZoneCutLayout {
     pub nsec_ttl: u32,
     pub cuts: Vec<str>,
     pub dnames: Vec<str>,
-}
-
-priv fn sign_all_zone_rrsets(
-    mut work: Vec<RR>,
-    layout: ZoneCutLayout,
-    zsk_dnskey: Dnskey,
-    zsk_priv: PrivateKey,
-    window: (u32, u32),
-) fails { DnssecError, Error } {
-    let rrsets = group_signable_rrsets(layout.zone_canon,layout.cuts.view_of(),layout.dnames.view_of(),work.view_of())
-    for grp in rrsets {
-        work.push(sign_one_rrset(grp.view_of(),layout.zone_canon,zsk_dnskey,zsk_priv,window)?)
-    }
 }
 
 priv fn prepare_unsigned_zone_work(
@@ -447,30 +484,93 @@ priv fn append_zone_denial_chain(
     (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
 }
 
-priv fn attach_denial_and_sigs(
+priv fn sign_zone_finish(
     mut work: Vec<RR>,
     layout: ZoneCutLayout,
-    zsk_dnskey: Dnskey,
-    zsk_priv: PrivateKey,
+    zsk: (Dnskey, u8),
+    extra_sigs: [RR],
     cfg: ZoneSignConfig,
-) fails { DnssecError, Error } {
+    zsk_sign: [u8] -> Result<Vec<u8>, DnssecError>,
+) fails { DnssecError, ZonemdError, Error } {
+    let (zsk_dnskey, zsk_alg) = zsk
     let window = append_zone_denial_chain(mut work,layout,cfg)?
-    sign_all_zone_rrsets(mut work,layout,zsk_dnskey,zsk_priv,window)?
+    let rrsets = group_signable_rrsets(layout.zone_canon,layout.cuts.view_of(),layout.dnames.view_of(),work.view_of())
+    for grp in rrsets {
+        work.push(sign_one_rrset_with(grp.view_of(),layout.zone_canon,zsk_dnskey,zsk_alg,window,zsk_sign)?)
+    }
+    for es in extra_sigs { work.push(es.clone()) }
+    if cfg.emit_zonemd is .Some(hash_alg) {
+        let md_rr = compute_zonemd(layout.zone_canon,work.view_of(),ZONEMD_SCHEME_SIMPLE,hash_alg,.Some(layout.soa_ttl))?
+        let md_sig = sign_one_rrset_with([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_alg,window,zsk_sign)?
+        work.push(md_rr)
+        work.push(md_sig)
+    }
 }
 
-priv fn maybe_append_signed_zonemd(
-    mut work: Vec<RR>,
-    layout: ZoneCutLayout,
+priv fn sign_zone_core(
+    records: [RR],
     zsk_dnskey: Dnskey,
-    zsk_priv: PrivateKey,
+    zsk_alg: u8,
     cfg: ZoneSignConfig,
-) fails { DnssecError, ZonemdError, Error } {
-    let .Some(hash_alg) = cfg.emit_zonemd else { return }
+    zsk_sign: [u8] -> Result<Vec<u8>, DnssecError>,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
+    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone()]
+    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
+    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
+    sign_zone_finish(mut work,layout,(zsk_dnskey.clone(), zsk_alg),[],cfg,zsk_sign)?
+    work
+}
+
+priv fn sign_zone_core_with_ksk(
+    records: [RR],
+    keys: (Dnskey, Dnskey),
+    algs: (u8, u8),
+    cfg: ZoneSignConfig,
+    zsk_sign: [u8] -> Result<Vec<u8>, DnssecError>,
+    ksk_sign: [u8] -> Result<Vec<u8>, DnssecError>,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    let (zsk_dnskey, ksk_dnskey) = keys
+    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
+    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone(), ksk_dnskey.clone()]
+    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
+    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
+    let dk_rrset: Vec<RR> = []
+    for rr in work {
+        if rr.rtype() == DNSKEY && canonical_name(rr.name) == layout.zone_canon { dk_rrset.push(rr.clone()) }
+    }
     let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
-    let md_rr = compute_zonemd(layout.zone_canon,work.view_of(),ZONEMD_SCHEME_SIMPLE,hash_alg,.Some(layout.soa_ttl))?
-    let md_sig = sign_one_rrset([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_priv,window)?
-    work.push(md_rr)
-    work.push(md_sig)
+    let ksk_sig = sign_one_rrset_with(dk_rrset.view_of(),layout.zone_canon,ksk_dnskey,algs.1,window,ksk_sign)?
+    sign_zone_finish(mut work,layout,(zsk_dnskey.clone(), algs.0),[ksk_sig],cfg,zsk_sign)?
+    work
+}
+
+/// Sign an authoritative zone (`records`) using a unified [[SigningKey]] ZSK
+/// (Ed25519, ECDSA P-256/P-384, or RSA-SHA256/SHA-512) (a Blood extra).
+pub fn sign_zone_with(
+    records: [RR],
+    zsk_dnskey: Dnskey,
+    zsk: SigningKey,
+    cfg: ZoneSignConfig,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    sign_zone_core(records,zsk_dnskey,zsk.algorithm(),cfg,{ data => try zsk.sign_message(data) })?
+}
+
+/// Like [[sign_zone_with]], additionally publishing `ksk_dnskey` and signing the
+/// apex `DNSKEY` RRset with `ksk` as well as `zsk` (a Blood extra).
+pub fn sign_zone_with_ksk_key(
+    records: [RR],
+    zsk_dnskey: Dnskey,
+    zsk: SigningKey,
+    ksk_dnskey: Dnskey,
+    ksk: SigningKey,
+    cfg: ZoneSignConfig,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    sign_zone_core_with_ksk(
+        records,(zsk_dnskey.clone(), ksk_dnskey.clone()),(zsk.algorithm(), ksk.algorithm()),cfg,
+        { data => try zsk.sign_message(data) },
+        { data => try ksk.sign_message(data) },
+    )?
 }
 
 /// Sign an authoritative zone (`records`) with an [[EcdsaSigningKey]]
@@ -482,22 +582,7 @@ pub fn sign_zone_ecdsa(
     zsk_sk: EcdsaSigningKey,
     cfg: ZoneSignConfig,
 ) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
-    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
-    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone()]
-    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
-    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
-    let window = append_zone_denial_chain(mut work,layout,cfg)?
-    let rrsets = group_signable_rrsets(layout.zone_canon,layout.cuts.view_of(),layout.dnames.view_of(),work.view_of())
-    for grp in rrsets {
-        work.push(sign_one_rrset_ecdsa(grp.view_of(),layout.zone_canon,zsk_dnskey,zsk_sk,window)?)
-    }
-    if cfg.emit_zonemd is .Some(hash_alg) {
-        let md_rr = compute_zonemd(layout.zone_canon,work.view_of(),ZONEMD_SCHEME_SIMPLE,hash_alg,.Some(layout.soa_ttl))?
-        let md_sig = sign_one_rrset_ecdsa([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_sk,window)?
-        work.push(md_rr)
-        work.push(md_sig)
-    }
-    work
+    sign_zone_core(records,zsk_dnskey,zsk_sk.algorithm,cfg,{ data => try ecdsa_sign_message(zsk_sk,data) })?
 }
 
 /// Sign an authoritative zone (`records`) with ZSK (`zsk_dnskey` / `zsk_priv`),
@@ -510,13 +595,11 @@ pub fn sign_zone(
     zsk_priv: PrivateKey,
     cfg: ZoneSignConfig,
 ) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
-    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
-    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone()]
-    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
-    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
-    attach_denial_and_sigs(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
-    maybe_append_signed_zonemd(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
-    work
+    check_ed25519_dnskey_alg(zsk_dnskey.algorithm)?
+    let zsk_exp: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut zsk_exp)
+    let zsk_pub = ed25519_expand_seed(zsk_priv.expose_seed(),mut zsk_exp)
+    sign_zone_core(records,zsk_dnskey,ED25519,cfg,{ data => .Ok(ed25519_sign_expanded(zsk_exp[..],zsk_pub,data)[0..64].to_vec()) })?
 }
 
 /// Like [[sign_zone]], additionally publishing `ksk_dnskey` and signing the
@@ -529,18 +612,17 @@ pub fn sign_zone_with_ksk(
     ksk_priv: PrivateKey,
     cfg: ZoneSignConfig,
 ) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
-    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
-    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone(), ksk_dnskey.clone()]
-    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
-    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
-    let dk_rrset: Vec<RR> = []
-    for rr in work {
-        if rr.rtype() == DNSKEY && canonical_name(rr.name) == layout.zone_canon { dk_rrset.push(rr.clone()) }
-    }
-    let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
-    let ksk_sig = sign_one_rrset(dk_rrset.view_of(),layout.zone_canon,ksk_dnskey,ksk_priv,window)?
-    attach_denial_and_sigs(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
-    work.push(ksk_sig)
-    maybe_append_signed_zonemd(mut work,layout,zsk_dnskey,zsk_priv,cfg)?
-    work
+    check_ed25519_dnskey_alg(zsk_dnskey.algorithm)?
+    check_ed25519_dnskey_alg(ksk_dnskey.algorithm)?
+    let zsk_exp: [u8; 64] = [0u8; 64]
+    let ksk_exp: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut zsk_exp)
+    defer std.mem.volatile_zero(mut ksk_exp)
+    let zsk_pub = ed25519_expand_seed(zsk_priv.expose_seed(),mut zsk_exp)
+    let ksk_pub = ed25519_expand_seed(ksk_priv.expose_seed(),mut ksk_exp)
+    sign_zone_core_with_ksk(
+        records,(zsk_dnskey.clone(), ksk_dnskey.clone()),(ED25519, ED25519),cfg,
+        { data => .Ok(ed25519_sign_expanded(zsk_exp[..],zsk_pub,data)[0..64].to_vec()) },
+        { data => .Ok(ed25519_sign_expanded(ksk_exp[..],ksk_pub,data)[0..64].to_vec()) },
+    )?
 }

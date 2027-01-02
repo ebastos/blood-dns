@@ -112,3 +112,97 @@ test "RFC 4868 truncated TSIG, BADTRUNC check, and RFC 9824 online compact denia
         _ => assert false
     }
 }
+
+test "sign_zone_with and sign_zone_with_ksk_key support unified SigningKey and pipe labels without std.Map" {
+    let raw: Vec<RR> = [
+        RR {
+            name: "pipe.example.",
+            ttl: 300,
+            data: .Soa(Soa {
+                ns: "ns1.pipe.example.",
+                mbox: "admin.pipe.example.",
+                serial: 2027010202,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            }),
+        },
+        RR { name: "pipe.example.", ttl: 300, data: .Ns("ns1.pipe.example.") },
+        RR { name: "ns1.pipe.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) },
+        RR { name: "a|b.pipe.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) },
+        RR { name: "a|b.pipe.example.", ttl: 300, data: .Txt([std.bytes.of_str("literal pipe")]) },
+        RR { name: "c|d.pipe.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000203)) },
+    ]
+    let (zsk_dk, zsk_raw) = make_test_ksk(0x81,ZONE)
+    let (ksk_dk, ksk_raw) = make_test_ksk(0x82,ZONE | SEP)
+    let zsk = SigningKey.Ed25519(move zsk_raw)
+    let ksk = SigningKey.Ed25519(move ksk_raw)
+    defer zsk.wipe()
+    defer ksk.wipe()
+
+    let cfg = ZoneSignConfig {
+        zone: "pipe.example.",
+        inception: 1700003600,
+        expiration: 1700090000,
+        denial: .Nsec,
+        emit_zonemd: .Some(ZONEMD_HASH_ALG_SHA384),
+    }
+    let signed_zsk = sign_zone_with(raw.view_of(),zsk_dk,zsk,cfg)?
+    verify_zonemd("pipe.example.",signed_zsk.view_of())?
+
+    let signed_both = sign_zone_with_ksk_key(raw.view_of(),zsk_dk,zsk,ksk_dk,ksk,ZoneSignConfig {
+        zone: "pipe.example.",
+        inception: 1700003600,
+        expiration: 1700090000,
+        denial: .Nsec3 { iterations: 0, salt: [], opt_out: false },
+        emit_zonemd: .Some(ZONEMD_HASH_ALG_SHA512),
+    })?
+    verify_zonemd("pipe.example.",signed_both.view_of())?
+    let z = AuthoritativeZone.from_records("pipe.example.",signed_both.view_of())?
+    let q = Msg.query(1,"a|b.pipe.example.",A)
+    q.set_edns(1232,true)
+    let resp = z.query(q)
+    let trust = [
+        RR { name: "pipe.example.", ttl: 300, data: .Dnskey(zsk_dk.clone()) },
+        RR { name: "pipe.example.", ttl: 300, data: .Dnskey(ksk_dk) },
+    ]
+    assert validate_zone_response(q,resp,"pipe.example.",trust,(1700050000u32, ValidatorPolicy.default())) == .Secure
+
+    // Mismatched DNSKEY algorithm vs SigningKey / Ed25519 API must be rejected with the exact DnssecError.
+    let bad_alg_dk = Dnskey { flags: 256, protocol: 3, algorithm: ECDSAP256SHA256, public_key: zsk_dk.public_key.clone() }
+    let bad_uni: Option<DnssecError> = try { let _ = sign_zone_with(raw.view_of(),bad_alg_dk,zsk,cfg)?; .None } catch {
+        DnssecError.Key => .Some(.Key)
+        e => fail e
+    }
+    assert bad_uni == .Some(.Key)
+    let (ed_dk, ed_p) = make_test_ksk(0x83,ZONE)
+    defer ed_p.wipe()
+    let zero_dk = Dnskey { flags: 256, protocol: 3, algorithm: 0, public_key: ed_dk.public_key.clone() }
+    let zero_res = try { let _ = sign_zone(raw.view_of(),zero_dk,ed_p,cfg)?; 0u8 } catch {
+        DnssecError.Key => 1u8
+        e => fail e
+    }
+    assert zero_res == 1u8
+    let rsa_dk = Dnskey { flags: 256, protocol: 3, algorithm: RSASHA256, public_key: ed_dk.public_key.clone() }
+    let rsa_res = try { let _ = sign_zone(raw.view_of(),rsa_dk,ed_p,cfg)?; 0u8 } catch {
+        DnssecError.UnsupportedSigning => 2u8
+        e => fail e
+    }
+    assert rsa_res == 2u8
+    let unk_dk = Dnskey { flags: 256, protocol: 3, algorithm: 99, public_key: ed_dk.public_key.clone() }
+    let unk_res = try { let _ = sign_zone(raw.view_of(),unk_dk,ed_p,cfg)?; 0u8 } catch {
+        DnssecError.Alg => 3u8
+        e => fail e
+    }
+    assert unk_res == 3u8
+
+    // First-seen RRset order in `signed_zsk`: SOA RRSIG precedes NS RRSIG precedes ns1 A RRSIG precedes a|b A RRSIG.
+    let rrsig_order: Vec<str> = []
+    for rr in signed_zsk {
+        if rr.data is .Rrsig(s) && s.type_covered != NSEC && s.type_covered != ZONEMD && s.type_covered != DNSKEY {
+            rrsig_order.push("${canonical_name(rr.name)}:${s.type_covered}")
+        }
+    }
+    assert rrsig_order == ["pipe.example.:6", "pipe.example.:2", "ns1.pipe.example.:1", "a|b.pipe.example.:1", "a|b.pipe.example.:16", "c|d.pipe.example.:1"]
+}
