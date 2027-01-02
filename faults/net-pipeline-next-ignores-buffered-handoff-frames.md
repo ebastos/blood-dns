@@ -2,7 +2,7 @@
 id: net-pipeline-next-ignores-buffered-handoff-frames
 severity: P1
 property_id: tcp-framing-and-pipeline-model
-status: open
+status: fixed
 engine: blood-tape-pbt
 seed: "0"
 reproducible: verified
@@ -58,3 +58,16 @@ blood test --replay 'bt1_111_dns.property: Conn cursor-indexed TCP rx framing ha
 - `blood test pkg/net/net_property_tests.blood` passes both property tests with zero failures.
 - `blood test pkg/net/net_property_tests.blood --fuzz 200` passes cleanly (including both partial-frame and complete-frame `Conn.rx` handoffs into `Pipeline.new`).
 - Consider adding a unit test in `pkg/net/pipeline_tests.blood` for a coalesced complete frame handed off from `Conn` with (a) socket kept open and (b) peer calling `shutdown_write`.
+
+## Resolution
+- `pkg/net/pipeline.blood` (`Pipeline.next`): after `p.expire_at(now)` (when `p.due` is empty and `p.pending.len() > 0`), drain complete frames already buffered in `p.buf` via `while p.take_frame(now) {}` and `continue` if `p.due.len() > 0` before checking `until` or calling `p.read(...)`. Pre-handoff frames remain untouched in `p.buf` during `Pipeline.new` and `p.send` so all handed-off queries can be tracked before draining.
+- `pkg/net/pipeline.blood` (`Pipeline.read`): drain complete frames via `p.expire_at(read_at)` and `while p.take_frame(read_at) {}` before checking `count > 0` vs EOF, so a `count == 0` EOF encountered during `write_frame` delivers already-buffered complete replies and consumes complete forged frames before checking `p.buf.len() == 0` (`.Eof` vs `.UnexpectedEof`).
+- `pkg/net/pipeline_tests.blood`: added 4 deterministic `std.sim` regression tests covering coalesced handoff with (a) socket kept open and out-of-order query registration, (b) peer `shutdown_write` with a forged complete frame, (c) complete frame plus truncated partial frame before `shutdown_write`, and (d) draining a complete pre-buffered reply before reporting `.Eof` during a blocked `write_frame`.
+- Verified:
+  - `blood test pkg/net/pipeline_tests.blood` — passed (23/23).
+  - `blood test pkg/net/net_property_tests.blood` — passed (2/2, 8 cases each).
+  - `blood test pkg/net/net_property_tests.blood --seed 0 --engine vm` — passed (2/2).
+  - `blood test --replay 'bt1_111_dns.property: Conn cursor-indexed TCP rx framing handles arbitrary chunk splits coalescing and Pipeline handoff_0_9_0_1_4_3_2_1_0_3_6_1_2_183_3_1_3_5_2_92_10_3_5_2_160_15_4_3_2_1_2_151_5_0_1_3_3_3_1_3_1_0_2_200_0_4_7_7_2_1_2_485_6_7_1_0_1_1_0_2_371_21_0_4_2_4' --engine vm` — no longer reproduces the assertion failure; exits 2 with `drift cases=1 seed=0: witness ended before draw 65` because the original failing `trial=2` now passes and execution proceeds into `trial=3`.
+  - `blood test pkg/net/net_property_tests.blood --fuzz 250` — passed (both properties, 250 cases each).
+  - `blood check && blood lint pkg/net/pipeline.blood pkg/net/pipeline_tests.blood` — `ok: check`, `ok: 0 lint findings`.
+  - `urubu check --read-only-store --baseline urubu-baseline.json --fail-on warning --format grouped` — exit 0, 0 warning/blocker findings (only 2 pre-existing `info` R003 groups).

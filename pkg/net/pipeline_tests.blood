@@ -701,3 +701,118 @@ test "pipeline sends an UPDATE uncompressed whatever compress" {
     }
     assert out == [true, true, true]
 }
+
+priv fn pl_pack_reply(q: Msg) -> Vec<u8> fails { Error } {
+    pl_answer(q.pack()?.view_of())?.pack()?
+}
+
+priv fn pl_handoff_open(l: std.os.Fd, replies: [Vec<u8>], trailer: [u8], close_write: bool) -> (Pipeline, Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let c = dial(.Tcp,pl_addr())?
+    let s = std.sys.Net.accept(l) catch { e => { c.close_quiet(); fail e } }
+    let server = Conn.new(move s,.Tcp) catch { e => { c.close_quiet(); fail e } }
+    let wire = std.bytes.Bytes.new()
+    for r in replies {
+        wire.push_u16_be(r.len().to_u16())
+        wire.push_bytes(r.view_of())
+    }
+    wire.push_bytes(trailer)
+    let _ = std.sys.Net.send(server.fd,wire.view_of()) catch { e => { c.close_quiet(); server.close_quiet(); fail e } }
+    if close_write { std.sys.Net.shutdown_write(server.fd) catch { e => { c.close_quiet(); server.close_quiet(); fail e } } }
+    let _ = c.read_msg() catch { e => { c.close_quiet(); server.close_quiet(); fail e } }
+    assert c.rx_pos < c.rx.len()
+    let p = Pipeline.new(move c,4) catch { e => { server.close_quiet(); fail e } }
+    (p, server)
+}
+
+test "pipeline delivers complete frames pre-buffered on Conn handoff while socket stays open" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let q0 = Msg.query(1,"zero.",A)
+        let q1 = Msg.query(2,"one.",A)
+        let q2 = Msg.query(3,"two.",A)
+        // Coalesce q0, q2, q1 so q1's send must not eagerly drain q2 before q2 is tracked.
+        let replies = [pl_pack_reply(q0)?, pl_pack_reply(q2)?, pl_pack_reply(q1)?]
+        let (p, s) = pl_handoff_open(l,replies[..],[],false)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(q1,pl_in(1000))?
+        let _ = p.send(q2,pl_in(1000))?
+        // First reply is ready immediately with a past poll limit (no socket read).
+        let a = pl_next(mut p,.Some(0))
+        let b = pl_next(mut p,pl_in(1000))
+        let c = pl_next(mut p,pl_in(20))
+        "$a|$b|$c|${p.outstanding()}"
+    }
+    assert out == "1: 3 two. 0|0: 2 one. 0|none|0"
+}
+
+test "pipeline delivers complete pre-buffered handoff frames when peer sends EOF" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let q0 = Msg.query(1,"zero.",A)
+        let q1 = Msg.query(2,"one.",A)
+        let q2 = Msg.query(3,"two.",A)
+        let q3 = Msg.query(4,"three.",A)
+        let forged = Msg.query(99,"forged.",A).pack()?
+        let replies = [pl_pack_reply(q0)?, forged, pl_pack_reply(q1)?, pl_pack_reply(q2)?]
+        let (p, s) = pl_handoff_open(l,replies[..],[],true)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(q1,pl_in(1000))?
+        let _ = p.send(q2,pl_in(1000))?
+        let _ = p.send(q3,pl_in(1000))?
+        let v: Vec<str> = []
+        for _ in 0..4u64 { v.push(pl_next(mut p,pl_in(1000))) }
+        v.push("${p.is_closed()} ${p.outstanding()}")
+        std.text.join(v,"|")
+    }
+    assert out == "0: 2 one. 0|1: 3 two. 0|2: EOF|none|true 0"
+}
+
+test "pipeline delivers complete pre-buffered handoff frame before UnexpectedEof on trailing partial frame" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let q0 = Msg.query(1,"zero.",A)
+        let q1 = Msg.query(2,"one.",A)
+        let q2 = Msg.query(3,"two.",A)
+        let replies = [pl_pack_reply(q0)?, pl_pack_reply(q1)?]
+        let (p, s) = pl_handoff_open(l,replies[..],[0u8, 40, 1][..],true)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(q1,pl_in(1000))?
+        let _ = p.send(q2,pl_in(1000))?
+        let v: Vec<str> = []
+        for _ in 0..3u64 { v.push(pl_next(mut p,pl_in(1000))) }
+        v.push("${p.is_closed()} ${p.outstanding()}")
+        std.text.join(v,"|")
+    }
+    assert out == "0: 2 one. 0|1: unexpected EOF|none|true 0"
+}
+
+test "pipeline drains pre-buffered complete reply before reporting EOF during a blocked write" {
+    let out = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let l = std.sys.Net.listen(pl_addr(),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let q0 = Msg.query(1,"zero.",A)
+        let q1 = Msg.query(2,"one.",A)
+        let q2 = Msg.query(3,"two.",A)
+        let replies = [pl_pack_reply(q0)?, pl_pack_reply(q1)?]
+        let (p, s) = pl_handoff_open(l,replies[..],[],true)?
+        defer s.close_quiet()
+        defer { let _ = p.close() }
+        let _ = p.send(q1,pl_in(1000))?
+        std.sim.TapeCtrl.load_strict([1u64])
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        let res = send_outcome(mut p,q2,pl_in(1000))
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        assert (std.sim.TapeCtrl.check_exact() ?? "") == ""
+        let send_err = match res { .Err(e) => pl_text(e), .Ok(t) => "sent $t" }
+        let ev = pl_next(mut p,.Some(0))
+        "$send_err|$ev|${p.is_closed()} ${p.outstanding()}"
+    }
+    assert out == "EOF|0: 2 one. 0|true 0"
+}

@@ -294,7 +294,9 @@ pub fn Pipeline.next(mut p: Pipeline, until: Option<u64>) -> Option<PipelineEven
         if p.due.pop_front() is .Some(e) { return .Some(e) }
         if p.pending.len() == 0 { return .None }
         if std.tasks.scope_cancelled() { p.fail_all(.Conn(.Canceled)); continue }
-        p.expire_at(std.sys.Clock.now())
+        let now = std.sys.Clock.now()
+        p.expire_at(now)
+        while p.take_frame(now) {}
         if p.due.len() > 0 { continue }
         if (try check_deadline(until)) is .Err(_) { return .None }
         if p.read(earliest_of(until,p.wake)) is .Some(e) { p.fail_all(e) }
@@ -513,14 +515,13 @@ priv fn Pipeline.read(mut p: Pipeline, wake: Option<u64>) -> Option<PipelineOutc
         }
         std.sys.IoError { kind, path } => return .Some(.Io(std.sys.IoError { kind, path }))
     }
-    if count > 0 {
-        // The read that completes a frame determines its arrival time.
-        // Queue the whole batch before control can return to the caller.
-        let read_at = std.sys.Clock.now()
-        p.expire_at(read_at)
-        while p.take_frame(read_at) {}
-        return .None
-    }
+    // The read that completes a frame determines its arrival time.
+    // Queue the whole batch before control can return to the caller,
+    // and before EOF checks whether a partial frame remains buffered.
+    let read_at = std.sys.Clock.now()
+    p.expire_at(read_at)
+    while p.take_frame(read_at) {}
+    if count > 0 { return .None }
     .Some(.Conn(if p.buf.len() == 0 { .Eof } else { .UnexpectedEof }))
 }
 
