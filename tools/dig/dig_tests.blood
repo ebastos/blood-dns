@@ -246,8 +246,61 @@ test "dig +dot and +doh flags parse with and without values" {
     // it as a SAN).
     assert (try parse_cli(["+dot=","x"])).is_err()
     assert (try parse_cli(["+doh=","x"])).is_err()
-    // transport now takes DOT and DOH.
+    // transport now takes DOT, DOH, ODOH, and TRACE.
     assert (try parse_expectation("transport=DOT")).is_ok()
     assert (try parse_expectation("transport=DOH")).is_ok()
+    assert (try parse_expectation("transport=ODOH")).is_ok()
+    assert (try parse_expectation("transport=TRACE")).is_ok()
     assert (try parse_expectation("transport=SCTP")) is .Err(ParseError.Bad { .. })
+}
+
+test "dig +idna, +json, +trace, +validate, +odoh, and Jan 2027 IANA RR types" {
+    // Full Jan 2027 IANA RR types work in parse_type
+    assert parse_type("DSYNC") == .Some(dns.DSYNC)
+    assert parse_type("deleg") == .Some(dns.DELEG)
+    assert parse_type("RESINFO") == .Some(dns.RESINFO)
+    assert parse_type("WALLET") == .Some(dns.WALLET)
+
+    // +idna converts Unicode U-labels to Punycode A-labels in build_msg
+    let idna_opts = parse_cli(["+idna","+validate","+trace","münchen.de","AAAA"])?
+    assert idna_opts.idna && idna_opts.validate && idna_opts.dnssec && idna_opts.trace
+    provide { std.sys.Random.Live } {
+        let q = build_msg(idna_opts)?
+        assert q.question.len() == 1
+        assert q.question[0].name == "xn--mnchen-3ya.de."
+        assert q.dnssec_ok()
+    }
+
+    // +odoh=<proxy>,<target_host>[,<target_path>] parses 2-arg default and 3-arg custom path
+    let o2 = parse_cli(["+odoh=https://proxy.example/odoh,target.example","example.org"])?
+    assert o2.transport == .Odoh {
+        proxy: "https://proxy.example/odoh",
+        target_host: "target.example",
+        target_path: "/dns-query",
+    }
+    let o3 = parse_cli(["+odoh=https://proxy.example/odoh,target.example,/custom-odoh","example.org"])?
+    assert o3.transport == .Odoh {
+        proxy: "https://proxy.example/odoh",
+        target_host: "target.example",
+        target_path: "/custom-odoh",
+    }
+    assert (try parse_cli(["+odoh=bad_proxy_only","example.org"])).is_err()
+    assert (try parse_cli(["+odoh=ftp://proxy.example,target.example","example.org"])).is_err()
+
+    // +json emits valid RFC 8427 JSON and round-trips back to dns.Msg
+    let r = base_reply()
+    let json_opts = parse_cli(["+json","example.com"])?
+    let json_out = format_reply(r.msg,json_opts,r.elapsed_ns,"1.1.1.1:53")
+    assert json_out.contains("\"RCODE\":0") && json_out.contains("\"QTYPEname\":\"A\"")
+    let decoded = dns.msg_from_rfc8427_json(json_out.trim())?
+    assert decoded.id == 7 && decoded.answer.len() == 1
+
+    // +validate prints DNSSEC validation summary and matches dnssec_status= expectations
+    let val_opts = parse_cli(["+validate","example.com"])?
+    r.validation = .Some(.Secure)
+    let rendered = format_reply(r.msg,val_opts,r.elapsed_ns,"1.1.1.1:53",r.validation)
+    assert rendered.contains(";; DNSSEC validation: SECURE")
+    assert check_expectation(exp("dnssec_status=SECURE"),r).is_ok()
+    assert check_expectation(exp("dnssec_status=BOGUS"),r).is_err()
+    assert (try parse_expectation("dnssec_status=UNKNOWN")).is_err()
 }
