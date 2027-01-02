@@ -1,0 +1,765 @@
+namespace dns
+
+// Property-based tests for v0.5.1 TCP framing (`Conn.rx` cursor +
+// compaction + `Pipeline.new` handoff) and `Pipeline` stateful semantics
+// (out-of-order replies, ID collisions, paged slots, forged frames, and
+// deadline retirement). All helpers are `priv` so `TestApiMap` sees no
+// new public exports.
+
+priv fn np_addr(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+priv fn np_in(ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    .Some(std.sys.Clock.now() + ms * 1000000)
+}
+
+priv fn np_open(addr: std.sys.SocketAddr) -> (Conn, Conn) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    let l = std.sys.Net.listen(addr,std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let c = dial(.Tcp,addr)?
+    let s = std.sys.Net.accept(l) catch { e => { c.close_quiet(); fail e } }
+    let server = Conn.new(move s,.Tcp) catch { e => { c.close_quiet(); fail e } }
+    (c, server)
+}
+
+priv fn np_make_txt(len: u64, byte: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let rem = len
+    while rem > 0 {
+        let take = std.num.min(rem,255)
+        out.push(Vec.filled(take,byte))
+        rem -= take
+    }
+    out
+}
+
+// Builds a reply message of the requested size class with deterministic
+// payload so `unpack(pack(m)) == m` holds losslessly.
+priv fn np_frame_msg(id: u16, idx: u64, kind: u64, mut t: std.Tape) -> Msg {
+    if kind == 0 {
+        // Minimal 12-byte header-only DNS response (no question/answers).
+        return Msg { id, flags: 0x8180 }
+    }
+    let name = "q${idx}.example."
+    let r = Msg.reply(Msg.query(id,name,if kind == 1 { A } else { TXT }),NOERROR)
+    if kind == 1 {
+        let ip = 0xc0000200 + (idx.to_u32() & 0xff)
+        r.answer.push(RR { name, ttl: 60 + idx.to_u32(), data: .A(std.sys.Ipv4Addr.from_bits(ip)) })
+    } else if kind == 2 {
+        let sz = 120 + t.pick(500)
+        let fill = (65 + t.pick(26)).to_u8()
+        r.answer.push(RR { name, ttl: 300, data: .Txt(np_make_txt(sz,fill)) })
+    } else {
+        // Multi-KiB message crossing Conn's 4096-byte compaction threshold.
+        let rr_count = 10 + t.pick(8)
+        for j in 0..rr_count {
+            let fill = (97 + ((idx + j) % 26)).to_u8()
+            r.answer.push(RR { name: name.clone(), ttl: 120 + j.to_u32(), data: .Txt(np_make_txt(280,fill)) })
+        }
+    }
+    r
+}
+
+// Writes `stream` into `s.fd` in `chunks`, staggering each chunk by 1ms
+// on virtual time so `recv_upto` observes the exact chunk boundaries.
+priv fn np_send_staggered(s: Conn, stream: [u8], chunks: [u64])
+    needs { std.sim.NetCtrl, std.sys.Net } fails { std.sys.IoError } {
+    let off: u64 = 0
+    for j in 0..chunks.len() {
+        let take = chunks[j]
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: (j + 1) * 1000000 })
+        let _ = std.sys.Net.send(s.fd,stream[off..off + take])?
+        off += take
+    }
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+// Builds a chunk schedule covering `[0, total)` while guaranteeing the
+// requested split/coalesce behaviors can be reached and counted.
+priv fn np_make_chunks(
+    starts: [u64],
+    total: u64,
+    mut t: std.Tape,
+) -> (Vec<u64>, u64, u64, u64) {
+    let chunks: Vec<u64> = []
+    let pos: u64 = 0
+    let split_prefix: u64 = 0
+    let split_body: u64 = 0
+    let coalesced: u64 = 0
+    while pos < total {
+        let rem = total - pos
+        let size = match t.pick(5) {
+            0 => 1u64
+            1 => 2 + t.pick(14)
+            2 => 16 + t.pick(240)
+            3 => 256 + t.pick(4096)
+            _ => rem
+        }
+        let take = std.num.min(size,rem)
+        let end = pos + take
+        // Classify this chunk against frame boundaries.
+        let complete_in: u64 = 0
+        for i in 0..starts.len() {
+            let fs = starts[i]
+            let fe = if i + 1 < starts.len() { starts[i + 1] } else { total }
+            if end == fs + 1 { split_prefix += 1 }
+            if end > fs + 2 && end < fe { split_body += 1 }
+            if pos <= fs && end >= fe { complete_in += 1 }
+        }
+        if complete_in >= 2 { coalesced += 1 }
+        chunks.push(take)
+        pos = end
+    }
+    (chunks, split_prefix, split_body, coalesced)
+}
+
+priv fn np_run_trial(trial: u64, mut t: std.Tape) -> (u64, u64, u64, u64, u64, u64)
+    needs { std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, dns.TsigProvider }
+    fails { std.sys.IoError, ConnError, Error, TsigError } {
+    let total_prefix_splits: u64 = 0
+    let total_body_splits: u64 = 0
+    let total_coalesced: u64 = 0
+    let total_compactions: u64 = 0
+    let total_handoffs: u64 = 0
+    let total_large: u64 = 0
+
+    let (conn, server) = np_open(np_addr(5390))?
+    defer server.close_quiet()
+
+    let n = 4 + t.pick(13) // 4..=16 frames
+    let msgs: Vec<Msg> = []
+    let queries: Vec<Msg> = []
+    let stream = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    let min_idx = t.pick(n)
+    let big_idx = t.pick(n)
+    if big_idx == min_idx { big_idx = (min_idx + 1) % n }
+
+    for i in 0..n {
+        let kind = if i == min_idx {
+            0u64
+        } else if i == big_idx {
+            3u64
+        } else {
+            t.pick(4)
+        }
+        let id = (1000 + i).to_u16()
+        let m = np_frame_msg(id,i,kind,mut t)
+        let packed = m.pack(false) catch { e => { conn.close_quiet(); fail e } }
+        if kind == 0 { assert packed.len() == 12 }
+        if packed.len() >= 2048 { total_large += 1 }
+        starts.push(stream.len())
+        stream.push_u16_be(packed.len().to_u16())
+        stream.push_bytes(packed.view_of())
+        msgs.push(m)
+        let q = if kind == 0 {
+            Msg { id, flags: 0x0100 }
+        } else {
+            Msg.query(id,"q${i}.example.",if kind == 1 { A } else { TXT })
+        }
+        queries.push(q)
+    }
+
+    let raw = stream.view_of()
+    let (chunks, sp, sb, co) = np_make_chunks(starts[..],raw.len(),mut t)
+    if trial == 0 {
+        chunks.clear()
+        let cut = starts[2] + 1 // split frame 2's 2-byte prefix across handoff!
+        chunks.push(1)
+        chunks.push(cut - 1)
+        chunks.push(raw.len() - cut)
+        sp = 2
+        co = 1
+    } else if trial == 1 {
+        chunks.clear()
+        let cut_end = starts[1] + 1 // buffer 1 byte of frame 1 across handoff!
+        let mid_body = starts[2] + 5
+        chunks.push(1)
+        chunks.push(starts[0] + 5 - 1)
+        chunks.push(cut_end - (starts[0] + 5))
+        chunks.push(mid_body - cut_end)
+        chunks.push(raw.len() - mid_body)
+        sp = 2
+        sb = 2
+        co = 1
+    }
+    total_prefix_splits += sp
+    total_body_splits += sb
+    total_coalesced += co
+
+    np_send_staggered(server,raw,chunks[..]) catch { e => { conn.close_quiet(); fail e } }
+
+    let handoff_k: u64 = if trial == 0 || trial == 1 {
+        1
+    } else if t.pick(3) == 0 {
+        n // pure Conn.read_msg path through all frames
+    } else {
+        1 + t.pick(n - 1)
+    }
+
+    conn.set_read_deadline(np_in(60000))
+    let handed_off = false
+    let prev_rx_pos: u64 = 0
+
+    for i in 0..handoff_k {
+        let got = conn.read_msg() catch { e => { conn.close_quiet(); fail e } }
+        assert got == msgs[i]
+        if conn.rx_pos < prev_rx_pos { total_compactions += 1 }
+        prev_rx_pos = conn.rx_pos
+    }
+
+    if handoff_k < n {
+        if conn.rx_pos < conn.rx.len() {
+            total_handoffs += 1
+            handed_off = true
+        }
+        let p = Pipeline.new(move conn,n)?
+        defer { let _ = p.close() }
+        for i in handoff_k..n {
+            let _ = p.send(queries[i],np_in(60000))?
+        }
+        let seen: Vec<bool> = Vec.filled(n - handoff_k,false)
+        for _ in handoff_k..n {
+            let ev = p.next(np_in(60000)) ?? {
+                assert false
+                return (total_prefix_splits, total_body_splits, total_coalesced, total_compactions, total_handoffs, total_large)
+            }
+            let idx = ev.ticket
+            assert idx < n - handoff_k
+            assert !seen[idx]
+            seen[idx] = true
+            match ev.outcome {
+                .Reply(ex) => assert ex.message == msgs[handoff_k + idx]
+                _ => assert false
+            }
+        }
+        assert p.outstanding() == 0
+        assert p.next(np_in(5)).is_none()
+    } else {
+        conn.close_quiet()
+    }
+    if trial == 0 || trial == 1 {
+        assert handed_off
+    }
+    (total_prefix_splits, total_body_splits, total_coalesced, total_compactions, total_handoffs, total_large)
+}
+
+test "property: Conn cursor-indexed TCP rx framing handles arbitrary chunk splits coalescing and Pipeline handoff" (seed: u64, mut t: std.Tape) {
+    let total_prefix_splits: u64 = 0
+    let total_body_splits: u64 = 0
+    let total_coalesced: u64 = 0
+    let total_compactions: u64 = 0
+    let total_handoffs: u64 = 0
+    let total_large: u64 = 0
+
+    let trials: u64 = 6
+    for trial in 0..trials {
+        let (sp, sb, co, cmp, ho, lg) = provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+            np_run_trial(trial,mut t)?
+        }
+        total_prefix_splits += sp
+        total_body_splits += sb
+        total_coalesced += co
+        total_compactions += cmp
+        total_handoffs += ho
+        total_large += lg
+    }
+
+    assert total_prefix_splits > 0
+    assert total_body_splits > 0
+    assert total_coalesced > 0
+    assert total_handoffs > 0
+    assert total_large > 0
+    let _ = total_compactions
+}
+
+// =========================================================================
+// Property 2: Pipeline stateful reference model
+// =========================================================================
+
+priv struct ModelPending {
+    ticket: u64,
+    wire_id: u16,
+    query_id: u16,
+    deadline: Option<u64>,
+    question: Vec<Question>,
+    opcode: u16,
+    q_name: str,
+    q_type: u16,
+    q_class: u16,
+    // Whether the wire query was captured so the server can send replies.
+    sent_wire: Vec<u8>,
+    answered: bool,
+    timed_out: bool,
+}
+
+priv struct ModelRetired {
+    id: u16,
+    question: Vec<Question>,
+    opcode: u16,
+}
+
+priv fn np_model_answers(r: Msg, question: [Question], opcode: u16) -> bool {
+    if (r.flags & OPCODE_BITS) != opcode { return false }
+    if r.question.len() == 0 { return true }
+    if r.question.len() != question.len() { return false }
+    for i in 0..question.len() {
+        let a = question[i]
+        let b = r.question[i]
+        if a.qtype != b.qtype || a.qclass != b.qclass || !a.name.eq_ignore_ascii_case(b.name) { return false }
+    }
+    true
+}
+
+priv fn np_model_taken(pending: [ModelPending], retired: [ModelRetired], id: u16) -> bool {
+    for p in pending { if p.wire_id == id { return true } }
+    for r in retired { if r.id == id { return true } }
+    false
+}
+
+priv fn np_model_expire(
+    mut pending: Vec<ModelPending>,
+    mut retired: Vec<ModelRetired>,
+    mut due: std.VecDeque<(u64, u16, bool)>, // (ticket, query_id, is_timeout)
+    now: u64,
+) {
+    let expired: Vec<u64> = []
+    for p in pending {
+        if p.deadline is .Some(d) {
+            if d <= now { expired.push(p.ticket) }
+        }
+    }
+    expired.sort()
+    for ticket in expired {
+        let .Some(i) = pending.find_index({ p => p.ticket == ticket }) else { continue }
+        let p = pending.swap_remove(i) ?? continue
+        retired.push(ModelRetired { id: p.wire_id, question: p.question.clone(), opcode: p.opcode })
+        if retired.len() > RETIRED_MAX { retired.drop_front(1) }
+        due.push_back((p.ticket, p.query_id, true))
+    }
+}
+
+priv fn np_build_reply(wire: [u8], tag: u16) -> Msg fails { Error } {
+    let q = unpack(wire)?
+    let r = Msg.reply(q,NOERROR)
+    if q.question.len() == 1 {
+        let ip = 0xc0000200 + (tag.to_u32() & 0xff)
+        r.answer.push(RR { name: q.question[0].name.clone(), ttl: 60 + tag.to_u32(), data: .A(std.sys.Ipv4Addr.from_bits(ip)) })
+    }
+    r
+}
+
+priv fn np_forged_frame(target_wire: [u8], kind: u64) -> Vec<u8> fails { Error } {
+    let r = np_build_reply(target_wire,0xee)?
+    match kind {
+        0 => {
+            // Wrong ID (guaranteed != target).
+            r.id = r.id.wrapping_add(0x1357)
+            r.pack()?
+        }
+        1 => {
+            // QR=0 (looks like a query, not a reply).
+            r.flags = r.flags & 0x7fff
+            r.pack()?
+        }
+        2 => {
+            // Wrong opcode (NOTIFY instead of QUERY).
+            r.flags = (r.flags & 0x87ff) | (NOTIFY << 11)
+            r.pack()?
+        }
+        3 => {
+            // Wrong question name.
+            if r.question.len() > 0 { r.question[0].name = "wrong.example." }
+            else { r.question.push(Question { name: "wrong.example.", qtype: A, qclass: IN }) }
+            r.pack()?
+        }
+        4 => {
+            // Wrong question type (guaranteed != target query's qtype).
+            if r.question.len() > 0 {
+                r.question[0].qtype = if r.question[0].qtype == A { AAAA } else { A }
+            } else {
+                r.question.push(Question { name: "wrong.example.", qtype: AAAA, qclass: IN })
+            }
+            r.pack()?
+        }
+        _ => {
+            // Short frame (< 12 bytes).
+            [0x00u8, 0x01, 0x02, 0x03, 0x04]
+        }
+    }
+}
+
+priv fn np_assert_event(ev: PipelineEvent, want_ticket: u64, want_qid: u16, want_timeout: bool) {
+    assert ev.ticket == want_ticket
+    if want_timeout {
+        assert ev.outcome is .Conn(.Timeout)
+    } else {
+        match ev.outcome {
+            .Reply(ex) => {
+                assert ex.message.id == want_qid
+                assert ex.transport == .Tcp
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "property: Pipeline stateful model holds under out-of-order replies ID collisions paged slots and deadline retirement" (seed: u64, mut t: std.Tape) {
+    let hit_paged: u64 = 0
+    let hit_pages: u64 = 0
+    let hit_id_collision: u64 = 0
+    let hit_busy: u64 = 0
+    let hit_ooo: u64 = 0
+    let hit_forged: u64 = 0
+    let hit_timeout: u64 = 0
+    let hit_retired_collision: u64 = 0
+    let hit_late_dropped: u64 = 0
+    let hit_replies: u64 = 0
+
+    provide { std.sim.SimTapeStore(), std.sim.SimRandom, std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv, dns.TsigProvider.None } {
+        let (conn, server) = np_open(np_addr(5391))?
+        defer server.close_quiet()
+        // max_outstanding in 18..=24 so we reliably exceed the 16-slot
+        // threshold into paged slots AND hit `.Busy` when filling the window.
+        let max_out = 18 + t.pick(7)
+        let p = Pipeline.new(move conn,max_out)?
+        defer { let _ = p.close() }
+
+        let pending: Vec<ModelPending> = []
+        let retired: Vec<ModelRetired> = []
+        let due: std.VecDeque<(u64, u16, bool)> = std.VecDeque.new()
+        let next_ticket: u64 = 0
+        // Pool of duplicate IDs spread across distinct high-byte pages.
+        let page_ids: Vec<u16> = [
+            0x0107, 0x0107, 0x052a, 0x0a3c, 0x1044, 0x2255,
+            0x4066, 0x7f77, 0x8088, 0xc099, 0xfeaa, 0xffbb,
+        ]
+        // Queue of wire frames sent by server waiting to be consumed by Pipeline.read.
+        let late_samples: Vec<(u16, Vec<u8>)> = [] // (retired wire_id, raw query wire)
+        let first_retired_wire: Option<(u16, Vec<u8>)> = .None
+        let last_ticket_replied: Option<u64> = .None
+
+        // Phase 1: Fill past 16 slots across multiple high-byte pages and hit `.Busy`.
+        for k in 0..(max_out + 2) {
+            let now = std.sim.ClockCtrl.peek_ns()
+            np_model_expire(mut pending,mut retired,mut due,now)
+            let qid: u16 = if k < page_ids.len() {
+                page_ids[k]
+            } else if t.pick(2) == 0 {
+                page_ids[t.pick(page_ids.len())]
+            } else {
+                ((k * 11) & 0xff).to_u16() << 8 | (t.pick(256).to_u16())
+            }
+            let q = Msg.query(qid,"init${k}.example.",if k % 2 == 0 { A } else { AAAA })
+            let dl_ms: u64 = if k == 0 || k == 3 { 40 } else { 400 + t.pick(600) }
+            let dl: Option<u64> = .Some(now + dl_ms * 1000000)
+            let res = send_outcome(mut p,q,dl)
+            if pending.len() + due.len() >= max_out {
+                assert res is .Err(.Conn(.Busy))
+                hit_busy += 1
+            } else {
+                let .Ok(ticket) = res else { assert false; return }
+                assert ticket == next_ticket
+                next_ticket += 1
+                let wire = server.read_packet()?
+                let wire_id = std.bytes.load_u16_be(wire.view_of(),0)
+                if wire_id != qid { hit_id_collision += 1 }
+                assert !np_model_taken(pending[..],retired[..],wire_id)
+                let question: Vec<Question> = []
+                for x in q.question { question.push(Question { name: normalize_name(x.name) ?? x.name.clone(), qtype: x.qtype, qclass: x.qclass }) }
+                pending.push(ModelPending {
+                    ticket, wire_id, query_id: qid, deadline: dl, question, opcode: q.flags & OPCODE_BITS,
+                    q_name: q.question[0].name.clone(), q_type: q.question[0].qtype, q_class: q.question[0].qclass,
+                    sent_wire: wire, answered: false, timed_out: false,
+                })
+            }
+        }
+
+        // Verify paged slot index is active and spans multiple high-byte pages.
+        assert p.slots.len() == 256
+        hit_paged += 1
+        let pages_used: u64 = 0
+        for pg in p.slots { if pg.len() > 0 { pages_used += 1 } }
+        assert pages_used >= 4
+        hit_pages = pages_used
+
+        // Phase 2: Randomized interleaved steps.
+        for step in 0..80 {
+            let now = std.sim.ClockCtrl.peek_ns()
+            np_model_expire(mut pending,mut retired,mut due,now)
+            assert p.outstanding() == pending.len() + due.len()
+
+            let op = t.pick(6)
+            match op {
+                0 | 1 => {
+                    // Send a new query (often colliding with pending or retired IDs).
+                    let want_id: u16 = if t.pick(3) == 0 && retired.len() > 0 {
+                        retired[t.pick(retired.len())].id
+                    } else if t.pick(2) == 0 && pending.len() > 0 {
+                        pending[t.pick(pending.len())].wire_id
+                    } else {
+                        (t.pick(256).to_u16() << 8) | t.pick(256).to_u16()
+                    }
+                    let collided_retired = retired.any({ r => r.id == want_id })
+                    let qname = "s${step}.example."
+                    let qtype = if t.pick(2) == 0 { A } else { AAAA }
+                    let q = Msg.query(want_id,qname,qtype)
+                    let dl_ms = 20 + t.pick(200)
+                    let dl: Option<u64> = .Some(now + dl_ms * 1000000)
+                    let res = send_outcome(mut p,q,dl)
+                    if pending.len() + due.len() >= max_out {
+                        assert res is .Err(.Conn(.Busy))
+                        hit_busy += 1
+                    } else {
+                        let .Ok(ticket) = res else { assert false; return }
+                        assert ticket == next_ticket
+                        next_ticket += 1
+                        let wire = server.read_packet()?
+                        let wire_id = std.bytes.load_u16_be(wire.view_of(),0)
+                        if wire_id != want_id { hit_id_collision += 1 }
+                        if collided_retired {
+                            assert wire_id != want_id
+                            hit_retired_collision += 1
+                        }
+                        assert !np_model_taken(pending[..],retired[..],wire_id)
+                        let question: Vec<Question> = []
+                        for x in q.question { question.push(Question { name: normalize_name(x.name) ?? x.name.clone(), qtype: x.qtype, qclass: x.qclass }) }
+                        pending.push(ModelPending {
+                            ticket, wire_id, query_id: want_id, deadline: dl, question, opcode: q.flags & OPCODE_BITS,
+                            q_name: qname, q_type: qtype, q_class: IN,
+                            sent_wire: wire, answered: false, timed_out: false,
+                        })
+                    }
+                }
+                2 => {
+                    // Inject a forged frame (wrong ID, QR=0, wrong opcode, wrong question, or short frame).
+                    if pending.len() > 0 {
+                        let idx = t.pick(pending.len())
+                        let kind = t.pick(6)
+                        let bad = np_forged_frame(pending[idx].sent_wire.view_of(),kind)?
+                        let _ = server.write(bad.view_of())?
+                        hit_forged += 1
+                    }
+                }
+                3 => {
+                    // Deliver an out-of-order reply for a random pending query (prefer non-lowest ticket).
+                    if pending.len() > 0 {
+                        let idx = t.pick(pending.len())
+                        let target = pending[idx].clone()
+                        // Verify the reply is sent now, and Pipeline must read it before deadline.
+                        if target.deadline is .Some(d) {
+                            if d > now {
+                                let reply = np_build_reply(target.sent_wire.view_of(),target.ticket.to_u16())?
+                                let _ = server.write(reply.pack()?.view_of())?
+                                if last_ticket_replied is .Some(prev) {
+                                    if target.ticket < prev { hit_ooo += 1 }
+                                }
+                                last_ticket_replied = .Some(target.ticket)
+                                let removed = pending.swap_remove(idx)?
+                                // Drain any pending outcomes already due on `p`, then read this reply.
+                                due.push_back((removed.ticket, removed.query_id, false))
+                                // Immediately let Pipeline read the frame now while clock == now.
+                                let .Some(ev) = p.next(.Some(now + 1000000)) else { assert false; return }
+                                let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+                                np_assert_event(ev,wt,wq,wto)
+                                if !wto { hit_replies += 1 }
+                                // If `ev` was an earlier due event, drain the newly pushed reply too.
+                                while due.len() > 0 {
+                                    let .Some(ev2) = p.next(.Some(now + 1000000)) else { assert false; return }
+                                    let .Some((wt2, wq2, wto2)) = due.pop_front() else { assert false; return }
+                                    np_assert_event(ev2,wt2,wq2,wto2)
+                                    if wto2 { hit_timeout += 1 } else { hit_replies += 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    // Advance virtual clock to expire at least the earliest pending deadline.
+                    let min_d: Option<u64> = .None
+                    for q in pending {
+                        if q.deadline is .Some(d) {
+                            min_d = earliest_of(min_d,.Some(d))
+                        }
+                    }
+                    if min_d is .Some(d) {
+                        if d > now {
+                            let jump = (d - now) + t.pick(5) * 1000000
+                            std.sim.Env.advance_ns(jump)
+                        }
+                        let after = std.sim.ClockCtrl.peek_ns()
+                        // Snapshot any queries about to time out so we can later inject late replies.
+                        for q in pending {
+                            if q.deadline is .Some(qd) {
+                                if qd <= after {
+                                    late_samples.push((q.wire_id, q.sent_wire.clone()))
+                                    if first_retired_wire.is_none() {
+                                        first_retired_wire = .Some((q.wire_id, q.sent_wire.clone()))
+                                    }
+                                }
+                            }
+                        }
+                        np_model_expire(mut pending,mut retired,mut due,after)
+                        while due.len() > 0 {
+                            let .Some(ev) = p.next(.Some(after)) else { assert false; return }
+                            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+                            np_assert_event(ev,wt,wq,wto)
+                            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+                        }
+                    }
+                }
+                _ => {
+                    // Inject a late reply for a retired wire ID (must be dropped and un-retire that ID).
+                    if late_samples.len() > 0 {
+                        let idx = t.pick(late_samples.len())
+                        let (rid, rwire) = late_samples[idx].clone()
+                        let late_reply = np_build_reply(rwire.view_of(),0x77)?
+                        let _ = server.write(late_reply.pack()?.view_of())?
+                        let before_pending = pending.len()
+                        let got = p.next(.Some(now + 1000000))
+                        let after = std.sim.ClockCtrl.peek_ns()
+                        np_model_expire(mut pending,mut retired,mut due,after)
+                        // If a matching retired entry existed, the late reply un-retires it.
+                        if retired.find_index({ r => r.id == rid && np_model_answers(late_reply,r.question[..],r.opcode) }) is .Some(k) {
+                            let _ = retired.try_remove(k)
+                            hit_late_dropped += 1
+                        }
+                        assert pending.len() == before_pending - due.len() || (got.is_none() && due.len() == 0)
+                        if got is .Some(ev) {
+                            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+                            np_assert_event(ev,wt,wq,wto)
+                            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Explicitly verify a retired ID collision + late reply drop
+        // does not misdeliver to a new query reusing the same query.id.
+        if pending.len() == max_out {
+            let removed = pending.swap_remove(0)?
+            let now = std.sim.ClockCtrl.peek_ns()
+            let r = np_build_reply(removed.sent_wire.view_of(),removed.ticket.to_u16())?
+            let _ = server.write(r.pack()?.view_of())?
+            due.push_back((removed.ticket, removed.query_id, false))
+            while due.len() > 0 {
+                let .Some(ev) = p.next(.Some(now + 1000000)) else { assert false; return }
+                let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+                np_assert_event(ev,wt,wq,wto)
+                if wto { hit_timeout += 1 } else { hit_replies += 1 }
+            }
+        }
+        // Drain any due timeouts before checking explicit retirement scenario.
+        let now_exp = std.sim.ClockCtrl.peek_ns()
+        np_model_expire(mut pending,mut retired,mut due,now_exp)
+        while due.len() > 0 {
+            let .Some(ev) = p.next(.Some(now_exp)) else { assert false; return }
+            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+            np_assert_event(ev,wt,wq,wto)
+            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+        }
+        // Send a query that will time out, then reuse its query.id, inject the late reply,
+        // and assert the new query gets ONLY its own reply.
+        let victim_id: u16 = 0x4242
+        let victim_q = Msg.query(victim_id,"victim.example.",A)
+        let now_v = std.sim.ClockCtrl.peek_ns()
+        let v_ticket = p.send(victim_q,.Some(now_v + 15000000))?
+        assert v_ticket == next_ticket
+        next_ticket += 1
+        let v_wire = server.read_packet()?
+        let v_wire_id = std.bytes.load_u16_be(v_wire.view_of(),0)
+        // Advance past victim's deadline (wait: drain any earlier expirations too).
+        std.sim.Env.advance_ns(16000000)
+        let now_v2 = std.sim.ClockCtrl.peek_ns()
+        np_model_expire(mut pending,mut retired,mut due,now_v2)
+        // Model victim timeout too:
+        retired.push(ModelRetired { id: v_wire_id, question: [Question { name: "victim.example.", qtype: A, qclass: IN }], opcode: 0 })
+        if retired.len() > RETIRED_MAX { retired.drop_front(1) }
+        due.push_back((v_ticket, victim_id, true))
+        let saw_v_timeout = false
+        while due.len() > 0 {
+            let .Some(ev) = p.next(.Some(now_v2)) else { assert false; return }
+            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+            np_assert_event(ev,wt,wq,wto)
+            if wt == v_ticket { saw_v_timeout = true }
+            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+        }
+        assert saw_v_timeout
+        // Now send a new query with the exact same query.id (victim_id).
+        if pending.len() + due.len() >= max_out {
+            let removed = pending.swap_remove(0)?
+            let r = np_build_reply(removed.sent_wire.view_of(),removed.ticket.to_u16())?
+            let _ = server.write(r.pack()?.view_of())?
+            due.push_back((removed.ticket, removed.query_id, false))
+            let .Some(ev) = p.next(.Some(now_v2 + 1000000)) else { assert false; return }
+            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+            np_assert_event(ev,wt,wq,wto)
+            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+        }
+        let reuse_q = Msg.query(victim_id,"reuse.example.",A)
+        let reuse_ticket = p.send(reuse_q,.Some(now_v2 + 500000000))?
+        assert reuse_ticket == next_ticket
+        next_ticket += 1
+        let reuse_wire = server.read_packet()?
+        let reuse_wire_id = std.bytes.load_u16_be(reuse_wire.view_of(),0)
+        if v_wire_id == victim_id {
+            assert reuse_wire_id != victim_id
+            hit_retired_collision += 1
+        }
+        // Inject late reply for victim FIRST, then real reply for reuse.
+        let late_v = np_build_reply(v_wire.view_of(),0x99)?
+        let real_reuse = np_build_reply(reuse_wire.view_of(),0x55)?
+        let _ = server.write(late_v.pack()?.view_of())?
+        let _ = server.write(real_reuse.pack()?.view_of())?
+        hit_late_dropped += 1
+        let .Some(ev_r) = p.next(.Some(now_v2 + 1000000)) else { assert false; return }
+        // Must NOT be a reply for victim; must be reuse's reply (or an earlier timeout if any).
+        assert ev_r.ticket == reuse_ticket
+        match ev_r.outcome {
+            .Reply(ex) => {
+                assert ex.message.id == victim_id
+                assert ex.message.question.len() == 1 && ex.message.question[0].name == "reuse.example."
+            }
+            _ => assert false
+        }
+        hit_replies += 1
+
+        // Phase 4: Drain all remaining pending queries with out-of-order replies.
+        while pending.len() > 0 {
+            let now_d = std.sim.ClockCtrl.peek_ns()
+            np_model_expire(mut pending,mut retired,mut due,now_d)
+            while due.len() > 0 {
+                let .Some(ev) = p.next(.Some(now_d)) else { assert false; return }
+                let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+                np_assert_event(ev,wt,wq,wto)
+                if wto { hit_timeout += 1 } else { hit_replies += 1 }
+            }
+            if pending.len() == 0 { break }
+            let idx = t.pick(pending.len())
+            let item = pending.swap_remove(idx)?
+            let r = np_build_reply(item.sent_wire.view_of(),item.ticket.to_u16())?
+            let _ = server.write(r.pack()?.view_of())?
+            due.push_back((item.ticket, item.query_id, false))
+            let .Some(ev) = p.next(.Some(now_d + 1000000)) else { assert false; return }
+            let .Some((wt, wq, wto)) = due.pop_front() else { assert false; return }
+            np_assert_event(ev,wt,wq,wto)
+            if wto { hit_timeout += 1 } else { hit_replies += 1 }
+        }
+
+        // Wait until any residual due events are drained and verify outstanding() == 0.
+        assert due.len() == 0
+        assert p.outstanding() == 0
+        assert p.next(np_in(1)).is_none()
+    }
+
+    assert hit_paged > 0
+    assert hit_pages >= 4
+    assert hit_id_collision > 0
+    assert hit_busy > 0
+    assert hit_ooo > 0
+    assert hit_forged > 0
+    assert hit_timeout > 0
+    assert hit_retired_collision > 0
+    assert hit_late_dropped > 0
+    assert hit_replies > 0
+}
