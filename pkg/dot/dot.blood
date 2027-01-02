@@ -55,115 +55,14 @@ pub fn exchange_dot(
     query: Msg,
     timeout_ms: u32,
 ) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { TransportError } {
-    let sni = tls.ServerName.parse(server_name) catch { _ => fail .BadServerName { name: server_name.clone() } }
-    let wire = query.pack() catch { e => fail .Wire(e) }
-    // RFC 7858 section 3.4: the message with a 2-octet length prefix.
-    let frame = std.bytes.Bytes.with_capacity(wire.len()+2)
-    frame.push_u16_be(wire.len().to_u16())
-    frame.push_bytes(wire.view_of())
-    let raw_seed = std.sys.Random.bytes(32) catch { _ => fail .Random }
-    let seed: [u8; 32] = [0; 32]
-    for i in 0..32 { seed[i] = raw_seed[i] }
+    let sni = dot_parse_sni(server_name)?
+    let opts = DotClientOptions { timeout_ms, pad_block_size: 0, request_keepalive: false }
+    let (prepared, frames) = dot_pack_frames([query.clone()],opts)?
     let deadline_ns = dot_deadline(timeout_ms)
-    // A blocking connect bounded by the deadline (std's connect takes a
-    // timespec), then non-blocking for the handshake and the exchange.
-    let left_ns: u64 = deadline_ns-std.sys.Clock.now()
-    let limit = std.os.Timespec { sec: (left_ns/1000000000).to_i64(), nsec: (left_ns%1000000000).to_i64() }
-    let fd = std.sys.Net.connect(addr,.Some(limit)) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout
-        e => fail .Io(e)
-    }
-    // From here the fd is owned by the TLS engine: a failed handshake
-    // or stream call closes it, and the stream's close does at the end.
-    std.sys.Net.set_nonblocking(fd,true) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
-    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register_fd(mut poller,fd.borrow(),DOT_TOKEN,std.sys.Interest.of(.Readable)) catch { e => { std.sys.Net.close_quiet(move fd); fail .Io(e) } }
-
-    // Drive the TLS 1.3 handshake to completion under the deadline.
-    let cfg = tls.ClientConfig { server_name: sni, roots, alpn: ["dot"] }
-    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg,move fd,seed,std.sys.Clock.wall()) catch { e => fail .Tls { detail: "$e" } }) {
-        if std.sys.Clock.now() >= deadline_ns { hs.close(); fail .Timeout }
-        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
-        match step {
-            .Ok(.Open { stream }) => break move stream
-            .Ok(.Waiting { hs: waiting }) => {
-                let interest = if waiting.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                match (try dot_wait(mut poller,waiting.borrow_fd(),interest,deadline_ns)) {
-                    .Ok(_) => continue(waiting)
-                    .Err(e) => { waiting.close(); fail e }
-                }
-            }
-            .Err(tls_err) => fail .Tls { detail: "$tls_err" }
-        }
-    }
-
-    // Write the length-prefixed query, then flush what is left.
-    let stream_written: tls.io.Stream = loop (cur: tls.io.Stream = stream) {
-        let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.write(frame.view_of())
-        match flow {
-            .Moved { .. } => break next
-            .Blocked => {
-                match (try dot_wait(mut poller,next.borrow_fd(),std.sys.Interest.of(.Writable),deadline_ns)) {
-                    .Ok(_) => continue(next)
-                    .Err(e) => { next.close(); fail e }
-                }
-            }
-            .Ended => { next.close(); fail .Protocol { detail: "DoT stream closed while writing the query" } }
-            .Failed { error } => { next.close(); fail .Tls { detail: "$error" } }
-        }
-    }
-    let stream_flushed: tls.io.Stream = loop (cur: tls.io.Stream = stream_written) {
-        if !cur.wants_write() { break cur }
-        match cur.flush() {
-            .Done => break cur
-            .Pending => {
-                match (try dot_wait(mut poller,cur.borrow_fd(),std.sys.Interest.of(.Writable),deadline_ns)) {
-                    .Ok(_) => continue(cur)
-                    .Err(e) => { cur.close(); fail e }
-                }
-            }
-            .Failed { error } => { cur.close(); fail .Tls { detail: "$error" } }
-        }
-    }
-
-    // Read the length-prefixed reply: the 2-octet length first, then
-    // exactly that many octets.
-    let plain = std.bytes.Bytes.with_capacity(514)
-    let expected: Option<u64> = .None
-    let final_stream: tls.io.Stream = loop (cur: tls.io.Stream = stream_flushed) {
-        if expected.is_none() && plain.len() >= 2 {
-            let hdr: [u8] = plain.view_of()
-            let msg_len: u64 = ((hdr[0].to_u16() << 8) | hdr[1].to_u16()).to_u64()
-            if msg_len == 0 { cur.close(); fail .Protocol { detail: "DoT response declared zero length" } }
-            expected = .Some(2+msg_len)
-        }
-        if expected is .Some(total) && plain.len() >= total { break cur }
-        let (next,flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
-        match flow {
-            .Moved { .. } => continue(next)
-            .Blocked => {
-                let interest = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
-                match (try dot_wait(mut poller,next.borrow_fd(),interest,deadline_ns)) {
-                    .Ok(_) => continue(next)
-                    .Err(e) => { next.close(); fail e }
-                }
-            }
-            .Ended => {
-                if expected is .Some(total) && plain.len() >= total { break next }
-                next.close()
-                fail .Protocol { detail: "DoT stream closed before the response completed" }
-            }
-            .Failed { error } => { next.close(); fail .Tls { detail: "$error" } }
-        }
-    }
-    // A graceful close; its failures do not fail the exchange.
-    let _ = final_stream.shutdown_write().close()
-
-    let .Some(total) = expected else { fail .Protocol { detail: "DoT response frame was incomplete" } }
-    let reply = unpack(plain.view_of()[2..total]) catch { e => fail .Wire(e) }
-    if !response_matches(query,reply) { fail .Mismatch }
-    reply
+    let conn = dot_client_connect_sni_until(addr,move sni,move roots,deadline_ns)?
+    let (after, out) = dot_client_send_until(move conn,prepared.view_of(),frames.view_of(),deadline_ns)?
+    dot_client_close_until(move after,deadline_ns)
+    out[0].clone()
 }
 
 // Drain a queued close_notify within `deadline_ns`, then release the
