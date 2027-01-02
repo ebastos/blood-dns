@@ -1,0 +1,512 @@
+namespace dns
+
+// Extended EDNS(0) helpers and protocols:
+// - OPT DO bit / version helpers & RFC 6891 section 6.1.3 BADVERS negotiation
+// - RFC 7828 edns-tcp-keepalive helpers
+// - RFC 7830 / RFC 8467 block-aligned message padding (128 query / 468 reply)
+// - RFC 7901 CHAIN, RFC 8145 edns-key-tag, RFC 9567 Report-Channel (+ _er QNAME),
+//   RFC 9660 ZONEVERSION, RFC 10029 MQTYPE-Query & MQTYPE-Response
+// - RFC 7873 / RFC 9018 Interoperable DNS Client & Server Cookies (SipHash-2-4)
+
+/// RFC 8467 section 4.1 recommended query padding block size (128 octets).
+pub const RFC8467_QUERY_BLOCK_SIZE: u16 = 128
+
+/// RFC 8467 section 4.2 recommended response padding block size (468 octets).
+pub const RFC8467_RESPONSE_BLOCK_SIZE: u16 = 468
+
+/// Whether an OPT record's DNSSEC OK (`DO`, bit 15 of TTL) flag is set.
+pub fn RR.opt_do(rr: RR) -> bool {
+    (rr.ttl & DO) != 0
+}
+
+/// Set or clear an OPT record's DNSSEC OK (`DO`) flag, preserving version, Z,
+/// and extended RCODE bits.
+pub fn RR.set_opt_do(mut rr: RR, dnssec_ok: bool) {
+    if dnssec_ok {
+        rr.ttl = rr.ttl | DO
+    } else {
+        rr.ttl = rr.ttl & (0xffffffff ^ DO)
+    }
+}
+
+/// Whether `m` carries an OPT record with the `DO` bit set.
+pub fn Msg.dnssec_ok(m: Msg) -> bool {
+    match m.opt_index() {
+        .Some(i) => m.additional[i].opt_do()
+        .None => false
+    }
+}
+
+/// The EDNS version advertised by `m`'s OPT record, or `.None` without OPT.
+pub fn Msg.edns_version(m: Msg) -> Option<u8> {
+    match m.opt_index() {
+        .Some(i) => .Some(m.additional[i].opt_version())
+        .None => .None
+    }
+}
+
+/// Advertised EDNS UDP payload size, clamped to at least 512 (RFC 6891 §6.2.3),
+/// or `512` when `m` carries no OPT record.
+pub fn Msg.advertised_udp_size(m: Msg) -> u16 {
+    match m.opt_index() {
+        .Some(i) => std.num.max(512u16,m.additional[i].class)
+        .None => 512
+    }
+}
+
+/// RFC 6891 section 6.1.3 EDNS version negotiation: if `request` carries an
+/// OPT record with `version > max_supported_version` (0 for EDNS(0)), returns
+/// `.Some(badvers_reply)` with `RCODE = BADVERS (16)`, OPT `version =
+/// max_supported_version`, and empty answer/authority sections.
+pub fn edns_check_version(request: Msg, server_udp_size: u16 = 1232, max_supported_version: u8 = 0) -> Option<Msg> {
+    let .Some(v) = request.edns_version() else { return .None }
+    if v <= max_supported_version { return .None }
+    let reply = Msg.reply(request,BADVERS)
+    reply.set_edns(server_udp_size,request.dnssec_ok())
+    if reply.opt_index() is .Some(i) {
+        reply.additional[i].set_opt_version(max_supported_version)
+        // Re-apply extended RCODE bits after setting OPT.
+        reply.set_rcode(BADVERS)
+    }
+    .Some(reply)
+}
+
+// --- RFC 7828 edns-tcp-keepalive ---
+
+/// Attach an empty `edns-tcp-keepalive` query option (RFC 7828 section 3.2.1).
+pub fn Msg.request_tcp_keepalive(mut m: Msg) {
+    m.set_edns_option(.TcpKeepalive(0))
+}
+
+/// Read the `edns-tcp-keepalive` option value in 100ms units (`Some(0)` when
+/// present with omitted timeout in a query; `.None` when option absent).
+pub fn Msg.tcp_keepalive_100ms(m: Msg) -> Option<u16> {
+    match m.edns_option(EDNS0TCPKEEPALIVE) {
+        .Some(.TcpKeepalive(t)) => .Some(t)
+        _ => .None
+    }
+}
+
+/// Set `edns-tcp-keepalive` timeout in milliseconds (rounded down to 100ms
+/// units, clamped to `1..=65535` so 0ms becomes 1 unit or omit via `remove_edns_option`).
+pub fn Msg.set_tcp_keepalive_ms(mut m: Msg, idle_ms: u32) {
+    let units = std.num.clamp((idle_ms / 100).to_u64(),1,65535).to_u16()
+    m.set_edns_option(.TcpKeepalive(units))
+}
+
+// --- RFC 7830 / RFC 8467 Block-Aligned Padding ---
+
+/// Pad `m` with an EDNS(0) `Padding` option (`0x00` bytes per RFC 7830 §3.1)
+/// so its packed wire length (`m.pack(compress)`) is a multiple of `block_size`
+/// (e.g. `RFC8467_QUERY_BLOCK_SIZE = 128` or `RFC8467_RESPONSE_BLOCK_SIZE = 468`),
+/// never exceeding `max_size`. Existing `Padding` options are replaced first.
+pub fn Msg.pad_to_block(mut m: Msg, block_size: u16, max_size: u16 = 65535, compress: bool = true) fails { Error } {
+    if block_size <= 1 { return }
+    m.remove_edns_option(EDNS0PADDING)
+    if m.opt_index().is_none() { m.set_edns() }
+    let base_len = m.len(compress)?
+    let b = block_size.to_u64()
+    let rem = base_len % b
+    if rem == 0 { return }
+    let needed_total = b - rem
+    // Adding a Padding option adds 4 bytes of option header (code u16 + len u16) + N zero bytes.
+    let pad_data_len = if needed_total >= 4 {
+        needed_total - 4
+    } else {
+        needed_total + b - 4
+    }
+    let cap = max_size.to_u64()
+    if base_len + 4 > cap { return }
+    let final_pad_len = std.num.min(pad_data_len,cap - base_len - 4)
+    m.set_edns_option(.Padding(Vec.filled(final_pad_len,0u8)))
+}
+
+// --- RFC 7901 CHAIN (13), RFC 8145 Key-Tag (14), RFC 9567 Report-Channel (18) ---
+
+/// Read the RFC 7901 `CHAIN` closest trust point domain name, if present.
+pub fn Msg.chain_trust_point(m: Msg) -> Option<str> {
+    match m.edns_option(EDNS0CHAIN) {
+        .Some(.Local { data, .. }) => {
+            let pos: u64 = 0
+            let name = (try read_name(data.view_of(),mut pos)).ok() ?? return .None
+            if pos != data.len() { return .None }
+            .Some(name)
+        }
+        _ => .None
+    }
+}
+
+/// Set the RFC 7901 `CHAIN` EDNS option with uncompressed `trust_point` name.
+pub fn Msg.set_chain_trust_point(mut m: Msg, trust_point: str) fails { Error } {
+    let wire = pack_domain_name(fqdn(trust_point))?
+    m.set_edns_option(.Local { code: EDNS0CHAIN, data: wire })
+}
+
+/// Read the RFC 8145 `edns-key-tag` trust-anchor key tags, if present.
+pub fn Msg.edns_key_tags(m: Msg) -> Option<Vec<u16>> {
+    match m.edns_option(EDNS0KEYTAG) {
+        .Some(.Local { data, .. }) => {
+            if data.is_empty() || data.len() % 2 != 0 { return .None }
+            let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
+            let v = data.view_of()
+            for i in 0..v.len() / 2 { out.push(std.bytes.load_u16_be(v,2 * i)) }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Set the RFC 8145 `edns-key-tag` option from `tags` (non-empty u16 list).
+pub fn Msg.set_edns_key_tags(mut m: Msg, tags: [u16]) fails { Error } {
+    if tags.is_empty() { fail .InvalidRecord }
+    let b = std.bytes.Bytes.with_capacity(tags.len() * 2)
+    for t in tags { b.push_u16_be(t) }
+    m.set_edns_option(.Local { code: EDNS0KEYTAG, data: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// Read the RFC 9567 `Report-Channel` monitoring agent domain, if present.
+pub fn Msg.report_channel(m: Msg) -> Option<str> {
+    match m.edns_option(EDNS0REPORTCHANNEL) {
+        .Some(.Local { data, .. }) => {
+            let pos: u64 = 0
+            let name = (try read_name(data.view_of(),mut pos)).ok() ?? return .None
+            if pos != data.len() || name == "." { return .None }
+            .Some(name)
+        }
+        _ => .None
+    }
+}
+
+/// Set the RFC 9567 `Report-Channel` monitoring agent domain (uncompressed wire name).
+pub fn Msg.set_report_channel(mut m: Msg, agent_domain: str) fails { Error } {
+    let norm = normalize_name(agent_domain)?
+    if norm == "." { fail .InvalidName }
+    let wire = pack_domain_name(norm)?
+    m.set_edns_option(.Local { code: EDNS0REPORTCHANNEL, data: wire })
+}
+
+/// Build an RFC 9567 section 3 DNS Error Reporting query name:
+/// `_er.<qtype>.<qname-labels>.<ede-info-code>._er.<agent-domain>`.
+/// Fails `.InvalidName` if `agent_domain` is root or the resulting name
+/// exceeds the 255-octet DNS wire limit.
+pub fn build_error_report_qname(agent_domain: str, qtype: u16, failed_qname: str, ede_code: u16) -> str fails { Error } {
+    let agent = normalize_name(agent_domain)?
+    if agent == "." { fail .InvalidName }
+    let qn = normalize_name(failed_qname)?
+    let mid = if qn == "." { "" } else { qn[0..qn.len() - 1].clone() }
+    let full = if mid.is_empty() {
+        "_er.${qtype}.${ede_code}._er.${agent}"
+    } else {
+        "_er.${qtype}.${mid}.${ede_code}._er.${agent}"
+    }
+    normalize_name(full)?
+}
+
+// --- RFC 9660 ZONEVERSION (19) & RFC 10029 MQTYPE (20/21) ---
+
+/// ZONEVERSION response payload (RFC 9660 section 2.2): `label_count` of the
+/// answering zone, `version_type` (`0` = SOA-SERIAL), and `version` bytes.
+@derive(Eq)
+pub struct ZoneVersion {
+    pub label_count: u8,
+    pub version_type: u8,
+    pub version: Vec<u8>,
+}
+
+pub const ZONEVERSION_SOA_SERIAL: u8 = 0
+
+pub fn ZoneVersion.from_soa_serial(zone_name: str, serial: u32) -> ZoneVersion {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(serial)
+    let lc = std.num.min(count_label(fqdn(zone_name)),255).to_u8()
+    ZoneVersion { label_count: lc, version_type: ZONEVERSION_SOA_SERIAL, version: std.bytes.Bytes.into_vec(move b) }
+}
+
+pub fn ZoneVersion.soa_serial(zv: ZoneVersion) -> Option<u32> {
+    if zv.version_type != ZONEVERSION_SOA_SERIAL || zv.version.len() != 4 { return .None }
+    .Some(std.bytes.load_u32_be(zv.version.view_of(),0))
+}
+
+/// Request `ZONEVERSION` in a query (empty 0-octet option data, RFC 9660 §2.1).
+pub fn Msg.request_zone_version(mut m: Msg) {
+    m.set_edns_option(.Local { code: EDNS0ZONEVERSION, data: [] })
+}
+
+/// Whether `m` carries an empty `ZONEVERSION` query request option.
+pub fn Msg.requests_zone_version(m: Msg) -> bool {
+    match m.edns_option(EDNS0ZONEVERSION) {
+        .Some(.Local { data, .. }) => data.is_empty()
+        _ => false
+    }
+}
+
+/// Parse a `ZONEVERSION` response option from `m`.
+pub fn Msg.zone_version(m: Msg) -> Option<ZoneVersion> {
+    match m.edns_option(EDNS0ZONEVERSION) {
+        .Some(.Local { data, .. }) if data.len() >= 2 => {
+            let v = data.view_of()
+            .Some(ZoneVersion { label_count: v[0], version_type: v[1], version: v[2..v.len()].to_vec() })
+        }
+        _ => .None
+    }
+}
+
+/// Attach a `ZONEVERSION` response option to `m`.
+pub fn Msg.set_zone_version(mut m: Msg, zv: ZoneVersion) {
+    let b = std.bytes.Bytes.with_capacity(2 + zv.version.len())
+    b.push_byte(zv.label_count)
+    b.push_byte(zv.version_type)
+    b.push_bytes(zv.version.view_of())
+    m.set_edns_option(.Local { code: EDNS0ZONEVERSION, data: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn parse_u16_list_opt(m: Msg, code: u16) -> Option<Vec<u16>> {
+    match m.edns_option(code) {
+        .Some(.Local { data, .. }) if data.len() % 2 == 0 => {
+            let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
+            let v = data.view_of()
+            for i in 0..v.len() / 2 { out.push(std.bytes.load_u16_be(v,2 * i)) }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn set_u16_list_opt(mut m: Msg, code: u16, types: [u16]) {
+    let b = std.bytes.Bytes.with_capacity(types.len() * 2)
+    for t in types { b.push_u16_be(t) }
+    m.set_edns_option(.Local { code, data: std.bytes.Bytes.into_vec(move b) })
+}
+
+/// RFC 10029 `MQTYPE-Query` (option 20) supplementary QTYPEs.
+pub fn Msg.mqtype_query(m: Msg) -> Option<Vec<u16>> { parse_u16_list_opt(m,EDNS0MQTYPEQ) }
+pub fn Msg.set_mqtype_query(mut m: Msg, types: [u16]) { set_u16_list_opt(mut m,EDNS0MQTYPEQ,types) }
+
+/// RFC 10029 `MQTYPE-Response` (option 21) supplementary QTYPEs answered.
+pub fn Msg.mqtype_response(m: Msg) -> Option<Vec<u16>> { parse_u16_list_opt(m,EDNS0MQTYPER) }
+pub fn Msg.set_mqtype_response(mut m: Msg, types: [u16]) { set_u16_list_opt(mut m,EDNS0MQTYPER,types) }
+
+// --- RFC 7873 / RFC 9018 Interoperable DNS Cookies ---
+
+/// RFC 9018 section 4.3 server cookie lifetime parameters:
+/// - accept cookies up to 1 hour (3600s) in the past and 5 minutes (300s) in
+///   the future (clock skew tolerance);
+/// - regenerate a fresh timestamp when an accepted cookie is older than 30
+///   minutes (1800s).
+pub const COOKIE_MAX_PAST_SECS: u32 = 3600
+pub const COOKIE_MAX_FUTURE_SECS: u32 = 300
+pub const COOKIE_REFRESH_SECS: u32 = 1800
+
+priv fn push_ip_octets(mut b: std.bytes.Bytes, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(v4) => b.push_bytes(v4.octets())
+        .V6(v6) => b.push_bytes(v6.octets())
+    }
+}
+
+/// RFC 9018 section 3 interoperable 8-octet Client Cookie:
+/// `SipHash-2-4(client_secret, ClientIP | ServerIP)` in little-endian wire order.
+pub fn generate_client_cookie(client_ip: std.sys.IpAddr, server_ip: std.sys.IpAddr, secret: std.crypto.SipKey) -> [u8; 8] {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    push_ip_octets(mut buf,client_ip)
+    push_ip_octets(mut buf,server_ip)
+    let h = secret.hash24(buf.view_of())
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { out[i] = ((h >> (8 * i).to_u8()) & 0xff).to_u8() }
+    out
+}
+
+// Compute the 8-octet SipHash-2-4 tag for an RFC 9018 Version 1 Server Cookie
+// header (`client_cookie(8) | version_and_reserved(4) | timestamp_be(4) | client_ip(4|16)`).
+priv fn server_cookie_hash(
+    client_cookie: [u8],
+    ver_res: [u8],
+    timestamp: u32,
+    client_ip: std.sys.IpAddr,
+    secret: std.crypto.SipKey,
+) -> [u8; 8] {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_bytes(client_cookie)
+    buf.push_bytes(ver_res)
+    buf.push_u32_be(timestamp)
+    push_ip_octets(mut buf,client_ip)
+    let h = secret.hash24(buf.view_of())
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { out[i] = ((h >> (8 * i).to_u8()) & 0xff).to_u8() }
+    out
+}
+
+/// RFC 9018 section 4 interoperable 16-octet Server Cookie (or 24-octet full
+/// COOKIE option payload via [[build_full_cookie_rfc9018]]):
+/// `Version (0x01) | Reserved (0x000000) | Timestamp (u32 BE) | SipHash-2-4 (8B LE)`.
+pub fn generate_server_cookie_rfc9018(
+    client_cookie: [u8; 8],
+    client_ip: std.sys.IpAddr,
+    timestamp: u32,
+    secret: std.crypto.SipKey,
+) -> [u8; 16] {
+    let ver_res: [u8; 4] = [1, 0, 0, 0]
+    let tag = server_cookie_hash(client_cookie,ver_res,timestamp,client_ip,secret)
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = 1
+    out[4] = ((timestamp >> 24) & 0xff).to_u8()
+    out[5] = ((timestamp >> 16) & 0xff).to_u8()
+    out[6] = ((timestamp >> 8) & 0xff).to_u8()
+    out[7] = (timestamp & 0xff).to_u8()
+    for i in 0..8u64 { out[8 + i] = tag[i] }
+    out
+}
+
+/// Build the 24-octet COOKIE EDNS option payload (`client_cookie(8) || server_cookie(16)`).
+pub fn build_full_cookie_rfc9018(
+    client_cookie: [u8; 8],
+    client_ip: std.sys.IpAddr,
+    timestamp: u32,
+    secret: std.crypto.SipKey,
+) -> Vec<u8> {
+    let srv = generate_server_cookie_rfc9018(client_cookie,client_ip,timestamp,secret)
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_bytes(client_cookie)
+    out.push_bytes(srv)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Outcome of validating an incoming EDNS COOKIE option on a server
+/// (RFC 7873 section 5.2 + RFC 9018 section 4.3).
+@derive(Eq, Show)
+pub enum ServerCookieStatus {
+    /// Cookie length outside `{8} U [16..=40]` -> respond `FORMERR` (RFC 7873 §5.2.2).
+    MalformedLength,
+    /// Client sent only an 8-octet client cookie (no server cookie). `response_cookie`
+    /// is the fresh 24-octet cookie to echo (answer normally, or `BADCOOKIE` if policy requires).
+    ClientOnly { response_cookie: Vec<u8> },
+    /// Server cookie is valid and fresh; `response_cookie` is the 24-octet cookie
+    /// to return (unchanged if fresh & current secret & zero reserved bits, or renewed!).
+    Valid { response_cookie: Vec<u8> },
+    /// Server cookie failed MAC, version, or time window -> respond `BADCOOKIE (23)`
+    /// carrying `response_cookie` (RFC 7873 §5.2.4).
+    Invalid { response_cookie: Vec<u8> },
+}
+
+priv fn cookie_time_valid(ts: u32, now: u32, max_past_secs: u32) -> (bool, bool) {
+    // Valid when `ts` is at most `max_past_secs` before `now` or at most
+    // COOKIE_MAX_FUTURE_SECS ahead of `now`, under RFC 1982 serial comparison.
+    if serial_le(ts,now) {
+        let age = now.wrapping_sub(ts)
+        if age > max_past_secs { return (false, false) }
+        (true, age >= COOKIE_REFRESH_SECS)
+    } else {
+        let ahead = ts.wrapping_sub(now)
+        if ahead > COOKIE_MAX_FUTURE_SECS { return (false, false) }
+        (true, false)
+    }
+}
+
+priv fn extract_client_cookie(cookie_opt: [u8]) -> [u8; 8] {
+    [
+        cookie_opt[0], cookie_opt[1], cookie_opt[2], cookie_opt[3],
+        cookie_opt[4], cookie_opt[5], cookie_opt[6], cookie_opt[7],
+    ]
+}
+
+priv fn cookie_length_valid(n: u64) -> bool {
+    n == 8 || (n >= 16 && n <= 40)
+}
+
+priv fn match_cookie_secret(
+    cookie_opt: [u8],
+    client_ip: std.sys.IpAddr,
+    current_secret: std.crypto.SipKey,
+    previous_secret: Option<std.crypto.SipKey>,
+) -> (bool, bool) {
+    let cc = cookie_opt[0..8]
+    let ver_res = cookie_opt[8..12]
+    let ts = std.bytes.load_u32_be(cookie_opt,12)
+    let got_tag = cookie_opt[16..24]
+    let cur_tag = server_cookie_hash(cc,ver_res,ts,client_ip,current_secret)
+    if std.crypto.ct_eq(cur_tag,got_tag) { return (true, false) }
+    if previous_secret is .Some(prev) {
+        let ptag = server_cookie_hash(cc,ver_res,ts,client_ip,prev)
+        if std.crypto.ct_eq(ptag,got_tag) { return (false, true) }
+    }
+    (false, false)
+}
+
+priv fn cookie_reserved_nonzero(ver_res: [u8]) -> bool {
+    ver_res[1] != 0 || ver_res[2] != 0 || ver_res[3] != 0
+}
+
+priv fn check_v1_cookie_24(
+    cookie_opt: [u8],
+    client_ip: std.sys.IpAddr,
+    now_and_max: (u32, u32),
+    current_secret: std.crypto.SipKey,
+    previous_secret: Option<std.crypto.SipKey>,
+) -> (bool, bool) {
+    if cookie_opt.len() != 24 || cookie_opt[8] != 1 { return (false, false) }
+    let ts = std.bytes.load_u32_be(cookie_opt,12)
+    let (time_ok, needs_refresh) = cookie_time_valid(ts,now_and_max.0,now_and_max.1)
+    if !time_ok { return (false, false) }
+    let (matched_cur, matched_prev) = match_cookie_secret(cookie_opt,client_ip,current_secret,previous_secret)
+    if !matched_cur && !matched_prev { return (false, false) }
+    let renew = matched_prev || needs_refresh || cookie_reserved_nonzero(cookie_opt[8..12])
+    (true, renew)
+}
+
+/// Validate an incoming `cookie_opt` byte slice on a server per RFC 7873 §5.2
+/// and RFC 9018 §4.3, supporting zero-downtime secret rollover via `previous_secret`.
+pub fn verify_server_cookie_rfc9018(
+    cookie_opt: [u8],
+    client_ip: std.sys.IpAddr,
+    now: u32,
+    current_secret: std.crypto.SipKey,
+    previous_secret: Option<std.crypto.SipKey> = .None,
+    max_past_secs: u32 = COOKIE_MAX_PAST_SECS,
+) -> ServerCookieStatus {
+    if !cookie_length_valid(cookie_opt.len()) { return .MalformedLength }
+    let cc = extract_client_cookie(cookie_opt)
+    let fresh = build_full_cookie_rfc9018(cc,client_ip,now,current_secret)
+    if cookie_opt.len() == 8 { return .ClientOnly { response_cookie: fresh } }
+    let (ok, renew) = check_v1_cookie_24(cookie_opt,client_ip,(now, max_past_secs),current_secret,previous_secret)
+    if !ok { return .Invalid { response_cookie: fresh } }
+    .Valid { response_cookie: if renew { fresh } else { cookie_opt.to_vec() } }
+}
+
+/// Client-side per-server DNS Cookie cache (RFC 7873 section 5.1 & 5.3).
+pub struct CookieJar {
+    priv client_ip: std.sys.IpAddr,
+    priv secret: std.crypto.SipKey,
+    priv server_cookies: std.Map<str, Vec<u8>>,
+}
+
+pub fn CookieJar.new(client_ip: std.sys.IpAddr, secret: std.crypto.SipKey) -> CookieJar {
+    CookieJar { client_ip, secret, server_cookies: std.Map.new() }
+}
+
+/// Attach the client cookie (plus any cached server cookie for `server_ip`) to
+/// `query` and return the 8-octet client cookie expected back in the reply.
+pub fn CookieJar.attach(jar: CookieJar, server_ip: std.sys.IpAddr, mut query: Msg) -> [u8; 8] {
+    let cc = generate_client_cookie(jar.client_ip,server_ip,jar.secret)
+    let key = "$server_ip"
+    let payload = std.bytes.Bytes.with_capacity(24)
+    payload.push_bytes(cc)
+    if jar.server_cookies.lookup(key) is .Some(sc) {
+        payload.push_bytes(sc.view_of())
+    }
+    query.set_cookie(std.bytes.Bytes.into_vec(move payload))
+    cc
+}
+
+/// Process a reply's COOKIE option against `expected_client_cookie` (RFC 7873
+/// section 5.3): returns `false` if the server echoed a mismatched client
+/// cookie (must be discarded as spoofed!), otherwise caches any valid 8..32B
+/// server cookie and returns `true`.
+pub fn CookieJar.record_reply(mut jar: CookieJar, server_ip: std.sys.IpAddr, expected_client_cookie: [u8; 8], reply: Msg) -> bool {
+    let .Some(c) = reply.cookie() else { return true }
+    if c.len() < 8 { return false }
+    if !std.crypto.ct_eq(c.view_of()[0..8],expected_client_cookie) { return false }
+    if c.len() >= 16 && c.len() <= 40 {
+        jar.server_cookies.insert("$server_ip",c.view_of()[8..c.len()].to_vec())
+    }
+    true
+}

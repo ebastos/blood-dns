@@ -1,0 +1,117 @@
+namespace dns
+
+test "ISDN, DHCID, DSYNC, HHIT, BRID, and RESINFO typed codecs round-trip" {
+    // ISDN (RFC 1183) with and without subaddress.
+    let isdn1 = Isdn { address: std.bytes.of_str("150862028003217"), subaddress: .Some(std.bytes.of_str("004")) }
+    let rr_isdn = isdn1.to_rr("isdn.example.",300)?
+    assert rr_isdn.as_isdn() == .Some(isdn1.clone())
+    assert isdn1.to_text() == "\"150862028003217\" \"004\""
+
+    // DHCID (RFC 4701 section 3.5 SHA-256 digest computation).
+    let dh = DhcidInfo.compute(0x0001,[0x00, 0x01, 0x00, 0x06, 0x41, 0x2d],"Chi6.example.com.")?
+    assert dh.digest_type == 1 && dh.digest.len() == 32
+    let dh2 = DhcidInfo.compute(0x0001,[0x00, 0x01, 0x00, 0x06, 0x41, 0x2d],"chi6.EXAMPLE.com.")?
+    assert dh == dh2
+    let rr_dh = dh.to_rr("chi6.example.com.",600)
+    assert rr_dh.as_dhcid_info() == .Some(dh.clone())
+
+    // DSYNC (RFC 9859) wire + presentation round-trip.
+    assert dsync_owner_name("example.org")? == "_dsync.example.org."
+    let dsync = Dsync.parse_text("CDS NOTIFY 5300 scanner.parent.example.")?
+    assert dsync.rrtype == CDS && dsync.scheme == DSYNC_SCHEME_NOTIFY && dsync.port == 5300
+    assert dsync.to_text() == "CDS NOTIFY 5300 scanner.parent.example."
+    let rr_dsync = dsync.to_rr("_dsync.example.org.",3600)?
+    assert rr_dsync.as_dsync() == .Some(dsync.clone())
+
+    // HHIT & BRID (RFC 9886).
+    let hhit = Hhit { data: [1, 2, 3, 4] }
+    assert hhit.to_rr("uav.example.")?.as_hhit() == .Some(hhit)
+    let brid = Brid { data: [5, 6, 7, 8] }
+    assert brid.to_rr("uav.example.")?.as_brid() == .Some(brid)
+
+    // RESINFO (RFC 9606).
+    let ri = Resinfo {
+        entries: [
+            ("qnamemin", .None),
+            ("exterr", .Some("15,16,17")),
+            ("infourl", .Some("https://resolver.example/info")),
+        ],
+    }
+    let rr_ri = ri.to_rr("resolver.example.",3600)?
+    let parsed_ri = rr_ri.as_resinfo() ?? fail Error.InvalidRecord
+    assert parsed_ri == ri
+    assert parsed_ri.has_key("QNAMEMIN")
+    assert parsed_ri.get("exterr") == .Some(.Some("15,16,17"))
+}
+
+test "OPENPGPKEY owner name, CAA issue parser, TXT joined, and RFC 8482 minimal ANY" {
+    let pgp_owner = openpgpkey_name("hugh","example.com")?
+    assert pgp_owner.ends_with("._openpgpkey.example.com.") && pgp_owner.len() == 56 + 25
+
+    let caa_rr = RR {
+        name: "example.com.",
+        data: .Caa {
+            flags: CAA_ISSUER_CRITICAL,
+            tag: "issue",
+            value: std.bytes.of_str("ca.example.net; accounturi=https://ca.example.net/acct/123; validationmethods=dns-01"),
+        },
+    }
+    let parsed = parse_caa_issue(caa_rr) ?? fail Error.InvalidRecord
+    assert parsed.critical && parsed.tag == "issue" && parsed.issuer_domain == "ca.example.net"
+    assert parsed.params.len() == 2
+    assert parsed.params[0] == ("accounturi", "https://ca.example.net/acct/123")
+    assert parsed.params[1] == ("validationmethods", "dns-01")
+
+    let txt_rr = RR {
+        name: "example.com.",
+        data: .Txt { chunks: [std.bytes.of_str("v=spf1 "), std.bytes.of_str("-all")] },
+    }
+    assert txt_rr.txt_joined() == .Some("v=spf1 -all")
+
+    let q = Msg.query(7,"example.com.",ANY)
+    let min_reply = rfc8482_minimal_any_reply(q,3600)
+    assert min_reply.answer.len() == 1 && is_rfc8482_hinfo(min_reply.answer[0])
+}
+
+test "RFC 9460 SVCB/HTTPS mandatory filtering, extended params, and endpoint selection" {
+    let good = Svcb {
+        priority: 10,
+        target: ".",
+        params: [
+            .Mandatory([SVC_ALPN, SVC_PORT]),
+            .Alpn([std.bytes.of_str("h2"), std.bytes.of_str("h3")]),
+            .Port(8443),
+            .DohPath(std.bytes.of_str("/dns-query{?dns}")),
+            svc_param_ohttp(),
+            svc_param_tls_groups([29, 23])?,
+            svc_param_docpath("/dns"),
+        ],
+    }
+    assert good.is_service_mode() && !good.is_alias_mode()
+    assert good.validate_rfc9460()
+    assert good.has_ohttp()
+    assert good.tls_supported_groups() == .Some([29u16, 23u16])
+    assert good.doc_path() == .Some("/dns")
+    assert good.is_compatible([SVC_ALPN, SVC_PORT])
+    assert !good.is_compatible([SVC_ALPN])
+
+    // Invalid mandatory listing a missing key -> rejected!
+    let bad_mand = Svcb {
+        priority: 5,
+        target: "bad.example.",
+        params: [.Mandatory([SVC_ECH]), .Port(443)],
+    }
+    assert !bad_mand.validate_rfc9460()
+
+    let r1 = RR { name: "svc.example.", data: .Https(bad_mand) }
+    let r2 = RR { name: "svc.example.", data: .Https(good) }
+    let r3 = RR {
+        name: "svc.example.",
+        data: .Https(Svcb { priority: 10, target: "alt.example.", params: [.Port(443)] }),
+    }
+    let eps = select_svcb_endpoints("svc.example.",[r1, r2, r3],443,[SVC_ALPN, SVC_PORT],[1])
+    assert eps.len() == 2
+    // Tie at priority 10 broken by draw=1 -> picks second candidate first!
+    assert eps[0].target == "alt.example." && eps[0].port == 443
+    assert eps[1].target == "svc.example." && eps[1].port == 8443 && eps[1].has_ohttp
+}

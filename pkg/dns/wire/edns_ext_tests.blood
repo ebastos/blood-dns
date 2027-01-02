@@ -1,0 +1,111 @@
+namespace dns
+
+priv fn hex16_key(hex_str: str) -> std.crypto.SipKey fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(hex_str)?
+    let arr: [u8; 16] = [
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+    ]
+    std.crypto.SipKey.from_bytes(arr)
+}
+
+test "RFC 9018 Appendix A.1-A.4 official DNS Server Cookie SipHash-2-4 test vectors" {
+    let secret = hex16_key("e5e973e5a6b2a43f48e7dc849e37bfcf")?
+    let ip_a1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc6336464)) // 198.51.100.100
+
+    // Appendix A.1: Learning a new Server Cookie (IPv4).
+    let req_a1 = std.enc.hex_decode_vec("2464c4abcf10c957")?
+    let want_a1 = std.enc.hex_decode_vec("2464c4abcf10c957010000005cf79f111f8130c3eee29480")?
+    let res_a1 = verify_server_cookie_rfc9018(req_a1.view_of(),ip_a1,1559731985,secret)
+    assert res_a1 == .ClientOnly { response_cookie: want_a1.clone() }
+
+    // Appendix A.2: Same client 40 minutes later (>= 30m refresh threshold) -> Valid + renewed!
+    let want_a2 = std.enc.hex_decode_vec("2464c4abcf10c957010000005cf7a871d4a564a1442aca77")?
+    let res_a2 = verify_server_cookie_rfc9018(want_a1.view_of(),ip_a1,1559734385,secret)
+    assert res_a2 == .Valid { response_cookie: want_a2 }
+
+    // Appendix A.3: Non-zero reserved bytes 0xabcdef verified & normalized to 0x000000!
+    // Under the default 1h max-past window (age = 6715s > 3600s), it triggers BADCOOKIE
+    // with `want_a3`; under a 2h max-past window, the 0xabcdef SipHash tag verifies as Valid
+    // and normalizes reserved bytes to 0x000000, also producing `want_a3`!
+    let ip_a3: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xcb0071cb)) // 203.0.113.203
+    let req_a3 = std.enc.hex_decode_vec("fc93fc62807ddb8601abcdef5cf78f71a314227b6679ebf5")?
+    let want_a3 = std.enc.hex_decode_vec("fc93fc62807ddb86010000005cf7a9acf73a7810aca2381e")?
+    let res_a3_1h = verify_server_cookie_rfc9018(req_a3.view_of(),ip_a3,1559734700,secret)
+    assert res_a3_1h == .Invalid { response_cookie: want_a3.clone() }
+    let res_a3_2h = verify_server_cookie_rfc9018(req_a3.view_of(),ip_a3,1559734700,secret,.None,7200)
+    assert res_a3_2h == .Valid { response_cookie: want_a3 }
+
+    // Appendix A.4: IPv6 query with rolled-over secret -> accepted via previous_secret and re-issued under new_secret!
+    let old_sec = hex16_key("dd3bdf9344b678b185a6f5cb60fca715")?
+    let new_sec = hex16_key("445536bcd2513298075a5d379663c962")?
+    let v6_bytes = std.enc.hex_decode_vec("20010db80220000159ded0f4876982b8")?
+    let v6_arr: [u8; 16] = [
+        v6_bytes[0], v6_bytes[1], v6_bytes[2], v6_bytes[3],
+        v6_bytes[4], v6_bytes[5], v6_bytes[6], v6_bytes[7],
+        v6_bytes[8], v6_bytes[9], v6_bytes[10], v6_bytes[11],
+        v6_bytes[12], v6_bytes[13], v6_bytes[14], v6_bytes[15],
+    ]
+    let ip_a4: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.from_octets(v6_arr))
+    let req_a4 = std.enc.hex_decode_vec("22681ab97d52c298010000005cf7c57926556bd0934c72f8")?
+    let want_a4 = std.enc.hex_decode_vec("22681ab97d52c298010000005cf7c609a6bb79d16625507a")?
+    let res_a4 = verify_server_cookie_rfc9018(req_a4.view_of(),ip_a4,1559741961,new_sec,.Some(old_sec))
+    assert res_a4 == .Valid { response_cookie: want_a4 }
+
+    // Tampered tag -> Invalid (triggers BADCOOKIE 23).
+    let tampered = req_a4.clone()
+    tampered[23] = tampered[23] ^ 1
+    match verify_server_cookie_rfc9018(tampered.view_of(),ip_a4,1559741961,new_sec,.Some(old_sec)) {
+        .Invalid { .. } => {}
+        _ => assert false
+    }
+}
+
+test "EDNS version BADVERS negotiation, RFC 8467 padding, CHAIN, key-tag, Report-Channel, ZONEVERSION, and MQTYPE" {
+    let q = Msg.query(12,"example.org.",A)
+    q.set_edns(1232,true)
+    assert edns_check_version(q).is_none()
+    if q.opt_index() is .Some(i) { q.additional[i].set_opt_version(1) }
+    let badv = edns_check_version(q,1232,0) ?? fail Error.InvalidMessage
+    assert badv.rcode() == BADVERS
+    assert badv.edns_version() == .Some(0u8)
+    assert badv.dnssec_ok()
+
+    // RFC 8467 block padding: 128-byte query block and 468-byte response block.
+    let pq = Msg.query(33,"www.example.org.",AAAA)
+    pq.pad_to_block(RFC8467_QUERY_BLOCK_SIZE)?
+    assert pq.pack(true)?.len() % 128 == 0
+    let pr = Msg.reply(pq,NOERROR)
+    pr.answer.push(RR { name: "www.example.org.", ttl: 60, data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST) })
+    pr.pad_to_block(RFC8467_RESPONSE_BLOCK_SIZE)?
+    assert pr.pack(true)?.len() % 468 == 0
+
+    // CHAIN, key-tag, Report-Channel, ZONEVERSION, MQTYPE, Keepalive.
+    let em = Msg.query(44,"sub.example.org.",A)
+    em.request_tcp_keepalive()
+    assert em.tcp_keepalive_100ms() == .Some(0u16)
+    em.set_tcp_keepalive_ms(10000)
+    assert em.tcp_keepalive_100ms() == .Some(100u16)
+
+    em.set_chain_trust_point("example.org.")?
+    assert em.chain_trust_point() == .Some("example.org.")
+
+    em.set_edns_key_tags([20326, 38696])?
+    assert em.edns_key_tags() == .Some([20326u16, 38696u16])
+
+    em.set_report_channel("errors.monitoring.example.")?
+    assert em.report_channel() == .Some("errors.monitoring.example.")
+    assert build_error_report_qname("errors.monitoring.example.",A,"broken.example.org.",EDE_DNSSEC_BOGUS)? == "_er.1.broken.example.org.6._er.errors.monitoring.example."
+
+    em.request_zone_version()
+    assert em.requests_zone_version()
+    let zv = ZoneVersion.from_soa_serial("example.org.",2027010201)
+    em.set_zone_version(zv)
+    assert em.zone_version() == .Some(zv)
+    assert em.zone_version().unwrap_or(ZoneVersion { label_count: 0, version_type: 1, version: [] }).soa_serial() == .Some(2027010201u32)
+
+    em.set_mqtype_query([AAAA, HTTPS])
+    assert em.mqtype_query() == .Some([AAAA, HTTPS])
+    em.set_mqtype_response([AAAA])
+    assert em.mqtype_response() == .Some([AAAA])
+}

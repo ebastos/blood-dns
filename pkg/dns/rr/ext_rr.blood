@@ -1,0 +1,682 @@
+namespace dns
+
+// Extended typed Resource Record codecs and semantic helpers for RFC 1183
+// ISDN, RFC 4701 DHCID, RFC 9859 DSYNC, RFC 9886 HHIT/BRID, RFC 9606 RESINFO,
+// RFC 7929 OPENPGPKEY owner names, RFC 8659/8657 CAA issue values, RFC 8482
+// minimal ANY HINFO responses, and RFC 9460/9461/9540/9953/10088 SVCB/HTTPS
+// service selection and extended parameters.
+//
+// Post-v1.1.57 types store on `RR` via `Data.Unknown { code, bytes }` so the
+// miekg v1.1.57 wire/fuzz oracle stays byte-identical while callers enjoy full
+// typed validation, wire codecs, and master-file presentation parsing/printing.
+
+/// ISDN RDATA (RFC 1183 section 3.2, TYPE 20): an ISDN-address character-string
+/// and an optional subaddress character-string.
+@derive(Eq)
+pub struct Isdn {
+    pub address: Vec<u8>,
+    pub subaddress: Option<Vec<u8>>,
+}
+
+pub fn Isdn.to_wire(v: Isdn) -> Vec<u8> fails { Error } {
+    if v.address.len() > 255 { fail .InvalidRecord }
+    let out = std.bytes.Bytes.with_capacity(2 + v.address.len())
+    out.push_byte(v.address.len().to_u8())
+    out.push_bytes(v.address.view_of())
+    if v.subaddress is .Some(sa) {
+        if sa.len() > 255 { fail .InvalidRecord }
+        out.push_byte(sa.len().to_u8())
+        out.push_bytes(sa.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Isdn.from_wire(w: [u8]) -> Isdn fails { Error } {
+    if w.is_empty() { fail .ShortPacket }
+    let n1 = w[0].to_u64()
+    if 1 + n1 > w.len() { fail .ShortPacket }
+    let address = w[1..1 + n1].to_vec()
+    let pos = 1 + n1
+    let subaddress: Option<Vec<u8>> = if pos == w.len() {
+        .None
+    } else {
+        let n2 = w[pos].to_u64()
+        if pos + 1 + n2 != w.len() { fail .InvalidRecord }
+        .Some(w[pos + 1..pos + 1 + n2].to_vec())
+    }
+    Isdn { address, subaddress }
+}
+
+pub fn Isdn.to_rr(v: Isdn, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR fails { Error } {
+    RR { name: name.clone(), class, ttl, data: .Unknown { code: ISDN, bytes: v.to_wire()? } }
+}
+
+pub fn RR.as_isdn(rr: RR) -> Option<Isdn> {
+    match rr.data {
+        .Unknown { code, bytes } if code == ISDN => (try Isdn.from_wire(bytes.view_of())).ok()
+        _ => .None
+    }
+}
+
+pub fn Isdn.to_text(v: Isdn) -> str {
+    let out = std.bytes.Bytes.new()
+    match v.subaddress {
+        .Some(sa) => push_chunks(mut out,[v.address.clone(), sa.clone()])
+        .None => push_chunks(mut out,[v.address.clone()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Structured DHCID RDATA (RFC 4701 section 3.1, TYPE 49): 16-bit identifier
+/// type (`0x0000` 1-octet htype+chaddr, `0x0001` DUID, `0x0002` client-id),
+/// 8-bit digest type (`1` = SHA-256), and digest octets.
+@derive(Eq)
+pub struct DhcidInfo {
+    pub id_type: u16,
+    pub digest_type: u8,
+    pub digest: Vec<u8>,
+}
+
+pub fn DhcidInfo.compute(id_type: u16, identifier: [u8], fqdn_owner: str) -> DhcidInfo fails { Error } {
+    let owner_wire = name_bytes(canonical_name(fqdn_owner))?
+    let input = std.bytes.Bytes.with_capacity(identifier.len() + owner_wire.len())
+    input.push_bytes(identifier)
+    input.push_bytes(owner_wire.view_of())
+    let hash = std.crypto.sha256(input.view_of())
+    DhcidInfo { id_type, digest_type: 1, digest: hash[0..32].to_vec() }
+}
+
+pub fn DhcidInfo.to_rr(d: DhcidInfo, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR {
+    let b = std.bytes.Bytes.with_capacity(3 + d.digest.len())
+    b.push_u16_be(d.id_type)
+    b.push_byte(d.digest_type)
+    b.push_bytes(d.digest.view_of())
+    RR { name: name.clone(), class, ttl, data: .Dhcid { digest: std.bytes.Bytes.into_vec(move b) } }
+}
+
+pub fn RR.as_dhcid_info(rr: RR) -> Option<DhcidInfo> {
+    match rr.data {
+        .Dhcid { digest } if digest.len() >= 4 => {
+            let v = digest.view_of()
+            .Some(DhcidInfo {
+                id_type: std.bytes.load_u16_be(v,0),
+                digest_type: v[2],
+                digest: v[3..v.len()].to_vec(),
+            })
+        }
+        _ => .None
+    }
+}
+
+/// DSYNC RDATA (RFC 9859 section 2, TYPE 66): Generalized DNS Notification
+/// endpoint discovery (`rrtype` e.g. `CDS`/`CSYNC`, `scheme` `1` = `NOTIFY`,
+/// `port`, and uncompressed `target` FQDN).
+@derive(Eq)
+pub struct Dsync {
+    pub rrtype: u16,
+    pub scheme: u8,
+    pub port: u16,
+    pub target: str,
+}
+
+pub fn dsync_owner_name(zone: str) -> str fails { Error } {
+    let norm = normalize_name(zone)?
+    if norm == "." { return "_dsync." }
+    normalize_name("_dsync.$norm")?
+}
+
+pub fn Dsync.to_wire(d: Dsync) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u16_be(d.rrtype)
+    out.push_byte(d.scheme)
+    out.push_u16_be(d.port)
+    write_name_plain(mut out,fqdn(d.target))?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Dsync.from_wire(w: [u8]) -> Dsync fails { Error } {
+    if w.len() < 6 { fail .ShortPacket }
+    let rrtype = std.bytes.load_u16_be(w,0)
+    let scheme = w[2]
+    let port = std.bytes.load_u16_be(w,3)
+    let pos: u64 = 5
+    // RFC 9859 section 2.1: Target is an uncompressed domain name; reject pointers.
+    let pcheck = pos
+    while pcheck < w.len() {
+        let len_b = w[pcheck]
+        if len_b == 0 { break }
+        if (len_b & 0xc0) != 0 { fail .InvalidRecord }
+        pcheck += 1 + len_b.to_u64()
+    }
+    let target = read_name(w,mut pos)?
+    if pos != w.len() { fail .InvalidRecord }
+    Dsync { rrtype, scheme, port, target }
+}
+
+pub fn Dsync.to_rr(d: Dsync, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR fails { Error } {
+    RR { name: name.clone(), class, ttl, data: .Unknown { code: DSYNC, bytes: d.to_wire()? } }
+}
+
+pub fn RR.as_dsync(rr: RR) -> Option<Dsync> {
+    match rr.data {
+        .Unknown { code, bytes } if code == DSYNC => (try Dsync.from_wire(bytes.view_of())).ok()
+        _ => .None
+    }
+}
+
+pub fn Dsync.to_text(d: Dsync) -> str {
+    let scheme_str = if d.scheme == DSYNC_SCHEME_NOTIFY { "NOTIFY" } else { "${d.scheme}" }
+    "${iana_type_to_string(d.rrtype)} $scheme_str ${d.port} ${sprint_name(fqdn(d.target))}"
+}
+
+priv fn parse_dsync_scheme(tok: str) -> u8 fails { Error } {
+    if std.text.eq_ignore_ascii_case(tok,"NOTIFY") { return DSYNC_SCHEME_NOTIFY }
+    let v = std.num.parse_u64(tok) catch { _ => fail .InvalidRecord }
+    if v > 255 { fail .InvalidRecord }
+    v.to_u8()
+}
+
+priv fn split_ws_tokens(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for tok in text.trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(t) }
+    }
+    parts
+}
+
+pub fn Dsync.parse_text(text: str) -> Dsync fails { Error } {
+    let parts = split_ws_tokens(text)
+    if parts.len() != 4 { fail .InvalidRecord }
+    let rrtype = iana_string_to_type(parts[0]) ?? fail .InvalidRecord
+    let scheme = parse_dsync_scheme(parts[1])?
+    let port_u64 = std.num.parse_u64(parts[2]) catch { _ => fail .InvalidRecord }
+    if port_u64 > 65535 { fail .InvalidRecord }
+    let target = normalize_name(parts[3])?
+    Dsync { rrtype, scheme, port: port_u64.to_u16(), target }
+}
+
+/// HHIT (RFC 9886 TYPE 67, Hierarchical HIT + CBOR certificate) and BRID
+/// (RFC 9886 TYPE 68, Broadcast Remote ID) opaque binary codecs.
+@derive(Eq)
+pub struct Hhit { pub data: Vec<u8> }
+
+@derive(Eq)
+pub struct Brid { pub data: Vec<u8> }
+
+priv fn opaque_nonempty_rr(code: u16, bytes: [u8], name: str, ttl: u32, class: u16) -> RR fails { Error } {
+    if bytes.is_empty() || bytes.len() > 65535 { fail .InvalidRecord }
+    RR { name: name.clone(), class, ttl, data: .Unknown { code, bytes: bytes.to_vec() } }
+}
+
+pub fn Hhit.to_rr(h: Hhit, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR fails { Error } {
+    opaque_nonempty_rr(HHIT,h.data.view_of(),name,ttl,class)?
+}
+
+pub fn RR.as_hhit(rr: RR) -> Option<Hhit> {
+    match rr.data {
+        .Unknown { code, bytes } if code == HHIT && !bytes.is_empty() => .Some(Hhit { data: bytes.clone() })
+        _ => .None
+    }
+}
+
+pub fn Brid.to_rr(b: Brid, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR fails { Error } {
+    opaque_nonempty_rr(BRID,b.data.view_of(),name,ttl,class)?
+}
+
+pub fn RR.as_brid(rr: RR) -> Option<Brid> {
+    match rr.data {
+        .Unknown { code, bytes } if code == BRID && !bytes.is_empty() => .Some(Brid { data: bytes.clone() })
+        _ => .None
+    }
+}
+
+/// RESINFO RDATA (RFC 9606, TYPE 261): DNS Resolver Information key/value
+/// attributes (`qnamemin`, `exterr`, `infourl`, `dohpath`, `temp-...`) encoded
+/// on the wire identically to TXT character-strings.
+@derive(Eq)
+pub struct Resinfo {
+    pub entries: Vec<(str, Option<str>)>,
+}
+
+pub fn Resinfo.get(r: Resinfo, key: str) -> Option<Option<str>> {
+    for e in r.entries {
+        if std.text.eq_ignore_ascii_case(e.0,key) { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+pub fn Resinfo.has_key(r: Resinfo, key: str) -> bool {
+    r.get(key).is_some()
+}
+
+pub fn Resinfo.to_wire(r: Resinfo) -> Vec<u8> fails { Error } {
+    let e = encoder_new(64,false)
+    let chunks: Vec<Vec<u8>> = []
+    for item in r.entries {
+        if item.0.is_empty() || item.0.contains("=") { fail .InvalidRecord }
+        let s = match item.1 {
+            .Some(v) => "${item.0}=$v"
+            .None => item.0.clone()
+        }
+        let b = std.bytes.of_str(s)
+        if b.len() > 255 { fail .InvalidRecord }
+        chunks.push(b)
+    }
+    put_chunks(mut e,chunks)?
+    std.bytes.Bytes.into_vec(move e.buf)
+}
+
+pub fn Resinfo.from_wire(w: [u8]) -> Resinfo fails { Error } {
+    let rd = Reader { w, pos: 0 }
+    let chunks = parse_chunks(mut rd)?
+    let entries: Vec<(str, Option<str>)> = []
+    for c in chunks {
+        let text = std.text.from_utf8(c) catch { _ => fail .InvalidRecord }
+        match try text.find("=") {
+            .Ok(eq_at) => {
+                if eq_at == 0 { fail .InvalidRecord }
+                entries.push((text[0..eq_at].clone(), .Some(text[eq_at + 1..text.len()].clone())))
+            }
+            .Err(_) => {
+                if text.is_empty() { fail .InvalidRecord }
+                entries.push((text, .None))
+            }
+        }
+    }
+    Resinfo { entries }
+}
+
+pub fn Resinfo.to_rr(r: Resinfo, name: str, ttl: u32 = 3600, class: u16 = IN) -> RR fails { Error } {
+    RR { name: name.clone(), class, ttl, data: .Unknown { code: RESINFO, bytes: r.to_wire()? } }
+}
+
+pub fn RR.as_resinfo(rr: RR) -> Option<Resinfo> {
+    match rr.data {
+        .Unknown { code, bytes } if code == RESINFO => (try Resinfo.from_wire(bytes.view_of())).ok()
+        _ => .None
+    }
+}
+
+/// Concatenate all `<character-string>` chunks of a `TXT` (or `SPF`) record.
+pub fn RR.txt_joined_bytes(rr: RR) -> Option<Vec<u8>> {
+    let chunks = match rr.data {
+        .Txt { chunks } | .Spf { chunks } => chunks
+        _ => return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for c in chunks { out.push_bytes(c.view_of()) }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Concatenate all chunks of a `TXT` (or `SPF`) record as UTF-8 text.
+pub fn RR.txt_joined(rr: RR) -> Option<str> {
+    let bytes = rr.txt_joined_bytes() ?? return .None
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// RFC 7929 section 3 OPENPGPKEY owner name: the first 28 octets (56 hex digits)
+/// of `SHA-256(utf8_local_part)` followed by `._openpgpkey.<domain>`.
+pub fn openpgpkey_name(local_part: str, domain: str) -> str fails { Error } {
+    if local_part.is_empty() || local_part.contains("@") { fail .InvalidName }
+    let norm_domain = normalize_name(domain)?
+    let digest = std.crypto.sha256(local_part)
+    let hex = std.enc.hex_str(digest[0..28])
+    if norm_domain == "." {
+        "${hex}._openpgpkey."
+    } else {
+        "${hex}._openpgpkey.${norm_domain}"
+    }
+}
+
+/// Parsed CAA `issue` / `issuewild` value (RFC 8659 section 4.2, RFC 8657
+/// `accounturi` and `validationmethods` parameters). `issuer_domain` is `""`
+/// when issuance is forbidden (`";"` or `""`).
+@derive(Eq)
+pub struct CaaIssue {
+    pub critical: bool,
+    pub tag: str,
+    pub issuer_domain: str,
+    pub params: Vec<(str, str)>,
+}
+
+pub fn caa_is_critical(flags: u8) -> bool {
+    (flags & CAA_ISSUER_CRITICAL) != 0
+}
+
+priv fn unquote_caa_val(v: str) -> str {
+    if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+        v[1..v.len() - 1].clone()
+    } else {
+        v
+    }
+}
+
+priv fn parse_caa_param(seg: str) -> Option<(str, str)> {
+    let eq = (try seg.find("=")).ok() ?? return .None
+    let k = seg[0..eq].trim()
+    if k.is_empty() { return .None }
+    let v = seg[eq + 1..seg.len()].trim()
+    .Some((k, unquote_caa_val(v)))
+}
+
+pub fn parse_caa_issue(rr: RR) -> Option<CaaIssue> {
+    let (flags, tag, value) = match rr.data {
+        .Caa { flags, tag, value } => (flags, tag.clone(), value.clone())
+        _ => return .None
+    }
+    let text = (try std.text.from_utf8(value)).ok() ?? return .None
+    let parts = text.split(";")
+    let issuer = if parts.is_empty() { "" } else { parts[0].trim() }
+    let params: Vec<(str, str)> = []
+    for i in 1..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() { continue }
+        params.push(parse_caa_param(seg) ?? return .None)
+    }
+    .Some(CaaIssue { critical: caa_is_critical(flags), tag, issuer_domain: issuer, params })
+}
+
+/// RFC 8482 section 4.2 synthesized `HINFO` record (`CPU = "RFC8482"`, `OS = ""`)
+/// for minimal responses to `QTYPE=ANY`.
+pub fn rfc8482_hinfo_rr(owner: str, class: u16 = IN, ttl: u32 = 86400) -> RR {
+    RR {
+        name: fqdn(owner),
+        class,
+        ttl,
+        data: .Hinfo { cpu: std.bytes.of_str("RFC8482"), os: [] },
+    }
+}
+
+/// Build an authoritative RFC 8482 minimal response (`HINFO "RFC8482" ""`) to `request`.
+pub fn rfc8482_minimal_any_reply(request: Msg, ttl: u32 = 86400) -> Msg {
+    let r = Msg.reply(request,NOERROR)
+    r.flags = r.flags | AA
+    if !request.question.is_empty() {
+        let q = request.question[0]
+        r.answer.push(rfc8482_hinfo_rr(q.name,q.qclass,ttl))
+    }
+    r
+}
+
+/// Whether `rr` is an RFC 8482 synthesized `ANY`-minimization `HINFO` record.
+pub fn is_rfc8482_hinfo(rr: RR) -> bool {
+    match rr.data {
+        .Hinfo { cpu, os } => cpu == std.bytes.of_str("RFC8482") && os.is_empty()
+        _ => false
+    }
+}
+
+// --- RFC 9460 / 9461 / 9540 / 9953 / 10088 SVCB & HTTPS Helpers ---
+
+/// Build an `ohttp` (key 8, RFC 9540) value-less SvcParam.
+pub fn svc_param_ohttp() -> SvcParam {
+    .Local { key: SVC_OHTTP, value: [] }
+}
+
+/// Build a `tls-supported-groups` (key 9) SvcParam from TLS NamedGroup IDs.
+pub fn svc_param_tls_groups(groups: [u16]) -> SvcParam fails { Error } {
+    if groups.is_empty() { fail .InvalidRecord }
+    let b = std.bytes.Bytes.with_capacity(groups.len() * 2)
+    for g in groups { b.push_u16_be(g) }
+    .Local { key: SVC_TLS_SUPPORTED_GROUPS, value: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Build a `docpath` (key 10, RFC 9953 DNS-over-CoAP URI template) SvcParam.
+pub fn svc_param_docpath(path: str) -> SvcParam {
+    .Local { key: SVC_DOCPATH, value: std.bytes.of_str(path) }
+}
+
+/// Build a `pvd` (key 11, RFC 10088 Provisioning Domains) SvcParam.
+pub fn svc_param_pvd(value: [u8]) -> SvcParam {
+    .Local { key: SVC_PVD, value: value.to_vec() }
+}
+
+pub fn Svcb.is_alias_mode(s: Svcb) -> bool { s.priority == 0 }
+pub fn Svcb.is_service_mode(s: Svcb) -> bool { s.priority > 0 }
+
+/// Effective target name of an SVCB/HTTPS record: per RFC 9460 section 2.5.2,
+/// in ServiceMode a target of `"."` means the record's own `owner` name.
+pub fn Svcb.effective_target(s: Svcb, owner: str) -> str {
+    if s.priority > 0 && s.target == "." { fqdn(owner) } else { fqdn(s.target) }
+}
+
+pub fn Svcb.effective_port(s: Svcb, default_port: u16) -> u16 {
+    if s.priority == 0 { return default_port }
+    for p in s.params {
+        if p is .Port(port) { return port }
+    }
+    default_port
+}
+
+pub fn Svcb.alpn_list(s: Svcb) -> Vec<str> {
+    if s.priority == 0 { return [] }
+    let out: Vec<str> = []
+    for p in s.params {
+        if p is .Alpn(ids) {
+            for id in ids {
+                if (try std.text.from_utf8_slice(id.view_of())) is .Ok(txt) { out.push(txt) }
+            }
+        }
+    }
+    out
+}
+
+pub fn Svcb.no_default_alpn(s: Svcb) -> bool {
+    if s.priority == 0 { return false }
+    for p in s.params { if p is .NoDefaultAlpn { return true } }
+    false
+}
+
+pub fn Svcb.doh_path(s: Svcb) -> Option<str> {
+    if s.priority == 0 { return .None }
+    for p in s.params {
+        if p is .DohPath(t) { return (try std.text.from_utf8_slice(t.view_of())).ok() }
+    }
+    .None
+}
+
+pub fn Svcb.has_ohttp(s: Svcb) -> bool {
+    if s.priority == 0 { return false }
+    for p in s.params {
+        if p is .Local { key, value } && key == SVC_OHTTP && value.is_empty() { return true }
+    }
+    false
+}
+
+pub fn Svcb.tls_supported_groups(s: Svcb) -> Option<Vec<u16>> {
+    if s.priority == 0 { return .None }
+    for p in s.params {
+        if p is .Local { key, value } && key == SVC_TLS_SUPPORTED_GROUPS {
+            if value.is_empty() || value.len() % 2 != 0 { return .None }
+            let out: Vec<u16> = Vec.with_capacity(value.len() / 2)
+            let v = value.view_of()
+            for i in 0..v.len() / 2 { out.push(std.bytes.load_u16_be(v,2 * i)) }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn Svcb.doc_path(s: Svcb) -> Option<str> {
+    if s.priority == 0 { return .None }
+    for p in s.params {
+        if p is .Local { key, value } && key == SVC_DOCPATH {
+            return (try std.text.from_utf8_slice(value.view_of())).ok()
+        }
+    }
+    .None
+}
+
+pub fn Svcb.pvd(s: Svcb) -> Option<Vec<u8>> {
+    if s.priority == 0 { return .None }
+    for p in s.params {
+        if p is .Local { key, value } && key == SVC_PVD { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn slice_has_u16(xs: [u16], target: u16) -> bool {
+    for x in xs { if x == target { return true } }
+    false
+}
+
+priv fn collect_unique_svc_keys(params: [SvcParam]) -> Option<Vec<u16>> {
+    let present: Vec<u16> = []
+    for p in params {
+        let k = p.key()
+        if k == SVC_RESERVED || present.contains(k) { return .None }
+        present.push(k)
+    }
+    .Some(present)
+}
+
+priv fn mandatory_list_valid(keys: [u16], present: [u16]) -> bool {
+    if keys.is_empty() { return false }
+    let seen: Vec<u16> = []
+    for mk in keys {
+        if mk == SVC_MANDATORY || mk == SVC_RESERVED { return false }
+        if seen.contains(mk) || !slice_has_u16(present,mk) { return false }
+        seen.push(mk)
+    }
+    true
+}
+
+/// Validate RFC 9460 sections 2.2, 7, and 8 parameter invariants: no duplicate
+/// parameter keys, and if `mandatory` is present it must be non-empty, sorted
+/// / duplicate-free, must not list `0` (`mandatory`), and every key listed in
+/// `mandatory` must appear in `params`.
+pub fn Svcb.validate_rfc9460(s: Svcb) -> bool {
+    if s.priority == 0 { return true }
+    let .Some(present) = collect_unique_svc_keys(s.params.view_of()) else { return false }
+    for p in s.params {
+        if p is .Mandatory(keys) && !mandatory_list_valid(keys.view_of(),present.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_mandatory_supported(keys: [u16], supported_keys: [u16]) -> bool {
+    for mk in keys {
+        if !slice_has_u16(supported_keys,mk) { return false }
+    }
+    true
+}
+
+/// RFC 9460 section 8 mandatory-parameter client compatibility check: returns
+/// false if `s` fails `validate_rfc9460` or lists any mandatory key not in
+/// `supported_keys` (in which case the client MUST skip the entire RR).
+pub fn Svcb.is_compatible(s: Svcb, supported_keys: [u16]) -> bool {
+    if !s.validate_rfc9460() { return false }
+    if s.priority == 0 { return true }
+    for p in s.params {
+        if p is .Mandatory(keys) && !all_mandatory_supported(keys.view_of(),supported_keys) {
+            return false
+        }
+    }
+    true
+}
+
+/// One resolved ServiceMode SVCB/HTTPS endpoint ready to connect to.
+@derive(Eq)
+pub struct SvcbEndpoint {
+    pub priority: u16,
+    pub target: str,
+    pub port: u16,
+    pub alpn: Vec<str>,
+    pub no_default_alpn: bool,
+    pub ipv4_hints: Vec<std.sys.Ipv4Addr>,
+    pub ipv6_hints: Vec<std.sys.Ipv6Addr>,
+    pub ech_config: Option<Vec<u8>>,
+    pub doh_path: Option<str>,
+    pub doc_path: Option<str>,
+    pub has_ohttp: bool,
+}
+
+priv fn endpoint_from_svcb(owner: str, s: Svcb, default_port: u16) -> SvcbEndpoint {
+    let v4: Vec<std.sys.Ipv4Addr> = []
+    let v6: Vec<std.sys.Ipv6Addr> = []
+    let ech: Option<Vec<u8>> = .None
+    for p in s.params {
+        match p {
+            .Ipv4Hint(h) => for ip in h { v4.push(ip) }
+            .Ipv6Hint(h) => for ip in h { v6.push(ip) }
+            .Ech(cfg) => ech = .Some(cfg.clone())
+            _ => ()
+        }
+    }
+    SvcbEndpoint {
+        priority: s.priority,
+        target: s.effective_target(owner),
+        port: s.effective_port(default_port),
+        alpn: s.alpn_list(),
+        no_default_alpn: s.no_default_alpn(),
+        ipv4_hints: v4,
+        ipv6_hints: v6,
+        ech_config: ech,
+        doh_path: s.doh_path(),
+        doc_path: s.doc_path(),
+        has_ohttp: s.has_ohttp(),
+    }
+}
+
+priv fn rr_as_compatible_svcb(rr: RR, want_owner: str, supported_keys: [u16]) -> Option<Svcb> {
+    if canonical_name(rr.name) != want_owner { return .None }
+    let s = match rr.data {
+        .Svcb(s) | .Https(s) => s.clone()
+        _ => return .None
+    }
+    if s.priority == 0 || !s.is_compatible(supported_keys) { return .None }
+    .Some(s)
+}
+
+priv fn drain_shuffled_tier(
+    mut out: Vec<SvcbEndpoint>,
+    mut pool: Vec<SvcbEndpoint>,
+    draws: [u64],
+    start_draw: u64,
+) -> u64 {
+    let idx = start_draw
+    while !pool.is_empty() {
+        let d = if idx < draws.len() { draws[idx] } else { 0 }
+        idx += 1
+        let pick = d % pool.len()
+        out.push(pool[pick].clone())
+        let _ = (try pool.remove(pick)).ok()
+    }
+    idx
+}
+
+/// Select and order compatible ServiceMode endpoints from `records` (filtering
+/// to `owner`, skipping AliasMode records and any record failing RFC 9460
+/// validation or carrying unsupported `mandatory` keys), ordered by ascending
+/// `SvcPriority` with random tie-breaking driven by `draws` (RFC 9460 §2.4.3).
+pub fn select_svcb_endpoints(
+    owner: str,
+    records: [RR],
+    default_port: u16,
+    supported_keys: [u16],
+    draws: [u64],
+) -> Vec<SvcbEndpoint> {
+    let want = canonical_name(owner)
+    let candidates: Vec<SvcbEndpoint> = []
+    for rr in records {
+        if rr_as_compatible_svcb(rr,want,supported_keys) is .Some(s) {
+            candidates.push(endpoint_from_svcb(owner,s,default_port))
+        }
+    }
+    candidates.sort_by({ a, b => a.priority.cmp(b.priority) })
+    let out: Vec<SvcbEndpoint> = Vec.with_capacity(candidates.len())
+    let draw_idx: u64 = 0
+    let g: u64 = 0
+    while g < candidates.len() {
+        let prio = candidates[g].priority
+        let end = g + 1
+        while end < candidates.len() && candidates[end].priority == prio { end += 1 }
+        let pool = candidates.slice(g,end)
+        draw_idx = drain_shuffled_tier(mut out,mut pool,draws,draw_idx)
+        g = end
+    }
+    out
+}
