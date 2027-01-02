@@ -1,0 +1,949 @@
+namespace dns
+
+// Property-based tests for wire codecs, SWAR wire_name_len, direct RR.len,
+// standalone unpack_rr / unpack_rr_with_header, and PacketWriter compression
+// and rollback. Run with `blood test pkg/dns/wire/wire_property_tests.blood`
+// or `--fuzz N`.
+
+// Independent oracle: encode raw label byte vectors to wire bytes and to
+// miekg-canonical presentation text without calling dns wire helpers.
+priv fn oracle_encode_labels(labels: Vec<Vec<u8>>) -> (Vec<u8>, str) {
+    if labels.is_empty() {
+        return ([0u8], ".")
+    }
+    let wire = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    for lbl in labels {
+        wire.push_byte(lbl.len().to_u8())
+        for c in lbl {
+            wire.push_byte(c)
+            if c == '.' || c == ' ' || c == '\'' || c == '@' || c == ';' || c == '(' || c == ')' || c == '"' || c == '\\' {
+                text.push_byte('\\')
+                text.push_byte(c)
+            } else if c < 32 || c > 126 {
+                text.push_byte('\\')
+                text.push_byte('0' + c / 100)
+                text.push_byte('0' + (c / 10) % 10)
+                text.push_byte('0' + c % 10)
+            } else {
+                text.push_byte(c)
+            }
+        }
+        text.push_byte('.')
+    }
+    wire.push_byte(0)
+    (std.bytes.Bytes.into_vec(move wire), text.to_str() ?? ".")
+}
+
+// Render labels as an alternative valid presentation spelling (mixes \DDD
+// decimal escapes for ordinary ASCII bytes with canonical escapes).
+priv fn oracle_alt_spelling(labels: Vec<Vec<u8>>, mut t: std.Tape) -> str {
+    if labels.is_empty() { return "." }
+    let text = std.bytes.Bytes.new()
+    for lbl in labels {
+        for c in lbl {
+            let is_special = c == '.' || c == ' ' || c == '\'' || c == '@' || c == ';' || c == '(' || c == ')' || c == '"' || c == '\\'
+            if is_special && t.pick(2) == 0 {
+                text.push_byte('\\')
+                text.push_byte(c)
+            } else if is_special || c < 32 || c > 126 || t.pick(4) == 0 {
+                text.push_byte('\\')
+                text.push_byte('0' + c / 100)
+                text.push_byte('0' + (c / 10) % 10)
+                text.push_byte('0' + c % 10)
+            } else {
+                text.push_byte(c)
+            }
+        }
+        text.push_byte('.')
+    }
+    text.to_str() ?? "."
+}
+
+priv fn plain_label(len: u64, mut t: std.Tape) -> Vec<u8> {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/"
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn escaped_label(len: u64, mut t: std.Tape) -> Vec<u8> {
+    let specials: [u8] = ". '@;()\"\\"
+    let nonprint: [u8] = [0u8, 1u8, 9u8, 31u8, 127u8, 128u8, 200u8, 255u8]
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let branch = if i == 0 { t.pick(2) } else { t.pick(3) }
+        match branch {
+            0 => out.push_byte(specials[t.pick(specials.len())])
+            1 => out.push_byte(nonprint[t.pick(nonprint.len())])
+            _ => out.push_byte('a' + t.pick(26).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Build a random prefix buffer of length 0..=64 plus trailing suffix bytes
+// around `payload`, returning `(packet, payload_offset)`.
+priv fn wrap_with_prefix(payload: [u8], prefix_len: u64, mut t: std.Tape) -> (Vec<u8>, u64) {
+    let b = std.bytes.Bytes.with_capacity(prefix_len + payload.len() + 8)
+    for _ in 0..prefix_len {
+        b.push_byte(t.uint_span(0, 255).to_u8())
+    }
+    b.push_bytes(payload)
+    for _ in 0..t.pick(8) {
+        b.push_byte(t.uint_span(0, 255).to_u8())
+    }
+    (std.bytes.Bytes.into_vec(move b), prefix_len)
+}
+
+priv fn check_name_regime(
+    labels: Vec<Vec<u8>>,
+    use_alt: bool,
+    mut t: std.Tape,
+) fails { Error } {
+    let (want_wire, want_name) = oracle_encode_labels(labels)
+    let input_name = if use_alt { oracle_alt_spelling(labels, mut t) } else { want_name.clone() }
+    assert wire_name_len(input_name)? == want_wire.len()
+    assert pack_domain_name(input_name)? == want_wire
+    // Drop trailing dot when non-root to exercise relative names in wire_name_len.
+    if want_name != "." && !use_alt && t.pick(2) == 0 {
+        let rel = want_name[0..want_name.len() - 1].clone()
+        assert wire_name_len(rel)? == want_wire.len()
+        assert (try pack_domain_name(rel)) == .Err(.InvalidName)
+    }
+    let pre = t.pick(65)
+    let (pkt, off) = wrap_with_prefix(want_wire.view_of(), pre, mut t)
+    let (got_name, next_off) = unpack_domain_name(pkt.view_of(), off)?
+    assert got_name == want_name
+    assert next_off == off + want_wire.len()
+}
+
+priv fn check_bad_pointers(mut t: std.Tape) {
+    let pre = t.pick(32)
+    // Self-pointer at `pre`: 0xc000 | pre.
+    let self_pkt = Vec.filled(pre, 0xabu8)
+    let p_self = 0xc000u16 | pre.to_u16()
+    self_pkt.push((p_self >> 8).to_u8())
+    self_pkt.push((p_self & 0xff).to_u8())
+    self_pkt.push(0u8)
+    assert (try unpack_domain_name(self_pkt.view_of(), pre)) == .Err(.BadPointer)
+    // Forward pointer at `pre` targeting `pre + 2` (a valid root byte).
+    let fwd_pkt = Vec.filled(pre, 0xabu8)
+    let p_fwd = 0xc000u16 | (pre + 2).to_u16()
+    fwd_pkt.push((p_fwd >> 8).to_u8())
+    fwd_pkt.push((p_fwd & 0xff).to_u8())
+    fwd_pkt.push(0u8)
+    assert (try unpack_domain_name(fwd_pkt.view_of(), pre)) == .Err(.BadPointer)
+    // Cycle / ceiling violation: `pre` jumps to `pre + 2`, then back to `pre` (label runs into pointer).
+    let cyc_pkt = Vec.filled(pre, 0xabu8)
+    let p_to_next = 0xc000u16 | (pre + 2).to_u16()
+    cyc_pkt.push((p_to_next >> 8).to_u8())
+    cyc_pkt.push((p_to_next & 0xff).to_u8())
+    let p_back = 0xc000u16 | pre.to_u16()
+    cyc_pkt.push((p_back >> 8).to_u8())
+    cyc_pkt.push((p_back & 0xff).to_u8())
+    assert (try unpack_domain_name(cyc_pkt.view_of(), pre)) == .Err(.BadPointer)
+    // Backward jump whose following label runs across the jumping pointer's ceiling.
+    let ceil_pkt = Vec.filled(pre, 0xabu8)
+    let jump_target = pre
+    ceil_pkt.push(3u8)
+    ceil_pkt.push('a')
+    let p_ceil = 0xc000u16 | jump_target.to_u16()
+    ceil_pkt.push((p_ceil >> 8).to_u8())
+    ceil_pkt.push((p_ceil & 0xff).to_u8())
+    ceil_pkt.push(0u8)
+    assert (try unpack_domain_name(ceil_pkt.view_of(), pre + 2)) == .Err(.BadPointer)
+    // Truncated compression pointer at EOF.
+    let cut_pkt = Vec.filled(pre, 0xabu8)
+    cut_pkt.push(0xc0u8)
+    assert (try unpack_domain_name(cut_pkt.view_of(), pre)) == .Err(.ShortPacket)
+    // Offset at or past packet end.
+    assert (try unpack_domain_name(cut_pkt.view_of(), cut_pkt.len())) == .Err(.ShortPacket)
+    assert (try unpack_domain_name(cut_pkt.view_of(), 0xffffffffffffffffu64)) == .Err(.ShortPacket)
+
+    // read_name_medium error paths: forward pointer, ceiling violation, >255 expanded, truncated tail.
+    let med_fwd = std.bytes.Bytes.new()
+    med_fwd.push_byte(20u8)
+    for _ in 0..20 { med_fwd.push_byte('a') }
+    med_fwd.push_byte(15u8)
+    for _ in 0..15 { med_fwd.push_byte('b') }
+    med_fwd.push_u16_be(0xc000u16 | (med_fwd.len() + 2).to_u16())
+    med_fwd.push_byte(0u8)
+    assert (try unpack_domain_name(med_fwd.view_of(), 0)) == .Err(.BadPointer)
+
+    // Ceiling violation inside read_name_medium: at offset 42 jump back to offset 35
+    // (label len 10 inside label 'b' at 31..42), whose end 46 exceeds ceiling 42
+    // while staying inside packet len 47 (so past_ceiling reports BadPointer).
+    let med_ceil = std.bytes.Bytes.new()
+    med_ceil.push_byte(30u8)
+    for _ in 0..30 { med_ceil.push_byte('a') }
+    med_ceil.push_byte(10u8)
+    for _ in 0..3 { med_ceil.push_byte('b') }
+    med_ceil.push_byte(10u8)
+    for _ in 0..6 { med_ceil.push_byte('b') }
+    med_ceil.push_u16_be(0xc000u16 | 35u16)
+    med_ceil.push_bytes([0u8, 0u8, 0u8])
+    assert med_ceil.len() == 47
+    assert (try unpack_domain_name(med_ceil.view_of(), 0)) == .Err(.BadPointer)
+
+    // Overlong (>255 expanded octets) inside read_name_medium.
+    let med_over = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        med_over.push_byte(63u8)
+        for _ in 0..63 { med_over.push_byte('a') }
+    }
+    med_over.push_byte(62u8)
+    for _ in 0..62 { med_over.push_byte('a') }
+    med_over.push_byte(0u8)
+    assert (try unpack_domain_name(med_over.view_of(), 0)) == .Err(.InvalidName)
+
+    // Truncated label inside read_name_medium.
+    let med_cut = std.bytes.Bytes.new()
+    med_cut.push_byte(20u8)
+    for _ in 0..20 { med_cut.push_byte('a') }
+    med_cut.push_byte(15u8)
+    for _ in 0..15 { med_cut.push_byte('b') }
+    med_cut.push_byte(10u8)
+    for _ in 0..5 { med_cut.push_byte('c') }
+    assert (try unpack_domain_name(med_cut.view_of(), 0)) == .Err(.ShortPacket)
+
+    // MAX_POINTERS boundary: 126 backward jumps succeed; 127 fail BadPointer.
+    let chain = std.bytes.Bytes.new()
+    chain.push_byte(0u8)
+    let prev: u64 = 0
+    for hop in 1..=127u64 {
+        let at = chain.len()
+        chain.push_u16_be(0xc000u16 | prev.to_u16())
+        prev = at
+        if hop == 126 {
+            let (nm126, end126) = unpack_domain_name(chain.view_of(), prev) ?? return assert false
+            assert nm126 == "." && end126 == prev + 2
+        }
+        if hop == 127 {
+            assert (try unpack_domain_name(chain.view_of(), prev)) == .Err(.BadPointer)
+        }
+    }
+}
+
+test "property: standalone domain name codecs and SWAR wire_name_len agree across regimes" (seed: u64, mut t: std.Tape) {
+    let hit_lt8: u64 = 0
+    let hit_8_16: u64 = 0
+    let hit_seam16: u64 = 0
+    let hit_17_32: u64 = 0
+    let hit_33_63: u64 = 0
+    let hit_long: u64 = 0
+    let hit_escaped: u64 = 0
+    let hit_invalid: u64 = 0
+
+    // Regime 1: < 8 bytes (root + 1..=6 plain).
+    check_name_regime([], false, mut t)?
+    hit_lt8 += 1
+    for _ in 0..4 {
+        let len = 1 + t.pick(6)
+        check_name_regime([plain_label(len, mut t)], false, mut t)?
+        hit_lt8 += 1
+    }
+
+    // Regime 2: 8..=16 bytes, explicitly including 16-byte seam dots (at byte 7 and byte 8).
+    for _ in 0..4 {
+        let total = 8 + t.pick(9) // 8..=16 including trailing dot
+        let body = total - 1
+        let lbls: Vec<Vec<u8>> = if body >= 3 && t.pick(2) == 0 {
+            let cut = 1 + t.pick(body - 2)
+            [plain_label(cut, mut t), plain_label(body - 1 - cut, mut t)]
+        } else {
+            [plain_label(body, mut t)]
+        }
+        check_name_regime(lbls, false, mut t)?
+        hit_8_16 += 1
+    }
+    check_name_regime([plain_label(7, mut t), plain_label(7, mut t)], false, mut t)?
+    check_name_regime([plain_label(8, mut t), plain_label(6, mut t)], false, mut t)?
+    hit_seam16 += 2
+
+    // Regime 3: 17..=32 bytes (32-byte stack plain-name fast path).
+    for _ in 0..4 {
+        let total = 17 + t.pick(16) // 17..=32 including trailing dot
+        let body = total - 1
+        let cut = 1 + t.pick(body - 2)
+        check_name_regime([plain_label(cut, mut t), plain_label(body - 1 - cut, mut t)], false, mut t)?
+        hit_17_32 += 1
+    }
+    check_name_regime([plain_label(31, mut t)], false, mut t)?
+    hit_17_32 += 1
+
+    // Regime 4: 33..=63 bytes (@cold read_name_medium).
+    for _ in 0..4 {
+        let total = 33 + t.pick(31) // 33..=63 including trailing dot
+        let body = total - 1
+        let cut = 1 + t.pick(body - 2)
+        check_name_regime([plain_label(cut, mut t), plain_label(body - 1 - cut, mut t)], false, mut t)?
+        hit_33_63 += 1
+    }
+    check_name_regime([plain_label(62, mut t)], false, mut t)?
+    hit_33_63 += 1
+
+    // Multi-label names up to max 253 presentation bytes (255 wire octets).
+    let l63a = plain_label(63, mut t)
+    let l63b = plain_label(63, mut t)
+    let l63c = plain_label(63, mut t)
+    let l61 = plain_label(61, mut t)
+    check_name_regime([l63a, l63b, l63c, l61], false, mut t)?
+    hit_long += 1
+    for _ in 0..3 {
+        let lbls: Vec<Vec<u8>> = []
+        let wire_total: u64 = 1
+        let count = 3 + t.pick(18)
+        for _ in 0..count {
+            let max_l = std.num.min(63u64, if wire_total + 2 <= 255 { 255 - wire_total - 1 } else { 0u64 })
+            if max_l == 0 { break }
+            let l = 1 + t.pick(max_l)
+            lbls.push(plain_label(l, mut t))
+            wire_total += 1 + l
+        }
+        check_name_regime(lbls, false, mut t)?
+        hit_long += 1
+    }
+
+    // Escaped specials and \DDD octets (both canonical and alternative spellings),
+    // including escaped names exceeding the 32-byte stack buffer.
+    for _ in 0..6 {
+        let lbls: Vec<Vec<u8>> = [
+            escaped_label(1 + t.pick(8), mut t),
+            plain_label(1 + t.pick(6), mut t),
+        ]
+        if t.pick(2) == 0 { lbls.push(escaped_label(20 + t.pick(12), mut t)) }
+        check_name_regime(lbls, false, mut t)?
+        check_name_regime(lbls, true, mut t)?
+        hit_escaped += 1
+    }
+
+    // Invalid names: wire_name_len and pack_domain_name agree on rejecting them,
+    // covering 2..7, 8..16 SWAR seam/edge dots, and 17..63 word-seam and tail dots.
+    let bad_names: Vec<str> = [
+        "", "..", ".a.", "a..b.", "a\\256.", "a\\1a.", "a\\",
+        "aaaaaaa..bbbbbb.", // len 16: seam dot across byte 7 & 8
+        ".aaaaaaaa.",       // len 10: leading dot in 8..=16
+        "aaaaaaa..",        // len 9: trailing .. in 8..=16
+        "aaaaaaa..bbbbbbbb.",       // len 18: word-seam dot at (7,8)
+        "aaaaaaaaaaaaaaa..bbbb.",   // len 22: word-seam dot at (15,16)
+        "aaaaaaaaaaaaaaa..",        // len 17: unaligned tail ..
+        "aaaaaaaaaaaaaaaaaaa..",    // len 21: unaligned tail ..
+        ".aaaaaaaaaaaaaaaa.",       // len 18: leading dot in 17..=63
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..", // len 63: tail ..
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.",
+    ]
+    for b in bad_names {
+        assert (try wire_name_len(b)) == .Err(.InvalidName)
+        if b != "" {
+            assert (try pack_domain_name(b)) == .Err(.InvalidName)
+        }
+        hit_invalid += 1
+    }
+    // Single 63-byte valid label boundary (len 64 FQDN, len 63 relative) vs 64-byte invalid relative.
+    let lbl63 = plain_label(63, mut t)
+    check_name_regime([lbl63.clone()], false, mut t)?
+    let rel63 = std.text.from_utf8(lbl63) ?? "a"
+    assert wire_name_len(rel63)? == 65
+    assert (try pack_domain_name(rel63)) == .Err(.InvalidName)
+    let rel64 = "${rel63}x"
+    assert (try wire_name_len(rel64)) == .Err(.InvalidName)
+    assert (try pack_domain_name(rel64)) == .Err(.InvalidName)
+    hit_33_63 += 1
+    hit_invalid += 1
+    let over255 = "${std.text.from_utf8(plain_label(63, mut t)) ?? "a"}.${std.text.from_utf8(plain_label(63, mut t)) ?? "a"}.${std.text.from_utf8(plain_label(63, mut t)) ?? "a"}.${std.text.from_utf8(plain_label(62, mut t)) ?? "a"}."
+    assert (try wire_name_len(over255)) == .Err(.InvalidName)
+    assert (try pack_domain_name(over255)) == .Err(.InvalidName)
+    hit_invalid += 1
+
+    // Planted bad compression pointers & EOF truncation.
+    check_bad_pointers(mut t)
+
+    assert hit_lt8 >= 5
+    assert hit_8_16 >= 4
+    assert hit_seam16 == 2
+    assert hit_17_32 >= 5
+    assert hit_33_63 >= 5
+    assert hit_long >= 4
+    assert hit_escaped >= 6
+    assert hit_invalid >= 19
+}
+
+// --- Property 2: RR.len vs RR.pack and standalone unpack_rr offsets ---
+
+priv fn sort_u16_oracle(mut v: Vec<u16>) {
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && v[j - 1] > v[j] {
+            let tmp = v[j]
+            v[j] = v[j - 1]
+            v[j - 1] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn sort_svc_params_oracle(params: Vec<SvcParam>) -> Vec<SvcParam> {
+    let keys: Vec<u16> = []
+    for p in params { keys.push(p.key()) }
+    sort_u16_oracle(mut keys)
+    let out: Vec<SvcParam> = []
+    for k in keys {
+        for p in params {
+            if p.key() == k {
+                match p {
+                    .Mandatory(mkeys) => {
+                        let sk = mkeys.clone()
+                        sort_u16_oracle(mut sk)
+                        out.push(.Mandatory(sk))
+                    }
+                    _ => out.push(p.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn gen_canonical_owner(mut t: std.Tape) -> str {
+    let lbls: Vec<Vec<u8>> = match t.pick(5) {
+        0 => [] // "."
+        1 => [plain_label(1 + t.pick(5), mut t)] // < 8
+        2 => [plain_label(4 + t.pick(5), mut t), plain_label(3 + t.pick(4), mut t)] // 8..16
+        3 => [escaped_label(2 + t.pick(6), mut t), plain_label(2 + t.pick(5), mut t)] // escaped
+        _ => [plain_label(12 + t.pick(20), mut t), plain_label(8 + t.pick(12), mut t)] // 22..46 (32B & medium)
+    }
+    let (_, name) = oracle_encode_labels(lbls)
+    name
+}
+
+priv fn gen_svcb(mut t: std.Tape, force_slow: bool, force_unsorted: bool) -> Svcb {
+    let v4 = std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32())
+    let v6_o: [u8; 16] = t.draw<[u8; 16]>()
+    // Avoid v4-mapped IPv6 addresses (rejected by RFC 9460 / miekg).
+    v6_o[0] = 0x20u8
+    v6_o[1] = 0x01u8
+    let v6 = std.sys.Ipv6Addr.from_octets(v6_o)
+    let pool: Vec<SvcParam> = [
+        .Mandatory([SVC_PORT, SVC_ALPN]),
+        .Alpn([[0x68u8, 0x32u8], [0x68u8, 0x33u8]]),
+        .NoDefaultAlpn,
+        .Port(t.uint_span(1, 65535).to_u16()),
+        .Ipv4Hint([v4]),
+        .Ech(t.bytes(8)),
+        .Ipv6Hint([v6]),
+        .DohPath([0x2fu8, 0x64u8, 0x6eu8, 0x73u8]),
+        .Local { key: (8 + t.pick(56)).to_u16(), value: t.bytes(6) },
+        .Local { key: (64 + t.pick(1000)).to_u16(), value: t.bytes(5) },
+        .Local { key: (2000 + t.pick(60000)).to_u16(), value: t.bytes(4) },
+    ]
+    let params: Vec<SvcParam> = []
+    let seen_keys: Vec<u16> = []
+    let n = if force_unsorted { 3 + t.pick(4) } else { t.pick(6) }
+    for _ in 0..n {
+        let idx = if force_slow && params.is_empty() { 9 + t.pick(2) } else { t.pick(pool.len()) }
+        let p = pool[idx].clone()
+        let k = p.key()
+        let dup = false
+        for s in seen_keys { if s == k { dup = true } }
+        if !dup {
+            seen_keys.push(k)
+            params.push(p)
+        }
+    }
+    if force_unsorted && params.len() < 2 {
+        let fb: SvcParam = .Port(443)
+        let dup = false
+        for s in seen_keys { if s == fb.key() { dup = true } }
+        if !dup {
+            params.push(fb)
+        } else {
+            params.push(.NoDefaultAlpn)
+        }
+    }
+    if force_unsorted && params.len() >= 2 && params[0].key() < params[params.len() - 1].key() {
+        let tmp = params[0].clone()
+        params[0] = params[params.len() - 1].clone()
+        params[params.len() - 1] = tmp
+    }
+    let target = if force_slow { gen_canonical_owner(mut t) } else { "." }
+    Svcb { priority: t.uint_span(0, 100).to_u16(), target, params }
+}
+
+priv fn gen_rr_and_expected(kind: u64, mut t: std.Tape) -> (RR, RR) {
+    let owner = if kind == 6 { "." } else { gen_canonical_owner(mut t) }
+    let class: u16 = if kind == 6 { 1232 + t.pick(2800).to_u16() } else { IN }
+    let ttl: u32 = t.uint_span(0, 86400).to_u32()
+    match kind {
+        0 => {
+            let ip = std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32())
+            let rr = RR { name: owner, class, ttl, data: .A(ip) }
+            (rr.clone(), rr)
+        }
+        1 => {
+            let o: [u8; 16] = t.draw<[u8; 16]>()
+            let rr = RR { name: owner, class, ttl, data: .Aaaa(std.sys.Ipv6Addr.from_octets(o)) }
+            (rr.clone(), rr)
+        }
+        2 => {
+            let s = gen_svcb(mut t, false, t.pick(2) == 0)
+            let s_exp = Svcb { priority: s.priority, target: s.target.clone(), params: sort_svc_params_oracle(s.params) }
+            (RR { name: owner.clone(), class, ttl, data: .Svcb(s) }, RR { name: owner, class, ttl, data: .Svcb(s_exp) })
+        }
+        3 => {
+            let s = gen_svcb(mut t, true, true)
+            let s_exp = Svcb { priority: s.priority, target: s.target.clone(), params: sort_svc_params_oracle(s.params) }
+            (RR { name: owner.clone(), class, ttl, data: .Https(s) }, RR { name: owner, class, ttl, data: .Https(s_exp) })
+        }
+        4 => {
+            let chunks: Vec<Vec<u8>> = []
+            for _ in 0..t.pick(5) {
+                chunks.push(t.bytes(t.pick(40)))
+            }
+            let rr = RR { name: owner, class, ttl, data: .Txt(chunks) }
+            (rr.clone(), rr)
+        }
+        5 => {
+            let ns = gen_canonical_owner(mut t)
+            let mbox = gen_canonical_owner(mut t)
+            let soa = Soa {
+                ns, mbox,
+                serial: t.uint_span(0, 0xffffffff).to_u32(),
+                refresh: t.uint_span(0, 0xffffffff).to_u32(),
+                retry: t.uint_span(0, 0xffffffff).to_u32(),
+                expire: t.uint_span(0, 0xffffffff).to_u32(),
+                minimum: t.uint_span(0, 0xffffffff).to_u32(),
+            }
+            let rr = RR { name: owner, class, ttl, data: .Soa(soa) }
+            (rr.clone(), rr)
+        }
+        6 => {
+            let opts: Vec<EdnsOption> = []
+            for _ in 0..t.pick(4) {
+                let opt: EdnsOption = match t.pick(5) {
+                    0 => .Nsid(t.bytes(8))
+                    1 => .Cookie(t.bytes(16))
+                    2 => .TcpKeepalive { timeout: t.uint_span(0, 600).to_u16() }
+                    3 => .Padding(Vec.filled(t.pick(12), 0u8))
+                    _ => .Local { code: (65001 + t.pick(100)).to_u16(), data: t.bytes(8) }
+                }
+                opts.push(opt)
+            }
+            let rr = RR { name: ".", class, ttl, data: .Opt(opts) }
+            (rr.clone(), rr)
+        }
+        7 => {
+            let ex = gen_canonical_owner(mut t)
+            let rr = RR { name: owner, class, ttl, data: .Mx { preference: t.uint_span(0, 65535).to_u16(), exchange: ex } }
+            (rr.clone(), rr)
+        }
+        8 => {
+            let types: Vec<u16> = [A, NS, RRSIG]
+            if t.pick(2) == 0 { types.push(256u16) } // second bitmap window
+            let n3 = Nsec3 {
+                hash: 1,
+                flags: t.pick(2).to_u8(),
+                iterations: t.uint_span(0, 100).to_u16(),
+                salt: t.bytes(8),
+                next_hashed: t.bytes(20),
+                types,
+            }
+            let rr = RR { name: owner, class, ttl, data: .Nsec3(n3) }
+            (rr.clone(), rr)
+        }
+        _ => {
+            let code = (65400 + t.pick(100)).to_u16()
+            let bytes = t.bytes(t.pick(48))
+            let rr = RR { name: owner, class, ttl, data: .Unknown { code, bytes } }
+            (rr.clone(), rr)
+        }
+    }
+}
+
+test "property: direct RR.len matches RR.pack and standalone unpack_rr offsets" (seed: u64, mut t: std.Tape) {
+    let seen: [u64; 10] = [0u64; 10]
+    let hit_svcb_unsorted: u64 = 0
+    let hit_svcb_hi_key: u64 = 0
+    let hit_escaped_owner: u64 = 0
+    let hit_compressed_rr: u64 = 0
+    let hit_invalid_agree: u64 = 0
+
+    for k in 0..20u64 {
+        let kind = if k < 10 { k } else { t.pick(10) }
+        let (rr, expected) = gen_rr_and_expected(kind, mut t)
+        if hit_escaped_owner == 0 && kind != 6 && !rr.name.contains("\\") {
+            let esc = oracle_encode_labels([escaped_label(4, mut t), plain_label(4, mut t)]).1
+            rr.name = esc.clone()
+            expected.name = esc
+        }
+        seen[kind] += 1
+        if rr.name.contains("\\") { hit_escaped_owner += 1 }
+        match rr.data {
+            .Https(s) | .Svcb(s) => {
+                if !svcb_params_sorted(s.params) { hit_svcb_unsorted += 1 }
+                for p in s.params { if p.key() >= 64 { hit_svcb_hi_key += 1 } }
+            }
+            _ => {}
+        }
+        let want_len = rr.len()?
+        let packed = rr.pack(false)?
+        assert want_len == packed.len()
+
+        // Verify RR.pack(true) at offset 0 for compressible RDATA records (SOA, MX).
+        if kind == 5 || kind == 7 {
+            let packed_c = rr.pack(true)?
+            assert packed_c.len() <= packed.len()
+            let (got_c, next_c) = unpack_rr(packed_c.view_of(), 0)?
+            assert got_c == expected
+            assert next_c == packed_c.len()
+            hit_compressed_rr += 1
+        }
+
+        let pre = t.pick(65)
+        let (pkt, off) = wrap_with_prefix(packed.view_of(), pre, mut t)
+        let (got_rr, next_off) = unpack_rr(pkt.view_of(), off)?
+        assert got_rr == expected
+        assert next_off == off + want_len
+
+        // Verify unpack_rr_with_header from RDATA offset matches too.
+        let owner_len = wire_name_len(rr.name)?
+        let rdata_off = off + owner_len + 10
+        let rdlength = (packed.len() - owner_len - 10).to_u16()
+        let hdr = RRHeader { name: rr.name.clone(), rtype: rr.rtype(), class: rr.class, ttl: rr.ttl, rdlength }
+        let (got_h, next_h) = unpack_rr_with_header(pkt.view_of(), rdata_off, hdr)?
+        assert got_h == expected
+        assert next_h == off + want_len
+    }
+
+    // Explicit shared-suffix RR.pack(true) compressing into offset 0.
+    let mx0 = RR { name: "example.org.", ttl: 60, data: .Mx { preference: 10, exchange: "mail.example.org." } }
+    let mx0_u = mx0.pack(false)?
+    let mx0_c = mx0.pack(true)?
+    assert mx0_c.len() < mx0_u.len()
+    let (got_mx0, end_mx0) = unpack_rr(mx0_c.view_of(), 0)?
+    assert got_mx0 == mx0 && end_mx0 == mx0_c.len()
+
+    // Invalid RRs: RR.len and RR.pack(false) must agree on the error variant (including TooLarge).
+    let big_txt_chunks: Vec<Vec<u8>> = []
+    let c255 = Vec.filled(255, 65u8)
+    for _ in 0..256 { big_txt_chunks.push(c255.clone()) }
+    let bad_rrs: Vec<RR> = [
+        RR { name: "bad..owner.", data: .A(std.sys.Ipv4Addr.LOCALHOST) },
+        RR { name: "www.example.", data: .Https(Svcb { priority: 1, target: ".", params: [.Port(443), .Port(8443)] }) },
+        RR { name: "www.example.", data: .Svcb(Svcb { priority: 1, target: ".", params: [.Local { key: 65000, value: [1u8] }, .Local { key: 65000, value: [2u8] }] }) },
+        RR { name: "www.example.", data: .Https(Svcb { priority: 1, target: ".", params: [.Local { key: 7, value: [1u8] }] }) },
+        RR { name: "www.example.", data: .Unknown { code: A, bytes: [1u8, 2u8, 3u8, 4u8] } },
+        RR { name: "big.example.", data: .Unknown { code: 65400, bytes: Vec.filled(65536, 0u8) } },
+        RR { name: "big.example.", data: .Txt(big_txt_chunks) },
+    ]
+    for br in bad_rrs {
+        match (try br.len(), try br.pack(false)) {
+            (.Err(e1), .Err(e2)) => assert e1 == e2
+            _ => assert false
+        }
+        hit_invalid_agree += 1
+    }
+
+    for k in 0..10u64 { assert seen[k] >= 1 }
+    assert hit_svcb_unsorted >= 1
+    assert hit_svcb_hi_key >= 1
+    assert hit_escaped_owner >= 1
+    assert hit_compressed_rr >= 2
+    assert hit_invalid_agree == 7
+}
+
+// --- Property 3: PacketWriter shared compression and failed-append rollback ---
+
+priv struct PwSnap {
+    bytes: Vec<u8>,
+    len: u64,
+    table: [u64; 64],
+    spill: Vec<u64>,
+    count: u64,
+}
+
+priv fn pw_snap(w: PacketWriter) -> PwSnap {
+    PwSnap {
+        bytes: w.e.buf.view_of().to_vec(),
+        len: w.len(),
+        table: w.e.table,
+        spill: w.e.spill.clone(),
+        count: w.e.count,
+    }
+}
+
+priv fn pw_assert_unchanged(w: PacketWriter, snap: PwSnap) {
+    assert w.len() == snap.len
+    assert w.e.buf.view_of() == snap.bytes.view_of()
+    assert w.e.table == snap.table
+    assert w.e.spill == snap.spill
+    assert w.e.count == snap.count
+}
+
+@derive(Eq)
+priv enum PwItem {
+    Name { name: str },
+    Record { rr: RR },
+}
+
+priv fn verify_pw_stream(prefix_len: u64, bytes: [u8], items: Vec<PwItem>, offsets: Vec<u64>) fails { Error } {
+    assert items.len() == offsets.len()
+    let pos = prefix_len
+    for i in 0..items.len() {
+        match items[i] {
+            .Name(want) => {
+                if want.is_empty() {
+                    assert pos == offsets[i]
+                } else {
+                    let (got, next) = unpack_domain_name(bytes, pos)?
+                    assert got == want
+                    assert next == offsets[i]
+                    pos = next
+                }
+            }
+            .Record(want) => {
+                let (got, next) = unpack_rr(bytes, pos)?
+                assert got == want
+                assert next == offsets[i]
+                pos = next
+            }
+        }
+    }
+    assert pos == bytes.len()
+}
+
+priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut t: std.Tape) -> (bool, bool, bool, bool, bool) fails { Error } {
+    let prefix = Vec.filled(prefix_len, 0x55u8)
+    let w = PacketWriter.new(prefix.view_of(), compress)?
+    let items: Vec<PwItem> = []
+    let offsets: Vec<u64> = []
+    let compressed_shorter = false
+    let hit_spill = false
+    let hit_fail_name = false
+    let hit_fail_rr_rdata = false
+    let hit_fail_toolarge = false
+
+    // First write a shared base suffix (at offset 0 when prefix_len == 0).
+    let base_name = "shared.example."
+    let off0 = w.pack_domain_name(base_name)?
+    items.push(.Name(base_name))
+    offsets.push(off0)
+
+    // Repeat and extend to exercise compression into offset 0 / prefix / mid-packet.
+    let sub_name = "www.shared.example."
+    let before_sub = w.len()
+    let off1 = w.pack_domain_name(sub_name)?
+    if compress && prefix_len < 16384 && off1 - before_sub < wire_name_len(sub_name)? {
+        compressed_shorter = true
+    }
+    items.push(.Name(sub_name))
+    offsets.push(off1)
+
+    // Add distinct single-label names if requested (to cross inline->spill at count 44).
+    for i in 0..extra_labels {
+        let nm = "lbl${i}."
+        let o = w.pack_domain_name(nm)?
+        items.push(.Name(nm))
+        offsets.push(o)
+    }
+    if !w.e.spill.is_empty() { hit_spill = true }
+
+    // Inject failed pack_domain_name appends and verify rollback.
+    let snap_n = pw_snap(w)
+    assert (try w.pack_domain_name("relative")) == .Err(.InvalidName)
+    pw_assert_unchanged(w, snap_n)
+    assert (try w.pack_domain_name("bad..dot.")) == .Err(.InvalidName)
+    pw_assert_unchanged(w, snap_n)
+    hit_fail_name = true
+
+    // Inject failed pack_rr whose valid owner AND valid SOA ns are inserted
+    // before SOA mbox fails (also able to trigger spill growth when count == 43).
+    let snap_r = pw_snap(w)
+    let bad_soa = RR {
+        name: "failowner.shared.example.",
+        ttl: 60,
+        data: .Soa(Soa {
+            ns: "failns.shared.example.",
+            mbox: "bad..mbox.",
+            serial: 1, refresh: 2, retry: 3, expire: 4, minimum: 5,
+        }),
+    }
+    assert (try w.pack_rr(bad_soa)) == .Err(.InvalidName)
+    pw_assert_unchanged(w, snap_r)
+    hit_fail_rr_rdata = true
+
+    // Inject failed pack_rr with oversized TXT RDATA (> 65535).
+    let snap_big = pw_snap(w)
+    let big_chunks: Vec<Vec<u8>> = []
+    let c255 = Vec.filled(255, 65u8)
+    for _ in 0..256 { big_chunks.push(c255.clone()) }
+    let bad_big = RR { name: "bigowner.example.", data: .Txt(big_chunks) }
+    assert (try w.pack_rr(bad_big)) == .Err(.TooLarge)
+    pw_assert_unchanged(w, snap_big)
+    hit_fail_toolarge = true
+
+    // Append more valid names & RRs after failed appends (including escaped and
+    // referencing the previously written suffix AND the rolled-back owner name).
+    let seq_n = 3 + t.pick(5)
+    for j in 0..seq_n {
+        match t.pick(4) {
+            0 => {
+                let nm = if j == 0 { "failowner.shared.example." } else { "sub${j}.shared.example." }
+                let o = w.pack_domain_name(nm)?
+                items.push(.Name(nm))
+                offsets.push(o)
+            }
+            1 => {
+                let nm = "a\\.b.shared.example."
+                let o = w.pack_domain_name(nm)?
+                items.push(.Name(nm))
+                offsets.push(o)
+            }
+            2 => {
+                let rr = RR {
+                    name: "sub${j}.shared.example.",
+                    ttl: 300,
+                    data: .Ns("ns.shared.example."),
+                }
+                let o = w.pack_rr(rr)?
+                items.push(.Record(rr))
+                offsets.push(o)
+            }
+            _ => {
+                let rr = RR {
+                    name: "shared.example.",
+                    ttl: 60,
+                    data: .A(std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32())),
+                }
+                let o = w.pack_rr(rr)?
+                items.push(.Record(rr))
+                offsets.push(o)
+            }
+        }
+    }
+
+    // Empty name appends nothing and preserves offset.
+    let e_off = w.pack_domain_name("")?
+    items.push(.Name(""))
+    offsets.push(e_off)
+
+    let out = w.into_vec()
+    verify_pw_stream(prefix_len, out.view_of(), items, offsets)?
+    (compressed_shorter, hit_spill, hit_fail_name, hit_fail_rr_rdata, hit_fail_toolarge)
+}
+
+test "property: PacketWriter shared compression and failed-append rollback" (seed: u64, mut t: std.Tape) {
+    let hit_off0: u64 = 0
+    let hit_mid: u64 = 0
+    let hit_ptr_limit: u64 = 0
+    let hit_spill: u64 = 0
+    let hit_spill_grow_on_fail: u64 = 0
+    let hit_compressed_shorter: u64 = 0
+    let hit_fail_name: u64 = 0
+    let hit_fail_rr_rdata: u64 = 0
+    let hit_fail_toolarge: u64 = 0
+
+    // Subcase A: offset 0 (tests off_key = off + 1 sentinel), compressed and uncompressed.
+    let (cs0, _, fn0, fr0, ft0) = run_pw_scenario(0, true, 0, mut t)?
+    if cs0 { hit_compressed_shorter += 1 }
+    if fn0 { hit_fail_name += 1 }
+    if fr0 { hit_fail_rr_rdata += 1 }
+    if ft0 { hit_fail_toolarge += 1 }
+    let _ = run_pw_scenario(0, false, 0, mut t)?
+    hit_off0 += 1
+
+    // Subcase B: mid-packet random prefix 1..=128 bytes.
+    let mid_pre = 1 + t.pick(128)
+    let (csm, _, _, _, _) = run_pw_scenario(mid_pre, true, 0, mut t)?
+    if csm { hit_compressed_shorter += 1 }
+    let _ = run_pw_scenario(mid_pre, false, 0, mut t)?
+    hit_mid += 1
+
+    // Subcase C: straddling and passing the 14-bit 16383 pointer limit.
+    let lim_pre = 16370 + t.pick(20) // 16370..=16389
+    let _ = run_pw_scenario(lim_pre, true, 0, mut t)?
+    let _ = run_pw_scenario(16380, true, 0, mut t)?
+    let _ = run_pw_scenario(16383, true, 0, mut t)?
+    let _ = run_pw_scenario(16384, true, 0, mut t)?
+    // Multi-label name straddling 16380..16385: label "abc" at 16380 (<=16383), "def" at 16384 (>16383).
+    let w_straddle = PacketWriter.new(Vec.filled(16380, 0x22u8).view_of(), true)?
+    let s_items: Vec<PwItem> = []
+    let s_offs: Vec<u64> = []
+    let so0 = w_straddle.pack_domain_name("abc.def.")?
+    s_items.push(.Name("abc.def."))
+    s_offs.push(so0)
+    let so1 = w_straddle.pack_domain_name("def.")?
+    assert so1 - so0 == 5 // "def." at 16384 must NOT be compressed
+    s_items.push(.Name("def."))
+    s_offs.push(so1)
+    let so2 = w_straddle.pack_domain_name("abc.def.")?
+    assert so2 - so1 == 2 // "abc.def." at 16380 MUST compress to 0xfffc
+    s_items.push(.Name("abc.def."))
+    s_offs.push(so2)
+    verify_pw_stream(16380, w_straddle.into_vec().view_of(), s_items, s_offs)?
+    hit_ptr_limit += 1
+
+    // Subcase D: crossing inline->spill table growth during normal appends AND
+    // exactly on a failing SOA append (count == 41 before SOA inserts 2 labels).
+    let (_, sp, _, _, _) = run_pw_scenario(12, true, 48, mut t)?
+    if sp { hit_spill += 1 }
+
+    // Exact inline->spill growth on failed SOA append:
+    let wg = PacketWriter.new([], true)?
+    let wg_items: Vec<PwItem> = []
+    let wg_offs: Vec<u64> = []
+    for i in 0..43u64 {
+        let nm = "g${i}."
+        let o = wg.pack_domain_name(nm)?
+        wg_items.push(.Name(nm))
+        wg_offs.push(o)
+    }
+    assert wg.e.spill.is_empty() && wg.e.count == 43
+    let snap_g = pw_snap(wg)
+    let grow_fail = RR {
+        name: "gnew1.",
+        ttl: 60,
+        data: .Soa(Soa {
+            ns: "gnew2.",
+            mbox: "bad..mbox.",
+            serial: 1, refresh: 2, retry: 3, expire: 4, minimum: 5,
+        }),
+    }
+    assert (try wg.pack_rr(grow_fail)) == .Err(.InvalidName)
+    pw_assert_unchanged(wg, snap_g)
+    assert wg.e.spill.is_empty() && wg.e.count == 43
+    hit_spill_grow_on_fail += 1
+    // Follow-up valid appends must still compress g0. and encode gnew1. literally.
+    let o_g0 = wg.pack_domain_name("g0.")?
+    wg_items.push(.Name("g0."))
+    wg_offs.push(o_g0)
+    let o_gnew1 = wg.pack_domain_name("gnew1.")?
+    wg_items.push(.Name("gnew1."))
+    wg_offs.push(o_gnew1)
+    let gv = wg.into_vec()
+    verify_pw_stream(0, gv.view_of(), wg_items, wg_offs)?
+
+    // Subcase E: near-65535 overflow rollback on pack_domain_name and pack_rr.
+    let near = Vec.filled(65530, 0x11u8)
+    let wn = PacketWriter.new(near.view_of(), true)?
+    let snap_near = pw_snap(wn)
+    assert (try wn.pack_domain_name("toolong.")) == .Err(.TooLarge)
+    pw_assert_unchanged(wn, snap_near)
+    let fits_off = wn.pack_domain_name("org.")?
+    assert fits_off == 65535
+    let nv = wn.into_vec()
+    let (got_org, end_org) = unpack_domain_name(nv.view_of(), 65530)?
+    assert got_org == "org." && end_org == 65535
+
+    assert hit_off0 >= 1
+    assert hit_mid >= 1
+    assert hit_ptr_limit >= 1
+    assert hit_spill >= 1
+    assert hit_spill_grow_on_fail == 1
+    assert hit_compressed_shorter >= 2
+    assert hit_fail_name >= 1
+    assert hit_fail_rr_rdata >= 1
+    assert hit_fail_toolarge >= 1
+}
