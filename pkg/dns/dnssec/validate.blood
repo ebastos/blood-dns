@@ -284,18 +284,13 @@ priv fn encloser_pairs(qname_canon: str, zone_canon: str) -> Vec<(str, str)> {
     out
 }
 
-priv fn bitmap_has_type(types: [u16], want: u16) -> bool {
-    for t in types { if t == want { return true } }
-    false
-}
-
 priv fn nsec_is_parent_delegation_only(types: [u16]) -> bool {
-    bitmap_has_type(types,NS) && !bitmap_has_type(types,SOA)
+    types.any({ t => t == NS }) && !types.any({ t => t == SOA })
 }
 
 priv fn bitmap_allows_nodata(types: [u16], qtype: u16) -> bool {
-    if bitmap_has_type(types,qtype) || bitmap_has_type(types,CNAME) || bitmap_has_type(types,NXNAME) {
-        return false
+    for t in types {
+        if t == qtype || t == CNAME || t == NXNAME { return false }
     }
     !(nsec_is_parent_delegation_only(types) && qtype != DS)
 }
@@ -471,26 +466,19 @@ pub fn verify_nsec3_wildcard(qname: str, sig_labels: u8, nsec3s: [RR], max_iter:
 // --- End-to-End Signed Message Validation ---
 
 priv fn split_data_and_sigs(records: [RR]) -> (Vec<Vec<RR>>, Vec<RR>) {
-    let groups: Vec<Vec<RR>> = []
-    let idx: std.Map<str, u64> = std.Map.new()
+    let entries: Vec<RrsetKeyedEntry> = []
     let sigs: Vec<RR> = []
-    for rr in records {
-        let rt = rr.rtype()
+    for i in 0..records.len() {
+        let rt = records[i].rtype()
         if is_meta_type(rt) { continue }
         if rt == RRSIG {
-            sigs.push(rr.clone())
+            sigs.push(records[i].clone())
             continue
         }
-        let key = "${canonical_name(rr.name)}|${rr.class}|$rt"
-        match idx.lookup(key.clone()) {
-            .Some(slot) => groups[slot].push(rr.clone())
-            .None => {
-                idx.insert(key,groups.len())
-                groups.push([rr.clone()])
-            }
-        }
+        entries.push(RrsetKeyedEntry { key: rrset_key_of(records[i],false), orig_idx: i })
     }
-    (groups, sigs)
+    let idx_groups = group_rrset_indices(mut entries)
+    (collect_rr_groups(records,idx_groups.view_of()), sigs)
 }
 
 priv fn push_denial_group(rt: u16, grp: [RR], mut nsecs: Vec<RR>, mut nsec3s: Vec<RR>) {

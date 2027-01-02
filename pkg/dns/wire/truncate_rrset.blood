@@ -11,25 +11,13 @@ namespace dns
 // `RRSIG` joins the `type_covered` RRset at the same `(canonical_owner, class)`
 // so an RRset and its signatures are kept or dropped together.
 priv fn group_section_rrsets(records: [RR], skip_opt: bool) -> Vec<Vec<RR>> {
-    let groups: Vec<Vec<RR>> = []
-    let index: std.Map<str, u64> = std.Map.new()
-    for rr in records {
-        let rt = rr.rtype()
-        if skip_opt && rt == OPT { continue }
-        let base_type: u16 = match rr.data {
-            .Rrsig(s) => s.type_covered
-            _ => rt
-        }
-        let key = "${canonical_name(rr.name)}|${rr.class}|$base_type"
-        match index.lookup(key.clone()) {
-            .Some(slot) => groups[slot].push(rr.clone())
-            .None => {
-                index.insert(key,groups.len())
-                groups.push([rr.clone()])
-            }
-        }
+    let entries: Vec<RrsetKeyedEntry> = []
+    for i in 0..records.len() {
+        if skip_opt && records[i].rtype() == OPT { continue }
+        entries.push(RrsetKeyedEntry { key: rrset_key_of(records[i],true), orig_idx: i })
     }
-    groups
+    let idx_groups = group_rrset_indices(mut entries)
+    collect_rr_groups(records,idx_groups.view_of())
 }
 
 // Try appending every RR of `group` into `e`; rolls `e` back and returns

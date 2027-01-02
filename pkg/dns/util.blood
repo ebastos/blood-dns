@@ -258,3 +258,118 @@ pub fn dedup(rrs: [RR]) -> Vec<RR> {
     }
     out
 }
+
+/// The SOA serial number of `rr`, if `rr` is a `SOA` record.
+pub fn RR.soa_serial(rr: RR) -> Option<u32> {
+    match rr.data {
+        .Soa(s) => .Some(s.serial)
+        _ => .None
+    }
+}
+
+@derive(Eq)
+priv struct RrsetKey {
+    pub owner_canon: str,
+    pub class: u16,
+    pub key_type: u16,
+    pub sub_type: u16,
+}
+
+priv fn rrset_key_cmp(a: RrsetKey, b: RrsetKey) -> Ordering {
+    let c0 = a.owner_canon.cmp(b.owner_canon)
+    if c0 != .Equal { return c0 }
+    let c1 = a.class.cmp(b.class)
+    if c1 != .Equal { return c1 }
+    let c2 = a.key_type.cmp(b.key_type)
+    if c2 != .Equal { return c2 }
+    a.sub_type.cmp(b.sub_type)
+}
+
+priv struct RrsetKeyedEntry {
+    pub key: RrsetKey,
+    pub orig_idx: u64,
+}
+
+priv struct RrsetGroupSlots {
+    pub first_idx: u64,
+    pub indices: Vec<u64>,
+}
+
+priv fn group_rrset_entries_linear(entries: [RrsetKeyedEntry]) -> Vec<Vec<u64>> {
+    let keys: Vec<RrsetKey> = []
+    let groups: Vec<Vec<u64>> = []
+    for e in entries {
+        let slot: Option<u64> = for i in 0..keys.len() {
+            if keys[i] == e.key { break .Some(i) }
+        } else {
+            .None
+        }
+        match slot {
+            .Some(i) => groups[i].push(e.orig_idx)
+            .None => {
+                keys.push(e.key.clone())
+                groups.push([e.orig_idx])
+            }
+        }
+    }
+    groups
+}
+
+priv fn collect_sorted_rrset_groups(entries: [RrsetKeyedEntry]) -> Vec<RrsetGroupSlots> {
+    let grouped: Vec<RrsetGroupSlots> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].key.clone()
+        let first_idx = entries[i].orig_idx
+        let indices: Vec<u64> = [first_idx]
+        i += 1
+        while i < entries.len() && entries[i].key == key {
+            indices.push(entries[i].orig_idx)
+            i += 1
+        }
+        grouped.push(RrsetGroupSlots { first_idx, indices })
+    }
+    grouped
+}
+
+priv fn group_rrset_entries_sorted(mut entries: Vec<RrsetKeyedEntry>) -> Vec<Vec<u64>> {
+    entries.sort_by({ a, b =>
+        let kc = rrset_key_cmp(a.key,b.key)
+        if kc != .Equal { kc } else { a.orig_idx.cmp(b.orig_idx) }
+    })
+    let grouped = collect_sorted_rrset_groups(entries.view_of())
+    grouped.sort_by({ a, b => a.first_idx.cmp(b.first_idx) })
+    let out: Vec<Vec<u64>> = Vec.with_capacity(grouped.len())
+    for g in grouped { out.push(g.indices.clone()) }
+    out
+}
+
+/// Group `entries` by typed `(owner_canon, class, key_type, sub_type)` key
+/// without hashing or string delimiters: linear scan for `<= 16` entries,
+/// deterministic O(N log N) sort otherwise. Preserves first-seen group order
+/// and ascending `orig_idx` order within every group.
+priv fn group_rrset_indices(mut entries: Vec<RrsetKeyedEntry>) -> Vec<Vec<u64>> {
+    if entries.len() <= 16 {
+        return group_rrset_entries_linear(entries.view_of())
+    }
+    group_rrset_entries_sorted(mut entries)
+}
+
+priv fn rrset_key_of(rr: RR, merge_rrsig: bool) -> RrsetKey {
+    let rt = rr.rtype()
+    let (key_type, sub_type) = match rr.data {
+        .Rrsig(s) => if merge_rrsig { (s.type_covered, 0u16) } else { (rt, s.type_covered) }
+        _ => (rt, 0u16)
+    }
+    RrsetKey { owner_canon: canonical_name(rr.name), class: rr.class, key_type, sub_type }
+}
+
+priv fn collect_rr_groups(records: [RR], indices: [Vec<u64>]) -> Vec<Vec<RR>> {
+    let out: Vec<Vec<RR>> = Vec.with_capacity(indices.len())
+    for grp in indices {
+        let rrs: Vec<RR> = Vec.with_capacity(grp.len())
+        for idx in grp { rrs.push(records[idx].clone()) }
+        out.push(rrs)
+    }
+    out
+}

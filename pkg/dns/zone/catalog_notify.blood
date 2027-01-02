@@ -145,41 +145,65 @@ priv fn update_catalog_subprop(prop: str, rr: RR, mut cur: CatalogMember) {
     }
 }
 
-priv fn apply_catalog_property_rr(
-    rel_labels: [str],
-    rr: RR,
-    mut members: std.Map<str, CatalogMember>,
-) {
-    if rel_labels.len() == 2 && rel_labels[1] == "zones" && rr.data is .Ptr { name } {
-        let uid = rel_labels[0].clone()
-        let cur = members.lookup(uid.clone()) ?? CatalogMember { unique_id: uid.clone(), zone: "" }
-        cur.zone = canonical_name(name)
-        members.insert(uid,cur)
-    } else if rel_labels.len() == 3 && rel_labels[2] == "zones" {
-        let uid = rel_labels[1].clone()
-        let cur = members.lookup(uid.clone()) ?? CatalogMember { unique_id: uid.clone(), zone: "" }
-        update_catalog_subprop(rel_labels[0],rr,mut cur)
-        members.insert(uid,cur)
+priv struct CatalogPropRec {
+    uid: str,
+    subprop: Option<str>,
+    orig_idx: u64,
+}
+
+priv fn catalog_prop_from_rr(rel_labels: [str], rr: RR, orig_idx: u64) -> Option<CatalogPropRec> {
+    if rel_labels.len() == 2 && rel_labels[1] == "zones" && rr.data is .Ptr { .. } {
+        return .Some(CatalogPropRec { uid: rel_labels[0].clone(), subprop: .None, orig_idx })
     }
+    if rel_labels.len() == 3 && rel_labels[2] == "zones" {
+        return .Some(CatalogPropRec { uid: rel_labels[1].clone(), subprop: .Some(rel_labels[0].clone()), orig_idx })
+    }
+    .None
+}
+
+priv fn build_catalog_member(move uid: str, grp: [u64], props: [CatalogPropRec], records: [RR]) -> CatalogMember {
+    let cur = CatalogMember { unique_id: uid, zone: "" }
+    for p_idx in grp {
+        let p = props[p_idx]
+        let rr = records[p.orig_idx]
+        match p.subprop {
+            .None => if rr.data is .Ptr { name } { cur.zone = canonical_name(name) }
+            .Some(prop) => update_catalog_subprop(prop,rr,mut cur)
+        }
+    }
+    cur
+}
+
+priv fn collect_catalog_props(origin: str, records: [RR]) -> (Vec<CatalogPropRec>, Vec<RrsetKeyedEntry>) {
+    let origin_lc = count_label(origin)
+    let props: Vec<CatalogPropRec> = []
+    let entries: Vec<RrsetKeyedEntry> = []
+    for i in 0..records.len() {
+        let o = canonical_name(records[i].name)
+        if !is_strict_descendant(origin,o) { continue }
+        let parts = split_domain_name(o)
+        if parts.len() <= origin_lc { continue }
+        let rel = parts.slice(0,parts.len() - origin_lc)
+        if catalog_prop_from_rr(rel.view_of(),records[i],i) is .Some(rec) {
+            entries.push(RrsetKeyedEntry {
+                key: RrsetKey { owner_canon: rec.uid.clone(), class: 0, key_type: 0, sub_type: 0 },
+                orig_idx: props.len(),
+            })
+            props.push(rec)
+        }
+    }
+    (props, entries)
 }
 
 /// Parse an RFC 9432 schema-version-2 [[CatalogZone]] from `records`.
 pub fn CatalogZone.from_records(catalog_origin: str, records: [RR]) -> CatalogZone fails { Error } {
     let origin = canonical_name(normalize_name(catalog_origin)?)
     let serial = check_catalog_version_2(origin,records)?
-    let origin_lc = count_label(origin)
-    let map: std.Map<str, CatalogMember> = std.Map.new()
-    for rr in records {
-        let o = canonical_name(rr.name)
-        if !is_strict_descendant(origin,o) { continue }
-        let parts = split_domain_name(o)
-        if parts.len() <= origin_lc { continue }
-        let rel = parts.slice(0,parts.len() - origin_lc)
-        apply_catalog_property_rr(rel.view_of(),rr,mut map)
-    }
+    let (props, entries) = collect_catalog_props(origin,records)
     let members: Vec<CatalogMember> = []
-    for k in map.keys_view() {
-        if map.lookup(k.clone()) is .Some(m) && !m.zone.is_empty() { members.push(m) }
+    for grp in group_rrset_indices(mut entries) {
+        let m = build_catalog_member(move props[grp[0]].uid.clone(),grp.view_of(),props.view_of(),records)
+        if !m.zone.is_empty() { members.push(m) }
     }
     CatalogZone { catalog_origin: origin, serial, members }
 }

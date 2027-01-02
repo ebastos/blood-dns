@@ -50,3 +50,19 @@ test "RFC 1996 Secondary NOTIFY source authorization and RFC 9432 Catalog Zone v
     assert diff.removed.len() == 1 && diff.removed[0].zone == "beta.example."
     assert diff.updated.len() == 1 && diff.updated[0].coo == .Some("newcat.invalid.")
 }
+
+test "CatalogZone.from_records preserves first-seen order for >16 members without std.Map" {
+    let members: Vec<CatalogMember> = []
+    for i in 0..20u32 {
+        let rev = 19 - i
+        members.push(CatalogMember {
+            unique_id: "m$rev",
+            zone: "z$rev.example.",
+            groups: if i % 2 == 0 { ["g$i"] } else { [] },
+        })
+    }
+    let cat = CatalogZone { catalog_origin: "cat.invalid.", serial: 7, members }
+    let rrs = cat.to_records()?
+    let parsed = CatalogZone.from_records("cat.invalid.",rrs.view_of())?
+    assert parsed == cat
+}

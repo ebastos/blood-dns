@@ -59,43 +59,30 @@ pub fn clamp_ttl_rfc2181(ttl: u32) -> u32 {
     if (ttl & 0x80000000) != 0 { 0 } else { ttl }
 }
 
-priv fn rrset_ttl_key(rr: RR) -> Option<str> {
-    let t = rr.rtype()
-    if t == OPT || t == TSIG || t == TKEY { return .None }
-    // For RRSIG, RRsets are partitioned by type_covered as well (RFC 2181 / RFC 4035).
-    let covered: u16 = match rr.data {
-        .Rrsig(s) => s.type_covered
-        _ => 0
+priv fn ttl_rrset_entries(records: [RR]) -> Vec<RrsetKeyedEntry> {
+    let entries: Vec<RrsetKeyedEntry> = []
+    for i in 0..records.len() {
+        let t = records[i].rtype()
+        if t == OPT || t == TSIG || t == TKEY { continue }
+        // For RRSIG, RRsets are partitioned by type_covered as well (RFC 2181 / RFC 4035).
+        entries.push(RrsetKeyedEntry { key: rrset_key_of(records[i],false), orig_idx: i })
     }
-    .Some("${canonical_name(rr.name)}|${rr.class}|$t|$covered")
+    entries
 }
 
 /// Whether every RRset in `records` already shares a single uniform TTL
 /// (RFC 2181 section 5.2), with every TTL within `0..=2^31 - 1`.
 pub fn rrsets_have_uniform_ttl(records: [RR]) -> bool {
-    let seen: std.Map<str, u32> = std.Map.new()
-    for rr in records {
-        let .Some(k) = rrset_ttl_key(rr) else { continue }
-        if (rr.ttl & 0x80000000) != 0 { return false }
-        match seen.lookup(k.clone()) {
-            .Some(prev) => if prev != rr.ttl { return false }
-            .None => seen.insert(k,rr.ttl)
+    let entries = ttl_rrset_entries(records)
+    for grp in group_rrset_indices(mut entries) {
+        let first_ttl = records[grp[0]].ttl
+        if (first_ttl & 0x80000000) != 0 { return false }
+        for k in 1..grp.len() {
+            let t = records[grp[k]].ttl
+            if (t & 0x80000000) != 0 || t != first_ttl { return false }
         }
     }
     true
-}
-
-priv fn update_min_rrset_ttl(mut mins: std.Map<str, u32>, k: str, clamped: u32) -> bool {
-    match mins.lookup(k.clone()) {
-        .Some(prev) => {
-            if clamped < prev { mins.insert(k.clone(),clamped) }
-            prev == clamped
-        }
-        .None => {
-            mins.insert(k.clone(),clamped)
-            true
-        }
-    }
 }
 
 /// Enforce RFC 2181 sections 5.2 and 8 across `records`: clamp every non-OPT
@@ -103,22 +90,25 @@ priv fn update_min_rrset_ttl(mut mins: std.Map<str, u32>, k: str, clamped: u32) 
 /// differing TTLs to the minimum TTL of that RRset. Returns whether all
 /// records were already uniform and in-range before normalization.
 pub fn normalize_rrset_ttls(mut records: Vec<RR>) -> bool {
-    let mins: std.Map<str, u32> = std.Map.new()
+    let entries = ttl_rrset_entries(records.view_of())
     let uniform = true
-    for i in 0..records.len() {
-        let .Some(k) = rrset_ttl_key(records[i]) else { continue }
-        let raw = records[i].ttl
-        let clamped = clamp_ttl_rfc2181(raw)
-        if clamped != raw { uniform = false }
-        records[i].ttl = clamped
-        if !update_min_rrset_ttl(mut mins,k,clamped) { uniform = false }
+    for grp in group_rrset_indices(mut entries) {
+        let min_ttl = std.u32.MAX
+        for idx in grp {
+            let raw = records[idx].ttl
+            let clamped = clamp_ttl_rfc2181(raw)
+            if clamped != raw { uniform = false }
+            records[idx].ttl = clamped
+            if clamped < min_ttl { min_ttl = clamped }
+        }
+        for idx in grp {
+            if records[idx].ttl != min_ttl {
+                records[idx].ttl = min_ttl
+                uniform = false
+            }
+        }
     }
-    if uniform { return true }
-    for i in 0..records.len() {
-        let .Some(k) = rrset_ttl_key(records[i]) else { continue }
-        if mins.lookup(k) is .Some(m) { records[i].ttl = m }
-    }
-    false
+    uniform
 }
 
 /// RFC 9619: an `OPCODE == QUERY` message must carry `QDCOUNT == 1`.

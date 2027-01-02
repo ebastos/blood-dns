@@ -64,3 +64,37 @@ test "RFC 9619 QDCOUNT=1 check, header Z bit, and meta-type classification" {
     assert is_meta_type(OPT) && is_meta_type(TSIG) && is_meta_type(AXFR) && is_meta_type(128)
     assert !is_meta_type(A) && !is_meta_type(AAAA) && !is_meta_type(HTTPS)
 }
+
+test "normalize_rrset_ttls handles >16 records and owner labels containing literal or escaped pipes" {
+    // 24 records (> 16 sorted grouping path) spanning multiple RRsets including
+    // owners with literal `|` (previously used as string map key delimiter).
+    let recs: Vec<RR> = []
+    for i in 0..8u32 {
+        recs.push(RR {
+            name: "a|1.example.org.",
+            ttl: if i == 5 { 90 } else { 300 },
+            data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201 + i)),
+        })
+        recs.push(RR {
+            name: "b\\|2.example.org.",
+            ttl: if i == 3 { 45 } else { 600 },
+            data: .A(std.sys.Ipv4Addr.from_bits(0xc6336401 + i)),
+        })
+        recs.push(RR {
+            name: "c$i.example.org.",
+            ttl: 500 + i * 10,
+            data: .A(std.sys.Ipv4Addr.from_bits(0xcb007101 + i)),
+        })
+    }
+    assert recs.len() == 24
+    // Also confirm `"a|1"` and `"a"` + `"1"` do not collide via synthetic `|` keys.
+    assert !rrsets_have_uniform_ttl(recs.view_of())
+    assert !normalize_rrset_ttls(mut recs)
+    for i in 0..8u64 {
+        assert recs[i * 3].ttl == 90
+        assert recs[i * 3 + 1].ttl == 45
+        assert recs[i * 3 + 2].ttl == 500 + i.to_u32() * 10
+    }
+    assert rrsets_have_uniform_ttl(recs.view_of())
+    assert normalize_rrset_ttls(mut recs)
+}

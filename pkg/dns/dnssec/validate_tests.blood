@@ -147,3 +147,37 @@ test "RFC 8078 CDS/CDNSKEY DELETE, RFC 9615 _dsboot signal QNAME, and RFC 9975 p
     m3.answer.push(cds_b)
     assert check_parental_rrset_consistency([m1, m3],CDS).is_err()
 }
+
+test "split_data_and_sigs preserves first-seen RRset order across >16 records with pipe owners" {
+    let recs: Vec<RR> = []
+    for i in 0..4u32 {
+        recs.push(RR { name: "z|pipe.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201 + i)) })
+        recs.push(RR { name: "a.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000211 + i)) })
+        recs.push(RR { name: "m.example.", ttl: 300, data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST) })
+        recs.push(RR { name: "c|other.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000221 + i)) })
+        recs.push(RR { name: "b.example.", ttl: 300, data: .Txt([std.bytes.of_str("t$i")]) })
+    }
+    recs.push(RR {
+        name: "a.example.",
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: ED25519,
+            labels: 2,
+            orig_ttl: 300,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: 1,
+            signer_name: "example.",
+            signature: [1, 2, 3, 4],
+        }),
+    })
+    let (groups, sigs) = split_data_and_sigs(recs.view_of())
+    assert sigs.len() == 1
+    assert groups.len() == 5
+    assert groups[0][0].name == "z|pipe.example." && groups[0].len() == 4
+    assert groups[1][0].name == "a.example." && groups[1].len() == 4
+    assert groups[2][0].name == "m.example." && groups[2].len() == 4
+    assert groups[3][0].name == "c|other.example." && groups[3].len() == 4
+    assert groups[4][0].name == "b.example." && groups[4].len() == 4
+}

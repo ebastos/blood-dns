@@ -67,3 +67,40 @@ test "truncate_rrset drops optional additional RRset without setting TC by defau
     assert w2.len() <= 512
     assert r_mand.truncated()
 }
+
+test "group_section_rrsets preserves first-seen order across >16 records and pipe owners" {
+    let recs: Vec<RR> = []
+    // 24 records across 6 distinct RRsets (including literal `|` owner labels),
+    // interleaved so sorting changes order and restoring first-seen order is verified.
+    for i in 0..4u32 {
+        recs.push(RR { name: "z|1.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201 + i)) })
+        recs.push(RR { name: "a.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000211 + i)) })
+        recs.push(RR { name: "z\\|1.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000221 + i)) })
+        recs.push(RR { name: "m.example.", ttl: 60, data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST) })
+        recs.push(RR { name: "b.example.", ttl: 60, data: .Txt([std.bytes.of_str("v$i")]) })
+        recs.push(RR { name: "q.example.", ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000231 + i)) })
+    }
+    let groups = group_section_rrsets(recs.view_of(),false)
+    assert groups.len() == 6
+    assert groups[0][0].name == "z|1.example." && groups[0].len() == 4
+    assert groups[1][0].name == "a.example." && groups[1].len() == 4
+    assert groups[2][0].name == "z\\|1.example." && groups[2].len() == 4
+    assert groups[3][0].name == "m.example." && groups[3].len() == 4
+    assert groups[4][0].name == "b.example." && groups[4].len() == 4
+    assert groups[5][0].name == "q.example." && groups[5].len() == 4
+    // Ascending original order within each group preserved.
+    assert groups[0][0].data == .A(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    assert groups[0][3].data == .A(std.sys.Ipv4Addr.from_bits(0xc0000204))
+
+    // 18 distinct RRset groups (> 16 unique groups) in reverse lexicographic order.
+    let many: Vec<RR> = []
+    for i in 0..18u32 {
+        let rev = 17 - i
+        let name = if rev < 10 { "h0$rev.example." } else { "h$rev.example." }
+        many.push(RR { name, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201 + i)) })
+    }
+    let many_groups = group_section_rrsets(many.view_of(),false)
+    assert many_groups.len() == 18
+    assert many_groups[0][0].name == "h17.example."
+    assert many_groups[17][0].name == "h00.example."
+}

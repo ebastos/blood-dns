@@ -150,14 +150,6 @@ pub linear struct TransferIn {
     state: TransferState,
 }
 
-// The serial of `rr` if it is a SOA with RDATA.
-priv fn soa_serial(rr: RR) -> Option<u32> {
-    match rr.data {
-        .Soa(s) => .Some(s.serial)
-        _ => .None
-    }
-}
-
 // `ms`, or `fallback` if it is 0.
 priv fn or_else(ms: u64, fallback: u64) -> u64 { if ms != 0 { ms } else { fallback } }
 
@@ -181,7 +173,7 @@ priv fn transfer_kind(q: Msg) -> (bool, u32) fails { TransferError } {
     if qtype == AXFR { return (false, 0) }
     if qtype != IXFR { fail TransferError.UnsupportedType }
     if q.authority.len() == 0 { fail TransferError.NoIxfrSoa }
-    match soa_serial(q.authority[0]) {
+    match q.authority[0].soa_serial() {
         .Some(s) => (true, s)
         .None => fail TransferError.NoIxfrSoa
     }
@@ -399,7 +391,7 @@ priv fn TransferState.next_ixfr(mut x: TransferState, move rr: Vec<RR>, rcode: u
 // Reads the server's serial from the first record of an IXFR answer.
 priv fn TransferState.set_serial(mut x: TransferState, rr: Vec<RR>) -> bool {
     if rr.len() == 0 || rr[0].rtype() != SOA { return false }
-    match soa_serial(rr[0]) {
+    match rr[0].soa_serial() {
         .Some(s) => { x.serial = s; true }
         .None => false
     }
@@ -409,7 +401,7 @@ priv fn TransferState.set_serial(mut x: TransferState, rr: Vec<RR>) -> bool {
 // transfer ends: a full zone, or the server's SOA the third time.
 priv fn TransferState.scan_ixfr(mut x: TransferState, rr: Vec<RR>) -> bool {
     for r in rr {
-        if soa_serial(r) is .Some(s) {
+        if r.soa_serial() is .Some(s) {
             if s == x.serial {
                 x.n += 1
                 if (x.axfr && x.n == 2) || x.n == 3 { return true }
