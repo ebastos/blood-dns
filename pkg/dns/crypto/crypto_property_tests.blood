@@ -25,24 +25,24 @@ priv fn cprop_edge_word(mut t: std.Tape) -> u64 {
     }
 }
 
+priv fn cprop_fill32_pair(a: u64, b: u64) -> [u64; 32] {
+    let out: [u64; 32] = [a; 32]
+    for i in 0..32 {
+        if (i & 1) == 1 { out[i] = b }
+    }
+    out
+}
+
 priv fn cprop_draw32(mut t: std.Tape, mode: u64) -> [u64; 32] {
+    if mode == 0 { return [cprop_edge_word(mut t); 32] }
+    if mode == 1 {
+        let a = cprop_edge_word(mut t)
+        let b = cprop_edge_word(mut t)
+        return cprop_fill32_pair(a,b)
+    }
     let out: [u64; 32] = [0u64; 32]
-    match mode {
-        0 => {
-            let v = cprop_edge_word(mut t)
-            for i in 0..32 { out[i] = v }
-        }
-        1 => {
-            let a = cprop_edge_word(mut t)
-            let b = cprop_edge_word(mut t)
-            for i in 0..32 { out[i] = if (i & 1) == 0 { a } else { b } }
-        }
-        2 => {
-            for i in 0..32 { out[i] = cprop_edge_word(mut t) }
-        }
-        _ => {
-            for i in 0..32 { out[i] = t.pick_any() }
-        }
+    for i in 0..32 {
+        out[i] = if mode == 2 { cprop_edge_word(mut t) } else { t.pick_any() }
     }
     out
 }
@@ -269,22 +269,24 @@ priv fn cprop_fixed_bytes(mut t: std.Tape, len: u64) -> Vec<u8> {
     out
 }
 
+priv const CPROP_ED_EDGES: [[u64; 4]; 6] = [
+    [0u64, 0u64, 0u64, 0u64],
+    [CPROP_ED_P0 - 1u64, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p - 1
+    [0xffffffffffffffd9u64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p - 1
+    [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64], // 2^255 - 1
+    [CPROP_ED_P0, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p (== 0 mod p)
+    [0xffffffffffffffdau64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p (== 0 mod p)
+]
+
 priv fn cprop_draw_fe(mut t: std.Tape, case: u64) -> [u64; 4] {
-    match case {
-        0 => [0u64, 0u64, 0u64, 0u64],
-        1 => [CPROP_ED_P0 - 1u64, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p - 1
-        2 => [0xffffffffffffffd9u64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p - 1
-        3 => [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64], // 2^255 - 1
-        4 => [CPROP_ED_P0, CPROP_ED_P1, CPROP_ED_P2, CPROP_ED_P3], // p (== 0 mod p)
-        5 => [0xffffffffffffffdau64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // 2p (== 0 mod p)
-        6 => {
-            let z: [u64; 4] = [0u64; 4]
-            let bit = t.pick(256)
-            z[bit / 64] = 1u64 << (bit % 64)
-            z
-        }
-        _ => [t.pick_any(), t.pick_any(), t.pick_any(), t.pick_any()],
+    if case < 6 { return CPROP_ED_EDGES[case] }
+    if case == 6 {
+        let z: [u64; 4] = [0u64; 4]
+        let bit = t.pick(256)
+        z[bit / 64] = 1u64 << (bit % 64)
+        return z
     }
+    [t.pick_any(), t.pick_any(), t.pick_any(), t.pick_any()]
 }
 
 test "property: Ed25519 constant-time 4-limb safegcd and 5-bit comb match std.crypto and cached PrivateKey" (seed: u64, mut t: std.Tape) {
@@ -404,24 +406,6 @@ test "property: Ed25519 constant-time 4-limb safegcd and 5-bit comb match std.cr
     assert rrsets_signed == n_sets && tampers_rejected == 2 * n_sets
 }
 
-priv fn cprop_tsig_verify_text(mut s: TsigStream, w: [u8], now: u64) -> str needs { dns.TsigProvider } {
-    try { let m = s.verify(w,now)?; if m.tsig().is_some() { "ok" } else { "unsigned" } } catch {
-        TsigError.Sig => TsigError.Sig.to_string(),
-        TsigError.Time => TsigError.Time.to_string(),
-        TsigError.KeyAlg => TsigError.KeyAlg.to_string(),
-        TsigError.NoSig => TsigError.NoSig.to_string(),
-        TsigError.Auth => TsigError.Auth.to_string(),
-        TsigError.NotLast => TsigError.NotLast.to_string(),
-        TsigError.HexOverflow => TsigError.HexOverflow.to_string(),
-        TsigError.Base64 { at } => TsigError.Base64 { at }.to_string(),
-        TsigError.EmptyKey => TsigError.EmptyKey.to_string(),
-        TsigError.Secret => TsigError.Secret.to_string(),
-        TsigError.BadKey => TsigError.BadKey.to_string(),
-        TsigError.Refused => TsigError.Refused.to_string(),
-        e => "unpack $e",
-    }
-}
-
 priv fn cprop_tsig_mac_len(alg: str) -> u64 {
     if alg == HMAC_SHA384 { 48u64 } else if alg == HMAC_SHA512 { 64u64 } else { 32u64 }
 }
@@ -504,7 +488,7 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let model_run: u64 = 0
         provide { dns.TsigProvider.Hmac(key) } {
             for i in 0..n {
-                let res = cprop_tsig_verify_text(mut verifier,wires[i].view_of(),base_time)
+                let res = stream_verify_text(mut verifier,wires[i].view_of(),base_time)
                 if signed_flags[i] {
                     assert res == "ok"
                     model_run = 0
@@ -530,7 +514,7 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let drop_failed = false
         provide { dns.TsigProvider.Hmac(key) } {
             for w in dropped.view_of() {
-                let r = cprop_tsig_verify_text(mut vs_drop,w.view_of(),base_time)
+                let r = stream_verify_text(mut vs_drop,w.view_of(),base_time)
                 if r != "ok" && r != "unsigned" {
                     assert r == "dns: bad signature"
                     drop_failed = true
@@ -554,7 +538,7 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let swap_failed = false
         provide { dns.TsigProvider.Hmac(key) } {
             for w in swapped.view_of() {
-                let r = cprop_tsig_verify_text(mut vs_swap,w.view_of(),base_time)
+                let r = stream_verify_text(mut vs_swap,w.view_of(),base_time)
                 if r != "ok" && r != "unsigned" {
                     assert r == "dns: bad signature"
                     swap_failed = true
@@ -576,7 +560,7 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let mac_failed = false
         provide { dns.TsigProvider.Hmac(key) } {
             for w in bad_mac_wires.view_of() {
-                let r = cprop_tsig_verify_text(mut vs_mac,w.view_of(),base_time)
+                let r = stream_verify_text(mut vs_mac,w.view_of(),base_time)
                 if r != "ok" && r != "unsigned" {
                     assert r == "dns: bad signature"
                     mac_failed = true
@@ -596,7 +580,7 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let body_failed = false
         provide { dns.TsigProvider.Hmac(key) } {
             for w in bad_body_wires.view_of() {
-                let r = cprop_tsig_verify_text(mut vs_body,w.view_of(),base_time)
+                let r = stream_verify_text(mut vs_body,w.view_of(),base_time)
                 if r != "ok" && r != "unsigned" {
                     assert r == "dns: bad signature"
                     body_failed = true
@@ -611,13 +595,13 @@ test "property: TsigStream multi-envelope MAC chain verifies valid transfers and
         let delta = 1 + t.pick(1000)
         provide { dns.TsigProvider.Hmac(key) } {
             let v_hi_ok = TsigStream.new(req_mac.view_of())
-            assert cprop_tsig_verify_text(mut v_hi_ok,wires[0].view_of(),base_time + eff_fudge) == "ok"
+            assert stream_verify_text(mut v_hi_ok,wires[0].view_of(),base_time + eff_fudge) == "ok"
             let v_lo_ok = TsigStream.new(req_mac.view_of())
-            assert cprop_tsig_verify_text(mut v_lo_ok,wires[0].view_of(),base_time - eff_fudge) == "ok"
+            assert stream_verify_text(mut v_lo_ok,wires[0].view_of(),base_time - eff_fudge) == "ok"
             let v_hi_bad = TsigStream.new(req_mac.view_of())
-            assert cprop_tsig_verify_text(mut v_hi_bad,wires[0].view_of(),base_time + eff_fudge + delta) == "dns: bad time"
+            assert stream_verify_text(mut v_hi_bad,wires[0].view_of(),base_time + eff_fudge + delta) == "dns: bad time"
             let v_lo_bad = TsigStream.new(req_mac.view_of())
-            assert cprop_tsig_verify_text(mut v_lo_bad,wires[0].view_of(),base_time - eff_fudge - delta) == "dns: bad time"
+            assert stream_verify_text(mut v_lo_bad,wires[0].view_of(),base_time - eff_fudge - delta) == "dns: bad time"
         }
         time_hits += 1
     }

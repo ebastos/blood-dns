@@ -5,6 +5,48 @@ namespace dns
 // and rollback. Run with `blood test pkg/dns/wire/wire_property_tests.blood`
 // or `--fuzz N`.
 
+priv fn oracle_is_special(c: u8) -> bool {
+    let specials: [u8] = ". '@;()\"\\"
+    for s in specials {
+        if c == s { return true }
+    }
+    false
+}
+
+priv fn oracle_is_nonprint(c: u8) -> bool { c < 32 || c > 126 }
+
+priv fn oracle_push_dec_escape(mut text: std.bytes.Bytes, c: u8) {
+    text.push_byte('\\')
+    text.push_byte('0' + c / 100)
+    text.push_byte('0' + (c / 10) % 10)
+    text.push_byte('0' + c % 10)
+}
+
+priv fn oracle_push_canonical_byte(mut text: std.bytes.Bytes, c: u8) {
+    if oracle_is_special(c) {
+        text.push_byte('\\')
+        text.push_byte(c)
+    } else if oracle_is_nonprint(c) {
+        oracle_push_dec_escape(mut text, c)
+    } else {
+        text.push_byte(c)
+    }
+}
+
+priv fn oracle_push_alt_byte(mut text: std.bytes.Bytes, c: u8, mut t: std.Tape) {
+    let is_special = oracle_is_special(c)
+    if is_special && t.pick(2) == 0 {
+        text.push_byte('\\')
+        text.push_byte(c)
+        return
+    }
+    if is_special || oracle_is_nonprint(c) || t.pick(4) == 0 {
+        oracle_push_dec_escape(mut text, c)
+        return
+    }
+    text.push_byte(c)
+}
+
 // Independent oracle: encode raw label byte vectors to wire bytes and to
 // miekg-canonical presentation text without calling dns wire helpers.
 priv fn oracle_encode_labels(labels: Vec<Vec<u8>>) -> (Vec<u8>, str) {
@@ -17,17 +59,7 @@ priv fn oracle_encode_labels(labels: Vec<Vec<u8>>) -> (Vec<u8>, str) {
         wire.push_byte(lbl.len().to_u8())
         for c in lbl {
             wire.push_byte(c)
-            if c == '.' || c == ' ' || c == '\'' || c == '@' || c == ';' || c == '(' || c == ')' || c == '"' || c == '\\' {
-                text.push_byte('\\')
-                text.push_byte(c)
-            } else if c < 32 || c > 126 {
-                text.push_byte('\\')
-                text.push_byte('0' + c / 100)
-                text.push_byte('0' + (c / 10) % 10)
-                text.push_byte('0' + c % 10)
-            } else {
-                text.push_byte(c)
-            }
+            oracle_push_canonical_byte(mut text, c)
         }
         text.push_byte('.')
     }
@@ -41,20 +73,7 @@ priv fn oracle_alt_spelling(labels: Vec<Vec<u8>>, mut t: std.Tape) -> str {
     if labels.is_empty() { return "." }
     let text = std.bytes.Bytes.new()
     for lbl in labels {
-        for c in lbl {
-            let is_special = c == '.' || c == ' ' || c == '\'' || c == '@' || c == ';' || c == '(' || c == ')' || c == '"' || c == '\\'
-            if is_special && t.pick(2) == 0 {
-                text.push_byte('\\')
-                text.push_byte(c)
-            } else if is_special || c < 32 || c > 126 || t.pick(4) == 0 {
-                text.push_byte('\\')
-                text.push_byte('0' + c / 100)
-                text.push_byte('0' + (c / 10) % 10)
-                text.push_byte('0' + c % 10)
-            } else {
-                text.push_byte(c)
-            }
-        }
+        for c in lbl { oracle_push_alt_byte(mut text, c, mut t) }
         text.push_byte('.')
     }
     text.to_str() ?? "."
@@ -120,55 +139,57 @@ priv fn check_name_regime(
     assert next_off == off + want_wire.len()
 }
 
-priv fn check_bad_pointers(mut t: std.Tape) {
-    let pre = t.pick(32)
+priv fn push_fill(mut b: std.bytes.Bytes, count: u64, ch: u8) {
+    for _ in 0..count { b.push_byte(ch) }
+}
+
+priv fn push_repeated_label(mut b: std.bytes.Bytes, len: u64, ch: u8) {
+    b.push_byte(len.to_u8())
+    push_fill(mut b, len, ch)
+}
+
+priv fn push_ptr_be(mut pkt: Vec<u8>, target: u64) {
+    let p = 0xc000u16 | target.to_u16()
+    pkt.push((p >> 8).to_u8())
+    pkt.push((p & 0xff).to_u8())
+}
+
+priv fn check_short_bad_pointers(pre: u64) {
     // Self-pointer at `pre`: 0xc000 | pre.
     let self_pkt = Vec.filled(pre, 0xabu8)
-    let p_self = 0xc000u16 | pre.to_u16()
-    self_pkt.push((p_self >> 8).to_u8())
-    self_pkt.push((p_self & 0xff).to_u8())
+    push_ptr_be(mut self_pkt, pre)
     self_pkt.push(0u8)
     assert (try unpack_domain_name(self_pkt.view_of(), pre)) == .Err(.BadPointer)
     // Forward pointer at `pre` targeting `pre + 2` (a valid root byte).
     let fwd_pkt = Vec.filled(pre, 0xabu8)
-    let p_fwd = 0xc000u16 | (pre + 2).to_u16()
-    fwd_pkt.push((p_fwd >> 8).to_u8())
-    fwd_pkt.push((p_fwd & 0xff).to_u8())
+    push_ptr_be(mut fwd_pkt, pre + 2)
     fwd_pkt.push(0u8)
     assert (try unpack_domain_name(fwd_pkt.view_of(), pre)) == .Err(.BadPointer)
     // Cycle / ceiling violation: `pre` jumps to `pre + 2`, then back to `pre` (label runs into pointer).
     let cyc_pkt = Vec.filled(pre, 0xabu8)
-    let p_to_next = 0xc000u16 | (pre + 2).to_u16()
-    cyc_pkt.push((p_to_next >> 8).to_u8())
-    cyc_pkt.push((p_to_next & 0xff).to_u8())
-    let p_back = 0xc000u16 | pre.to_u16()
-    cyc_pkt.push((p_back >> 8).to_u8())
-    cyc_pkt.push((p_back & 0xff).to_u8())
+    push_ptr_be(mut cyc_pkt, pre + 2)
+    push_ptr_be(mut cyc_pkt, pre)
     assert (try unpack_domain_name(cyc_pkt.view_of(), pre)) == .Err(.BadPointer)
     // Backward jump whose following label runs across the jumping pointer's ceiling.
     let ceil_pkt = Vec.filled(pre, 0xabu8)
-    let jump_target = pre
     ceil_pkt.push(3u8)
     ceil_pkt.push('a')
-    let p_ceil = 0xc000u16 | jump_target.to_u16()
-    ceil_pkt.push((p_ceil >> 8).to_u8())
-    ceil_pkt.push((p_ceil & 0xff).to_u8())
+    push_ptr_be(mut ceil_pkt, pre)
     ceil_pkt.push(0u8)
     assert (try unpack_domain_name(ceil_pkt.view_of(), pre + 2)) == .Err(.BadPointer)
-    // Truncated compression pointer at EOF.
+    // Truncated compression pointer at EOF and out-of-bounds offsets.
     let cut_pkt = Vec.filled(pre, 0xabu8)
     cut_pkt.push(0xc0u8)
     assert (try unpack_domain_name(cut_pkt.view_of(), pre)) == .Err(.ShortPacket)
-    // Offset at or past packet end.
     assert (try unpack_domain_name(cut_pkt.view_of(), cut_pkt.len())) == .Err(.ShortPacket)
     assert (try unpack_domain_name(cut_pkt.view_of(), 0xffffffffffffffffu64)) == .Err(.ShortPacket)
+}
 
-    // read_name_medium error paths: forward pointer, ceiling violation, >255 expanded, truncated tail.
+priv fn check_medium_bad_pointers() {
+    // read_name_medium forward pointer.
     let med_fwd = std.bytes.Bytes.new()
-    med_fwd.push_byte(20u8)
-    for _ in 0..20 { med_fwd.push_byte('a') }
-    med_fwd.push_byte(15u8)
-    for _ in 0..15 { med_fwd.push_byte('b') }
+    push_repeated_label(mut med_fwd, 20, 'a')
+    push_repeated_label(mut med_fwd, 15, 'b')
     med_fwd.push_u16_be(0xc000u16 | (med_fwd.len() + 2).to_u16())
     med_fwd.push_byte(0u8)
     assert (try unpack_domain_name(med_fwd.view_of(), 0)) == .Err(.BadPointer)
@@ -177,12 +198,11 @@ priv fn check_bad_pointers(mut t: std.Tape) {
     // (label len 10 inside label 'b' at 31..42), whose end 46 exceeds ceiling 42
     // while staying inside packet len 47 (so past_ceiling reports BadPointer).
     let med_ceil = std.bytes.Bytes.new()
-    med_ceil.push_byte(30u8)
-    for _ in 0..30 { med_ceil.push_byte('a') }
+    push_repeated_label(mut med_ceil, 30, 'a')
     med_ceil.push_byte(10u8)
-    for _ in 0..3 { med_ceil.push_byte('b') }
+    push_fill(mut med_ceil, 3, 'b')
     med_ceil.push_byte(10u8)
-    for _ in 0..6 { med_ceil.push_byte('b') }
+    push_fill(mut med_ceil, 6, 'b')
     med_ceil.push_u16_be(0xc000u16 | 35u16)
     med_ceil.push_bytes([0u8, 0u8, 0u8])
     assert med_ceil.len() == 47
@@ -190,25 +210,21 @@ priv fn check_bad_pointers(mut t: std.Tape) {
 
     // Overlong (>255 expanded octets) inside read_name_medium.
     let med_over = std.bytes.Bytes.new()
-    for _ in 0..3 {
-        med_over.push_byte(63u8)
-        for _ in 0..63 { med_over.push_byte('a') }
-    }
-    med_over.push_byte(62u8)
-    for _ in 0..62 { med_over.push_byte('a') }
+    for _ in 0..3 { push_repeated_label(mut med_over, 63, 'a') }
+    push_repeated_label(mut med_over, 62, 'a')
     med_over.push_byte(0u8)
     assert (try unpack_domain_name(med_over.view_of(), 0)) == .Err(.InvalidName)
 
     // Truncated label inside read_name_medium.
     let med_cut = std.bytes.Bytes.new()
-    med_cut.push_byte(20u8)
-    for _ in 0..20 { med_cut.push_byte('a') }
-    med_cut.push_byte(15u8)
-    for _ in 0..15 { med_cut.push_byte('b') }
+    push_repeated_label(mut med_cut, 20, 'a')
+    push_repeated_label(mut med_cut, 15, 'b')
     med_cut.push_byte(10u8)
     for _ in 0..5 { med_cut.push_byte('c') }
     assert (try unpack_domain_name(med_cut.view_of(), 0)) == .Err(.ShortPacket)
+}
 
+priv fn check_pointer_chain_limit() {
     // MAX_POINTERS boundary: 126 backward jumps succeed; 127 fail BadPointer.
     let chain = std.bytes.Bytes.new()
     chain.push_byte(0u8)
@@ -225,6 +241,12 @@ priv fn check_bad_pointers(mut t: std.Tape) {
             assert (try unpack_domain_name(chain.view_of(), prev)) == .Err(.BadPointer)
         }
     }
+}
+
+priv fn check_bad_pointers(mut t: std.Tape) {
+    check_short_bad_pointers(t.pick(32))
+    check_medium_bad_pointers()
+    check_pointer_chain_limit()
 }
 
 test "property: standalone domain name codecs and SWAR wire_name_len agree across regimes" (seed: u64, mut t: std.Tape) {
@@ -373,14 +395,18 @@ test "property: standalone domain name codecs and SWAR wire_name_len agree acros
 
 // --- Property 2: RR.len vs RR.pack and standalone unpack_rr offsets ---
 
+// Selection sort keeps this oracle independent of svcb.blood's insertion sort.
 priv fn sort_u16_oracle(mut v: Vec<u16>) {
-    for i in 1..v.len() {
-        let j = i
-        while j > 0 && v[j - 1] > v[j] {
-            let tmp = v[j]
-            v[j] = v[j - 1]
-            v[j - 1] = tmp
-            j -= 1
+    let n = v.len()
+    for i in 0..n {
+        let min_i = i
+        for j in (i + 1)..n {
+            if v[j] < v[min_i] { min_i = j }
+        }
+        if min_i != i {
+            let tmp = v[i]
+            v[i] = v[min_i]
+            v[min_i] = tmp
         }
     }
 }
@@ -419,14 +445,14 @@ priv fn gen_canonical_owner(mut t: std.Tape) -> str {
     name
 }
 
-priv fn gen_svcb(mut t: std.Tape, force_slow: bool, force_unsorted: bool) -> Svcb {
+priv fn svcb_param_pool(mut t: std.Tape) -> Vec<SvcParam> {
     let v4 = std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32())
     let v6_o: [u8; 16] = t.draw<[u8; 16]>()
     // Avoid v4-mapped IPv6 addresses (rejected by RFC 9460 / miekg).
     v6_o[0] = 0x20u8
     v6_o[1] = 0x01u8
     let v6 = std.sys.Ipv6Addr.from_octets(v6_o)
-    let pool: Vec<SvcParam> = [
+    [
         .Mandatory([SVC_PORT, SVC_ALPN]),
         .Alpn([[0x68u8, 0x32u8], [0x68u8, 0x33u8]]),
         .NoDefaultAlpn,
@@ -439,127 +465,138 @@ priv fn gen_svcb(mut t: std.Tape, force_slow: bool, force_unsorted: bool) -> Svc
         .Local { key: (64 + t.pick(1000)).to_u16(), value: t.bytes(5) },
         .Local { key: (2000 + t.pick(60000)).to_u16(), value: t.bytes(4) },
     ]
+}
+
+priv fn svcb_has_key(keys: Vec<u16>, k: u16) -> bool {
+    for s in keys { if s == k { return true } }
+    false
+}
+
+priv fn svcb_ensure_unsorted_pair(mut params: Vec<SvcParam>, mut seen_keys: Vec<u16>) {
+    if params.len() < 2 {
+        let fb: SvcParam = if svcb_has_key(seen_keys, SVC_PORT) { .NoDefaultAlpn } else { .Port(443) }
+        seen_keys.push(fb.key())
+        params.push(fb)
+    }
+    if params.len() >= 2 && params[0].key() < params[params.len() - 1].key() {
+        let last = params.len() - 1
+        let tmp = params[0].clone()
+        params[0] = params[last].clone()
+        params[last] = tmp
+    }
+}
+
+priv fn svcb_add_unique(pool: Vec<SvcParam>, mut params: Vec<SvcParam>, mut seen_keys: Vec<u16>, idx: u64) {
+    let p = pool[idx].clone()
+    let k = p.key()
+    if !svcb_has_key(seen_keys, k) {
+        seen_keys.push(k)
+        params.push(p)
+    }
+}
+
+priv fn svcb_pick_idx(mut t: std.Tape, pool_len: u64, force_slow: bool, is_first: bool) -> u64 {
+    if force_slow && is_first { 9 + t.pick(2) } else { t.pick(pool_len) }
+}
+
+priv fn gen_svcb(mut t: std.Tape, force_slow: bool, force_unsorted: bool) -> Svcb {
+    let pool = svcb_param_pool(mut t)
     let params: Vec<SvcParam> = []
     let seen_keys: Vec<u16> = []
     let n = if force_unsorted { 3 + t.pick(4) } else { t.pick(6) }
     for _ in 0..n {
-        let idx = if force_slow && params.is_empty() { 9 + t.pick(2) } else { t.pick(pool.len()) }
-        let p = pool[idx].clone()
-        let k = p.key()
-        let dup = false
-        for s in seen_keys { if s == k { dup = true } }
-        if !dup {
-            seen_keys.push(k)
-            params.push(p)
-        }
+        let idx = svcb_pick_idx(mut t, pool.len(), force_slow, params.is_empty())
+        svcb_add_unique(pool, mut params, mut seen_keys, idx)
     }
-    if force_unsorted && params.len() < 2 {
-        let fb: SvcParam = .Port(443)
-        let dup = false
-        for s in seen_keys { if s == fb.key() { dup = true } }
-        if !dup {
-            params.push(fb)
-        } else {
-            params.push(.NoDefaultAlpn)
-        }
-    }
-    if force_unsorted && params.len() >= 2 && params[0].key() < params[params.len() - 1].key() {
-        let tmp = params[0].clone()
-        params[0] = params[params.len() - 1].clone()
-        params[params.len() - 1] = tmp
-    }
+    if force_unsorted { svcb_ensure_unsorted_pair(mut params, mut seen_keys) }
     let target = if force_slow { gen_canonical_owner(mut t) } else { "." }
     Svcb { priority: t.uint_span(0, 100).to_u16(), target, params }
 }
 
-priv fn gen_rr_and_expected(kind: u64, mut t: std.Tape) -> (RR, RR) {
-    let owner = if kind == 6 { "." } else { gen_canonical_owner(mut t) }
-    let class: u16 = if kind == 6 { 1232 + t.pick(2800).to_u16() } else { IN }
-    let ttl: u32 = t.uint_span(0, 86400).to_u32()
-    match kind {
-        0 => {
-            let ip = std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32())
-            let rr = RR { name: owner, class, ttl, data: .A(ip) }
-            (rr.clone(), rr)
+priv fn gen_rr_pair_svcb(owner: str, class: u16, ttl: u32, is_https: bool, mut t: std.Tape) -> (RR, RR) {
+    let s = if is_https { gen_svcb(mut t, true, true) } else { gen_svcb(mut t, false, t.pick(2) == 0) }
+    let s_exp = Svcb { priority: s.priority, target: s.target.clone(), params: sort_svc_params_oracle(s.params) }
+    if is_https {
+        (RR { name: owner.clone(), class, ttl, data: .Https(s) }, RR { name: owner.clone(), class, ttl, data: .Https(s_exp) })
+    } else {
+        (RR { name: owner.clone(), class, ttl, data: .Svcb(s) }, RR { name: owner.clone(), class, ttl, data: .Svcb(s_exp) })
+    }
+}
+
+priv fn gen_rr_opt_data(mut t: std.Tape) -> Data {
+    let opts: Vec<EdnsOption> = []
+    for _ in 0..t.pick(4) {
+        let opt: EdnsOption = match t.pick(5) {
+            0 => .Nsid(t.bytes(8))
+            1 => .Cookie(t.bytes(16))
+            2 => .TcpKeepalive { timeout: t.uint_span(0, 600).to_u16() }
+            3 => .Padding(Vec.filled(t.pick(12), 0u8))
+            _ => .Local { code: (65001 + t.pick(100)).to_u16(), data: t.bytes(8) }
         }
+        opts.push(opt)
+    }
+    .Opt(opts)
+}
+
+priv fn gen_rr_soa_data(mut t: std.Tape) -> Data {
+    let ns = gen_canonical_owner(mut t)
+    let mbox = gen_canonical_owner(mut t)
+    .Soa(Soa {
+        ns, mbox,
+        serial: t.uint_span(0, 0xffffffff).to_u32(),
+        refresh: t.uint_span(0, 0xffffffff).to_u32(),
+        retry: t.uint_span(0, 0xffffffff).to_u32(),
+        expire: t.uint_span(0, 0xffffffff).to_u32(),
+        minimum: t.uint_span(0, 0xffffffff).to_u32(),
+    })
+}
+
+priv fn gen_rr_data_basic(kind: u64, mut t: std.Tape) -> Data {
+    match kind {
+        0 => .A(std.sys.Ipv4Addr.from_bits(t.uint_span(0, 0xffffffff).to_u32()))
         1 => {
             let o: [u8; 16] = t.draw<[u8; 16]>()
-            let rr = RR { name: owner, class, ttl, data: .Aaaa(std.sys.Ipv6Addr.from_octets(o)) }
-            (rr.clone(), rr)
-        }
-        2 => {
-            let s = gen_svcb(mut t, false, t.pick(2) == 0)
-            let s_exp = Svcb { priority: s.priority, target: s.target.clone(), params: sort_svc_params_oracle(s.params) }
-            (RR { name: owner.clone(), class, ttl, data: .Svcb(s) }, RR { name: owner, class, ttl, data: .Svcb(s_exp) })
-        }
-        3 => {
-            let s = gen_svcb(mut t, true, true)
-            let s_exp = Svcb { priority: s.priority, target: s.target.clone(), params: sort_svc_params_oracle(s.params) }
-            (RR { name: owner.clone(), class, ttl, data: .Https(s) }, RR { name: owner, class, ttl, data: .Https(s_exp) })
+            .Aaaa(std.sys.Ipv6Addr.from_octets(o))
         }
         4 => {
             let chunks: Vec<Vec<u8>> = []
-            for _ in 0..t.pick(5) {
-                chunks.push(t.bytes(t.pick(40)))
-            }
-            let rr = RR { name: owner, class, ttl, data: .Txt(chunks) }
-            (rr.clone(), rr)
+            for _ in 0..t.pick(5) { chunks.push(t.bytes(t.pick(40))) }
+            .Txt(chunks)
         }
-        5 => {
-            let ns = gen_canonical_owner(mut t)
-            let mbox = gen_canonical_owner(mut t)
-            let soa = Soa {
-                ns, mbox,
-                serial: t.uint_span(0, 0xffffffff).to_u32(),
-                refresh: t.uint_span(0, 0xffffffff).to_u32(),
-                retry: t.uint_span(0, 0xffffffff).to_u32(),
-                expire: t.uint_span(0, 0xffffffff).to_u32(),
-                minimum: t.uint_span(0, 0xffffffff).to_u32(),
-            }
-            let rr = RR { name: owner, class, ttl, data: .Soa(soa) }
-            (rr.clone(), rr)
-        }
-        6 => {
-            let opts: Vec<EdnsOption> = []
-            for _ in 0..t.pick(4) {
-                let opt: EdnsOption = match t.pick(5) {
-                    0 => .Nsid(t.bytes(8))
-                    1 => .Cookie(t.bytes(16))
-                    2 => .TcpKeepalive { timeout: t.uint_span(0, 600).to_u16() }
-                    3 => .Padding(Vec.filled(t.pick(12), 0u8))
-                    _ => .Local { code: (65001 + t.pick(100)).to_u16(), data: t.bytes(8) }
-                }
-                opts.push(opt)
-            }
-            let rr = RR { name: ".", class, ttl, data: .Opt(opts) }
-            (rr.clone(), rr)
-        }
-        7 => {
-            let ex = gen_canonical_owner(mut t)
-            let rr = RR { name: owner, class, ttl, data: .Mx { preference: t.uint_span(0, 65535).to_u16(), exchange: ex } }
-            (rr.clone(), rr)
-        }
+        5 => gen_rr_soa_data(mut t)
+        _ => gen_rr_opt_data(mut t)
+    }
+}
+
+priv fn gen_rr_data_ext(kind: u64, mut t: std.Tape) -> Data {
+    match kind {
+        7 => .Mx { preference: t.uint_span(0, 65535).to_u16(), exchange: gen_canonical_owner(mut t) }
         8 => {
             let types: Vec<u16> = [A, NS, RRSIG]
             if t.pick(2) == 0 { types.push(256u16) } // second bitmap window
-            let n3 = Nsec3 {
+            .Nsec3(Nsec3 {
                 hash: 1,
                 flags: t.pick(2).to_u8(),
                 iterations: t.uint_span(0, 100).to_u16(),
                 salt: t.bytes(8),
                 next_hashed: t.bytes(20),
                 types,
-            }
-            let rr = RR { name: owner, class, ttl, data: .Nsec3(n3) }
-            (rr.clone(), rr)
+            })
         }
-        _ => {
-            let code = (65400 + t.pick(100)).to_u16()
-            let bytes = t.bytes(t.pick(48))
-            let rr = RR { name: owner, class, ttl, data: .Unknown { code, bytes } }
-            (rr.clone(), rr)
-        }
+        _ => .Unknown { code: (65400 + t.pick(100)).to_u16(), bytes: t.bytes(t.pick(48)) }
     }
+}
+
+priv fn gen_rr_and_expected(kind: u64, mut t: std.Tape) -> (RR, RR) {
+    let owner = if kind == 6 { "." } else { gen_canonical_owner(mut t) }
+    let class: u16 = if kind == 6 { 1232 + t.pick(2800).to_u16() } else { IN }
+    let ttl: u32 = t.uint_span(0, 86400).to_u32()
+    if kind == 2 || kind == 3 {
+        return gen_rr_pair_svcb(owner, class, ttl, kind == 3, mut t)
+    }
+    let data = if kind <= 6 { gen_rr_data_basic(kind, mut t) } else { gen_rr_data_ext(kind, mut t) }
+    let rr = RR { name: owner, class, ttl, data }
+    (rr.clone(), rr)
 }
 
 test "property: direct RR.len matches RR.pack and standalone unpack_rr offsets" (seed: u64, mut t: std.Tape) {
@@ -714,49 +751,13 @@ priv fn verify_pw_stream(prefix_len: u64, bytes: [u8], items: Vec<PwItem>, offse
     assert pos == bytes.len()
 }
 
-priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut t: std.Tape) -> (bool, bool, bool, bool, bool) fails { Error } {
-    let prefix = Vec.filled(prefix_len, 0x55u8)
-    let w = PacketWriter.new(prefix.view_of(), compress)?
-    let items: Vec<PwItem> = []
-    let offsets: Vec<u64> = []
-    let compressed_shorter = false
-    let hit_spill = false
-    let hit_fail_name = false
-    let hit_fail_rr_rdata = false
-    let hit_fail_toolarge = false
-
-    // First write a shared base suffix (at offset 0 when prefix_len == 0).
-    let base_name = "shared.example."
-    let off0 = w.pack_domain_name(base_name)?
-    items.push(.Name(base_name))
-    offsets.push(off0)
-
-    // Repeat and extend to exercise compression into offset 0 / prefix / mid-packet.
-    let sub_name = "www.shared.example."
-    let before_sub = w.len()
-    let off1 = w.pack_domain_name(sub_name)?
-    if compress && prefix_len < 16384 && off1 - before_sub < wire_name_len(sub_name)? {
-        compressed_shorter = true
-    }
-    items.push(.Name(sub_name))
-    offsets.push(off1)
-
-    // Add distinct single-label names if requested (to cross inline->spill at count 44).
-    for i in 0..extra_labels {
-        let nm = "lbl${i}."
-        let o = w.pack_domain_name(nm)?
-        items.push(.Name(nm))
-        offsets.push(o)
-    }
-    if !w.e.spill.is_empty() { hit_spill = true }
-
+priv fn pw_check_failed_appends(mut w: PacketWriter) {
     // Inject failed pack_domain_name appends and verify rollback.
     let snap_n = pw_snap(w)
     assert (try w.pack_domain_name("relative")) == .Err(.InvalidName)
     pw_assert_unchanged(w, snap_n)
     assert (try w.pack_domain_name("bad..dot.")) == .Err(.InvalidName)
     pw_assert_unchanged(w, snap_n)
-    hit_fail_name = true
 
     // Inject failed pack_rr whose valid owner AND valid SOA ns are inserted
     // before SOA mbox fails (also able to trigger spill growth when count == 43).
@@ -772,7 +773,6 @@ priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut 
     }
     assert (try w.pack_rr(bad_soa)) == .Err(.InvalidName)
     pw_assert_unchanged(w, snap_r)
-    hit_fail_rr_rdata = true
 
     // Inject failed pack_rr with oversized TXT RDATA (> 65535).
     let snap_big = pw_snap(w)
@@ -782,8 +782,14 @@ priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut 
     let bad_big = RR { name: "bigowner.example.", data: .Txt(big_chunks) }
     assert (try w.pack_rr(bad_big)) == .Err(.TooLarge)
     pw_assert_unchanged(w, snap_big)
-    hit_fail_toolarge = true
+}
 
+priv fn pw_append_followup(
+    mut w: PacketWriter,
+    mut items: Vec<PwItem>,
+    mut offsets: Vec<u64>,
+    mut t: std.Tape,
+) fails { Error } {
     // Append more valid names & RRs after failed appends (including escaped and
     // referencing the previously written suffix AND the rolled-back owner name).
     let seq_n = 3 + t.pick(5)
@@ -823,6 +829,39 @@ priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut 
             }
         }
     }
+}
+
+priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut t: std.Tape) -> (bool, bool, bool, bool, bool) fails { Error } {
+    let prefix = Vec.filled(prefix_len, 0x55u8)
+    let w = PacketWriter.new(prefix.view_of(), compress)?
+    let items: Vec<PwItem> = []
+    let offsets: Vec<u64> = []
+
+    // First write a shared base suffix (at offset 0 when prefix_len == 0).
+    let base_name = "shared.example."
+    let off0 = w.pack_domain_name(base_name)?
+    items.push(.Name(base_name))
+    offsets.push(off0)
+
+    // Repeat and extend to exercise compression into offset 0 / prefix / mid-packet.
+    let sub_name = "www.shared.example."
+    let before_sub = w.len()
+    let off1 = w.pack_domain_name(sub_name)?
+    let compressed_shorter = compress && prefix_len < 16384 && off1 - before_sub < wire_name_len(sub_name)?
+    items.push(.Name(sub_name))
+    offsets.push(off1)
+
+    // Add distinct single-label names if requested (to cross inline->spill at count 44).
+    for i in 0..extra_labels {
+        let nm = "lbl${i}."
+        let o = w.pack_domain_name(nm)?
+        items.push(.Name(nm))
+        offsets.push(o)
+    }
+    let hit_spill = !w.e.spill.is_empty()
+
+    pw_check_failed_appends(mut w)
+    pw_append_followup(mut w, mut items, mut offsets, mut t)?
 
     // Empty name appends nothing and preserves offset.
     let e_off = w.pack_domain_name("")?
@@ -831,7 +870,7 @@ priv fn run_pw_scenario(prefix_len: u64, compress: bool, extra_labels: u64, mut 
 
     let out = w.into_vec()
     verify_pw_stream(prefix_len, out.view_of(), items, offsets)?
-    (compressed_shorter, hit_spill, hit_fail_name, hit_fail_rr_rdata, hit_fail_toolarge)
+    (compressed_shorter, hit_spill, true, true, true)
 }
 
 test "property: PacketWriter shared compression and failed-append rollback" (seed: u64, mut t: std.Tape) {
