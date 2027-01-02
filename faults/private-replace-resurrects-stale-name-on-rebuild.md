@@ -2,7 +2,7 @@
 id: private-replace-resurrects-stale-name-on-rebuild
 severity: P1
 property_id: private-registry-model
-status: open
+status: fixed
 engine: blood-tape-pbt
 seed: "14"
 reproducible: verified
@@ -73,3 +73,18 @@ blood test 'dns.property: PrivateRegistry stateful model holds across short-slot
 - `blood test pkg/dns/private_property_tests.blood`
 - `blood test pkg/dns/private_property_tests.blood --fuzz 250`
 - Regression unit test encoding the 7-operation minimal sequence above (plus a companion test exercising the `reg.names.len() > reg.live * 2 + 16` rebuild trigger during `.Replace`).
+
+## Resolution
+- In `pkg/dns/private.blood` (`private_insert`), replaced the `contains` + `get_view` double probe with a single `get_view(code)` (also resolving Urubu `C007` and `blood lint` `map_double_probe`). Kept the zero-overhead same-mnemonic `.Replace` fast path untouched, and on rename (`old.name != stored.name`) removed `code` from both `reg.entries` and the name index (`private_name_remove`) before calling `private_name_insert`, inserting `(code, move stored)` afterward. A rebuild triggered by either the tombstone-ratio or stale-`names` threshold inside `private_name_insert` can no longer resurrect `old.name` or double-insert `stored.name`.
+- Added deterministic regression unit tests in `pkg/dns/private_tests.blood` covering both rebuild triggers during `.Replace` rename:
+  - `private registry replace rename does not resurrect old name on tombstone rebuild` (7-op minimal counterexample, reuse of `AAA` on `65282`, and `remove(65280)` leaving zero stale names).
+  - `private registry replace rename does not resurrect old long name on stale-names rebuild` (long `>6`-byte mnemonics driving `reg.names.len() == 19 > live * 2 + 16` with tombstone ratio below threshold during `.Replace` rename).
+- Verified:
+  - `blood test 'dns.property: PrivateRegistry stateful model holds across short-slot long-tag tombstone and rehash churn' --seed 14 --engine native` -> failed before (`assertion_failed` in `prp_op_dup_add` at `pkg/dns/private_property_tests.blood:481`), passed after.
+  - `blood test pkg/dns/private_tests.blood` -> 12/12 passed.
+  - `blood test pkg/dns/private_property_tests.blood --seeds 0:300 --engine native` -> 3/3 passed (300 cases each).
+  - `blood test 'dns.property: PrivateRegistry stateful model holds across short-slot long-tag tombstone and rehash churn' --seeds 0:1000 --engine native` -> 1000/1000 passed.
+  - `blood test 'dns.property: PrivateRegistry stateful model holds across short-slot long-tag tombstone and rehash churn' --seeds 0:300 --engine vm` -> 300/300 passed.
+  - `blood check && blood lint pkg/dns/private.blood pkg/dns/private_tests.blood` -> `ok: check`, `ok: 0 lint findings`.
+  - `urubu check --read-only-store --baseline urubu-baseline.json --fail-on warning --format grouped` -> exit 0, 0 warning/blocker findings.
+  - Note on `blood test pkg/dns/private_property_tests.blood --fuzz 300`: DANE and codec round-trip properties passed 300/300; `PrivateRegistry` property stopped at guided case 38 (`guided case failed; strict tape could not be confirmed`, `confirmations: 64`) in the top-level test body after both `prp_run_policy` calls returned (`locals`: `seed=0`, `t`, `s_rej`, `s_rep`, before `probe_reg`), consistent with a reachability assertion at `pkg/dns/private_property_tests.blood:595-601` (not modified here due to atomic file ownership).

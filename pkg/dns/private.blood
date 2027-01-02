@@ -455,27 +455,26 @@ priv fn private_name_taken(reg: PrivateRegistry, code: u16, name: str) -> bool {
 }
 
 priv fn private_insert(mut reg: PrivateRegistry, code: u16, move stored: PrivateCodec) -> bool {
-    if reg.entries.contains(code) {
-        match reg.duplicate {
-            .Reject => return false,
-            .Replace => {
-                // Replacing a codec under its own mnemonic leaves the name
-                // index untouched: the slot word only holds the key and the
-                // code, and Map.insert rewrites the value in place.
-                match reg.entries.get_view(code) {
-                    .Some(old) => {
-                        if old.name == stored.name {
-                            reg.entries.insert(code, move stored)
-                            return true
-                        }
-                        private_name_remove(mut reg, old.name)
-                    },
-                    .None => {},
-                }
-                private_name_insert(mut reg, stored.name.clone(), code)
+    let exists = match reg.entries.get_view(code) {
+        .Some(old) => {
+            // Replacing a codec under its own mnemonic leaves the name
+            // index untouched: the slot word only holds the key and the
+            // code, and Map.insert rewrites the value in place.
+            if reg.duplicate == .Reject { return false }
+            if old.name == stored.name {
                 reg.entries.insert(code, move stored)
                 return true
             }
+            true
+        }
+        .None => false,
+    }
+    if exists {
+        // Remove old from both entries and the name index before inserting
+        // the new name, so a rebuild inside private_name_insert neither
+        // resurrects old.name nor double-inserts stored.name.
+        if reg.entries.remove(code) is .Some(old) {
+            private_name_remove(mut reg, old.name)
         }
     }
     private_name_insert(mut reg, stored.name.clone(), code)

@@ -346,3 +346,61 @@ test "zone parser snapshots registry names across replacements and removals" {
     assert first_rejected
     assert second_rejected
 }
+
+test "private registry replace rename does not resurrect old name on tombstone rebuild" {
+    let reg = PrivateRegistry.new(.Replace)
+    assert reg.add(65280, test_codec("AAA", 4))?
+    assert reg.add(65281, test_codec("BBB", 4))?
+    assert reg.remove(65281)
+    assert reg.add(65281, test_codec("CCC", 4))?
+    assert reg.remove(65281)
+    assert reg.add(65281, test_codec("DDD", 4))?
+    // Removing AAA drops live to 1 while used=4 (tombs=3), so inserting ZZZ
+    // trips (used - live) * 2 = 6 > cap - used = 4 and rebuilds at cap=8.
+    assert reg.add(65280, test_codec("ZZZ", 8))?
+    assert reg.slots.len() == 8
+    assert reg.len() == 2 && reg.live == 2 && reg.used == 2
+    assert reg.code_for_name("AAA").is_none()
+    assert reg.code_for_name("aaa").is_none()
+    assert reg.code_for_name("ZZZ") == .Some(65280u16)
+    assert reg.code_for_name("DDD") == .Some(65281u16)
+    assert reg.add(65282, test_codec("AAA", 4))?
+    assert reg.len() == 3 && reg.live == 3
+    assert reg.code_for_name("AAA") == .Some(65282u16)
+    assert reg.remove(65280)
+    assert !reg.remove(65280)
+    assert reg.code_for_name("ZZZ").is_none()
+    assert reg.code_for_name("AAA") == .Some(65282u16)
+    assert reg.len() == 2 && reg.live == 2
+}
+
+test "private registry replace rename does not resurrect old long name on stale-names rebuild" {
+    let reg = PrivateRegistry.new(.Replace)
+    assert reg.add(65280, test_codec("LONG-OWNER-0", 4))?
+    assert reg.add(65281, test_codec("LONG-CHURN-X", 4))?
+    // Re-adding the same long mnemonic reuses its tombstone slot without
+    // advancing used, growing names past live * 2 + 16 while keeping the
+    // tombstone ratio strictly below its rebuild threshold.
+    for _ in 0..17 {
+        assert reg.remove(65281)
+        assert reg.add(65281, test_codec("LONG-CHURN-X", 4))?
+    }
+    assert reg.slots.len() == 8 && reg.live == 2 && reg.used == 2 && reg.names.len() == 19
+    let live_after_remove = reg.live - 1
+    assert (reg.used - live_after_remove) * 2 <= reg.slots.len() - reg.used
+    assert reg.names.len() > live_after_remove * 2 + 16
+    assert reg.add(65280, test_codec("LONG-NEW-NAME", 8))?
+    assert reg.slots.len() == 8
+    assert reg.len() == 2 && reg.live == 2 && reg.used == 2 && reg.names.len() == 2
+    assert reg.code_for_name("LONG-OWNER-0").is_none()
+    assert reg.code_for_name("long-owner-0").is_none()
+    assert reg.code_for_name("LONG-NEW-NAME") == .Some(65280u16)
+    assert reg.code_for_name("LONG-CHURN-X") == .Some(65281u16)
+    assert reg.add(65282, test_codec("LONG-OWNER-0", 4))?
+    assert reg.code_for_name("LONG-OWNER-0") == .Some(65282u16)
+    assert reg.remove(65280)
+    assert !reg.remove(65280)
+    assert reg.code_for_name("LONG-NEW-NAME").is_none()
+    assert reg.code_for_name("LONG-OWNER-0") == .Some(65282u16)
+    assert reg.len() == 2 && reg.live == 2
+}
