@@ -891,9 +891,8 @@ pub fn Msg.truncate(mut m: Msg, size: u64) -> bool fails { Error } {
     let opt: Option<RR> = .None
     if m.opt_index() is .Some(i) {
         let rr = m.additional.remove(i) ?? fail .InvalidRecord
-        let e = encoder_new(64,false)
-        put_record(mut e,rr)?
-        budget = if e.buf.len() > budget { 0 } else { budget-e.buf.len() }
+        let opt_len = rr.len()?
+        budget = if opt_len > budget { 0 } else { budget-opt_len }
         opt = .Some(rr)
     }
     let e = encoder_new(std.num.clamp(budget,512,4096),true)

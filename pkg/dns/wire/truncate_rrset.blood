@@ -63,7 +63,7 @@ priv fn fit_groups(mut e: Encoder, groups: [Vec<RR>], budget: u64) -> (Vec<RR>, 
 priv fn detach_opt_for_truncate(mut m: Msg, budget: u64) -> (Option<RR>, u64) fails { Error } {
     let .Some(i) = m.opt_index() else { return (.None, budget) }
     let rr = m.additional.remove(i) ?? fail .InvalidRecord
-    let opt_len = rr.pack(false)?.len()
+    let opt_len = rr.len()?
     let rem = if opt_len > budget { 0 } else { budget - opt_len }
     (.Some(rr), rem)
 }

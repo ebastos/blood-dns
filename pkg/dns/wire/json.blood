@@ -1,0 +1,202 @@
+namespace dns
+
+// RFC 8427 Representing DNS Messages in JSON.
+
+@derive(std.Json)
+priv struct Rfc8427RR {
+    pub NAME: str,
+    pub TYPE: u16,
+    pub TYPEname: str,
+    pub CLASS: u16,
+    pub CLASSname: str,
+    pub TTL: u32,
+    pub RDLENGTH: u16,
+    pub RDATAHEX: str,
+}
+
+@derive(std.Json)
+priv struct Rfc8427Question {
+    pub QNAME: str,
+    pub QTYPE: u16,
+    pub QTYPEname: str,
+    pub QCLASS: u16,
+    pub QCLASSname: str,
+}
+
+@derive(std.Json)
+priv struct Rfc8427Msg {
+    pub ID: u16,
+    pub QR: u8,
+    pub Opcode: u16,
+    pub AA: u8,
+    pub TC: u8,
+    pub RD: u8,
+    pub RA: u8,
+    pub Z: u8,
+    pub AD: u8,
+    pub CD: u8,
+    pub RCODE: u16,
+    pub QDCOUNT: u16,
+    pub ANCOUNT: u16,
+    pub NSCOUNT: u16,
+    pub ARCOUNT: u16,
+    @std.Json(omit_empty)
+    pub QNAME: str = "",
+    pub QTYPE: u16 = 0,
+    @std.Json(omit_empty)
+    pub QTYPEname: str = "",
+    pub QCLASS: u16 = 0,
+    @std.Json(omit_empty)
+    pub QCLASSname: str = "",
+    @std.Json(omit_empty)
+    pub questionRRs: Vec<Rfc8427Question> = [],
+    @std.Json(omit_empty)
+    pub answerRRs: Vec<Rfc8427RR> = [],
+    @std.Json(omit_empty)
+    pub authorityRRs: Vec<Rfc8427RR> = [],
+    @std.Json(omit_empty)
+    pub additionalRRs: Vec<Rfc8427RR> = [],
+}
+
+priv fn rr_to_rfc8427(rr: RR) -> Rfc8427RR fails { Error } {
+    let generic = rr.to_rfc3597()?
+    let bytes = match generic.data {
+        .Unknown { bytes, .. } => bytes
+        _ => []
+    }
+    let rt = rr.rtype()
+    Rfc8427RR {
+        NAME: fqdn(rr.name),
+        TYPE: rt,
+        TYPEname: iana_type_to_string(rt),
+        CLASS: rr.class,
+        CLASSname: class_to_string(rr.class),
+        TTL: rr.ttl,
+        RDLENGTH: checked16(bytes.len())?,
+        RDATAHEX: std.enc.hex_str(bytes.view_of()),
+    }
+}
+
+priv fn rr_from_rfc8427(j: Rfc8427RR) -> RR fails { Error } {
+    let rdata = std.enc.hex_decode_vec(j.RDATAHEX) catch { _ => fail .InvalidRecord }
+    if rdata.len() != j.RDLENGTH.to_u64() { fail .InvalidRecord }
+    let hdr = RRHeader {
+        name: normalize_name(j.NAME)?,
+        rtype: j.TYPE,
+        class: j.CLASS,
+        ttl: j.TTL,
+        rdlength: j.RDLENGTH,
+    }
+    let (rr, end) = unpack_rr_with_header(rdata.view_of(),0,hdr)?
+    if end != rdata.len() { fail .InvalidRecord }
+    rr
+}
+
+priv fn flag_bit_u8(flags: u16, mask: u16) -> u8 {
+    if (flags & mask) != 0 { 1 } else { 0 }
+}
+
+priv fn encode_rfc8427_questions(qs: [Question]) -> Vec<Rfc8427Question> {
+    let out: Vec<Rfc8427Question> = Vec.with_capacity(qs.len())
+    for q in qs {
+        out.push(Rfc8427Question {
+            QNAME: fqdn(q.name),
+            QTYPE: q.qtype,
+            QTYPEname: iana_type_to_string(q.qtype),
+            QCLASS: q.qclass,
+            QCLASSname: class_to_string(q.qclass),
+        })
+    }
+    out
+}
+
+priv fn encode_rfc8427_rrs(rrs: [RR]) -> Vec<Rfc8427RR> fails { Error } {
+    let out: Vec<Rfc8427RR> = Vec.with_capacity(rrs.len())
+    for rr in rrs { out.push(rr_to_rfc8427(rr)?) }
+    out
+}
+
+priv fn first_rfc8427_q(qlist: [Rfc8427Question]) -> (str, u16, str, u16, str) {
+    if qlist.is_empty() { return ("", 0u16, "", 0u16, "") }
+    let q = qlist[0]
+    (q.QNAME.clone(), q.QTYPE, q.QTYPEname.clone(), q.QCLASS, q.QCLASSname.clone())
+}
+
+/// Encode `m` into its RFC 8427 JSON object representation.
+pub fn Msg.to_rfc8427_json(m: Msg) -> str fails { Error } {
+    let qlist = encode_rfc8427_questions(m.question.view_of())
+    let ans = encode_rfc8427_rrs(m.answer.view_of())?
+    let auth = encode_rfc8427_rrs(m.authority.view_of())?
+    let add = encode_rfc8427_rrs(m.additional.view_of())?
+    let (qn, qt, qtn, qc, qcn) = first_rfc8427_q(qlist.view_of())
+    let doc = Rfc8427Msg {
+        ID: m.id,
+        QR: flag_bit_u8(m.flags,QR),
+        Opcode: m.opcode(),
+        AA: flag_bit_u8(m.flags,AA),
+        TC: flag_bit_u8(m.flags,TC),
+        RD: flag_bit_u8(m.flags,RD),
+        RA: flag_bit_u8(m.flags,RA),
+        Z: flag_bit_u8(m.flags,0x0040),
+        AD: flag_bit_u8(m.flags,AD),
+        CD: flag_bit_u8(m.flags,CD),
+        RCODE: m.flags & RCODE_MASK,
+        QDCOUNT: checked16(qlist.len())?,
+        ANCOUNT: checked16(ans.len())?,
+        NSCOUNT: checked16(auth.len())?,
+        ARCOUNT: checked16(add.len())?,
+        QNAME: qn,
+        QTYPE: qt,
+        QTYPEname: qtn,
+        QCLASS: qc,
+        QCLASSname: qcn,
+        questionRRs: qlist,
+        answerRRs: ans,
+        authorityRRs: auth,
+        additionalRRs: add,
+    }
+    std.json.encode(doc)
+}
+
+priv fn flag_from_u8(v: u8, mask: u16) -> u16 {
+    if v != 0 { mask } else { 0 }
+}
+
+priv fn decode_rfc8427_flags(doc: Rfc8427Msg) -> u16 fails { Error } {
+    if doc.Opcode > 15 || doc.RCODE > 15 { fail .InvalidMessage }
+    let base: u16 = (doc.Opcode << 11) | (doc.RCODE & RCODE_MASK)
+    let hi = flag_from_u8(doc.QR,QR) | flag_from_u8(doc.AA,AA) | flag_from_u8(doc.TC,TC) | flag_from_u8(doc.RD,RD)
+    let lo = flag_from_u8(doc.RA,RA) | flag_from_u8(doc.Z,0x0040) | flag_from_u8(doc.AD,AD) | flag_from_u8(doc.CD,CD)
+    base | hi | lo
+}
+
+priv fn decode_rfc8427_questions(doc: Rfc8427Msg) -> Vec<Question> fails { Error } {
+    let question: Vec<Question> = []
+    if !doc.questionRRs.is_empty() {
+        for q in doc.questionRRs {
+            question.push(Question { name: normalize_name(q.QNAME)?, qtype: q.QTYPE, qclass: q.QCLASS })
+        }
+    } else if !doc.QNAME.is_empty() {
+        question.push(Question { name: normalize_name(doc.QNAME)?, qtype: doc.QTYPE, qclass: doc.QCLASS })
+    }
+    question
+}
+
+priv fn decode_rfc8427_rrs(items: [Rfc8427RR]) -> Vec<RR> fails { Error } {
+    let out: Vec<RR> = Vec.with_capacity(items.len())
+    for r in items { out.push(rr_from_rfc8427(r)?) }
+    out
+}
+
+/// Decode an RFC 8427 JSON object string back into a `Msg`.
+pub fn msg_from_rfc8427_json(s: str) -> Msg fails { Error } {
+    let doc = std.json.decode<Rfc8427Msg>(s) catch { _ => fail .InvalidMessage }
+    let flags = decode_rfc8427_flags(doc)?
+    let question = decode_rfc8427_questions(doc)?
+    let answer = decode_rfc8427_rrs(doc.answerRRs.view_of())?
+    let authority = decode_rfc8427_rrs(doc.authorityRRs.view_of())?
+    let additional = decode_rfc8427_rrs(doc.additionalRRs.view_of())?
+    let m = Msg { id: doc.ID, flags, question, answer, authority, additional }
+    validate_edns(m)?
+    m
+}

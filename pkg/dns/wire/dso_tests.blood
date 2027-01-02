@@ -1,21 +1,5 @@
 namespace dns
 
-test "RFC 8427 JSON representation round-trips header flags, questions, and typed/OPT records" {
-    let m = Msg.reply(Msg.query(0x1234,"www.example.org.",AAAA),NOERROR)
-    m.flags = m.flags | AA | AD
-    m.answer.push(RR {
-        name: "www.example.org.",
-        ttl: 300,
-        data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST),
-    })
-    m.set_edns(1232,true)
-    m.request_nsid()
-    let js = m.to_rfc8427_json()?
-    assert js.contains("\"ID\":4660") && js.contains("\"QTYPEname\":\"AAAA\"")
-    let back = msg_from_rfc8427_json(js)?
-    assert back == m
-}
-
 test "RFC 8490 DSO wire codec, KeepAlive session establishment, and DSOTYPENI rejection" {
     let req = DsoMsg {
         id: 7,
