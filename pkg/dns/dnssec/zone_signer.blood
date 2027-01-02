@@ -377,14 +377,8 @@ priv fn generate_nsec3_chain(
     out
 }
 
-priv fn sign_one_rrset(
-    rrset: [RR],
-    zone_canon: str,
-    dk: Dnskey,
-    priv_k: PrivateKey,
-    window: (u32, u32),
-) -> RR fails { DnssecError, Error } {
-    let sig = RR {
+priv fn make_zone_rrsig_template(rrset: [RR], zone_canon: str, dk: Dnskey, window: (u32, u32)) -> RR {
+    RR {
         name: rrset[0].name.clone(),
         class: rrset[0].class,
         ttl: rrset[0].ttl,
@@ -400,7 +394,29 @@ priv fn sign_one_rrset(
             signature: [],
         }),
     }
+}
+
+priv fn sign_one_rrset(
+    rrset: [RR],
+    zone_canon: str,
+    dk: Dnskey,
+    priv_k: PrivateKey,
+    window: (u32, u32),
+) -> RR fails { DnssecError, Error } {
+    let sig = make_zone_rrsig_template(rrset,zone_canon,dk,window)
     sig.sign(priv_k,rrset.to_vec())?
+    sig
+}
+
+priv fn sign_one_rrset_ecdsa(
+    rrset: [RR],
+    zone_canon: str,
+    dk: Dnskey,
+    sk: EcdsaSigningKey,
+    window: (u32, u32),
+) -> RR fails { DnssecError, Error } {
+    let sig = make_zone_rrsig_template(rrset,zone_canon,dk,window)
+    sign_rrset_ecdsa(mut sig,sk,rrset)?
     sig
 }
 
@@ -492,13 +508,11 @@ priv fn prepare_unsigned_zone_work(
     (work, layout)
 }
 
-priv fn attach_denial_and_sigs(
+priv fn append_zone_denial_chain(
     mut work: Vec<RR>,
     layout: ZoneCutLayout,
-    zsk_dnskey: Dnskey,
-    zsk_priv: PrivateKey,
     cfg: ZoneSignConfig,
-) fails { DnssecError, Error } {
+) -> (u32, u32) fails { Error } {
     let denial_rrs = match cfg.denial {
         .Nsec => generate_nsec_chain(
             layout.zone_canon,layout.zone_class,layout.nsec_ttl,work.view_of(),layout.cuts.view_of(),layout.dnames.view_of(),
@@ -509,7 +523,17 @@ priv fn attach_denial_and_sigs(
         )?
     }
     for dr in denial_rrs { work.push(dr.clone()) }
-    let window = (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
+    (cfg.inception.wrapping_sub(cfg.inception_jitter_secs), cfg.expiration)
+}
+
+priv fn attach_denial_and_sigs(
+    mut work: Vec<RR>,
+    layout: ZoneCutLayout,
+    zsk_dnskey: Dnskey,
+    zsk_priv: PrivateKey,
+    cfg: ZoneSignConfig,
+) fails { DnssecError, Error } {
+    let window = append_zone_denial_chain(mut work,layout,cfg)?
     sign_all_zone_rrsets(mut work,layout,zsk_dnskey,zsk_priv,window)?
 }
 
@@ -526,6 +550,33 @@ priv fn maybe_append_signed_zonemd(
     let md_sig = sign_one_rrset([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_priv,window)?
     work.push(md_rr)
     work.push(md_sig)
+}
+
+/// Sign an authoritative zone (`records`) with an [[EcdsaSigningKey]]
+/// (`ECDSAP256SHA256` or `ECDSAP384SHA384`), generating canonical `NSEC` or
+/// `NSEC3` denial chains and optional RFC 8976 `ZONEMD` (a Blood extra).
+pub fn sign_zone_ecdsa(
+    records: [RR],
+    zsk_dnskey: Dnskey,
+    zsk_sk: EcdsaSigningKey,
+    cfg: ZoneSignConfig,
+) -> Vec<RR> fails { DnssecError, ZonemdError, Error } {
+    let zone_canon = canonical_name(normalize_name(cfg.zone)?)
+    let all_dks: Vec<Dnskey> = [zsk_dnskey.clone()]
+    for fk in cfg.additional_dnskeys { all_dks.push(fk.clone()) }
+    let (work, layout) = prepare_unsigned_zone_work(zone_canon,records,all_dks.view_of())?
+    let window = append_zone_denial_chain(mut work,layout,cfg)?
+    let rrsets = group_signable_rrsets(layout.zone_canon,layout.cuts.view_of(),layout.dnames.view_of(),work.view_of())
+    for grp in rrsets {
+        work.push(sign_one_rrset_ecdsa(grp.view_of(),layout.zone_canon,zsk_dnskey,zsk_sk,window)?)
+    }
+    if cfg.emit_zonemd is .Some(hash_alg) {
+        let md_rr = compute_zonemd(layout.zone_canon,work.view_of(),ZONEMD_SCHEME_SIMPLE,hash_alg,.Some(layout.soa_ttl))?
+        let md_sig = sign_one_rrset_ecdsa([md_rr.clone()],layout.zone_canon,zsk_dnskey,zsk_sk,window)?
+        work.push(md_rr)
+        work.push(md_sig)
+    }
+    work
 }
 
 /// Sign an authoritative zone (`records`) with ZSK (`zsk_dnskey` / `zsk_priv`),

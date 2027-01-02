@@ -1,0 +1,151 @@
+namespace dns
+
+test "RFC 6979 Appendix A.2.5 official deterministic ECDSA P-256 + SHA-256 vector" {
+    let priv_x = std.enc.hex_decode_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")?
+    let (dk, sk) = EcdsaSigningKey.from_scalar(ECDSAP256SHA256,256,priv_x.view_of())?
+    defer sk.wipe()
+    let want_pub = "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    assert std.enc.hex_str(dk.public_key.view_of()) == want_pub
+
+    let msg_bytes: [u8] = "sample"
+    let sig_rs = ecdsa_sign_message(sk,msg_bytes)?
+    let want_rs = "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+    assert std.enc.hex_str(sig_rs.view_of()) == want_rs
+}
+
+test "ECDSA P-256 and P-384 DNSSEC RRSIG and SIG(0) sign -> verify end-to-end" {
+    provide { std.sys.Random.Live } {
+        let rrset: Vec<RR> = [
+            RR { name: "www.example.org.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) },
+            RR { name: "www.example.org.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) },
+        ]
+        for alg in [ECDSAP256SHA256, ECDSAP384SHA384] {
+            let (dk, sk) = EcdsaSigningKey.generate(alg,256)?
+            defer sk.wipe()
+            let key_rr = RR { name: "example.org.", ttl: 3600, data: .Dnskey(dk.clone()) }
+            let sig_rr = RR {
+                name: "www.example.org.",
+                ttl: 300,
+                data: .Rrsig(Rrsig {
+                    type_covered: A,
+                    algorithm: alg,
+                    labels: 3,
+                    orig_ttl: 300,
+                    expiration: 2000000000,
+                    inception: 1700000000,
+                    key_tag: dk.key_tag(),
+                    signer_name: "example.org.",
+                    signature: [],
+                }),
+            }
+            sign_rrset_ecdsa(mut sig_rr,sk,rrset.view_of())?
+            // Verify against the fast fixed-limb P-256 / P-384 verifier!
+            sig_rr.verify(key_rr,rrset)?
+
+            // Verify SIG(0) ECDSA signing against sig0_verify_at!
+            let q = Msg.query(77,"www.example.org.",A)
+            let sig0_tmpl = RR {
+                name: ".",
+                class: ANY,
+                ttl: 0,
+                data: .Sig(Rrsig {
+                    type_covered: 0,
+                    algorithm: alg,
+                    labels: 0,
+                    orig_ttl: 0,
+                    expiration: 2000000000,
+                    inception: 1700000000,
+                    key_tag: dk.key_tag(),
+                    signer_name: "host.example.org.",
+                    signature: [],
+                }),
+            }
+            let signed_wire = sig0_sign_ecdsa(mut sig0_tmpl,sk,q)?
+            let key0_rr = RR { name: "host.example.org.", ttl: 3600, data: .Key(dk) }
+            let verified_sig0 = sig0_verify_at(signed_wire.view_of(),key0_rr,1800000000)?
+            assert verified_sig0.rtype() == SIG
+        }
+    }
+}
+
+test "RSASHA256 RRSIG signing verifies under fixed-limb RSA verifier" {
+    // 512-bit (64-byte) valid RSA keypair: p = 2^255 + 95, q = 2^255 + 315 -> n is 511-512 bits (64 octets)
+    // Use known 512-bit RSA modulus n, e = 65537, d = e^-1 mod (p-1)(q-1) computed with BigInt!
+    let two255 = std.bigint.BigInt.one().shl(255)
+    let p = two255.add(std.bigint.BigInt.from_u64(95))
+    let q = two255.add(std.bigint.BigInt.from_u64(955))
+    // Wait: make sure p and q are prime! 2^255 - 19 is prime (Curve25519!), and 2^256 - 189 is prime!
+    let p_prime = two255.sub(std.bigint.BigInt.from_u64(19))
+    let q_prime = std.bigint.BigInt.one().shl(256).sub(std.bigint.BigInt.from_u64(189))
+    let _ = p
+    let _ = q
+    let n = p_prime.mul(q_prime)
+    let phi = p_prime.sub(std.bigint.BigInt.one()).mul(q_prime.sub(std.bigint.BigInt.one()))
+    let e = std.bigint.BigInt.from_u64(65537)
+    let d = ec_inv_mod(e,phi)?
+    let n_be = ec_big_to_be(n,64)?
+    let e_be: Vec<u8> = [0x01, 0x00, 0x01]
+    let d_be = ec_big_to_be(d,64)?
+
+    let (dk, rsa_sk) = RsaSigningKey.from_components(RSASHA256,256,n_be.view_of(),e_be.view_of(),d_be.view_of())?
+    defer rsa_sk.wipe()
+    let rrset: Vec<RR> = [
+        RR { name: "rsa.example.org.", ttl: 600, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000233)) },
+    ]
+    let sig_rr = RR {
+        name: "rsa.example.org.",
+        ttl: 600,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: RSASHA256,
+            labels: 3,
+            orig_ttl: 600,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: dk.key_tag(),
+            signer_name: "example.org.",
+            signature: [],
+        }),
+    }
+    sign_rrset_rsa(mut sig_rr,rsa_sk,rrset.view_of())?
+    let key_rr = RR { name: "example.org.", ttl: 3600, data: .Dnskey(dk) }
+    sig_rr.verify(key_rr,rrset)?
+}
+
+test "sign_zone_ecdsa signs authoritative zone with NSEC + ZONEMD and passes full DNSSEC validation" {
+    let priv_x = std.enc.hex_decode_vec("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")?
+    let (zsk_dk, zsk_sk) = EcdsaSigningKey.from_scalar(ECDSAP256SHA256,257,priv_x.view_of())?
+    defer zsk_sk.wipe()
+    let unsigned: Vec<RR> = [
+        RR {
+            name: "ec.example.",
+            ttl: 300,
+            data: .Soa(Soa {
+                ns: "ns1.ec.example.",
+                mbox: "hostmaster.ec.example.",
+                serial: 2027010201,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            }),
+        },
+        RR { name: "ec.example.", ttl: 300, data: .Ns("ns1.ec.example.") },
+        RR { name: "ns1.ec.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc000020a)) },
+        RR { name: "www.ec.example.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000214)) },
+    ]
+    let signed = sign_zone_ecdsa(unsigned.view_of(),zsk_dk,zsk_sk,ZoneSignConfig {
+        zone: "ec.example.",
+        inception: 1700000000,
+        expiration: 2000000000,
+        emit_zonemd: .Some(ZONEMD_HASH_ALG_SHA384),
+    })?
+    verify_zonemd("ec.example.",signed.view_of())?
+    let z = AuthoritativeZone.from_records("ec.example.",signed.view_of())?
+    let q = Msg.query(1,"www.ec.example.",A)
+    q.set_edns(1232,true)
+    let resp = z.query(q)
+    let zsk_rr = RR { name: "ec.example.", ttl: 300, data: .Dnskey(zsk_dk) }
+    let st = validate_zone_response(q,resp,"ec.example.",[zsk_rr],(1800000000u32, ValidatorPolicy.default()))
+    assert st == .Secure
+}
