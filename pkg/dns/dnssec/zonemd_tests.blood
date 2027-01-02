@@ -81,3 +81,32 @@ test "RFC 6840 section 5.1 canonical_rfc6840 RRSIG signer lowercasing and ZONEMD
     let ooz: Vec<RR> = [base[0].clone(), ooz_rr]
     assert (try compute_zonemd("example.",ooz.view_of())) is .Err(ZonemdError.OutOfZone { .. })
 }
+
+test "ZONEMD verifies dual SHA-384 and SHA-512 apex records and rejects tampered second digest" {
+    let zone_txt = """
+example.      86400  IN  SOA     ns1.example. admin.example. 2018031900 1800 900 604800 86400
+example.      86400  IN  NS      ns1.example.
+ns1.example.  3600   IN  A       203.0.113.63
+"""
+    let rrs = parse_zone_records(zone_txt,"example.")?
+    let md384 = compute_zonemd("example.",rrs.view_of(),ZONEMD_SCHEME_SIMPLE,ZONEMD_HASH_ALG_SHA384)?
+    let md512 = compute_zonemd("example.",rrs.view_of(),ZONEMD_SCHEME_SIMPLE,ZONEMD_HASH_ALG_SHA512)?
+
+    let dual = rrs.clone()
+    dual.push(md384.clone())
+    dual.push(md512.clone())
+    let ok = verify_zonemd("example.",dual.view_of())?
+    assert ok == md384
+
+    // Tamper the second (SHA-512) digest while keeping SHA-384 valid.
+    let bad_second = rrs.clone()
+    bad_second.push(md384)
+    let tampered = md512.clone()
+    if tampered.data is .Zonemd { serial, scheme, hash, digest } {
+        let d = digest.clone()
+        d[0] = d[0] ^ 0xff
+        tampered.data = .Zonemd { serial, scheme, hash, digest: d }
+    }
+    bad_second.push(tampered)
+    assert (try verify_zonemd("example.",bad_second.view_of())) == .Err(ZonemdError.DigestMismatch)
+}

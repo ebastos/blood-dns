@@ -116,3 +116,25 @@ test "RFC 5011 automated rollover: 30-day add hold-down, JSON persistence, and R
     let sched = zsk_prepublish_schedule(t0,KeyTimingParams {})
     assert sched.new_activate > sched.new_publish && sched.old_remove > sched.old_inactivate
 }
+
+test "root-anchors.xml attribute parser enforces whitespace boundary and accepts single quotes" {
+    let xml = """
+<TrustAnchor>
+<Zone>.</Zone>
+<KeyDigest id="suffix-only" invalidFrom="2099-01-01T00:00:00+00:00"
+	validFrom='2024-07-18T00:00:00+00:00' invalidUntil="2020-01-01T00:00:00+00:00">
+<KeyTag>38696</KeyTag>
+<Algorithm>8</Algorithm>
+<DigestType>2</DigestType>
+<Digest>683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16</Digest>
+</KeyDigest>
+</TrustAnchor>
+"""
+    let store = TrustAnchorStore.new()
+    assert store.load_root_anchors_xml(xml)? == 1
+    assert store.anchors.len() == 1
+    assert store.anchors[0].valid_from == .Some(IANA_ROOT_KSK_2024_VALID_FROM)
+    assert store.anchors[0].valid_until.is_none()
+    assert store.root_key_tags(IANA_ROOT_KSK_2024_VALID_FROM - 1).is_empty()
+    assert store.root_key_tags(IANA_ROOT_KSK_2024_VALID_FROM) == [38696u16]
+}

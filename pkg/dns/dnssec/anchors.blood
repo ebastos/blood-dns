@@ -167,8 +167,12 @@ pub fn TrustAnchorStore.load_zone_text(mut s: TrustAnchorStore, text: str, origi
 
 // --- RFC 9718 IANA `root-anchors.xml` Parser ---
 
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 priv fn is_xml_tag_boundary(b: u8) -> bool {
-    b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+    b == '>' || is_xml_ws(b)
 }
 
 priv fn find_xml_open_tag(src: str, tag_name: str, from_at: u64) -> Option<(u64, u64)> {
@@ -193,11 +197,22 @@ priv fn xml_between(src: str, tag_name: str, from_at: u64) -> Option<(str, u64)>
 }
 
 priv fn xml_header_attr(open_header: str, attr_name: str) -> Option<str> {
-    let needle = "$attr_name=\""
-    let at = (try open_header.find(needle)).ok() ?? return .None
-    let val_start = at + needle.len()
-    let val_end = (try open_header.find_from("\"",val_start)).ok() ?? return .None
-    .Some(open_header[val_start..val_end].clone())
+    let needle = "$attr_name="
+    let pos: u64 = 0
+    while (try open_header.find_from(needle,pos)) is .Ok(at) {
+        let quote_at = at + needle.len()
+        if at > 0 && is_xml_ws(open_header.byte(at - 1)) && quote_at < open_header.len() {
+            let q = open_header.byte(quote_at)
+            if q == '"' || q == '\'' {
+                let quote_str = if q == '"' { "\"" } else { "'" }
+                let val_start = quote_at + 1
+                let val_end = (try open_header.find_from(quote_str,val_start)).ok() ?? return .None
+                return .Some(open_header[val_start..val_end].clone())
+            }
+        }
+        pos = at + 1
+    }
+    .None
 }
 
 priv fn parse_optional_rfc3339(ts_opt: Option<str>) -> Option<u64> fails { Error } {
@@ -273,11 +288,6 @@ priv fn parse_five_digit_key_tag(digits_str: str) -> Option<u16> {
     .Some(val.to_u16())
 }
 
-priv fn has_u16_tag(tags: [u16], want: u16) -> bool {
-    for t in tags { if t == want { return true } }
-    false
-}
-
 priv fn parse_sentinel_label(left: str) -> Option<(bool, u16)> {
     let is_ta = "root-key-sentinel-is-ta-"
     if left.starts_with(is_ta) {
@@ -300,7 +310,7 @@ pub fn evaluate_root_key_sentinel(qname: str, qtype: u16, active_root_tags: [u16
     if parts.len() < 2 { return .NotSentinel }
     let left = std.text.ascii_lower_str(parts[0])
     let .Some((want_present, tag)) = parse_sentinel_label(left) else { return .NotSentinel }
-    let trusted = has_u16_tag(active_root_tags,tag)
+    let trusted = active_root_tags.any({ t => t == tag })
     if trusted == want_present { .AllowAnswer } else { .ForceServfail }
 }
 

@@ -1,89 +1,10 @@
 namespace dns
 
-// Complete Authoritative DNSSEC Zone Signer & Extended TSIG:
+// Complete Authoritative DNSSEC Zone Signer:
 // - Authoritative zone signing (Ed25519 ZSK + optional KSK, RFC 8901 multi-signer
 //   foreign DNSKEY inclusion, delegation/occlusion exclusion, validity jitter,
 //   canonical NSEC and NSEC3/Opt-Out chain generation, optional RFC 8976 ZONEMD)
-// - RFC 4470 minimally-covering NSEC & RFC 9824 online compact denial synthesis
-// - RFC 4868 / RFC 8945 truncated TSIG algorithms (`hmac-sha256-128.`,
-//   `hmac-sha384-192.`, `hmac-sha512-256.`), `GSS_TSIG`, and `BADTRUNC` policy.
-
-/// RFC 4868 / RFC 8945 section 6 truncated HMAC TSIG algorithm names, and
-/// RFC 3645 GSS-TSIG algorithm identifier.
-pub const HMAC_SHA256_128: str = "hmac-sha256-128."
-pub const HMAC_SHA384_192: str = "hmac-sha384-192."
-pub const HMAC_SHA512_256: str = "hmac-sha512-256."
-pub const GSS_TSIG: str = "gss-tsig."
-
-priv const TSIG_RFC8945_ALGS: [(str, u64, u64); 8] = [
-    (HMAC_SHA1, 20, 20),
-    (HMAC_SHA224, 28, 28),
-    (HMAC_SHA256, 32, 32),
-    (HMAC_SHA384, 48, 48),
-    (HMAC_SHA512, 64, 64),
-    (HMAC_SHA256_128, 32, 16),
-    (HMAC_SHA384_192, 48, 24),
-    (HMAC_SHA512_256, 64, 32),
-]
-
-/// Look up `(full_hash_len, default_emit_len)` for a TSIG HMAC algorithm name.
-pub fn tsig_algorithm_lengths(algorithm: str) -> Option<(u64, u64)> {
-    let a = canonical_name(algorithm)
-    for row in TSIG_RFC8945_ALGS {
-        if row.0 == a { return .Some((row.1, row.2)) }
-    }
-    .None
-}
-
-priv fn tsig_full_hmac_bytes(alg_canon: str, k: [u8], data: [u8]) -> Option<Vec<u8>> {
-    if alg_canon == HMAC_SHA1 { return .Some(std.crypto.hmac_sha1(k,data)[..].to_vec()) }
-    if alg_canon == HMAC_SHA224 { return .Some(hmac_sha224(k,data)[..].to_vec()) }
-    if alg_canon == HMAC_SHA256 || alg_canon == HMAC_SHA256_128 {
-        return .Some(std.crypto.hmac_sha256(k,data)[..].to_vec())
-    }
-    if alg_canon == HMAC_SHA384 || alg_canon == HMAC_SHA384_192 {
-        return .Some(std.crypto.hmac_sha384(k,data)[..].to_vec())
-    }
-    if alg_canon == HMAC_SHA512 || alg_canon == HMAC_SHA512_256 {
-        return .Some(std.crypto.hmac_sha512(k,data)[..].to_vec())
-    }
-    .None
-}
-
-/// Check an incoming TSIG record's MAC length against RFC 8945 section 5.2.2.1:
-/// returns `.Err(FORMERR)` if longer than the hash output, `.Err(BADTRUNC)` (22)
-/// if shorter than `max(10, full_len / 2)` (or below the algorithm's minimum),
-/// or `.Err(BADKEY)` if the algorithm is unknown.
-pub fn check_tsig_truncation_policy(rr: RR) -> Result<(), u16> {
-    let .Some(t) = rr.tsig() else { return .Err(FORMERR) }
-    let .Some((full_len, default_len)) = tsig_algorithm_lengths(t.algorithm) else { return .Err(BADKEY) }
-    let n = t.mac.len()
-    if n > full_len { return .Err(FORMERR) }
-    let min_len = std.num.max(10u64,std.num.min(default_len,full_len / 2))
-    if n < min_len { return .Err(BADTRUNC) }
-    .Ok(())
-}
-
-/// RFC 8945 HMAC `TsigProvider` supporting both full and truncated algorithms
-/// (`hmac-sha256-128.`, `hmac-sha384-192.`, `hmac-sha512-256.`) and RFC 8945
-/// §5.2.2.1 MAC truncation verification.
-pub layer dns.TsigProvider.HmacRfc8945(key: TsigKey): dns.TsigProvider {
-    fn generate(rr: RR, data: [u8]) -> Vec<u8> fails { TsigError } {
-        let t = RR.tsig(rr) ?? zero_tsig()
-        let a = canonical_name(t.algorithm)
-        let (_, emit_len) = tsig_algorithm_lengths(a) ?? fail TsigError.KeyAlg
-        let full = tsig_full_hmac_bytes(a,key.expose_secret(),data) ?? fail TsigError.KeyAlg
-        full[0..emit_len].to_vec()
-    }
-    fn verify(rr: RR, data: [u8]) fails { TsigError } {
-        let t = RR.tsig(rr) ?? zero_tsig()
-        let a = canonical_name(t.algorithm)
-        let _ = tsig_algorithm_lengths(a) ?? fail TsigError.KeyAlg
-        if check_tsig_truncation_policy(rr).is_err() { fail TsigError.Sig }
-        let full = tsig_full_hmac_bytes(a,key.expose_secret(),data) ?? fail TsigError.KeyAlg
-        if !std.crypto.ct_eq(full.view_of()[0..t.mac.len()],t.mac.view_of()) { fail TsigError.Sig }
-    }
-}
+// - RFC 4470 minimally-covering NSEC & RFC 9824 online compact denial synthesis.
 
 // --- RFC 4470 Minimally-Covering NSEC & RFC 9824 Online Compact Denial ---
 

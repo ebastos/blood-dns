@@ -65,14 +65,6 @@ priv fn zonemd_expected_len(hash: u8) -> Option<u64> {
     }
 }
 
-priv fn zonemd_hash_bytes(hash: u8, data: [u8]) -> Vec<u8> fails { ZonemdError } {
-    match hash {
-        ZONEMD_HASH_ALG_SHA384 => std.crypto.sha384(data)[0..48].to_vec()
-        ZONEMD_HASH_ALG_SHA512 => std.crypto.sha512(data)[0..64].to_vec()
-        _ => fail .UnsupportedHash { hash }
-    }
-}
-
 priv fn find_apex_soa(zone_canon: str, records: [RR]) -> (Soa, u16, u32) fails { ZonemdError } {
     for rr in records {
         if canonical_name(rr.name) == zone_canon && rr.data is .Soa(s) {
@@ -116,15 +108,35 @@ priv fn zonemd_item_cmp(a: ZonemdItem, b: ZonemdItem) -> Ordering {
     compare_from(a.wire.view_of(),a.rdata_at,b.wire.view_of(),b.rdata_at)
 }
 
-priv fn hash_sorted_zonemd_items(items: [ZonemdItem], hash: u8) -> Vec<u8> fails { ZonemdError } {
-    let stream = std.bytes.Bytes.with_capacity(items.len() * 64)
-    for i in 0..items.len() {
-        if i > 0 && items[i].wire == items[i - 1].wire {
+priv fn check_sorted_zonemd_unique(items: [ZonemdItem]) fails { ZonemdError } {
+    for i in 1..items.len() {
+        if items[i].wire == items[i - 1].wire {
             fail .DuplicateRecord { owner: items[i].owner.clone(), rtype: items[i].rtype }
         }
-        stream.push_bytes(items[i].wire.view_of())
     }
-    zonemd_hash_bytes(hash,stream.view_of())?
+}
+
+priv fn prepare_zonemd_items(zone_canon: str, soa_class: u16, records: [RR]) -> Vec<ZonemdItem> fails { ZonemdError } {
+    let items = collect_zonemd_items(zone_canon,soa_class,records)?
+    items.sort_by({ a, b => zonemd_item_cmp(a,b) })
+    check_sorted_zonemd_unique(items.view_of())?
+    items
+}
+
+priv fn hash_sorted_zonemd_items(items: [ZonemdItem], hash: u8) -> Vec<u8> fails { ZonemdError } {
+    match hash {
+        ZONEMD_HASH_ALG_SHA384 => {
+            let h = std.crypto.Sha384.new()
+            for item in items { h.update(item.wire.view_of()) }
+            h.finish()[0..48].to_vec()
+        }
+        ZONEMD_HASH_ALG_SHA512 => {
+            let h = std.crypto.Sha512.new()
+            for item in items { h.update(item.wire.view_of()) }
+            h.finish()[0..64].to_vec()
+        }
+        _ => fail .UnsupportedHash { hash }
+    }
 }
 
 /// Compute an RFC 8976 `ZONEMD` record over `records` for `zone` (defaulting
@@ -142,8 +154,7 @@ pub fn compute_zonemd(
     let norm_zone = normalize_name(zone) catch { e => fail .Wire(e) }
     let zone_canon = canonical_name(norm_zone)
     let (soa, soa_class, soa_ttl) = find_apex_soa(zone_canon,records)?
-    let items = collect_zonemd_items(zone_canon,soa_class,records)?
-    items.sort_by({ a, b => zonemd_item_cmp(a,b) })
+    let items = prepare_zonemd_items(zone_canon,soa_class,records)?
     let digest = hash_sorted_zonemd_items(items.view_of(),hash)?
     RR {
         name: zone_canon,
@@ -187,28 +198,9 @@ priv fn check_zonemd_header(
     .Some(.Ok(()))
 }
 
-priv fn digest_matches_rr(computed: RR, want: [u8]) -> bool {
-    match computed.data {
-        .Zonemd { digest, .. } => std.crypto.ct_eq(digest.view_of(),want)
-        _ => false
-    }
-}
-
-priv fn verify_one_zonemd(
-    zone_canon: str,
-    soa_serial: u32,
-    records: [RR],
-    rr: RR,
-) -> Option<Result<RR, ZonemdError>> {
-    let .Some((serial, scheme, hash, digest)) = extract_zonemd_fields(rr) else { return .None }
-    let .Some(hdr_res) = check_zonemd_header(soa_serial,serial,scheme,hash,digest.len()) else { return .None }
-    if hdr_res is .Err(e) { return .Some(.Err(e)) }
-    match try compute_zonemd(zone_canon,records,scheme,hash,.Some(rr.ttl)) {
-        .Err(e) => .Some(.Err(e))
-        .Ok(computed) => {
-            if digest_matches_rr(computed,digest.view_of()) { .Some(.Ok(rr.clone())) } else { .Some(.Err(.DigestMismatch)) }
-        }
-    }
+priv fn verify_supported_zonemd(items: [ZonemdItem], hash: u8, want: [u8]) fails { ZonemdError } {
+    let got = hash_sorted_zonemd_items(items,hash)?
+    if !std.crypto.ct_eq(got.view_of(),want) { fail .DigestMismatch }
 }
 
 priv fn collect_apex_zonemds(zone_canon: str, records: [RR]) -> Vec<RR> {
@@ -226,17 +218,23 @@ priv fn collect_apex_zonemds(zone_canon: str, records: [RR]) -> Vec<RR> {
 pub fn verify_zonemd(zone: str, records: [RR]) -> RR fails { ZonemdError } {
     let norm_zone = normalize_name(zone) catch { e => fail .Wire(e) }
     let zone_canon = canonical_name(norm_zone)
-    let (soa, _, _) = find_apex_soa(zone_canon,records)?
+    let (soa, soa_class, _) = find_apex_soa(zone_canon,records)?
     let apex_mds = collect_apex_zonemds(zone_canon,records)
     if apex_mds.is_empty() { fail .NoMatchingZonemd }
     check_unique_zonemd_pairs(zone_canon,apex_mds.view_of())?
+    let items: Vec<ZonemdItem> = []
+    let items_ready = false
     let first_verified: Option<RR> = .None
     for md in apex_mds {
-        let .Some(res) = verify_one_zonemd(zone_canon,soa.serial,records,md) else { continue }
-        match res {
-            .Ok(ok_rr) => if first_verified.is_none() { first_verified = .Some(ok_rr) }
-            .Err(e) => fail e
+        let .Some((serial, scheme, hash, digest)) = extract_zonemd_fields(md) else { continue }
+        let .Some(hdr_res) = check_zonemd_header(soa.serial,serial,scheme,hash,digest.len()) else { continue }
+        if hdr_res is .Err(e) { fail e }
+        if !items_ready {
+            items = prepare_zonemd_items(zone_canon,soa_class,records)?
+            items_ready = true
         }
+        verify_supported_zonemd(items.view_of(),hash,digest.view_of())?
+        if first_verified.is_none() { first_verified = .Some(md.clone()) }
     }
     first_verified ?? fail .NoMatchingZonemd
 }
