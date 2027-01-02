@@ -53,8 +53,8 @@ pub fn RR.sig0_sign(mut sig: RR, key: PrivateKey, m: Msg) -> Vec<u8> fails { Dns
     // refuse too.
     if unsupported_signing(s.algorithm) { fail DnssecError.UnsupportedSigning }
     if s.algorithm != ED25519 { fail DnssecError.Alg }
-    let signature: Vec<u8> = Vec.new()
-    for b in key.seed.ed25519_sign_bytes(data.view_of()) { signature.push(b) }
+    let raw_sig = ed25519_sign_expanded(key.expanded.expose_bytes(),key.pub_key,data.view_of())
+    let signature = raw_sig[0..64].to_vec()
     let out = wire.clone()
     for b in rr { out.push(b) }
     for b in signature { out.push(b) }

@@ -1,0 +1,57 @@
+namespace dns
+
+// Unit tests for constant-time Ed25519 field inversion (safegcd) and signing.
+
+test "ed_fe_invert matches z * z^-1 == 1 mod (2^255 - 19) on edges and pseudo-random inputs" {
+    let one: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+    let zero: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    assert ed_fe_invert(zero) == zero
+
+    let edges: [[u64; 4]; 8] = [
+        [1u64, 0u64, 0u64, 0u64],
+        [2u64, 0u64, 0u64, 0u64],
+        [19u64, 0u64, 0u64, 0u64],
+        [38u64, 0u64, 0u64, 0u64],
+        [0xffffffffffffffecu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64], // p - 1
+        [0xffffffffffffffebu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64], // p - 2
+        [0u64, 0u64, 0u64, 0x4000000000000000u64], // 2^254
+        [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64], // unreduced >= 2p
+    ]
+    for z in edges {
+        let inv = ed_fe_invert(z)
+        let prod = ed_fe_canonical(ed_fe_mul(z,inv))
+        assert prod == one
+    }
+
+    // 256 deterministic pseudo-random inputs (splitmix64).
+    let st: u64 = 0x9e3779b97f4a7c15u64
+    for _ in 0..256 {
+        let limbs: [u64; 4] = [0u64; 4]
+        for i in 0..4 {
+            st = st.wrapping_add(0x9e3779b97f4a7c15u64)
+            let x = st
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111ebu64)
+            limbs[i] = x ^ (x >> 31)
+        }
+        let inv = ed_fe_invert(limbs)
+        let prod = ed_fe_canonical(ed_fe_mul(limbs,inv))
+        assert prod == one
+    }
+}
+
+test "ed25519_sign_expanded matches std.crypto.ed25519_sign_slice across seeds and messages" {
+    let seed: [u8; 32] = [0u8; 32]
+    let msg: [u8; 96] = [0u8; 96]
+    for case in 0..16 {
+        for i in 0..32 { seed[i] = ((case * 37 + i * 13 + 7) & 255).to_u8() }
+        for i in 0..96 { msg[i] = ((case * 19 + i * 29 + 3) & 255).to_u8() }
+        let expanded: [u8; 64] = [0u8; 64]
+        let pub_key = ed25519_expand_seed(seed[0..32],mut expanded)
+        let mlen: u64 = case * 6
+        let sig = ed25519_sign_expanded(expanded[0..64],pub_key,msg[0..mlen])
+        let want = std.crypto.ed25519_sign_slice(seed[0..32],msg[0..mlen])
+        assert sig == want
+        assert std.crypto.ed25519_verify_bytes(pub_key,msg[0..mlen],sig[0..64]) is .Valid
+    }
+}

@@ -127,16 +127,22 @@ priv fn ascii_eq_fold(a: str, b: str) -> bool {
 // without the signature, with the signer name lower-cased (miekg
 // `packSigWire`).
 priv fn sig_wire(s: Rrsig) -> std.bytes.Bytes fails { Error } {
-    let e = encoder_new(128,false)
-    e.buf.push_u16_be(s.type_covered)
-    e.buf.push_byte(s.algorithm)
-    e.buf.push_byte(s.labels)
-    e.buf.push_u32_be(s.orig_ttl)
-    e.buf.push_u32_be(s.expiration)
-    e.buf.push_u32_be(s.inception)
-    e.buf.push_u16_be(s.key_tag)
-    write_name_plain(mut e.buf,canonical_name(s.signer_name))?
-    e.buf
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_u16_be(s.type_covered)
+    buf.push_byte(s.algorithm)
+    buf.push_byte(s.labels)
+    buf.push_u32_be(s.orig_ttl)
+    buf.push_u32_be(s.expiration)
+    buf.push_u32_be(s.inception)
+    buf.push_u16_be(s.key_tag)
+    let sb: [u8] = s.signer_name
+    let has_upper = for c in sb { if c >= 'A' && c <= 'Z' { break true } } else { false }
+    if !has_upper && is_fqdn(s.signer_name) {
+        write_name_plain(mut buf,s.signer_name)?
+    } else {
+        write_name_plain(mut buf,canonical_name(s.signer_name))?
+    }
+    buf
 }
 
 priv fn ed25519_check(key: [u8], data: [u8], signature: [u8]) -> Result<(), DnssecError> {
@@ -207,7 +213,7 @@ priv fn verify_rrsig_key(sig_class: u16, s: Rrsig, key_name: str, key_class: u16
     if k.flags & ZONE == 0 { fail DnssecError.Key }
     if rrset[0].class != sig_class || rrset[0].rtype() != s.type_covered { fail DnssecError.Rrset }
     let data = sig_wire(s)?
-    data.push_bytes(canonical_rrset(rrset,s.orig_ttl,s.labels)?.view_of())
+    append_canonical_rrset(mut data,rrset.view_of(),s.orig_ttl,s.labels)?
     let check = signature_check(s.algorithm,k.public_key.view_of(),data.view_of(),s.signature.view_of()) ?? fail DnssecError.Alg
     match check {
         .Ok(_) => {}

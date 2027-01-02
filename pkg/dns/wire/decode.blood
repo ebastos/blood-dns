@@ -511,10 +511,29 @@ priv fn unpack_rdata(code: u16, packet: [u8], start: u64, size: u64) -> (Data, u
 
 priv fn parse_rr(mut r: Reader) -> RR fails { Error } {
     let name = r.name()?
-    let code = r.u16()?
-    let class = r.u16()?
-    let ttl = r.u32()?
-    let size = r.u16()?.to_u64()
+    if r.w.len() - r.pos < 10 { fail .ShortPacket }
+    let code = std.bytes.load_u16_be(r.w,r.pos)
+    let class = std.bytes.load_u16_be(r.w,r.pos+2)
+    let ttl = std.bytes.load_u32_be(r.w,r.pos+4)
+    let size = std.bytes.load_u16_be(r.w,r.pos+8).to_u64()
+    r.pos += 10
+    if code == A && size == 4 {
+        if r.w.len() - r.pos < 4 { fail .ShortPacket }
+        let ip = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(r.w,r.pos))
+        r.pos += 4
+        return RR { name, class, ttl, data: .A(ip) }
+    }
+    if code == AAAA && size == 16 {
+        if r.w.len() - r.pos < 16 { fail .ShortPacket }
+        let octets: [u8; 16] = [
+            r.w[r.pos], r.w[r.pos+1], r.w[r.pos+2], r.w[r.pos+3],
+            r.w[r.pos+4], r.w[r.pos+5], r.w[r.pos+6], r.w[r.pos+7],
+            r.w[r.pos+8], r.w[r.pos+9], r.w[r.pos+10], r.w[r.pos+11],
+            r.w[r.pos+12], r.w[r.pos+13], r.w[r.pos+14], r.w[r.pos+15],
+        ]
+        r.pos += 16
+        return RR { name, class, ttl, data: .Aaaa(std.sys.Ipv6Addr.from_octets(octets)) }
+    }
     let (data, end) = unpack_rdata(code,r.w,r.pos,size)?
     r.pos = end
     RR { name, class, ttl, data }
@@ -561,7 +580,10 @@ pub fn unpack_rr_with_header(packet: [u8], offset: u64, header: RRHeader) -> (RR
 // the end of the message: a count over the records present is not an
 // error (a record cut short still is).
 priv fn section(mut r: Reader, count: u16) -> Vec<RR> fails { Error } {
-    let out: Vec<RR> = []
+    let rem = if r.pos < r.w.len() { r.w.len() - r.pos } else { 0 }
+    // Every RR on the wire is at least 11 octets (1-byte root + 10-byte header).
+    let cap = std.num.min(count.to_u64(),rem / 11)
+    let out: Vec<RR> = if cap > 0 { Vec.with_capacity(cap) } else { [] }
     for _ in 0..count.to_u64() {
         if r.pos == r.w.len() { break }
         out.push(parse_rr(mut r)?)
@@ -591,8 +613,25 @@ pub fn is_msg(w: [u8]) -> bool { w.len() >= 12 }
 /// `questions` and `section`), as in miekg. Over 65535 octets is
 /// `.TooLarge`.
 pub fn unpack(w: [u8]) -> Msg fails { Error } {
-    let question: Vec<Question> = []
-    unpack_into(w,mut question)?
+    if w.len() > 65535 { fail .TooLarge }
+    if w.len() < 12 { fail .ShortPacket }
+    let id = std.bytes.load_u16_be(w,0)
+    let flags = std.bytes.load_u16_be(w,2)
+    let qd = std.bytes.load_u16_be(w,4)
+    let an = std.bytes.load_u16_be(w,6)
+    let ns = std.bytes.load_u16_be(w,8)
+    let ar = std.bytes.load_u16_be(w,10)
+    if w.len() == 12 { return Msg { id, flags } }
+    let r = Reader { w, pos: 12 }
+    let qcap = std.num.min(qd.to_u64(),(w.len() - 12) / 5)
+    let question: Vec<Question> = if qcap > 0 { Vec.with_capacity(qcap) } else { [] }
+    questions(mut r,qd,mut question)?
+    let answer = section(mut r,an)?
+    let authority = section(mut r,ns)?
+    let additional = section(mut r,ar)?
+    let m = Msg { id, flags, question, answer, authority, additional }
+    validate_edns(m)?
+    m
 }
 
 /// `unpack`, with the questions read into `question` as they come, which

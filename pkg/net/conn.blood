@@ -69,8 +69,11 @@ pub const MIN_MSG_SIZE: u16 = 512
 /// does. Close it with `close` or `close_quiet`.
 pub linear struct Conn {
     fd: std.os.Fd,
-    poller: std.sys.Poller,
+    poller: Option<std.sys.Poller>,
     flag: std.sys.InterestFlag,
+    // Reusable TCP read buffer and read cursor (unused over UDP).
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
     /// How messages are framed.
     pub transport: Transport,
     /// miekg `UDPSize`: the UDP receive buffer, if larger than
@@ -91,23 +94,21 @@ pub linear struct Conn {
 
 priv const CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 
+// Construct a `Conn` over a socket that is already nonblocking.
+priv fn Conn.from_nonblocking(move fd: std.os.Fd, transport: Transport) -> Conn {
+    Conn {
+        fd, poller: .None, flag: .Readable, rx: std.bytes.Bytes.new(), rx_pos: 0,
+        transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None,
+        tsig_mac: [], tsig_pin: .None,
+    }
+}
+
 /// miekg's `Conn{Conn: c}`: a `Conn` over a connected socket `fd`, which
 /// it owns and makes nonblocking.
 pub fn Conn.new(move fd: std.os.Fd, transport: Transport) -> Conn needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let ok = (try std.sys.Net.set_nonblocking(fd,true))
     if ok is .Err(e) { std.sys.Net.close_quiet(move fd); fail e }
-    let opened = (try std.sys.Poll.open())
-    let poller = match opened {
-        .Ok(p) => p
-        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
-    }
-    let reg = (try std.sys.Poll.register_fd(mut poller,fd.borrow(),CONN_TOKEN,std.sys.Interest.of(.Readable)))
-    if reg is .Err(e) {
-        std.sys.Poll.close(mut poller) ?? ()
-        std.sys.Net.close_quiet(move fd)
-        fail e
-    }
-    Conn { fd, poller, flag: .Readable, transport, udp_size: 0, compress: false, read_deadline: .None, write_deadline: .None, tsig_mac: [], tsig_pin: .None }
+    Conn.from_nonblocking(move fd,transport)
 }
 
 /// miekg `Dial` (and `DialTimeout`, with `timeout_ms` above 0): a
@@ -153,14 +154,14 @@ priv fn is_canceled(e: std.sys.IoError) -> bool {
 /// Closes the socket.
 pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let Conn { fd, poller, .. } = move c
-    std.sys.Poll.close(mut poller) ?? ()
+    if poller is .Some(p) { std.sys.Poll.close(mut p) ?? () }
     std.sys.Net.close(move fd)?
 }
 
 /// Closes the socket, ignoring errors.
 pub fn Conn.close_quiet(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
     let Conn { fd, poller, .. } = move c
-    std.sys.Poll.close(mut poller) ?? ()
+    if poller is .Some(p) { std.sys.Poll.close(mut p) ?? () }
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -185,17 +186,47 @@ priv fn check_deadline(deadline: Option<u64>) needs { std.sys.Clock } fails { Co
     }
 }
 
+priv fn Conn.wait_interest(mut c: Conn, interest: std.sys.Interest, flag: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
+    let poller = match c.poller.take() {
+        .Some(p) => {
+            if c.flag != flag {
+                let m = (try std.sys.Poll.modify_fd(mut p,c.fd.borrow(),CONN_TOKEN,interest))
+                if m is .Err(e) {
+                    c.poller = .Some(move p)
+                    fail e
+                }
+                c.flag = flag
+            }
+            p
+        }
+        .None => {
+            let p = std.sys.Poll.open()?
+            let reg = (try std.sys.Poll.register_fd(mut p,c.fd.borrow(),CONN_TOKEN,interest))
+            if reg is .Err(e) {
+                std.sys.Poll.close(mut p) ?? ()
+                fail e
+            }
+            c.flag = flag
+            p
+        }
+    }
+    poll_until(mut poller,deadline) catch {
+        e => {
+            c.poller = .Some(move poller)
+            fail e
+        }
+    }
+    c.poller = .Some(move poller)
+}
+
 priv fn Conn.wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>)
     needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
-    if c.flag != flag {
-        std.sys.Poll.modify_fd(mut c.poller,c.fd.borrow(),CONN_TOKEN,std.sys.Interest.of(flag))?
-        c.flag = flag
-    }
-    c.poll_until(deadline)?
+    c.wait_interest(std.sys.Interest.of(flag),flag,deadline)?
 }
 
 // Waits for the interest set until `deadline`.
-priv fn Conn.poll_until(mut c: Conn, deadline: Option<u64>)
+priv fn poll_until(mut poller: std.sys.Poller, deadline: Option<u64>)
     needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
     let events: Vec<std.sys.PollEvent> = []
     loop {
@@ -209,7 +240,7 @@ priv fn Conn.poll_until(mut c: Conn, deadline: Option<u64>)
                 .Some(d-now)
             }
         }
-        if std.sys.Poll.wait(mut c.poller,mut events,limit)? > 0 { return }
+        if std.sys.Poll.wait(mut poller,mut events,limit)? > 0 { return }
         events.clear()
     }
 }
@@ -225,11 +256,17 @@ priv fn conn_wait(mut c: Conn, flag: std.sys.InterestFlag, deadline: Option<u64>
 // narrows the interest again.
 priv fn conn_wait_rw(mut c: Conn, deadline: Option<u64>)
     needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ConnError } {
-    if c.flag != .Edge {
-        std.sys.Poll.modify_fd(mut c.poller,c.fd.borrow(),CONN_TOKEN,std.sys.Interest.of(.Readable).with(.Writable))?
-        c.flag = .Edge
+    c.wait_interest(std.sys.Interest.of(.Readable).with(.Writable),.Edge,deadline)?
+}
+
+// One scatter-gather TCP frame write starting at offset `pos` of `[hdr, p]`.
+priv fn tcp_send_frame_chunk(fd: std.os.Fd, hdr: [u8], p: [u8], pos: u64) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if pos < 2 {
+        std.sys.Net.send_vectored2(fd,hdr[pos..2],p)?
+    } else {
+        std.sys.Net.send_vectored2(fd,[],p[pos-2..p.len()])?
     }
-    c.poll_until(deadline)?
 }
 
 /// miekg `Conn.Write`: sends `p` as one message, and returns the octets
@@ -249,12 +286,11 @@ pub fn Conn.write(mut c: Conn, p: [u8]) -> u64
             return p.len()
         }
     }
-    let b = std.bytes.Bytes.with_capacity(2+p.len())
-    b.push_u16_be(p.len().to_u16())
-    b.push_bytes(p)
+    let hdr: [u8; 2] = [(p.len() >> 8).to_u8(), (p.len() & 255).to_u8()]
+    let total = 2+p.len()
     let pos: u64 = 0
-    while pos < b.len() {
-        let sent = std.sys.Net.send_from(c.fd,b,pos) catch {
+    while pos < total {
+        let sent = tcp_send_frame_chunk(c.fd,hdr[0..2],p,pos) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Writable,deadline)?; continue }
             e => fail e
         }
@@ -263,22 +299,44 @@ pub fn Conn.write(mut c: Conn, p: [u8]) -> u64
     pos
 }
 
-// Go's `io.ReadFull` of `n` octets: `.Eof` if the stream ends before any,
-// `.UnexpectedEof` if it ends after some.
-priv fn Conn.read_full(mut c: Conn, n: u64, deadline: Option<u64>) -> std.bytes.Bytes
+// Buffered TCP frame read: returns `(start, end)` offsets inside `c.rx` for
+// the next DNS message body (valid until the next read on `c`). Preserves Go's
+// `io.ReadFull` EOF split: `.Eof` before a length prefix or right after one
+// (0 body bytes), `.UnexpectedEof` inside a prefix or a body, `.ShortRead`
+// under 12 octets.
+priv fn Conn.read_tcp_frame(mut c: Conn, deadline: Option<u64>) -> (u64, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
-    let b = std.bytes.Bytes.with_capacity(n)
-    while b.len() < n {
-        let count = std.sys.Net.recv_upto(c.fd,mut b,n-b.len()) catch {
+    if c.rx_pos == c.rx.len() && c.rx_pos > 0 {
+        c.rx.clear()
+        c.rx_pos = 0
+    }
+    loop {
+        let avail = c.rx.len()-c.rx_pos
+        if avail >= 2 {
+            let n = std.bytes.load_u16_be(c.rx.view_of(),c.rx_pos).to_u64()
+            if avail >= 2+n {
+                let start = c.rx_pos+2
+                let end = start+n
+                c.rx_pos = end
+                if n < 12 { fail ConnError.ShortRead }
+                return (start, end)
+            }
+        }
+        if c.rx_pos > 0 && (avail == 0 || c.rx_pos >= 4096 || c.rx.cap()-c.rx.len() < 16384) {
+            if avail == 0 { c.rx.clear() } else { c.rx.consume(c.rx_pos) }
+            c.rx_pos = 0
+        }
+        let chunk: u64 = if c.rx.cap() < 16384 { 16384 } else { 65536 }
+        let count = std.sys.Net.recv_upto(c.fd,mut c.rx,chunk) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { c.wait(.Readable,deadline)?; continue }
             e => fail e
         }
         if count == 0 {
-            if b.len() == 0 { fail ConnError.Eof }
+            let rem = c.rx.len()-c.rx_pos
+            if rem == 0 || rem == 2 { fail ConnError.Eof }
             fail ConnError.UnexpectedEof
         }
     }
-    b
 }
 
 /// miekg `Conn.ReadMsgHeader(nil)`: the next message, unparsed. Over UDP
@@ -289,7 +347,7 @@ pub fn Conn.read_packet(mut c: Conn) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ConnError } {
     let deadline = c.read_deadline
     check_deadline(deadline)?
-    let packet = if c.transport == .Udp {
+    if c.transport == .Udp {
         // Go reads into a buffer of `size`, and a longer datagram is cut
         // to it. std fails such a read instead, so read it whole and cut
         // it here. 65535 octets hold any datagram: a UDP payload is at
@@ -304,17 +362,16 @@ pub fn Conn.read_packet(mut c: Conn) -> Vec<u8>
             }
             break
         }
-        if b.len() <= size { b } else {
+        let packet = if b.len() <= size { b } else {
             let cut = std.bytes.Bytes.with_capacity(size)
             cut.push_bytes(b.view_range(0,size))
             cut
         }
-    } else {
-        let prefix = c.read_full(2,deadline)?
-        c.read_full(std.bytes.load_u16_be(prefix.view_of(),0).to_u64(),deadline)?
+        if packet.len() < 12 { fail ConnError.ShortRead }
+        return std.bytes.Bytes.into_vec(move packet)
     }
-    if packet.len() < 12 { fail ConnError.ShortRead }
-    std.bytes.Bytes.into_vec(move packet)
+    let (start, end) = c.read_tcp_frame(deadline)?
+    c.rx.view_range(start,end).to_vec()
 }
 
 /// miekg's `tsigRequestMAC`: the MAC of the last request `write_msg`
@@ -340,6 +397,12 @@ pub fn Conn.tsig_pin(c: Conn) -> Option<TsigPin> { c.tsig_pin.clone() }
 /// `read_packet`, then `verify_msg`.
 pub fn Conn.read_msg(mut c: Conn) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
+    if c.transport == .Tcp {
+        let deadline = c.read_deadline
+        check_deadline(deadline)?
+        let (start, end) = c.read_tcp_frame(deadline)?
+        return verify_reply(c.rx.view_range(start,end),c.tsig_mac.view_of(),c.tsig_pin)?
+    }
     let p = c.read_packet()?
     c.verify_msg(p.view_of())?
 }
@@ -373,6 +436,16 @@ priv fn verify_reply(p: [u8], mac: [u8], pin: Option<TsigPin>) -> Msg
 /// (or an unsigned one): it chains from `tsig_request_mac`.
 pub fn Conn.tsig_stream(c: Conn) -> TsigStream { TsigStream.new(c.tsig_mac.view_of()) }
 
+priv fn verify_stream_slice(pin: Option<TsigPin>, mut s: TsigStream, view: [u8]) -> Msg
+    needs { std.sys.Clock, dns.TsigProvider } fails { Error, TsigError } {
+    let ar = std.bytes.load_u16_be(view,10)
+    let now: u64 = if ar == 0 && pin.is_none() { 0 } else { now_seconds() }
+    match pin {
+        .Some(k) => provide { dns.TsigProvider.Pinned(k) } { s.verify(view,now)? }
+        .None => s.verify(view,now)?
+    }
+}
+
 /// miekg `Transfer.ReadMsg`: the next message of a multi-message answer
 /// (`read_packet`), decoded and passed through `s.verify` (see
 /// `TsigStream`): signed messages are chained and timers-only after the
@@ -381,11 +454,14 @@ pub fn Conn.tsig_stream(c: Conn) -> TsigStream { TsigStream.new(c.tsig_mac.view_
 /// (`.BadKey`, as in `read_msg`).
 pub fn Conn.read_stream_msg(mut c: Conn, mut s: TsigStream) -> Msg
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, dns.TsigProvider } fails { std.sys.IoError, ConnError, Error, TsigError } {
-    let p = c.read_packet()?
-    match c.tsig_pin {
-        .Some(pin) => provide { dns.TsigProvider.Pinned(pin) } { s.verify(p.view_of(),now_seconds())? }
-        .None => s.verify(p.view_of(),now_seconds())?
+    if c.transport == .Tcp {
+        let deadline = c.read_deadline
+        check_deadline(deadline)?
+        let (start, end) = c.read_tcp_frame(deadline)?
+        return verify_stream_slice(c.tsig_pin,mut s,c.rx.view_range(start,end))?
     }
+    let p = c.read_packet()?
+    verify_stream_slice(c.tsig_pin,mut s,p.view_of())?
 }
 
 /// miekg `Conn.WriteMsg`: packs `m` (compressed if `c.compress`, as

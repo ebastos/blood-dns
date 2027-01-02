@@ -113,7 +113,13 @@ pub linear struct Pipeline {
 pub fn Pipeline.new(move conn: Conn, max_outstanding: u64) -> Pipeline needs { std.sys.Net, std.sys.Poll } fails { ConnError } {
     if conn.transport != .Tcp { conn.close_quiet(); fail ConnError.NotTcp }
     let max = std.num.min(std.num.max(max_outstanding,1),PIPELINE_MAX)
-    Pipeline { conn, max, pending: [], slots: [], wake: .None, retired: [], buf: std.bytes.Bytes.new(), due: std.VecDeque.new(), closed: false, tickets: 0 }
+    let buf = std.bytes.Bytes.new()
+    if conn.rx_pos < conn.rx.len() {
+        buf.push_bytes(conn.rx.view_range(conn.rx_pos,conn.rx.len()))
+        conn.rx.clear()
+        conn.rx_pos = 0
+    }
+    Pipeline { conn, max, pending: [], slots: [], wake: .None, retired: [], buf, due: std.VecDeque.new(), closed: false, tickets: 0 }
 }
 
 /// The queries sent and not yet given an outcome by `next`.

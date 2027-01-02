@@ -7,16 +7,33 @@ namespace dns
 // signing wait for constant-time primitives in std: their algorithms give
 // `.UnsupportedSigning` where miekg would sign, generate or read a key.
 
-/// A DNSSEC private key: an Ed25519 seed (RFC 8032 section 5.1.5), the one
-/// algorithm Blood signs with. The seed is a `std.crypto.Secret`, so a key
-/// is linear: it is used exactly once, by `wipe`, which zeroes the seed.
-pub linear struct PrivateKey { seed: std.crypto.Secret<[u8; 32]> }
+/// A DNSSEC private key: an Ed25519 seed (RFC 8032 section 5.1.5) and its
+/// pre-expanded RFC 8032 scalar, nonce prefix and public key, the one
+/// algorithm Blood signs with. All secret material lives in `std.crypto.Secret`,
+/// so a key is linear: it is used exactly once, by `wipe`, which zeroes both
+/// the seed and the expanded key.
+pub linear struct PrivateKey {
+    seed: std.crypto.Secret<[u8; 32]>,
+    expanded: std.crypto.Secret<[u8; 64]>,
+    pub_key: [u8; 32],
+}
+
+priv fn PrivateKey.from_secret(move secret: std.crypto.Secret<[u8; 32]>) -> PrivateKey {
+    let raw: [u8; 64] = [0u8; 64]
+    let pub_key = ed25519_expand_seed(secret.expose_bytes(),mut raw)
+    let expanded = std.crypto.Secret.from_mut(mut raw)
+    PrivateKey { seed: secret, expanded, pub_key }
+}
+
+priv fn PrivateKey.sign_bytes(p: PrivateKey, message: [u8]) -> [u8; 64] {
+    ed25519_sign_expanded(p.expanded.expose_bytes(),p.pub_key,message)
+}
 
 /// The Ed25519 key of the 32-octet seed `seed`, as Go's
 /// `ed25519.NewKeyFromSeed` makes it. The caller's `seed` is moved into
 /// the key and zeroed.
 pub fn PrivateKey.from_seed(mut seed: [u8; 32]) -> PrivateKey {
-    PrivateKey { seed: std.crypto.Secret.from_mut(mut seed) }
+    PrivateKey.from_secret(std.crypto.Secret.from_mut(mut seed))
 }
 
 /// Warning: the seed, the secret itself, as a view of the key's own
@@ -26,14 +43,13 @@ pub fn PrivateKey.expose_seed(p: PrivateKey) -> [u8] from { p } { p.seed.expose_
 
 /// The public key as a DNSKEY holds it (RFC 8080 section 3): 32 octets.
 pub fn PrivateKey.public_key(p: PrivateKey) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new()
-    for b in p.seed.ed25519_public() { out.push(b) }
-    out
+    p.pub_key[0..32].to_vec()
 }
 
-/// Ends the key, zeroing its seed.
+/// Ends the key, zeroing its seed and expanded secret material.
 pub fn PrivateKey.wipe(move p: PrivateKey) {
-    let PrivateKey { seed } = p
+    let PrivateKey { seed, expanded, .. } = p
+    expanded.wipe()
     seed.wipe()
 }
 
@@ -70,14 +86,22 @@ pub fn RR.sign(mut sig: RR, key: PrivateKey, rrset: Vec<RR>) fails { DnssecError
     // Go's uint8 conversion and decrement wrap.
     s.labels = (count_label(rrset[0].name) & 0xff).to_u8()
     if rrset[0].name.starts_with("*") { s.labels = s.labels.wrapping_sub(1) }
-    sig.data = .Rrsig(s.clone())
     let data = sig_wire(s)?
-    data.push_bytes(canonical_rrset(rrset,s.orig_ttl,s.labels)?.view_of())
-    if unsupported_signing(s.algorithm) { fail DnssecError.UnsupportedSigning }
-    if s.algorithm != ED25519 { fail DnssecError.Alg }
-    let signature: Vec<u8> = Vec.new()
-    for b in key.seed.ed25519_sign_bytes(data.view_of()) { signature.push(b) }
-    s.signature = signature
+    let ok = try append_canonical_rrset(mut data,rrset.view_of(),s.orig_ttl,s.labels)
+    if ok is .Err(e) {
+        sig.data = .Rrsig(s)
+        fail e
+    }
+    if unsupported_signing(s.algorithm) {
+        sig.data = .Rrsig(s)
+        fail DnssecError.UnsupportedSigning
+    }
+    if s.algorithm != ED25519 {
+        sig.data = .Rrsig(s)
+        fail DnssecError.Alg
+    }
+    let raw_sig = key.sign_bytes(data.view_of())
+    s.signature = raw_sig[0..64].to_vec()
     sig.data = .Rrsig(s)
 }
 
@@ -108,7 +132,7 @@ pub fn Dnskey.generate(mut k: Dnskey, bits: u64) -> PrivateKey needs { std.sys.R
         .Ok(_) => {}
         .Err(e) => fail e
     }
-    let p = PrivateKey { seed: std.crypto.Secret.ed25519_keygen()? }
+    let p = PrivateKey.from_secret(std.crypto.Secret.ed25519_keygen()?)
     k.public_key = p.public_key()
     p
 }
@@ -172,7 +196,7 @@ pub fn Dnskey.read_private_key(k: Dnskey, text: [u8], file: str) -> PrivateKey f
     defer seed.wipe_in_place()
     if seed.len() != 32 { fail DnssecError.PrivKey }
     let secret = std.crypto.Secret.init_with([0u8; 32],{ mut s => for i in 0..32 { s[i] = seed[i] } })
-    PrivateKey { seed: secret }
+    PrivateKey.from_secret(secret)
 }
 
 // Zeroes every key and value of `m`.

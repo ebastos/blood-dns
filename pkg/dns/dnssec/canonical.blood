@@ -177,29 +177,129 @@ priv fn compare_from(a: [u8], i: u64, b: [u8], j: u64) -> Ordering {
     if x < a.len() { .Greater } else if y < b.len() { .Less } else { .Equal }
 }
 
-/// The signed data of an RRset (RFC 4034 section 3.1.8.1) without the
-/// RRSIG RDATA in front, as miekg's rawSignatureData builds it: each record
-/// with TTL `orig_ttl`, an owner of more than `labels` labels replaced by
-/// the wildcard `*.` and its last `labels` labels (section 6.2 item 4),
-/// in canonical form (`RR.canonical`), packed uncompressed; then sorted by
-/// RDATA as unsigned octet strings (section 6.3) with a stable sort,
-/// dropping a record equal to the one before it, and concatenated. miekg
-/// sorts with Go's unstable sort.Sort, so records whose RDATA are equal
-/// but whose wire differs (not one RRset) may come in another order there
-/// once there are more than 12. Fails where a record does not pack.
-pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fails { Error } {
-    let wires: Vec<CanonicalWire> = Vec.with_capacity(rrset.len())
+priv fn compare_slice(buf: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> Ordering {
+    let x = a_start
+    let y = b_start
+    while x < a_end && y < b_end {
+        if buf[x] != buf[y] { return if buf[x] < buf[y] { .Less } else { .Greater } }
+        x += 1
+        y += 1
+    }
+    if x < a_end { .Greater } else if y < b_end { .Less } else { .Equal }
+}
+
+priv fn bytes_eq_slice(buf: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end - a_start != b_end - b_start { return false }
+    let n = a_end - a_start
+    for i in 0..n {
+        if buf[a_start + i] != buf[b_start + i] { return false }
+    }
+    true
+}
+
+// Whether `d` contains no RFC 4034 section 6.2 RDATA domain names that need
+// lowercasing, so `put_data` can encode `d` directly without cloning `RR`.
+priv fn rdata_needs_canonical(d: Data) -> bool {
+    match d {
+        .Ns { .. } | .Md { .. } | .Mf { .. } | .Cname { .. } | .Soa { .. } |
+        .Mb { .. } | .Mg { .. } | .Mr { .. } | .Ptr { .. } | .Minfo { .. } |
+        .Mx { .. } | .Rp { .. } | .Afsdb { .. } | .Rt { .. } | .Sig { .. } |
+        .Px { .. } | .Naptr { .. } | .Kx { .. } | .Srv { .. } | .Dname { .. } => true
+        _ => false
+    }
+}
+
+// Fast-path write of canonical owner name into `out` without allocating when
+// `name` is already a lowercase FQDN and within `label_cap` labels.
+priv fn write_canonical_owner(mut out: std.bytes.Bytes, name: str, label_cap: u64) fails { Error } {
+    if count_label(name) > label_cap {
+        let parts = split_domain_name(name)
+        let first = parts.len() - label_cap
+        let tail = ""
+        for i in first..parts.len() { tail = if i == first { parts[i].clone() } else { "$tail.${parts[i]}" } }
+        write_name_plain(mut out,canonical_name("*.$tail."))?
+        return
+    }
+    let sb: [u8] = name
+    let has_upper = for c in sb { if c >= 'A' && c <= 'Z' { break true } } else { false }
+    if !has_upper && is_fqdn(name) {
+        write_name_plain(mut out,name)?
+    } else {
+        write_name_plain(mut out,canonical_name(name))?
+    }
+}
+
+// Append canonical RRset wire bytes directly onto `out`. For small RRsets
+// (<= 16 records, the overwhelming common case) packs all records into one
+// temporary buffer with zero per-RR heap allocations and insertion-sorts in place.
+priv fn append_canonical_rrset(mut out: std.bytes.Bytes, rrset: [RR], orig_ttl: u32, labels: u8) fails { Error } {
+    let n = rrset.len()
+    if n == 0 { return }
     let label_cap = labels.to_u64()
-    for rr in rrset {
+    if n <= 16 {
+        let e = encoder_new(n * 48,false)
+        let starts: [u64; 16] = [0u64; 16]
+        let ends: [u64; 16] = [0u64; 16]
+        let rdatas: [u64; 16] = [0u64; 16]
+        for i in 0..n {
+            let rr = rrset[i]
+            let rec_start = e.buf.len()
+            write_canonical_owner(mut e.buf,rr.name,label_cap)?
+            let rdata = e.buf.len() + 10
+            e.buf.push_u16_be(rr.rtype())
+            e.buf.push_u16_be(rr.class)
+            e.buf.push_u32_be(orig_ttl)
+            let len_at = e.buf.len()
+            e.buf.push_u16_be(0)
+            if rdata_needs_canonical(rr.data) {
+                let c = rr.canonical()
+                put_data(mut e,c.data)?
+            } else {
+                put_data(mut e,rr.data)?
+            }
+            let size = checked16(e.buf.len() - len_at - 2)?
+            e.buf.put_u16_be(len_at,size)
+            starts[i] = rec_start
+            ends[i] = e.buf.len()
+            rdatas[i] = rdata
+        }
+        let buf = e.buf.view_of()
+        let order: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        // Stable insertion sort by RDATA octets.
+        for i in 1..n {
+            let key = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                if compare_slice(buf,rdatas[prev],ends[prev],rdatas[key],ends[key]) == .Greater {
+                    order[j] = prev
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+        }
+        for i in 0..n {
+            let idx = order[i]
+            if i > 0 {
+                let prev = order[i - 1]
+                if bytes_eq_slice(buf,starts[idx],ends[idx],starts[prev],ends[prev]) { continue }
+            }
+            out.push_bytes(buf[starts[idx]..ends[idx]])
+        }
+        return
+    }
+    let wires: Vec<CanonicalWire> = Vec.with_capacity(n)
+    for i in 0..n {
+        let rr = rrset[i]
         let c = rr.canonical()
         c.ttl = orig_ttl
         if count_label(rr.name) > label_cap {
             let parts = split_domain_name(rr.name)
-            // miekg joins the kept labels with dots, so 0 labels give
-            // `*..`, which does not pack.
             let first = parts.len() - label_cap
             let tail = ""
-            for i in first..parts.len() { tail = if i == first { parts[i].clone() } else { "$tail.${parts[i]}" } }
+            for j in first..parts.len() { tail = if j == first { parts[j].clone() } else { "$tail.${parts[j]}" } }
             c.name = canonical_name("*.$tail.")
         }
         let e = encoder_new(64,false)
@@ -216,10 +316,24 @@ pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fai
         wires.push(CanonicalWire { bytes: std.bytes.Bytes.into_vec(move e.buf), rdata })
     }
     wires.sort_by({ a, b => compare_from(a.bytes.view_of(),a.rdata,b.bytes.view_of(),b.rdata) })
-    let out = std.bytes.Bytes.with_capacity(wires.len() * 64)
     for i in 0..wires.len() {
         if i > 0 && wires[i].bytes == wires[i-1].bytes { continue }
         out.push_bytes(wires[i].bytes.view_of())
     }
+}
+
+/// The signed data of an RRset (RFC 4034 section 3.1.8.1) without the
+/// RRSIG RDATA in front, as miekg's rawSignatureData builds it: each record
+/// with TTL `orig_ttl`, an owner of more than `labels` labels replaced by
+/// the wildcard `*.` and its last `labels` labels (section 6.2 item 4),
+/// in canonical form (`RR.canonical`), packed uncompressed; then sorted by
+/// RDATA as unsigned octet strings (section 6.3) with a stable sort,
+/// dropping a record equal to the one before it, and concatenated. miekg
+/// sorts with Go's unstable sort.Sort, so records whose RDATA are equal
+/// but whose wire differs (not one RRset) may come in another order there
+/// once there are more than 12. Fails where a record does not pack.
+pub fn canonical_rrset(rrset: Vec<RR>, orig_ttl: u32, labels: u8) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(rrset.len() * 64)
+    append_canonical_rrset(mut out,rrset.view_of(),orig_ttl,labels)?
     std.bytes.Bytes.into_vec(move out)
 }

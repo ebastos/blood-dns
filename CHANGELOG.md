@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.5.1 (2027-01-02)
+
+Pure-Blood performance release across wire decoding, RSA-2048
+verification, constant-time Ed25519 signing, and TCP framing, plus a
+full feature and benchmark comparison against Rust's Hickory DNS v0.26.4.
+The public DNS API, capability lists and dependencies are unchanged.
+
+- **Wire decoding & domain names (`pkg/dns/wire/names.blood`, `decode.blood`)**:
+  decode plain domain names up to 32 bytes in a stack buffer using a
+  256-byte plain-label lookup table and `std.bytes.to_str_ascii` (inline
+  SSO strings, zero heap allocations); pre-validate wire length and
+  pointer bounds in `@cold read_name_medium` before allocating so
+  overlong and malformed names fail with zero heap traffic
+  (`reject/overlong_name` `232 → 14 ns`, `unpack_domain_plain`
+  `24 → 9 ns`, `core/unpack` `671 → 357 ns`). Pre-allocate decoded
+  record sections bounded by `(remaining bytes) / 11`, fast-path `A`
+  and `AAAA` in `parse_rr`, and avoid cloning `question` in `unpack`.
+- **RSA-2048 verification (`pkg/dns/crypto/rsa.blood`)**: replace
+  32-limb schoolbook multiplication, squaring and Montgomery REDC with
+  3-level Karatsuba (`32 → 16 → 8 → 4`, reusing `p256_mul_wide` and
+  `p256_sqr_wide`) and a 2-step 16-limb Hensel-lifted block Montgomery
+  reduction (`verify_rsa_2048` `13.8 → 9.5 µs`).
+- **Constant-time Ed25519 signing (`pkg/dns/crypto/ed25519.blood`,
+  `pkg/dns/dnssec/sign.blood`, `canonical.blood`, `sig0.blood`,
+  `verify.blood`)**: add a portable constant-time 4-limb radix-$2^{64}$
+  $\mathbb{F}_{2^{255}-19}$ signer using a branchless 5-bit signed comb
+  (`26 × 16` affine Niels points), Wuille half-integer `zeta` 10×62
+  Bernstein-Yang `safegcd` inversion, cached expanded key material in
+  `PrivateKey` (wiped via `std.crypto.Secret`), and single-buffer
+  canonical RRset serialization (`sign_ed25519` `9.3 → 5.0 µs`). Add
+  unit tests in `pkg/dns/crypto/ed25519_tests.blood`.
+- **TCP transport & zone transfers (`pkg/net/conn.blood`,
+  `pipeline.blood`)**: open `Conn`'s `Poller` lazily on first wait,
+  frame TCP writes with zero-copy `send_vectored2`, reuse a
+  cursor-indexed TCP read buffer (`rx` / `rx_pos`) so `read_msg` and
+  `read_stream_msg` unpack directly by slice view without per-message
+  copies (draining any unread bytes into `Pipeline.new`), and skip
+  `Clock.wall()` on unsigned stream messages (`100k` signed TLS AXFR
+  `11.86 → 8.48 ms`, `100k` TCP AXFR `6.58 → 6.31 ms` and `83 → 41 ms`
+  client CPU).
+- **Benchmarks & comparison (`docs/BENCHMARKS.md`,
+  `docs/HICKORY_COMPARISON.md`)**: refresh the 280-row `miekg/dns`
+  baseline for `v0.5.1` and add a feature audit and comparative
+  benchmark report against Rust Hickory DNS v0.26.4 (`aws-lc-rs` and
+  `ring`), where 100% pure portable Blood leads across all 43
+  microbenchmarks, all 24 DoT server metrics, and all 12 AXFR workloads.
+- **Maintainability (`urubu-baseline.json`)**: refresh the Urubu
+  baseline for the new fixed-width crypto kernels and hot-path codecs.
+
 ## 0.5.0 (2027-01-01)
 
 Standalone wire codecs, opt-in private records, DANE certificate

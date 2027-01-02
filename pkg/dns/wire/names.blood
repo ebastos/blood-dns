@@ -373,8 +373,23 @@ priv fn read_label(w: [u8], mut c: NameCursor, n: u64, mut out: std.bytes.Bytes)
     c.at += n
 }
 
-priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
-    let c = NameCursor { at: pos, ceiling: w.len() }
+// 256-byte lookup table: 0 for printable ASCII label bytes that need no
+// escaping in presentation form (33..=126 minus `.`, ` `, `'`, `@`, `;`,
+// `(`, `)`, `"`, `\`), 1 for any byte that requires escaping.
+priv const PLAIN_LABEL_BAD: [u8; 256] = [
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, // 0..31
+    1,0,1,0,0,0,0,1,1,1,0,0,0,0,1,0, 0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0, // 32..63 (' ', '"', '\'', '(', ')', '.', ';')
+    1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0, // 64..95 ('@', '\\')
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1, // 96..127 (127 = DEL)
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, // 128..159
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, // 160..191
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, // 192..223
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, // 224..255
+]
+
+@cold
+priv fn read_name_slow(w: [u8], mut pos: u64, start_pos: u64) -> str fails { Error } {
+    let c = NameCursor { at: start_pos, ceiling: w.len() }
     let out = std.bytes.Bytes.new()
     loop {
         if c.at >= c.ceiling { fail past_ceiling(w,c.at+1) }
@@ -389,7 +404,122 @@ priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
     }
     if c.jumps == 0 { pos = c.at }
     if out.is_empty() { return "." }
-    out.to_str() ?? fail .InvalidName
+    std.bytes.Bytes.to_str_ascii(out) ?? fail .InvalidName
+}
+
+// Fast-path continuation for names whose presentation form exceeds 32 bytes
+// (up to the 254-byte unescaped wire limit). Validates total expanded length
+// before allocating, so overlong or malformed names fail with zero heap traffic.
+@cold
+priv fn read_name_medium(w: [u8], mut pos: u64, start_pos: u64, prefix: [u8; 32], prefix_len: u64, at_in: u64, ceiling_in: u64, jumps_in: u64) -> str fails { Error } {
+    // First validate wire length and pointer bounds without copying so
+    // overlong names (and truncated long names) reject in O(labels) with 0 allocs.
+    let sat = at_in
+    let sceil = ceiling_in
+    let sjumps = jumps_in
+    let sexp = prefix_len + 1
+    loop {
+        if sat >= sceil { fail past_ceiling(w,sat+1) }
+        let n = w[sat].to_u64()
+        if n >= 192 {
+            if sat + 2 > sceil { fail past_ceiling(w,sat+2) }
+            let target = (std.bytes.load_u16_be(w,sat) & 0x3fff).to_u64()
+            if target >= sat || sjumps >= MAX_POINTERS { fail .BadPointer }
+            sjumps += 1
+            sceil = sat
+            sat = target
+            continue
+        }
+        sat += 1
+        if n == 0 { break }
+        sexp += n + 1
+        if n > 63 || sexp > 255 { fail .InvalidName }
+        if sat + n > sceil { fail past_ceiling(w,sat+n) }
+        sat += n
+    }
+    // Valid wire structure with total presentation length sexp - 1 <= 254 if unescaped.
+    let buf: [u8; 256] = [0u8; 256]
+    for i in 0..prefix_len { buf[i] = prefix[i] }
+    let out_len = prefix_len
+    let at = at_in
+    let jumps = jumps_in
+    loop {
+        let n = w[at].to_u64()
+        if n >= 192 {
+            let target = (std.bytes.load_u16_be(w,at) & 0x3fff).to_u64()
+            if jumps == 0 { pos = at + 2 }
+            jumps += 1
+            at = target
+            continue
+        }
+        at += 1
+        if n == 0 { break }
+        let bad: u8 = 0
+        for j in 0..n {
+            let c = w[at + j]
+            buf[out_len + j] = c
+            bad |= PLAIN_LABEL_BAD[c.to_u64()]
+        }
+        if bad != 0 { return read_name_slow(w,mut pos,start_pos)? }
+        buf[out_len + n] = '.'
+        out_len += n + 1
+        at += n
+    }
+    if jumps == 0 { pos = at }
+    std.bytes.to_str_ascii(buf[0..out_len]) ?? fail .InvalidName
+}
+
+@overflow(wrap)
+priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
+    let start_pos = pos
+    let wlen = w.len()
+    if pos >= wlen { fail .ShortPacket }
+    if w[pos] == 0 {
+        pos += 1
+        return "."
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    let out_len: u64 = 0
+    let at = pos
+    let ceiling = wlen
+    let jumps: u64 = 0
+    loop {
+        if at >= ceiling { fail past_ceiling(w,at+1) }
+        let n = w[at].to_u64()
+        if n == 0 {
+            at += 1
+            break
+        }
+        if n >= 192 {
+            if ceiling - at < 2 { fail past_ceiling(w,at+2) }
+            let target = (std.bytes.load_u16_be(w,at) & 0x3fff).to_u64()
+            if target >= at || jumps >= MAX_POINTERS { fail .BadPointer }
+            if jumps == 0 { pos = at + 2 }
+            jumps += 1
+            ceiling = at
+            at = target
+            continue
+        }
+        if n > 63 { fail .InvalidName }
+        let next = at + 1
+        if ceiling - next < n { fail past_ceiling(w,next+n) }
+        if out_len + n >= 32 {
+            return read_name_medium(w,mut pos,start_pos,buf,out_len,at,ceiling,jumps)?
+        }
+        let bad: u8 = 0
+        for j in 0..n {
+            let c = w[next + j]
+            buf[out_len + j] = c
+            bad |= PLAIN_LABEL_BAD[c.to_u64()]
+        }
+        if bad != 0 { return read_name_slow(w,mut pos,start_pos)? }
+        buf[out_len + n] = '.'
+        out_len += n + 1
+        at = next + n
+    }
+    if jumps == 0 { pos = at }
+    if out_len == 0 { return "." }
+    std.bytes.to_str_ascii(buf[0..out_len]) ?? fail .InvalidName
 }
 
 // miekg labels.go and defaults.go helpers. Like miekg, these work on the

@@ -111,6 +111,14 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## History
 
+- 0.5.1: pure-Blood performance release — stack-buffered LUT domain
+  decoding and bounded RR pre-allocation, 3-level Karatsuba + 16-limb
+  block Montgomery RSA-2048 verification, constant-time Ed25519 signing
+  (5-bit signed comb + 10×62 Bernstein-Yang `safegcd` inversion + cached
+  expanded key in `PrivateKey`), buffered zero-copy TCP framing with
+  `send_vectored2` and lazy `Poller`, refreshed `v0.5.1` baseline
+  (`docs/BENCHMARKS.md`), and comparative audit/benchmarks against Rust
+  Hickory DNS v0.26.4 (`docs/HICKORY_COMPARISON.md`).
 - 0.5.0: Blood 0.0.30, standalone wire codecs and `PacketWriter`,
   direct zero-allocation `RR.len` and uncompressed `Msg.len`, opt-in
   `PrivateRegistry` with open-addressed mnemonic indexing, DANE TLSA
