@@ -1,0 +1,265 @@
+namespace dns
+
+// RFC 9953: DNS over CoAP (DoC) wire codec and `dns_response_min_cache_ttl`.
+
+/// RFC 9953 §8.1 CoAP Content-Format ID for `application/dns-message`.
+pub const DOC_CONTENT_FORMAT_DNS_MESSAGE: u16 = 553
+/// Default CoAPS port (RFC 7252 / RFC 9953).
+pub const DOC_DEFAULT_COAPS_PORT: u16 = 5684
+
+/// CoAP method/response codes used by RFC 9953 DNS over CoAP (`(class << 5) | detail`).
+pub const COAP_CODE_GET: u8 = 0x01
+pub const COAP_CODE_POST: u8 = 0x02
+pub const COAP_CODE_FETCH: u8 = 0x05
+pub const COAP_CODE_CONTENT: u8 = 0x45
+pub const COAP_CODE_BAD_REQUEST: u8 = 0x80
+pub const COAP_CODE_UNSUPPORTED_CONTENT_FORMAT: u8 = 0x8f
+
+/// Minimal RFC 7252 / RFC 9953 CoAP message carrying DNS over CoAP options and payload.
+@derive(Eq, Show)
+pub struct DocCoapMessage {
+    pub msg_type: u8,
+    pub code: u8,
+    pub message_id: u16,
+    pub token: Vec<u8>,
+    pub uri_path: Vec<str>,
+    pub content_format: Option<u16>,
+    pub uri_query: Vec<str>,
+    pub max_age: Option<u32>,
+    pub accept: Option<u16>,
+    pub payload: Vec<u8>,
+}
+
+priv fn push_coap_opt_nibble_ext(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 269 { out.push_u16_be((v - 269).to_u16()) }
+    else if v >= 13 { out.push_byte((v - 13).to_u8()) }
+}
+
+priv fn coap_nibble(v: u64) -> u8 {
+    if v >= 269 { 14 } else if v >= 13 { 13 } else { v.to_u8() }
+}
+
+priv fn push_coap_option(mut out: std.bytes.Bytes, prev_num: u16, opt_num: u16, val: [u8]) -> u16 {
+    let delta = (opt_num - prev_num).to_u64()
+    let vlen = val.len()
+    out.push_byte((coap_nibble(delta) << 4) | coap_nibble(vlen))
+    push_coap_opt_nibble_ext(mut out,delta)
+    push_coap_opt_nibble_ext(mut out,vlen)
+    out.push_bytes(val)
+    opt_num
+}
+
+priv fn coap_uint_bytes(v: u32) -> Vec<u8> {
+    if v == 0 { return [] }
+    if v <= 0xff { return [v.to_u8()] }
+    if v <= 0xffff { return [(v >> 8).to_u8(), (v & 0xff).to_u8()] }
+    if v <= 0xffffff { return [(v >> 16).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()] }
+    [(v >> 24).to_u8(), ((v >> 16) & 0xff).to_u8(), ((v >> 8) & 0xff).to_u8(), (v & 0xff).to_u8()]
+}
+
+priv fn push_doc_coap_options(mut out: std.bytes.Bytes, m: DocCoapMessage) {
+    let prev: u16 = 0
+    for seg in m.uri_path {
+        let sb: [u8] = seg
+        prev = push_coap_option(mut out,prev,11,sb)
+    }
+    if m.content_format is .Some(cf) {
+        prev = push_coap_option(mut out,prev,12,coap_uint_bytes(cf.to_u32()).view_of())
+    }
+    if m.max_age is .Some(ma) {
+        prev = push_coap_option(mut out,prev,14,coap_uint_bytes(ma).view_of())
+    }
+    for q in m.uri_query {
+        let qb: [u8] = q
+        prev = push_coap_option(mut out,prev,15,qb)
+    }
+    if m.accept is .Some(ac) {
+        let _ = push_coap_option(mut out,prev,17,coap_uint_bytes(ac.to_u32()).view_of())
+    }
+}
+
+/// Serialize a [[DocCoapMessage]] into RFC 7252 CoAP wire format (options sorted by option number:
+/// 11 `Uri-Path`, 12 `Content-Format`, 14 `Max-Age`, 15 `Uri-Query`, 17 `Accept`).
+pub fn pack_doc_coap(m: DocCoapMessage) -> Vec<u8> fails { Error } {
+    if m.token.len() > 8 || m.msg_type > 3 { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(16 + m.payload.len())
+    out.push_byte((1u8 << 6) | (m.msg_type << 4) | m.token.len().to_u8())
+    out.push_byte(m.code)
+    out.push_u16_be(m.message_id)
+    out.push_bytes(m.token.view_of())
+    push_doc_coap_options(mut out,m)
+    if !m.payload.is_empty() {
+        out.push_byte(0xff)
+        out.push_bytes(m.payload.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_coap_ext(wire: [u8], pos: u64, nib: u8) -> (u64, u64) fails { Error } {
+    if nib < 13 { return (nib.to_u64(), pos) }
+    if nib == 13 {
+        if pos + 1 > wire.len() { fail .ShortPacket }
+        return (13 + wire[pos].to_u64(), pos + 1)
+    }
+    if nib == 14 {
+        if pos + 2 > wire.len() { fail .ShortPacket }
+        let v = ((wire[pos].to_u16() << 8) | wire[pos + 1].to_u16()).to_u64()
+        return (269 + v, pos + 2)
+    }
+    fail .InvalidMessage
+}
+
+priv fn decode_coap_uint(val: [u8]) -> u32 fails { Error } {
+    if val.len() > 4 { fail .TooLarge }
+    let acc: u32 = 0
+    for b in val { acc = (acc << 8) | b.to_u32() }
+    acc
+}
+
+priv fn apply_coap_option(mut m: DocCoapMessage, opt_num: u64, val: [u8]) fails { Error } {
+    if opt_num == 11 {
+        let s = std.text.from_utf8_slice(val) catch { _ => fail .InvalidMessage }
+        m.uri_path.push(s)
+    } else if opt_num == 12 {
+        m.content_format = .Some(decode_coap_uint(val)?.to_u16())
+    } else if opt_num == 14 {
+        m.max_age = .Some(decode_coap_uint(val)?)
+    } else if opt_num == 15 {
+        let s = std.text.from_utf8_slice(val) catch { _ => fail .InvalidMessage }
+        m.uri_query.push(s)
+    } else if opt_num == 17 {
+        m.accept = .Some(decode_coap_uint(val)?.to_u16())
+    }
+}
+
+priv fn parse_doc_coap_options_and_payload(mut m: DocCoapMessage, wire: [u8], start_pos: u64) fails { Error } {
+    let pos = start_pos
+    let cur_opt: u64 = 0
+    while pos < wire.len() {
+        let b = wire[pos]
+        pos += 1
+        if b == 0xff {
+            if pos >= wire.len() { fail .InvalidMessage }
+            m.payload = wire[pos..wire.len()].to_vec()
+            return
+        }
+        let (delta, p1) = read_coap_ext(wire,pos,(b >> 4) & 0x0f)?
+        let (vlen, p2) = read_coap_ext(wire,p1,b & 0x0f)?
+        if p2 + vlen > wire.len() { fail .ShortPacket }
+        cur_opt += delta
+        apply_coap_option(mut m,cur_opt,wire[p2..(p2 + vlen)])?
+        pos = p2 + vlen
+    }
+}
+
+/// Parse an RFC 7252 / RFC 9953 CoAP message from wire bytes.
+pub fn unpack_doc_coap(wire: [u8]) -> DocCoapMessage fails { Error } {
+    if wire.len() < 4 { fail .ShortPacket }
+    if ((wire[0] >> 6) & 0x03) != 1 { fail .InvalidMessage }
+    let tkl = (wire[0] & 0x0f).to_u64()
+    if tkl > 8 || 4 + tkl > wire.len() { fail .ShortPacket }
+    let m = DocCoapMessage {
+        msg_type: (wire[0] >> 4) & 0x03,
+        code: wire[1],
+        message_id: (wire[2].to_u16() << 8) | wire[3].to_u16(),
+        token: wire[4..(4 + tkl)].to_vec(),
+        uri_path: [],
+        content_format: .None,
+        uri_query: [],
+        max_age: .None,
+        accept: .None,
+        payload: [],
+    }
+    parse_doc_coap_options_and_payload(mut m,wire,4 + tkl)?
+    m
+}
+
+priv fn split_docpath_segments(docpath: str) -> Vec<str> {
+    let b_cut = docpath.find("{") ?? docpath.len()
+    let base = docpath[0..b_cut].clone()
+    let q_cut = base.find("?") ?? base.len()
+    let path_only = base[0..q_cut].clone()
+    let out: Vec<str> = []
+    for seg in path_only.split("/") {
+        if !seg.is_empty() { out.push(seg.clone()) }
+    }
+    out
+}
+
+/// Build an RFC 9953 §4.1 Confirmable CoAP `FETCH` (`0.05`) DoC request carrying
+/// `msg` (`OPCODE == 0`, `ID` zeroed) as `Content-Format: 553` (`application/dns-message`).
+pub fn pack_doc_fetch_query(msg: Msg, docpath: str, token: [u8], coap_mid: u16) -> Vec<u8> fails { Error } {
+    if msg.opcode() != QUERY { fail .InvalidMessage }
+    let clean = msg.clone()
+    clean.id = 0
+    let dns_wire = clean.pack()?
+    let coap = DocCoapMessage {
+        msg_type: 0,
+        code: COAP_CODE_FETCH,
+        message_id: coap_mid,
+        token: token.to_vec(),
+        uri_path: split_docpath_segments(docpath),
+        content_format: .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE),
+        uri_query: [],
+        max_age: .None,
+        accept: .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE),
+        payload: dns_wire,
+    }
+    pack_doc_coap(coap)?
+}
+
+priv fn min_answer_rr_ttl(rrs: [RR]) -> Option<u32> {
+    let best: Option<u32> = .None
+    for rr in rrs {
+        if rr.rtype() != OPT && rr.rtype() != TSIG {
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, rr.ttl))
+                .None => .Some(rr.ttl)
+            }
+        }
+    }
+    best
+}
+
+priv fn min_authority_soa_ttl(rrs: [RR]) -> Option<u32> {
+    let best: Option<u32> = .None
+    for rr in rrs {
+        if rr.data is .Soa(soa) {
+            let neg = std.num.min(rr.ttl, soa.minimum)
+            best = match best {
+                .Some(cur) => .Some(std.num.min(cur, neg))
+                .None => .Some(neg)
+            }
+        }
+    }
+    best
+}
+
+/// Compute the minimum cacheable TTL of a DNS response for HTTP `Cache-Control: max-age`
+/// (RFC 8484 §5.1) and CoAP `Max-Age` (RFC 9953 §4.2).
+pub fn dns_response_min_cache_ttl(reply: Msg) -> u32 {
+    if min_answer_rr_ttl(reply.answer.view_of()) is .Some(t) { return clamp_ttl_rfc2181(t) }
+    if min_authority_soa_ttl(reply.authority.view_of()) is .Some(t) { return clamp_ttl_rfc2181(t) }
+    0
+}
+
+/// Build an RFC 9953 §4.2 CoAP `2.05 Content` ACK response carrying `reply` (`ID = 0`)
+/// and setting CoAP `Max-Age` to `dns_response_min_cache_ttl(reply)`.
+pub fn pack_doc_response(reply: Msg, req_token: [u8], coap_mid: u16) -> Vec<u8> fails { Error } {
+    let clean = reply.clone()
+    clean.id = 0
+    let dns_wire = clean.pack()?
+    let coap = DocCoapMessage {
+        msg_type: 2,
+        code: COAP_CODE_CONTENT,
+        message_id: coap_mid,
+        token: req_token.to_vec(),
+        uri_path: [],
+        content_format: .Some(DOC_CONTENT_FORMAT_DNS_MESSAGE),
+        uri_query: [],
+        max_age: .Some(dns_response_min_cache_ttl(clean)),
+        accept: .None,
+        payload: dns_wire,
+    }
+    pack_doc_coap(coap)?
+}

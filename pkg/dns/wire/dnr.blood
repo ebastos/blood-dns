@@ -1,0 +1,117 @@
+namespace dns
+
+// RFC 9463: DHCP and Router Advertisement Options for Encrypted DNS (DNR / DDoD).
+
+/// RFC 9463 §4.1 DHCPv6 `OPTION_V6_DNR` option code.
+pub const DNR_DHCPV6_OPTION_CODE: u16 = 144
+/// RFC 9463 §5.1 DHCPv4 `OPTION_V4_DNR` option code.
+pub const DNR_DHCPV4_OPTION_CODE: u8 = 162
+/// RFC 9463 §6.1 IPv6 Neighbor Discovery RA `DNR` option type.
+pub const DNR_IPV6_RA_OPTION_TYPE: u8 = 40
+
+/// One RFC 9463 Encrypted DNS resolver instance (`Service Priority`, `ADN`, addresses, `SvcParams`).
+@derive(Eq)
+pub struct DnrInstance {
+    pub service_priority: u16,
+    pub adn: str,
+    pub ipv4_addrs: Vec<std.sys.Ipv4Addr>,
+    pub ipv6_addrs: Vec<std.sys.Ipv6Addr>,
+    pub svc_params: Vec<SvcParam>,
+}
+
+priv fn validate_dnr_svc_params(params: [SvcParam]) fails { Error } {
+    for p in params {
+        if p is .Ipv4Hint { .. } || p is .Ipv6Hint { .. } {
+            fail .InvalidRecord
+        }
+    }
+}
+
+priv fn encode_svc_params_block(params: [SvcParam]) -> Vec<u8> fails { Error } {
+    validate_dnr_svc_params(params)?
+    if params.is_empty() { return [] }
+    let e = encoder_new(64,false)
+    put_svc_params(mut e,params.to_vec())?
+    if e.buf.len() > 65535 { fail .TooLarge }
+    std.bytes.Bytes.into_vec(move e.buf)
+}
+
+priv fn decode_svc_params_block(block: [u8]) -> Vec<SvcParam> fails { Error } {
+    if block.is_empty() { return [] }
+    if block.len() > 65535 { fail .TooLarge }
+    let r = Reader { w: block, pos: 0 }
+    let params = parse_svc_params(mut r)?
+    validate_dnr_svc_params(params.view_of())?
+    params
+}
+
+/// Encode an RFC 9463 §4.1 DHCPv6 `OPTION_V6_DNR` payload (2-octet priority + 2-octet ADN length
+/// + uncompressed wire ADN + optional 2-octet IPv6 Addr Length + IPv6 addrs + SvcParams).
+pub fn encode_dnr_v6_option_data(inst: DnrInstance) -> Vec<u8> fails { Error } {
+    let adn_wire = pack_domain_name(canonical_name(inst.adn))?
+    let sp_wire = encode_svc_params_block(inst.svc_params.view_of())?
+    let out = std.bytes.Bytes.with_capacity(8 + adn_wire.len() + inst.ipv6_addrs.len() * 16 + sp_wire.len())
+    out.push_u16_be(inst.service_priority)
+    out.push_u16_be(adn_wire.len().to_u16())
+    out.push_bytes(adn_wire.view_of())
+    if inst.ipv6_addrs.is_empty() && sp_wire.is_empty() {
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if inst.ipv6_addrs.is_empty() { fail .InvalidRecord }
+    out.push_u16_be((inst.ipv6_addrs.len() * 16).to_u16())
+    for ip6 in inst.ipv6_addrs { out.push_bytes(ip6.octets()[..]) }
+    out.push_bytes(sp_wire.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_dnr_ipv6_list(slice: [u8]) -> Vec<std.sys.Ipv6Addr> fails { Error } {
+    if slice.is_empty() || slice.len() % 16 != 0 { fail .InvalidRecord }
+    let out: Vec<std.sys.Ipv6Addr> = []
+    let pos: u64 = 0
+    while pos < slice.len() {
+        let oct: [u8; 16] = [0; 16]
+        for i in 0..16u64 { oct[i] = slice[pos + i] }
+        out.push(std.sys.Ipv6Addr.from_octets(oct))
+        pos += 16
+    }
+    out
+}
+
+priv fn reject_dnr_adn_compression(adn_slice: [u8]) fails { Error } {
+    let scan: u64 = 0
+    while scan < adn_slice.len() {
+        let l = adn_slice[scan]
+        if (l & 0xc0) != 0 { fail .BadPointer }
+        if l == 0 { return }
+        let step = 1 + l.to_u64()
+        if step > adn_slice.len() - scan { fail .InvalidName }
+        scan += step
+    }
+}
+
+priv fn parse_dnr_adn_header(wire: [u8]) -> (u16, str, u64) fails { Error } {
+    if wire.len() < 5 { fail .ShortPacket }
+    let prio = (wire[0].to_u16() << 8) | wire[1].to_u16()
+    let adn_len = ((wire[2].to_u16() << 8) | wire[3].to_u16()).to_u64()
+    if adn_len == 0 || 4 + adn_len > wire.len() { fail .ShortPacket }
+    let adn_slice = wire[4..(4 + adn_len)]
+    reject_dnr_adn_compression(adn_slice)?
+    let (adn, next_off) = unpack_domain_name(adn_slice,0)?
+    if next_off != adn_len { fail .InvalidName }
+    (prio, adn, 4 + adn_len)
+}
+
+/// Decode an RFC 9463 §4.1 DHCPv6 `OPTION_V6_DNR` payload into a [[DnrInstance]].
+pub fn decode_dnr_v6_option_data(wire: [u8]) -> DnrInstance fails { Error } {
+    let (prio, adn, pos) = parse_dnr_adn_header(wire)?
+    if pos == wire.len() {
+        return DnrInstance { service_priority: prio, adn, ipv4_addrs: [], ipv6_addrs: [], svc_params: [] }
+    }
+    if pos + 2 > wire.len() { fail .ShortPacket }
+    let addr_len = ((wire[pos].to_u16() << 8) | wire[pos + 1].to_u16()).to_u64()
+    let addr_start = pos + 2
+    if addr_start + addr_len > wire.len() { fail .InvalidRecord }
+    let ipv6_addrs = parse_dnr_ipv6_list(wire[addr_start..(addr_start + addr_len)])?
+    let svc_params = decode_svc_params_block(wire[(addr_start + addr_len)..wire.len()])?
+    DnrInstance { service_priority: prio, adn, ipv4_addrs: [], ipv6_addrs, svc_params }
+}

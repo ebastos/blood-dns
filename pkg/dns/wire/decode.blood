@@ -191,9 +191,7 @@ priv fn parse_blob(mut r: Reader, code: u16) -> Data fails { Error } {
 }
 
 // miekg unpackDataSVCB: keys strictly increasing, no reserved key.
-priv fn parse_svcb(mut r: Reader) -> Svcb fails { Error } {
-    let priority = r.u16()?
-    let target = r.name()?
+priv fn parse_svc_params(mut r: Reader) -> Vec<SvcParam> fails { Error } {
     let params: Vec<SvcParam> = []
     let prev: Option<u16> = .None
     while !r.done() {
@@ -204,6 +202,13 @@ priv fn parse_svcb(mut r: Reader) -> Svcb fails { Error } {
         if prev is .Some(p) && key <= p { fail .InvalidRecord }
         prev = .Some(key)
     }
+    params
+}
+
+priv fn parse_svcb(mut r: Reader) -> Svcb fails { Error } {
+    let priority = r.u16()?
+    let target = r.name()?
+    let params = parse_svc_params(mut r)?
     Svcb { priority, target, params }
 }
 

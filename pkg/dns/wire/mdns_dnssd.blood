@@ -1,0 +1,119 @@
+namespace dns
+
+// RFC 6762 Multicast DNS (mDNS) & RFC 6763 DNS-Based Service Discovery (DNS-SD) helpers.
+
+/// RFC 6762 §5.1 mDNS UDP/TCP port (`5353`).
+pub const MDNS_PORT: u16 = 5353
+/// RFC 6762 §5.4 / §10.2 high-order `0x8000` class bit (`QU` in Question / `cache-flush` in RR).
+pub const MDNS_CLASS_FLAG: u16 = 0x8000
+
+/// RFC 6762 IPv4 link-local multicast socket address (`224.0.0.251:5353`).
+pub fn mdns_ipv4_socket_addr() -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xe00000fb),MDNS_PORT)
+}
+
+/// RFC 6762 IPv6 link-local multicast socket address (`[ff02::fb]:5353`).
+pub fn mdns_ipv6_socket_addr() -> std.sys.SocketAddr {
+    let oct: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb]
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(oct),MDNS_PORT)
+}
+
+/// Whether `name` lies under the RFC 6762 link-local mDNS `.local.` namespace.
+pub fn is_mdns_local_domain(name: str) -> bool {
+    is_sub_domain("local.",name)
+}
+
+/// Whether an mDNS [[Question]] has the `QU` (unicast-response desired, RFC 6762 §5.4) bit set.
+pub fn mdns_question_wants_unicast(q: Question) -> bool {
+    (q.qclass & MDNS_CLASS_FLAG) != 0
+}
+
+/// Strip the mDNS `QU` bit from `q.qclass` to obtain the underlying DNS class (`IN = 1`).
+pub fn mdns_question_base_class(q: Question) -> u16 {
+    q.qclass & 0x7fff
+}
+
+/// Set or clear the RFC 6762 §5.4 `QU` (unicast-response) bit on `q`.
+pub fn mdns_with_unicast_bit(q: Question, unicast: bool) -> Question {
+    let base = q.qclass & 0x7fff
+    let qc = if unicast { base | MDNS_CLASS_FLAG } else { base }
+    Question { name: q.name.clone(), qtype: q.qtype, qclass: qc }
+}
+
+/// Build and validate an RFC 6763 §4.1 / §7 DNS-SD Service Type domain name
+/// (`_<service>._<tcp|udp>.<domain>`).
+pub fn dnssd_service_type_name(service: str, proto: str, domain: str) -> str fails { Error } {
+    let svc = if service.starts_with("_") { service[1..service.len()].clone() } else { service.clone() }
+    if svc.is_empty() || svc.len() > 15 { fail .InvalidName }
+    let raw_pr = if proto.starts_with("_") { proto[1..proto.len()].clone() } else { proto.clone() }
+    let pr = std.text.ascii_lower_str(raw_pr)
+    if pr != "tcp" && pr != "udp" { fail .InvalidName }
+    let dom = fqdn(domain)
+    "_${svc}._${pr}.${dom}"
+}
+
+/// Build an RFC 6763 §4.1 Service Instance Name (`<Instance>._<service>._<proto>.<domain>`),
+/// escaping dots/backslashes in `instance` as single-label DNS presentation text.
+pub fn dnssd_instance_name(instance: str, service: str, proto: str, domain: str) -> str fails { Error } {
+    if instance.is_empty() || instance.len() > 63 { fail .InvalidName }
+    let svc_type = dnssd_service_type_name(service,proto,domain)?
+    let esc = ""
+    for i in 0..instance.len() {
+        let b = instance.byte(i)
+        if b == '.' || b == '\\' { esc.push("\\") }
+        let ch: [u8; 1] = [b]
+        let s = std.text.from_utf8_slice(ch[..]) catch { _ => fail .InvalidName }
+        esc.push(s)
+    }
+    "${esc}.${svc_type}"
+}
+
+/// RFC 6763 §9 Service Type Enumeration meta-query domain name (`_services._dns-sd._udp.<domain>`).
+pub fn dnssd_service_enum_name(domain: str) -> str {
+    "_services._dns-sd._udp.${fqdn(domain)}"
+}
+
+/// Encode RFC 6763 §6 DNS-SD `TXT` key/value pairs (`(key, .None)` -> boolean flag `"key"`,
+/// `(key, .Some(""))` -> `"key="`, `(key, .Some(v))` -> `"key=v"`).
+pub fn encode_dnssd_txt_pairs(pairs: [(str, Option<str>)]) -> Vec<str> fails { Error } {
+    if pairs.is_empty() { return [""] }
+    let out: Vec<str> = []
+    for (k, v_opt) in pairs {
+        if k.is_empty() || k.contains("=") { fail .InvalidRecord }
+        let entry = match v_opt {
+            .None => k.clone()
+            .Some(v) => "${k}=${v}"
+        }
+        if entry.len() > 255 { fail .TooLarge }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn has_dnssd_key_ci(seen: [(str, Option<str>)], key: str) -> bool {
+    for (k, _) in seen {
+        if std.text.eq_ignore_ascii_case(k,key) { return true }
+    }
+    false
+}
+
+/// Decode RFC 6763 §6 DNS-SD `TXT` character-strings into `(key, Option<value>)` pairs:
+/// ignores empty strings and strings starting with `=`, and keeps only the first
+/// occurrence of any case-insensitively duplicated key per RFC 6763 §6.4.
+pub fn decode_dnssd_txt_pairs(txt_strings: [str]) -> Vec<(str, Option<str>)> {
+    let pairs: Vec<(str, Option<str>)> = []
+    for s in txt_strings {
+        if s.is_empty() || s.starts_with("=") { continue }
+        match (try s.find("=")) {
+            .Ok(eq) => {
+                let k = s[0..eq].clone()
+                let v = s[(eq + 1)..s.len()].clone()
+                if !has_dnssd_key_ci(pairs.view_of(),k) { pairs.push((k, .Some(v))) }
+            }
+            .Err(_) => {
+                if !has_dnssd_key_ci(pairs.view_of(),s) { pairs.push((s.clone(), .None)) }
+            }
+        }
+    }
+    pairs
+}

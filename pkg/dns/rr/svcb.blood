@@ -195,30 +195,32 @@ priv fn svcb_params_sorted(params: Vec<SvcParam>) -> bool {
     true
 }
 
-priv fn put_svcb_unsorted(mut e: Encoder, s: Svcb) fails { Error } {
-    let keys: Vec<u16> = Vec.with_capacity(s.params.len())
-    for p in s.params { keys.push(p.key()) }
+priv fn put_svc_params_unsorted(mut e: Encoder, params: Vec<SvcParam>) fails { Error } {
+    let keys: Vec<u16> = Vec.with_capacity(params.len())
+    for p in params { keys.push(p.key()) }
     sort_u16(mut keys)
     for i in 1..keys.len() { if keys[i] == keys[i-1] { fail .InvalidRecord } }
-    e.buf.push_u16_be(s.priority)
-    write_name(mut e,s.target,.Forbidden)?
     for k in keys {
-        for p in s.params {
+        for p in params {
             if p.key() == k { put_svcb_param(mut e.buf,p)? }
         }
     }
 }
 
-// miekg packDataSVCB: pairs sorted by key, a repeated key is an error.
-priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
-    if !svcb_params_sorted(s.params) {
-        put_svcb_unsorted(mut e,s)?
+priv fn put_svc_params(mut e: Encoder, params: Vec<SvcParam>) fails { Error } {
+    if !svcb_params_sorted(params) {
+        put_svc_params_unsorted(mut e,params)?
         return
     }
+    for p in params { put_svcb_param(mut e.buf,p)? }
+}
+
+// miekg packDataSVCB: pairs sorted by key, a repeated key is an error.
+priv fn put_svcb(mut e: Encoder, s: Svcb) fails { Error } {
     e.buf.push_u16_be(s.priority)
     // miekg packs the target uncompressed.
     write_name(mut e,s.target,.Forbidden)?
-    for p in s.params { put_svcb_param(mut e.buf,p)? }
+    put_svc_params(mut e,s.params)?
 }
 
 @inline(always) @overflow(wrap)

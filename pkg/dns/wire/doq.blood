@@ -1,0 +1,93 @@
+namespace dns
+
+// RFC 9250: DNS over Dedicated QUIC Connections (DoQ) framing, ALPN,
+// application error codes, and 0-RTT early-data helpers.
+
+/// RFC 9250 §7.1 ALPN token for DNS over QUIC.
+pub const DOQ_ALPN: str = "doq"
+/// RFC 9250 §4.1.1 default UDP port for DoQ.
+pub const DOQ_DEFAULT_PORT: u16 = 853
+
+/// RFC 9250 §4.3 / §8.4 DoQ QUIC Application Error Codes.
+pub const DOQ_NO_ERROR: u64 = 0x00
+pub const DOQ_INTERNAL_ERROR: u64 = 0x01
+pub const DOQ_PROTOCOL_ERROR: u64 = 0x02
+pub const DOQ_REQUEST_CANCELLED: u64 = 0x03
+pub const DOQ_EXCESSIVE_LOAD: u64 = 0x04
+pub const DOQ_UNSPECIFIED_ERROR: u64 = 0x05
+pub const DOQ_ERROR_RESERVED: u64 = 0xd098ea5e
+
+/// Errors encountered when framing or validating a DoQ stream message (RFC 9250).
+@derive(Copy, Eq, Show)
+pub enum DoqError {
+    IncompleteFrame,
+    ZeroLengthFrame,
+    NonZeroMessageId(u16),
+    KeepaliveOptionForbidden,
+    Wire(Error),
+}
+
+/// Map a [[DoqError]] to its RFC 9250 §4.3 QUIC application error code.
+pub fn doq_error_code(err: DoqError) -> u64 {
+    match err {
+        .IncompleteFrame | .ZeroLengthFrame | .NonZeroMessageId(_) | .KeepaliveOptionForbidden | .Wire(_) => DOQ_PROTOCOL_ERROR
+    }
+}
+
+/// Return `true` when `m` carries an OPT pseudo-RR containing an option with `opt_code`.
+pub fn Msg.has_edns_option(m: Msg, opt_code: u16) -> bool {
+    let .Some(idx) = m.opt_index() else { return false }
+    let .Opt(opts) = m.additional[idx].data else { return false }
+    for o in opts {
+        if o.code() == opt_code { return true }
+    }
+    false
+}
+
+/// Pack a DNS message into an RFC 9250 §4.2 DoQ stream frame (2-octet big-endian
+/// length prefix + wire DNS message with `ID = 0`). Rejects `edns-tcp-keepalive`
+/// per RFC 9250 §5.5.2 (`DOQ_PROTOCOL_ERROR`).
+pub fn pack_doq_stream_msg(msg: Msg) -> Vec<u8> fails { DoqError } {
+    if msg.has_edns_option(EDNS0TCPKEEPALIVE) { fail .KeepaliveOptionForbidden }
+    let clean = msg.clone()
+    clean.id = 0
+    let wire = clean.pack() catch { e => fail .Wire(e) }
+    if wire.is_empty() || wire.len() > 65535 { fail .Wire(.TooLarge) }
+    let out = std.bytes.Bytes.with_capacity(2 + wire.len())
+    out.push_u16_be(wire.len().to_u16())
+    out.push_bytes(wire.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unpack an RFC 9250 §4.2 DoQ stream frame, enforcing `ID == 0` (§4.2.1) and
+/// forbidding `edns-tcp-keepalive` (§5.5.2). Returns `(Msg, consumed_bytes)`.
+pub fn unpack_doq_stream_msg(frame: [u8]) -> (Msg, u64) fails { DoqError } {
+    if frame.len() < 2 { fail .IncompleteFrame }
+    let msg_len = ((frame[0].to_u16() << 8) | frame[1].to_u16()).to_u64()
+    if msg_len == 0 { fail .ZeroLengthFrame }
+    if frame.len() < 2 + msg_len { fail .IncompleteFrame }
+    let m = unpack(frame[2..(2 + msg_len)]) catch { e => fail .Wire(e) }
+    if m.id != 0 { fail .NonZeroMessageId(m.id) }
+    if m.has_edns_option(EDNS0TCPKEEPALIVE) { fail .KeepaliveOptionForbidden }
+    (m, 2 + msg_len)
+}
+
+/// Whether `msg` is safe to send in QUIC 0-RTT early data per RFC 9250 §4.5
+/// (only `QUERY` and `NOTIFY` opcodes are 0-RTT safe; `UPDATE` MUST NOT use 0-RTT).
+pub fn doq_is_0rtt_safe(msg: Msg) -> bool {
+    !msg.is_response() && (msg.opcode() == QUERY || msg.opcode() == NOTIFY)
+}
+
+/// Build an RFC 9250 §4.5 / RFC 8914 `EDE 26 (Too Early)` rejection reply for a
+/// DoQ request received in 0-RTT that the server refuses to execute before 1-RTT.
+pub fn doq_reject_0rtt_too_early(query: Msg) -> Msg {
+    let r = query.reply(REFUSED)
+    r.id = 0
+    r.additional.push(RR {
+        name: ".",
+        class: 1232,
+        ttl: 0,
+        data: .Opt([.Ede { info_code: EDE_TOO_EARLY, extra_text: "Too Early" }]),
+    })
+    r
+}

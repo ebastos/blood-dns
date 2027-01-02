@@ -109,6 +109,29 @@ test "RFC 9463 DNR / DDoD encrypted resolver discovery option round-trip and ipv
         svc_params: [.Ipv4Hint { hints: [std.sys.Ipv4Addr.from_bits(0xc0000201)] }],
     }
     assert (try encode_dnr_v6_option_data(bad)).is_err()
+
+    // Compression pointers and extended label bits in ADN MUST be rejected per RFC 9463 §3.1.2
+    let ptr_adn: Vec<u8> = [0, 10, 0, 2, 0xc0, 0x00]
+    assert (try decode_dnr_v6_option_data(ptr_adn.view_of())).err() == .Some(.BadPointer)
+    let mid_ptr_adn: Vec<u8> = [0, 10, 0, 6, 3, 'd', 'n', 's', 0xc0, 0x04]
+    assert (try decode_dnr_v6_option_data(mid_ptr_adn.view_of())).err() == .Some(.BadPointer)
+    let ext_label_adn: Vec<u8> = [0, 10, 0, 2, 0x40, 0x00]
+    assert (try decode_dnr_v6_option_data(ext_label_adn.view_of())).err() == .Some(.BadPointer)
+
+    // Oversized SvcParams blocks (> 65535 bytes) MUST fail with TooLarge on encode and decode
+    let big_ech = DnrInstance {
+        service_priority: 1,
+        adn: "big.example.net.",
+        ipv4_addrs: [],
+        ipv6_addrs: [ip6],
+        svc_params: [.Ech { config: Vec.filled(65532, 0xab) }],
+    }
+    assert (try encode_dnr_v6_option_data(big_ech)).err() == .Some(.TooLarge)
+    let big_buf = std.bytes.Bytes.with_capacity(27 + 65536)
+    big_buf.push_bytes([0, 1, 0, 5, 3, 'b', 'i', 'g', 0, 0, 16])
+    big_buf.push_bytes(ip6.octets()[..])
+    big_buf.push_bytes(Vec.filled(65536, 0u8).view_of())
+    assert (try decode_dnr_v6_option_data(big_buf.view_of())).err() == .Some(.TooLarge)
 }
 
 test "RFC 6762 mDNS QU bit and RFC 6763 DNS-SD naming and TXT key=value codec" {
