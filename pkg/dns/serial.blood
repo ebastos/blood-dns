@@ -1,0 +1,205 @@
+namespace dns
+
+// RFC 1982 32-bit serial number arithmetic, RFC 2181 TTL clamping and RRset
+// uniformity, RFC 9619 QDCOUNT=1 validation, meta-type classification, and
+// draft-vixie-dnsext-dns0x20 QNAME case randomization.
+
+/// Half the 32-bit serial space (2^31), the comparison boundary of RFC 1982.
+pub const SERIAL_HALF: u32 = 0x80000000
+
+/// Maximum unsigned 31-bit DNS TTL (2^31 - 1, RFC 2181 section 8).
+pub const MAX_TTL_RFC2181: u32 = 0x7fffffff
+
+/// Compare two 32-bit serial numbers under RFC 1982 section 3.2.
+/// Returns `.None` when the difference is exactly 2^31 (`SERIAL_HALF`), where
+/// the order is undefined and a full zone transfer or re-sync is required.
+pub fn serial_cmp(s1: u32, s2: u32) -> Option<Ordering> {
+    if s1 == s2 { return .Some(.Equal) }
+    let diff = s2.wrapping_sub(s1)
+    if diff == SERIAL_HALF { return .None }
+    if diff < SERIAL_HALF { .Some(.Less) } else { .Some(.Greater) }
+}
+
+/// RFC 1982 strict less-than (`s1 < s2`).
+pub fn serial_lt(s1: u32, s2: u32) -> bool {
+    serial_cmp(s1,s2) == .Some(.Less)
+}
+
+/// RFC 1982 less-than-or-equal (`s1 <= s2`).
+pub fn serial_le(s1: u32, s2: u32) -> bool {
+    match serial_cmp(s1,s2) {
+        .Some(.Less) | .Some(.Equal) => true
+        _ => false
+    }
+}
+
+/// RFC 1982 strict greater-than (`s1 > s2`).
+pub fn serial_gt(s1: u32, s2: u32) -> bool {
+    serial_cmp(s1,s2) == .Some(.Greater)
+}
+
+/// RFC 1982 greater-than-or-equal (`s1 >= s2`).
+pub fn serial_ge(s1: u32, s2: u32) -> bool {
+    match serial_cmp(s1,s2) {
+        .Some(.Greater) | .Some(.Equal) => true
+        _ => false
+    }
+}
+
+/// RFC 1982 section 3.1 serial addition: `s + delta` modulo 2^32, accepting
+/// `delta` in `0..=2^31 - 1` (`MAX_TTL_RFC2181`). Returns `.None` past that.
+pub fn serial_add(s: u32, delta: u32) -> Option<u32> {
+    if delta > MAX_TTL_RFC2181 { return .None }
+    .Some(s.wrapping_add(delta))
+}
+
+/// RFC 2181 section 8 TTL rule: values with the most significant bit set
+/// (`ttl > 2^31 - 1`) are treated as 0 ("do not cache").
+pub fn clamp_ttl_rfc2181(ttl: u32) -> u32 {
+    if (ttl & 0x80000000) != 0 { 0 } else { ttl }
+}
+
+priv fn rrset_ttl_key(rr: RR) -> Option<str> {
+    let t = rr.rtype()
+    if t == OPT || t == TSIG || t == TKEY { return .None }
+    // For RRSIG, RRsets are partitioned by type_covered as well (RFC 2181 / RFC 4035).
+    let covered: u16 = match rr.data {
+        .Rrsig(s) => s.type_covered
+        _ => 0
+    }
+    .Some("${canonical_name(rr.name)}|${rr.class}|$t|$covered")
+}
+
+/// Whether every RRset in `records` already shares a single uniform TTL
+/// (RFC 2181 section 5.2), with every TTL within `0..=2^31 - 1`.
+pub fn rrsets_have_uniform_ttl(records: [RR]) -> bool {
+    let seen: std.Map<str, u32> = std.Map.new()
+    for rr in records {
+        let .Some(k) = rrset_ttl_key(rr) else { continue }
+        if (rr.ttl & 0x80000000) != 0 { return false }
+        match seen.lookup(k.clone()) {
+            .Some(prev) => if prev != rr.ttl { return false }
+            .None => seen.insert(k,rr.ttl)
+        }
+    }
+    true
+}
+
+priv fn update_min_rrset_ttl(mut mins: std.Map<str, u32>, k: str, clamped: u32) -> bool {
+    match mins.lookup(k.clone()) {
+        .Some(prev) => {
+            if clamped < prev { mins.insert(k.clone(),clamped) }
+            prev == clamped
+        }
+        .None => {
+            mins.insert(k.clone(),clamped)
+            true
+        }
+    }
+}
+
+/// Enforce RFC 2181 sections 5.2 and 8 across `records`: clamp every non-OPT
+/// record's TTL with `clamp_ttl_rfc2181`, and set all RRs of any RRset with
+/// differing TTLs to the minimum TTL of that RRset. Returns whether all
+/// records were already uniform and in-range before normalization.
+pub fn normalize_rrset_ttls(mut records: Vec<RR>) -> bool {
+    let mins: std.Map<str, u32> = std.Map.new()
+    let uniform = true
+    for i in 0..records.len() {
+        let .Some(k) = rrset_ttl_key(records[i]) else { continue }
+        let raw = records[i].ttl
+        let clamped = clamp_ttl_rfc2181(raw)
+        if clamped != raw { uniform = false }
+        records[i].ttl = clamped
+        if !update_min_rrset_ttl(mut mins,k,clamped) { uniform = false }
+    }
+    if uniform { return true }
+    for i in 0..records.len() {
+        let .Some(k) = rrset_ttl_key(records[i]) else { continue }
+        if mins.lookup(k) is .Some(m) { records[i].ttl = m }
+    }
+    false
+}
+
+/// RFC 9619: an `OPCODE == QUERY` message must carry `QDCOUNT == 1`.
+pub fn Msg.validate_rfc9619(m: Msg) -> bool {
+    m.opcode() != QUERY || m.question.len() == 1
+}
+
+/// Whether the reserved header Z bit (bit 9, `0x0040`) is set.
+pub fn Msg.z_bit(m: Msg) -> bool {
+    (m.flags & 0x0040) != 0
+}
+
+/// Clear the reserved header Z bit (`0x0040`) before sending (RFC 1035 section 4.1.1).
+pub fn Msg.clear_z(mut m: Msg) {
+    m.flags = m.flags & (0xffff ^ 0x0040)
+}
+
+/// True for QTYPE-only meta-types (`IXFR`, `AXFR`, `MAILB`, `MAILA`, `ANY`,
+/// and RFC 9824 `NXNAME` = 128) that must never appear as authoritative zone data.
+pub fn is_qtype_only(rtype: u16) -> bool {
+    rtype == 128 || (rtype >= IXFR && rtype <= ANY)
+}
+
+/// True for pseudo/transaction/meta types (`OPT`, `TKEY`, `TSIG`, plus all
+/// `is_qtype_only` codes and `0`/`65535`) that are not zone resource records.
+pub fn is_meta_type(rtype: u16) -> bool {
+    rtype == 0 || rtype == OPT || rtype == TKEY || rtype == TSIG || rtype == 65535 || is_qtype_only(rtype)
+}
+
+priv fn copy_escaped_name_seq(s: [u8], pos: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte('\\')
+    let i = pos + 1
+    if i >= s.len() { return i }
+    if i + 2 < s.len() && digit(s[i]) && digit(s[i + 1]) && digit(s[i + 2]) {
+        out.push_bytes(s[i..i + 3])
+        return i + 3
+    }
+    out.push_byte(s[i])
+    i + 1
+}
+
+priv fn is_ascii_alpha_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn flip_case_0x20_byte(c: u8, entropy: [u8], bit_idx: u64) -> u8 {
+    let ebyte = entropy[(bit_idx >> 3) % entropy.len()]
+    let upper_bit = (ebyte >> (bit_idx & 7).to_u8()) & 1
+    let base = c & 0xdf
+    if upper_bit == 1 { base } else { base | 0x20 }
+}
+
+/// Randomize ASCII letter case in `name` using `entropy` bits (0x20 bit
+/// hardening, draft-vixie-dnsext-dns0x20). Escaped sequences (`\DDD` and
+/// `\X`) are left untouched so numeric escapes and special bytes never shift.
+pub fn randomize_case_0x20(name: str, entropy: [u8]) -> str {
+    if entropy.is_empty() { return name.clone() }
+    let s: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bit_idx: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '\\' {
+            i = copy_escaped_name_seq(s,i,mut out)
+        } else if is_ascii_alpha_byte(c) {
+            out.push_byte(flip_case_0x20_byte(c,entropy,bit_idx))
+            bit_idx += 1
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+/// Exact case-sensitive match of two normalized presentation names for 0x20
+/// response verification (after normalizing trailing root dot if needed).
+pub fn matches_case_0x20(query_name: str, reply_name: str) -> bool {
+    let q = normalize_name(query_name) ?? return false
+    let r = normalize_name(reply_name) ?? return false
+    q == r
+}

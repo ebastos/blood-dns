@@ -1,0 +1,149 @@
+namespace dns
+
+// Internationalized Domain Names in Applications (IDNA2008 RFC 5890-5895,
+// UTS #46 nontransitional lookup mapping, and RFC 3492 Punycode), built on
+// Blood's `std.url` Unicode 18.0 UTS #46 tables with DNS-specific root,
+// trailing-dot FQDN preservation, and RFC 5893 Bidi validation.
+
+/// Options for [[idna_to_ascii_with]] and [[idna_to_unicode_with]].
+@derive(Copy, Eq, Show)
+pub struct IdnaConfig {
+    /// Enforce RFC 1034 / UTS #46 `VerifyDnsLength` (1..=63 octets per A-label,
+    /// 1..=253 octets excluding trailing root dot).
+    pub verify_dns_length: bool = true,
+    /// Restrict ASCII label characters to LDH (`a-z`, `0-9`, `-`). False
+    /// allows `_` for SRV/TLSA/DKIM/SVCB underscore labels in DNS!
+    pub use_std3_ascii_rules: bool = false,
+    /// Enforce UTS #46 `CheckHyphens` (no leading/trailing `-` and no `--` at
+    /// positions 3-4 except valid `xn--` A-labels).
+    pub check_hyphens: bool = true,
+    /// Enforce basic RFC 5893 Bidi domain rules on RTL labels.
+    pub check_bidi: bool = true,
+}
+
+pub fn IdnaConfig.default() -> IdnaConfig {
+    IdnaConfig {}
+}
+
+priv fn has_wide_dot_suffix(s: str) -> bool {
+    s.ends_with("。") || s.ends_with("．") || s.ends_with("｡")
+}
+
+// Detect whether `s` ends in a DNS label separator (`.` or UTS #46 full stops
+// U+3002 `。`, U+FF0E `．`, U+FF61 `｡`), returning the prefix and flag.
+priv fn strip_trailing_idna_dot(s: str) -> (str, bool) {
+    if s.is_empty() { return ("", false) }
+    if s.ends_with(".") { return (s[0..s.len() - 1].clone(), true) }
+    if has_wide_dot_suffix(s) { return (s[0..s.len() - 3].clone(), true) }
+    (s.clone(), false)
+}
+
+priv fn is_rtl_bmp(u: u32) -> bool {
+    (u >= 0x0590 && u <= 0x08ff) || (u >= 0xfb1d && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfefc)
+}
+
+priv fn is_rtl_smp(u: u32) -> bool {
+    (u >= 0x10800 && u <= 0x10fff) || (u >= 0x1e800 && u <= 0x1efff) || u == 0x200f
+}
+
+// Coarse Unicode RTL scalar detection (Hebrew, Arabic, Syriac, Thaana, NKo,
+// Samaritan, Mandaic, Arabic Extended/Presentation, RLM) for RFC 5893 checks.
+priv fn is_rtl_scalar(u: u32) -> bool {
+    is_rtl_bmp(u) || is_rtl_smp(u)
+}
+
+priv fn domain_has_rtl(u_domain: str) -> bool {
+    for ch in u_domain.chars() {
+        let u: u32 = ch
+        if is_rtl_scalar(u) { return true }
+    }
+    false
+}
+
+priv fn is_ascii_latin_letter(u: u32) -> bool {
+    (u >= 0x41 && u <= 0x5a) || (u >= 0x61 && u <= 0x7a)
+}
+
+priv fn validate_bidi_label(label: str) fails { Error } {
+    let first = true
+    let label_rtl = false
+    let label_ltr = false
+    for ch in label.chars() {
+        let u: u32 = ch
+        if first && u >= 0x30 && u <= 0x39 { fail Error.InvalidName }
+        first = false
+        if is_rtl_scalar(u) { label_rtl = true }
+        if is_ascii_latin_letter(u) { label_ltr = true }
+    }
+    if label_rtl && label_ltr { fail Error.InvalidName }
+}
+
+priv fn validate_bidi_unicode(u_domain: str) fails { Error } {
+    if !domain_has_rtl(u_domain) { return }
+    for label in u_domain.split(".") {
+        if !label.is_empty() { validate_bidi_label(label)? }
+    }
+}
+
+priv fn to_url_opts(cfg: IdnaConfig) -> std.url.IdnaOptions {
+    std.url.IdnaOptions {
+        verify_dns_length: cfg.verify_dns_length,
+        use_std3_ascii_rules: cfg.use_std3_ascii_rules,
+        check_hyphens: cfg.check_hyphens,
+    }
+}
+
+/// Convert a Unicode or mixed domain name to its ASCII A-label wire/text form
+/// (`xn--...`) under IDNA2008 / UTS #46 nontransitional lookup rules.
+/// Preserves a trailing FQDN dot (`.` or ideographic `。`) and handles the
+/// DNS root `.` directly.
+pub fn idna_to_ascii_with(domain: str, cfg: IdnaConfig) -> str fails { Error } {
+    if domain.is_empty() { fail Error.InvalidName }
+    let (body, trailing_dot) = strip_trailing_idna_dot(domain)
+    if body.is_empty() {
+        if trailing_dot { return "." }
+        fail Error.InvalidName
+    }
+    let opts = to_url_opts(cfg)
+    let ascii = std.url.domain_to_ascii_with(body,opts) catch { _ => fail Error.InvalidName }
+    if cfg.check_bidi {
+        let uni = std.url.domain_to_unicode_with(ascii,opts) catch { _ => fail Error.InvalidName }
+        validate_bidi_unicode(uni)?
+    }
+    if trailing_dot { "${ascii}." } else { ascii }
+}
+
+/// Convert `domain` to ASCII A-labels with default strict DNS IDNA options.
+pub fn idna_to_ascii(domain: str) -> str fails { Error } {
+    idna_to_ascii_with(domain,IdnaConfig.default())?
+}
+
+/// Convert an ASCII (Punycode A-label) or mixed domain name to Unicode
+/// U-labels under IDNA2008 / UTS #46 rules, preserving any trailing FQDN dot.
+pub fn idna_to_unicode_with(domain: str, cfg: IdnaConfig) -> str fails { Error } {
+    if domain.is_empty() { fail Error.InvalidName }
+    let (body, trailing_dot) = strip_trailing_idna_dot(domain)
+    if body.is_empty() {
+        if trailing_dot { return "." }
+        fail Error.InvalidName
+    }
+    let opts = to_url_opts(cfg)
+    let uni = std.url.domain_to_unicode_with(body,opts) catch { _ => fail Error.InvalidName }
+    if cfg.check_bidi { validate_bidi_unicode(uni)? }
+    if trailing_dot { "${uni}." } else { uni }
+}
+
+/// Convert `domain` to Unicode U-labels with default strict DNS IDNA options.
+pub fn idna_to_unicode(domain: str) -> str fails { Error } {
+    idna_to_unicode_with(domain,IdnaConfig.default())?
+}
+
+/// Encode a single Unicode label body into RFC 3492 Punycode (without `xn--`).
+pub fn punycode_encode(input: str) -> str fails { Error } {
+    std.url.punycode_encode(input) catch { _ => fail Error.InvalidName }
+}
+
+/// Decode a single RFC 3492 Punycode string (without `xn--`) into UTF-8.
+pub fn punycode_decode(input: str) -> str fails { Error } {
+    std.url.punycode_decode(input) catch { _ => fail Error.InvalidName }
+}

@@ -1,0 +1,69 @@
+namespace dns
+
+test "truncate_rrset never emits a partial RRset or drops RRSIG while keeping RRset" {
+    let q = Msg.query(99,"example.org.",A)
+    q.set_edns(512,true)
+    let r = Msg.reply(q,NOERROR)
+    r.set_edns(512,true)
+    // Build a 10-record A RRset + covering 300-byte RRSIG (> 512 bytes combined,
+    // even though the 10 A records alone fit inside 512 bytes!).
+    for i in 0..10u32 {
+        r.answer.push(RR {
+            name: "example.org.",
+            ttl: 300,
+            data: .A(std.sys.Ipv4Addr.from_bits(0xc0000200 | (i + 1))),
+        })
+    }
+    r.answer.push(RR {
+        name: "example.org.",
+        ttl: 300,
+        data: .Rrsig(Rrsig {
+            type_covered: A,
+            algorithm: RSASHA256,
+            labels: 2,
+            orig_ttl: 300,
+            expiration: 2000000000,
+            inception: 1700000000,
+            key_tag: 12345,
+            signer_name: "example.org.",
+            signature: Vec.filled(360,0xabu8),
+        }),
+    })
+    let compress = r.truncate_rrset(512)?
+    let wire = r.pack(compress)?
+    assert wire.len() <= 512
+    assert r.truncated()
+    // Whole A+RRSIG RRset dropped atomically rather than emitting A without RRSIG!
+    assert r.answer.is_empty()
+    assert r.opt_index() == .Some(0u64)
+}
+
+test "truncate_rrset drops optional additional RRset without setting TC by default" {
+    let q = Msg.query(100,"example.org.",MX)
+    q.set_edns(512,false)
+    let r = Msg.reply(q,NOERROR)
+    r.set_edns(512,false)
+    r.answer.push(RR {
+        name: "example.org.",
+        ttl: 300,
+        data: .Mx { preference: 10, exchange: "mail.example.org." },
+    })
+    // Large TXT in additional that overflows 512 octets.
+    r.additional.push(RR {
+        name: "mail.example.org.",
+        ttl: 300,
+        data: .Txt([Vec.filled(250,65u8), Vec.filled(250,66u8)]),
+    })
+    let r_mand = r.clone()
+    let c1 = r.truncate_rrset(512,false)?
+    let w1 = r.pack(c1)?
+    assert w1.len() <= 512
+    assert r.answer.len() == 1
+    assert !r.truncated()
+
+    // Mandatory referral glue mode sets TC when additional RRsets cannot fit.
+    let c2 = r_mand.truncate_rrset(512,true)?
+    let w2 = r_mand.pack(c2)?
+    assert w2.len() <= 512
+    assert r_mand.truncated()
+}

@@ -1,0 +1,227 @@
+namespace dns
+
+// Complete January 2027 IANA DNS parameter constants and lookup helpers
+// extending miekg/dns v1.1.57 without changing miekg-pinned lookup tables.
+
+/// Opcode 6: DNS Stateful Operations (RFC 8490).
+pub const DSO: u16 = 6
+
+/// RCODE 11: DSO-TYPE Not Implemented (RFC 8490).
+pub const DSOTYPENI: u16 = 11
+
+/// Additional IANA Resource Record (RR) TYPEs (verified January 2027).
+pub const WKS: u16 = 11
+pub const NSAP: u16 = 22
+pub const A6: u16 = 38
+pub const SINK: u16 = 40
+pub const DELEGPARAM: u16 = 54
+pub const DSYNC: u16 = 66
+pub const HHIT: u16 = 67
+pub const BRID: u16 = 68
+pub const UNECE: u16 = 69
+pub const ISO: u16 = 70
+pub const NXNAME: u16 = 128
+pub const DOA: u16 = 259
+pub const RESINFO: u16 = 261
+pub const WALLET: u16 = 262
+pub const CLA: u16 = 263
+pub const IPN: u16 = 264
+pub const AIDISCA: u16 = 265
+pub const AIINDEX: u16 = 266
+pub const DELEG: u16 = 61440
+
+/// Additional DNSSEC algorithms and DS digests (IANA Jan 2027; RFC 8078/9558/9563).
+pub const DELETE_ALG: u8 = 0
+pub const SM2SM3: u8 = 17
+pub const MLDSA44: u8 = 18
+pub const MTLMLDSA44: u8 = 19
+pub const ECCGOST12: u8 = 23
+pub const GOST12_DIGEST: u8 = 5
+pub const SM3_DIGEST: u8 = 6
+
+/// SSHFP algorithm and fingerprint type constants (RFC 4255/6594/7479/8709).
+pub const SSHFP_RSA: u8 = 1
+pub const SSHFP_DSA: u8 = 2
+pub const SSHFP_ECDSA: u8 = 3
+pub const SSHFP_ED25519: u8 = 4
+pub const SSHFP_ED448: u8 = 6
+pub const SSHFP_SHA1: u8 = 1
+pub const SSHFP_SHA256: u8 = 2
+
+/// CSYNC flags (RFC 7477 section 2.1.1.2).
+pub const CSYNC_IMMEDIATE: u16 = 1
+pub const CSYNC_SOA_MINIMUM: u16 = 2
+
+/// CAA Issuer Critical flag bit (RFC 8659 section 4.1).
+pub const CAA_ISSUER_CRITICAL: u8 = 0x80
+
+/// DSYNC notification schemes (RFC 9859 section 2.1).
+pub const DSYNC_SCHEME_NOTIFY: u8 = 1
+
+/// TKEY modes (RFC 2930 section 2.5).
+pub const TKEY_MODE_SERVER: u16 = 1
+pub const TKEY_MODE_DH: u16 = 2
+pub const TKEY_MODE_GSS: u16 = 3
+pub const TKEY_MODE_RESOLVER: u16 = 4
+pub const TKEY_MODE_DELETE: u16 = 5
+
+/// Additional IANA EDNS(0) option codes (RFC 7901/8145/9567/9660/10029).
+pub const EDNS0CHAIN: u16 = 13
+pub const EDNS0KEYTAG: u16 = 14
+pub const EDNS0CLIENTTAG: u16 = 16
+pub const EDNS0SERVERTAG: u16 = 17
+pub const EDNS0REPORTCHANNEL: u16 = 18
+pub const EDNS0ZONEVERSION: u16 = 19
+pub const EDNS0MQTYPEQ: u16 = 20
+pub const EDNS0MQTYPER: u16 = 21
+
+/// Additional IANA Extended DNS Error (EDE) info codes (RFC 9250/9276/9824).
+pub const EDE_TOO_EARLY: u16 = 26
+pub const EDE_UNSUPPORTED_NSEC3_ITERATIONS: u16 = 27
+pub const EDE_UNABLE_TO_CONFORM_TO_POLICY: u16 = 28
+pub const EDE_SYNTHESIZED: u16 = 29
+pub const EDE_INVALID_QUERY_TYPE: u16 = 30
+pub const EDE_NEW_DELEGATION_ONLY: u16 = 34
+pub const EDE_BLOCKED_BY_UPSTREAM: u16 = 35
+
+/// Additional IANA SVCB SvcParamKey codes (RFC 9540/9953/10088).
+pub const SVC_OHTTP: u16 = 8
+pub const SVC_TLS_SUPPORTED_GROUPS: u16 = 9
+pub const SVC_DOCPATH: u16 = 10
+pub const SVC_PVD: u16 = 11
+pub const SVC_OOTS: u16 = 12
+
+priv const IANA_EXTRA_TYPES: [(u16, str); 19] = [
+    (WKS, "WKS"), (NSAP, "NSAP"), (A6, "A6"), (SINK, "SINK"),
+    (DELEGPARAM, "DELEGPARAM"), (DSYNC, "DSYNC"), (HHIT, "HHIT"),
+    (BRID, "BRID"), (UNECE, "UNECE"), (ISO, "ISO"), (NXNAME, "NXNAME"),
+    (DOA, "DOA"), (RESINFO, "RESINFO"), (WALLET, "WALLET"),
+    (CLA, "CLA"), (IPN, "IPN"), (AIDISCA, "AIDISCA"),
+    (AIINDEX, "AIINDEX"), (DELEG, "DELEG"),
+]
+
+priv const IANA_EXTRA_EDES: [(u16, str); 7] = [
+    (EDE_TOO_EARLY, "Too Early"),
+    (EDE_UNSUPPORTED_NSEC3_ITERATIONS, "Unsupported NSEC3 Iterations Value"),
+    (EDE_UNABLE_TO_CONFORM_TO_POLICY, "Unable to conform to policy"),
+    (EDE_SYNTHESIZED, "Synthesized"),
+    (EDE_INVALID_QUERY_TYPE, "Invalid Query Type"),
+    (EDE_NEW_DELEGATION_ONLY, "New Delegation Only"),
+    (EDE_BLOCKED_BY_UPSTREAM, "Blocked by Upstream"),
+]
+
+priv const IANA_EXTRA_SVC_KEYS: [(u16, str); 5] = [
+    (SVC_OHTTP, "ohttp"),
+    (SVC_TLS_SUPPORTED_GROUPS, "tls-supported-groups"),
+    (SVC_DOCPATH, "docpath"),
+    (SVC_PVD, "pvd"),
+    (SVC_OOTS, "oots"),
+]
+
+priv const IANA_EXTRA_ALGS: [(u16, str); 5] = [
+    (0, "DELETE"),
+    (17, "SM2SM3"),
+    (18, "MLDSA44"),
+    (19, "MTLMLDSA44"),
+    (23, "ECC-GOST12"),
+]
+
+/// Full January 2027 IANA RR type mnemonic, falling back to `type_to_string`
+/// (and `TYPE<n>` when unassigned).
+pub fn iana_type_to_string(code: u16) -> str {
+    if name_of(IANA_EXTRA_TYPES,code) is .Some(s) { return s }
+    type_to_string(code)
+}
+
+/// Full January 2027 IANA RR type lookup (case-insensitive, plus `TYPE<n>`).
+pub fn iana_string_to_type(name: str) -> Option<u16> {
+    let up = std.text.ascii_upper_str(name)
+    if string_to_type(up) is .Some(c) { return .Some(c) }
+    if name == "None" { return .Some(0) }
+    if name == "Reserved" { return .Some(65535) }
+    if code_of(IANA_EXTRA_TYPES,up) is .Some(c) { return .Some(c) }
+    if up.starts_with("TYPE") && up.len() > 4 {
+        let parsed: Option<u64> = try std.num.parse_u64(up[4..up.len()])
+        if parsed is .Some(v) && v <= 65535 { return .Some(v.to_u16()) }
+    }
+    .None
+}
+
+/// Full IANA opcode mnemonic, including `DSO` (6).
+pub fn iana_opcode_to_string(code: u16) -> str {
+    if code == DSO { return "DSO" }
+    opcode_to_string(code)
+}
+
+/// Full IANA opcode lookup, including `DSO` (6).
+pub fn iana_string_to_opcode(name: str) -> Option<u16> {
+    let up = std.text.ascii_upper_str(name)
+    if up == "DSO" { return .Some(DSO) }
+    string_to_opcode(up)
+}
+
+/// Full IANA RCODE mnemonic, including `DSOTYPENI` (11).
+pub fn iana_rcode_to_string(code: u16) -> str {
+    if code == DSOTYPENI { return "DSOTYPENI" }
+    rcode_to_string(code)
+}
+
+/// Full IANA RCODE lookup, including `DSOTYPENI` (11) and `BADVERS` (16).
+pub fn iana_string_to_rcode(name: str) -> Option<u16> {
+    let up = std.text.ascii_upper_str(name)
+    if up == "DSOTYPENI" { return .Some(DSOTYPENI) }
+    if up == "BADVERS" { return .Some(BADVERS) }
+    string_to_rcode(up)
+}
+
+/// Full IANA Extended DNS Error description (codes 0..35).
+pub fn iana_ede_to_string(code: u16) -> Option<str> {
+    if extended_error_code_to_string(code) is .Some(s) { return .Some(s) }
+    name_of(IANA_EXTRA_EDES,code)
+}
+
+/// Full IANA SVCB SvcParamKey mnemonic (keys 0..12, else `key<n>`).
+pub fn iana_svc_key_to_string(key: u16) -> str {
+    if name_of(IANA_EXTRA_SVC_KEYS,key) is .Some(s) { return s }
+    svc_key_to_string(key)
+}
+
+priv const IANA_ALL_SVC_KEYS: [(u16, str); 13] = [
+    (SVC_MANDATORY, "mandatory"),
+    (SVC_ALPN, "alpn"),
+    (SVC_NO_DEFAULT_ALPN, "no-default-alpn"),
+    (SVC_PORT, "port"),
+    (SVC_IPV4HINT, "ipv4hint"),
+    (SVC_ECH, "ech"),
+    (SVC_IPV6HINT, "ipv6hint"),
+    (SVC_DOHPATH, "dohpath"),
+    (SVC_OHTTP, "ohttp"),
+    (SVC_TLS_SUPPORTED_GROUPS, "tls-supported-groups"),
+    (SVC_DOCPATH, "docpath"),
+    (SVC_PVD, "pvd"),
+    (SVC_OOTS, "oots"),
+]
+
+priv fn parse_generic_svc_key(low: str) -> Option<u16> {
+    if !low.starts_with("key") || low.len() <= 3 { return .None }
+    if low.byte(3) == '0' && low.len() > 4 { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(low[3..low.len()])
+    match parsed {
+        .Some(v) if v < 65535 => .Some(v.to_u16())
+        _ => .None
+    }
+}
+
+/// Full IANA SVCB SvcParamKey parser (accepts mnemonics 0..12 and `key<n>`).
+pub fn iana_string_to_svc_key(name: str) -> Option<u16> {
+    let low = std.text.ascii_lower_str(name)
+    if code_of(IANA_ALL_SVC_KEYS,low) is .Some(k) { return .Some(k) }
+    parse_generic_svc_key(low)
+}
+
+/// Full IANA DNSSEC algorithm mnemonic, including `DELETE` (0), `SM2SM3` (17),
+/// `MLDSA44` (18), `MTLMLDSA44` (19), and `ECC-GOST12` (23).
+pub fn iana_algorithm_to_string(algorithm: u8) -> Option<str> {
+    if algorithm_to_string(algorithm) is .Some(s) { return .Some(s) }
+    name_of(IANA_EXTRA_ALGS,algorithm.to_u16())
+}

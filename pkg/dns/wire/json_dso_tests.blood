@@ -1,0 +1,53 @@
+namespace dns
+
+test "RFC 8427 JSON representation round-trips header flags, questions, and typed/OPT records" {
+    let m = Msg.reply(Msg.query(0x1234,"www.example.org.",AAAA),NOERROR)
+    m.flags = m.flags | AA | AD
+    m.answer.push(RR {
+        name: "www.example.org.",
+        ttl: 300,
+        data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST),
+    })
+    m.set_edns(1232,true)
+    m.request_nsid()
+    let js = m.to_rfc8427_json()?
+    assert js.contains("\"ID\":4660") && js.contains("\"QTYPEname\":\"AAAA\"")
+    let back = msg_from_rfc8427_json(js)?
+    assert back == m
+}
+
+test "RFC 8490 DSO wire codec, KeepAlive session establishment, and DSOTYPENI rejection" {
+    let req = DsoMsg {
+        id: 7,
+        is_response: false,
+        tlvs: [
+            .KeepAlive { inactivity_ms: 15000, interval_ms: 15000 },
+            .EncryptionPadding { padding: [0, 0, 0, 0] },
+        ],
+    }
+    let wire = pack_dso(req)?
+    let parsed = unpack_dso(wire.view_of())?
+    assert parsed == req
+
+    // EncryptionPadding cannot be Primary TLV.
+    let bad_pad = DsoMsg { id: 1, is_response: false, tlvs: [.EncryptionPadding { padding: [0] }] }
+    assert (try pack_dso(bad_pad)).is_err()
+
+    // Session state machine: KeepAlive establishes session, unknown bidirectional TLV returns DSOTYPENI.
+    let st = DsoSessionState {}
+    let ka_resp = st.handle_request(req)? ?? fail Error.InvalidMessage
+    assert st.established && ka_resp.is_response && ka_resp.id == 7 && ka_resp.rcode == NOERROR
+
+    let unknown_bi = DsoMsg {
+        id: 8,
+        is_response: false,
+        tlvs: [.Other { dso_type: 0x0099, data: [1, 2] }],
+    }
+    let ni_resp = st.handle_request(unknown_bi)? ?? fail Error.InvalidMessage
+    assert ni_resp.is_response && ni_resp.id == 8 && ni_resp.rcode == DSOTYPENI
+
+    // Unidirectional RetryDelay (ID == 0).
+    let rd = DsoMsg { id: 0, is_response: false, tlvs: [.RetryDelay { retry_delay_ms: 5000 }] }
+    assert rd.is_unidirectional()
+    assert unpack_dso(pack_dso(rd)?.view_of())? == rd
+}

@@ -1,0 +1,57 @@
+namespace dns
+
+test "IANA 2027 extended RR types, opcodes, rcodes, EDEs, SVCB keys, and algorithms" {
+    assert iana_type_to_string(DSYNC) == "DSYNC"
+    assert iana_type_to_string(NXNAME) == "NXNAME"
+    assert iana_type_to_string(RESINFO) == "RESINFO"
+    assert iana_type_to_string(DELEG) == "DELEG"
+    assert iana_type_to_string(WKS) == "WKS"
+    assert iana_type_to_string(A) == "A"
+    assert iana_string_to_type("dsync") == .Some(DSYNC)
+    assert iana_string_to_type("RESINFO") == .Some(RESINFO)
+    assert iana_string_to_type("NXNAME") == .Some(NXNAME)
+    assert iana_string_to_type("TYPE65432") == .Some(65432u16)
+
+    assert iana_opcode_to_string(DSO) == "DSO"
+    assert iana_string_to_opcode("dso") == .Some(DSO)
+    assert iana_rcode_to_string(DSOTYPENI) == "DSOTYPENI"
+    assert iana_string_to_rcode("DSOTYPENI") == .Some(DSOTYPENI)
+    assert iana_string_to_rcode("BADVERS") == .Some(BADVERS)
+
+    assert iana_ede_to_string(EDE_TOO_EARLY) == .Some("Too Early")
+    assert iana_ede_to_string(EDE_UNSUPPORTED_NSEC3_ITERATIONS) == .Some("Unsupported NSEC3 Iterations Value")
+    assert iana_ede_to_string(EDE_INVALID_QUERY_TYPE) == .Some("Invalid Query Type")
+    assert iana_ede_to_string(EDE_DNSSEC_BOGUS) == .Some("DNSSEC Bogus")
+
+    assert iana_svc_key_to_string(SVC_OHTTP) == "ohttp"
+    assert iana_svc_key_to_string(SVC_DOCPATH) == "docpath"
+    assert iana_svc_key_to_string(SVC_PVD) == "pvd"
+    assert iana_string_to_svc_key("ohttp") == .Some(SVC_OHTTP)
+    assert iana_string_to_svc_key("tls-supported-groups") == .Some(SVC_TLS_SUPPORTED_GROUPS)
+    assert iana_string_to_svc_key("key250") == .Some(250u16)
+    assert iana_string_to_svc_key("key01") == .None
+
+    assert iana_algorithm_to_string(DELETE_ALG) == .Some("DELETE")
+    assert iana_algorithm_to_string(ECCGOST12) == .Some("ECC-GOST12")
+    assert iana_algorithm_to_string(ED25519) == .Some("ED25519")
+}
+
+test "deprecated and newer IANA RR types round-trip generically via RFC 3597" {
+    let codes: [u16; 12] = [WKS, NSAP, NXT, ATMA, A6, SINK, DELEGPARAM, DSYNC, UNSPEC, RESINFO, WALLET, DELEG]
+    for code in codes {
+        let rr = RR {
+            name: "compat.example.",
+            class: IN,
+            ttl: 300,
+            data: .Unknown { code, bytes: [0xde, 0xad, 0xbe, 0xef] },
+        }
+        let m = Msg.reply(Msg.query(42,"compat.example.",code),NOERROR)
+        m.answer.push(rr.clone())
+        let wire = m.pack(true)?
+        let back = unpack(wire.view_of())?
+        assert back.answer.len() == 1 && back.answer[0] == rr
+        let text = rr.to_string()
+        let parsed = new_rr(text)?
+        assert parsed == .Some(rr)
+    }
+}

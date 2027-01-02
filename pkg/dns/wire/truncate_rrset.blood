@@ -1,0 +1,130 @@
+namespace dns
+
+// RFC 2181 section 9 & RFC 4035 section 3.1.4 RRset-and-RRSIG-atomic UDP
+// response truncation. Unlike miekg's per-record `Msg.truncate`, this never
+// emits a partial RRset or an RRset stripped of its covering RRSIGs with
+// TC=0, and drops optional additional glue before marking TC=1 on required
+// answer/authority sections.
+
+// Group consecutive or scattered records of one section into atomic RRset
+// units: every RR sharing `(canonical_owner, class, base_type)` where an
+// `RRSIG` joins the `type_covered` RRset at the same `(canonical_owner, class)`
+// so an RRset and its signatures are kept or dropped together.
+priv fn group_section_rrsets(records: [RR], skip_opt: bool) -> Vec<Vec<RR>> {
+    let groups: Vec<Vec<RR>> = []
+    let index: std.Map<str, u64> = std.Map.new()
+    for rr in records {
+        let rt = rr.rtype()
+        if skip_opt && rt == OPT { continue }
+        let base_type: u16 = match rr.data {
+            .Rrsig(s) => s.type_covered
+            _ => rt
+        }
+        let key = "${canonical_name(rr.name)}|${rr.class}|$base_type"
+        match index.lookup(key.clone()) {
+            .Some(slot) => groups[slot].push(rr.clone())
+            .None => {
+                index.insert(key,groups.len())
+                groups.push([rr.clone()])
+            }
+        }
+    }
+    groups
+}
+
+// Try appending every RR of `group` into `e`; rolls `e` back and returns
+// false if the group pushes `e.buf.len()` past `budget`.
+priv fn try_fit_group(mut e: Encoder, group: [RR], budget: u64) -> bool fails { Error } {
+    let old_len = e.buf.len()
+    let mark: Option<TableMark> = if e.compress && old_len < 16384 { .Some(table_mark(e)) } else { .None }
+    for rr in group {
+        put_record(mut e,rr)?
+        if e.buf.len() > budget {
+            writer_rollback(mut e,old_len,mark)
+            return false
+        }
+    }
+    true
+}
+
+priv fn fit_groups(mut e: Encoder, groups: [Vec<RR>], budget: u64) -> (Vec<RR>, bool) fails { Error } {
+    let kept: Vec<RR> = []
+    let all_fit = true
+    for g in groups {
+        if !all_fit || !try_fit_group(mut e,g.view_of(),budget)? {
+            all_fit = false
+        } else {
+            for rr in g { kept.push(rr.clone()) }
+        }
+    }
+    (kept, all_fit)
+}
+
+priv fn detach_opt_for_truncate(mut m: Msg, budget: u64) -> (Option<RR>, u64) fails { Error } {
+    let .Some(i) = m.opt_index() else { return (.None, budget) }
+    let rr = m.additional.remove(i) ?? fail .InvalidRecord
+    let opt_len = rr.pack(false)?.len()
+    let rem = if opt_len > budget { 0 } else { budget - opt_len }
+    (.Some(rr), rem)
+}
+
+priv fn ends_with_tsig(m: Msg) -> bool {
+    let n = m.additional.len()
+    n > 0 && m.additional[n - 1].rtype() == TSIG
+}
+
+priv fn fit_if_prior_ok(
+    mut e: Encoder,
+    prior_ok: bool,
+    groups: [Vec<RR>],
+    budget: u64,
+) -> (Vec<RR>, bool) fails { Error } {
+    if !prior_ok { return (Vec.new<RR>(), groups.is_empty()) }
+    fit_groups(mut e,groups,budget)?
+}
+
+priv struct FittedSections {
+    pub answer: Vec<RR>,
+    pub authority: Vec<RR>,
+    pub additional: Vec<RR>,
+    pub ans_ok: bool,
+    pub auth_ok: bool,
+    pub add_ok: bool,
+}
+
+priv fn fit_all_msg_sections(m: Msg, budget: u64) -> FittedSections fails { Error } {
+    let ans_groups = group_section_rrsets(m.answer.view_of(),false)
+    let auth_groups = group_section_rrsets(m.authority.view_of(),false)
+    let add_groups = group_section_rrsets(m.additional.view_of(),true)
+    let e = encoder_new(std.num.clamp(budget,512,4096),true)
+    encode_head_into(mut e,m)?
+    let (answer, ans_ok) = fit_groups(mut e,ans_groups.view_of(),budget)?
+    let (authority, auth_ok) = fit_if_prior_ok(mut e,ans_ok,auth_groups.view_of(),budget)?
+    let (additional, add_ok) = fit_if_prior_ok(mut e,ans_ok && auth_ok,add_groups.view_of(),budget)?
+    FittedSections { answer, authority, additional, ans_ok, auth_ok, add_ok }
+}
+
+/// Truncate `m` to fit within `size` octets (clamped to at least 512, RFC
+/// 6891) while preserving whole RRsets and their covering `RRSIG`s (RFC 2181
+/// section 9, RFC 4035 section 3.1.4). Whole `OPT` is reserved and placed
+/// last in the additional section; messages ending in `TSIG` are left alone.
+/// Sets `TC` whenever any answer or authority RRset had to be dropped (or if
+/// `set_tc_on_additional` is true and an additional RRset was dropped; RFC
+/// 2181 section 9 recommends omitting optional additional glue without TC,
+/// while mandatory referral glue callers set `set_tc_on_additional = true`).
+/// Returns whether `m` should be packed compressed.
+pub fn Msg.truncate_rrset(mut m: Msg, size: u64, set_tc_on_additional: bool = false) -> bool fails { Error } {
+    if ends_with_tsig(m) { return true }
+    let raw_budget = std.num.max(size,512)
+    if m.len(false)? <= raw_budget { return false }
+    let (opt, budget) = detach_opt_for_truncate(mut m,raw_budget)?
+    let fitted = fit_all_msg_sections(m,budget)?
+    if !fitted.ans_ok || !fitted.auth_ok || (set_tc_on_additional && !fitted.add_ok) {
+        m.flags = m.flags | TC
+    }
+    m.answer = fitted.answer
+    m.authority = fitted.authority
+    m.additional = fitted.additional
+    if opt is .Some(rr) { m.additional.push(rr) }
+    true
+}

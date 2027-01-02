@@ -1,0 +1,66 @@
+namespace dns
+
+test "RFC 1982 serial arithmetic handles wrap edges and undefined midpoint" {
+    assert serial_cmp(10,10) == .Some(.Equal)
+    assert serial_lt(10,11) && serial_le(10,11) && serial_le(10,10)
+    assert serial_gt(11,10) && serial_ge(11,10) && serial_ge(11,11)
+    // Wrap across 2^32 - 1 -> 0 -> 100.
+    assert serial_lt(0xffffffff,0)
+    assert serial_lt(0xfffffffe,100)
+    assert serial_gt(100,0xfffffffe)
+    // Maximum defined positive distance: 2^31 - 1.
+    assert serial_lt(0,0x7fffffff)
+    assert serial_gt(0x7fffffff,0)
+    // Undefined midpoint: distance == 2^31 (0x80000000).
+    assert serial_cmp(0,0x80000000) == .None
+    assert !serial_lt(0,0x80000000) && !serial_gt(0,0x80000000)
+    assert serial_cmp(100,100u32.wrapping_add(0x80000000)) == .None
+    // Addition bounds.
+    assert serial_add(0xffffffff,2) == .Some(1u32)
+    assert serial_add(10,0x7fffffff) == .Some(0x80000009u32)
+    assert serial_add(10,0x80000000) == .None
+}
+
+test "RFC 2181 TTL clamping and RRset TTL uniformity" {
+    assert clamp_ttl_rfc2181(0) == 0
+    assert clamp_ttl_rfc2181(3600) == 3600
+    assert clamp_ttl_rfc2181(0x7fffffff) == 0x7fffffff
+    assert clamp_ttl_rfc2181(0x80000000) == 0
+    assert clamp_ttl_rfc2181(0xffffffff) == 0
+
+    let r1 = RR { name: "WWW.Example.ORG.", ttl: 300, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000201)) }
+    let r2 = RR { name: "www.example.org.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_bits(0xc0000202)) }
+    let r3 = RR { name: "www.example.org.", ttl: 600, data: .Aaaa(std.sys.Ipv6Addr.LOCALHOST) }
+    let set: Vec<RR> = [r1, r2, r3]
+    assert !rrsets_have_uniform_ttl(set.view_of())
+    assert !normalize_rrset_ttls(mut set)
+    assert set[0].ttl == 120 && set[1].ttl == 120 && set[2].ttl == 600
+    assert rrsets_have_uniform_ttl(set.view_of())
+    assert normalize_rrset_ttls(mut set)
+}
+
+test "0x20 case randomization preserves escapes and canonical equivalence" {
+    let orig = "www.example\\.co\\065m.org."
+    let mixed = randomize_case_0x20(orig,[0xa5, 0x5a])
+    assert canonical_name(mixed) == canonical_name(orig)
+    assert mixed != orig
+    assert matches_case_0x20(mixed,mixed)
+    assert !matches_case_0x20(mixed,orig)
+}
+
+test "RFC 9619 QDCOUNT=1 check, header Z bit, and meta-type classification" {
+    let q = Msg.query(1,"example.org.",A)
+    assert q.validate_rfc9619()
+    q.question.push(Question { name: "b.example.org.", qtype: AAAA })
+    assert !q.validate_rfc9619()
+    q.set_opcode(UPDATE)
+    assert q.validate_rfc9619()
+
+    q.flags = q.flags | 0x0040
+    assert q.z_bit()
+    q.clear_z()
+    assert !q.z_bit()
+
+    assert is_meta_type(OPT) && is_meta_type(TSIG) && is_meta_type(AXFR) && is_meta_type(128)
+    assert !is_meta_type(A) && !is_meta_type(AAAA) && !is_meta_type(HTTPS)
+}

@@ -1,0 +1,42 @@
+namespace dns
+
+test "IDNA2008 UTS-46 to_ascii and to_unicode handle RFC examples, separators, root, and underscore service labels" {
+    assert idna_to_ascii(".")? == "."
+    assert idna_to_unicode(".")? == "."
+    assert idna_to_ascii("。")? == "."
+
+    assert idna_to_ascii("Bücher.example")? == "xn--bcher-kva.example"
+    assert idna_to_ascii("Bücher.example.")? == "xn--bcher-kva.example."
+    assert idna_to_unicode("xn--bcher-kva.example.")? == "bücher.example."
+
+    // UTS #46 ideographic full stop U+3002 separator + nontransitional ß.
+    assert idna_to_ascii("faß。example。")? == "xn--fa-hia.example."
+    assert idna_to_unicode("xn--fa-hia.example.")? == "faß.example."
+
+    // Underscore service labels (_tcp, _443) work in DNS mode (use_std3_ascii_rules: false).
+    assert idna_to_ascii("_443._tcp.bücher.example.")? == "_443._tcp.xn--bcher-kva.example."
+
+    // Punycode round-trip.
+    let enc = punycode_encode("bücher")?
+    assert enc == "bcher-kva"
+    assert punycode_decode(enc)? == "bücher"
+}
+
+test "IDNA rejects disallowed characters, bad hyphens, overlong A-labels, and invalid Bidi labels" {
+    assert (try idna_to_ascii("")).is_err()
+    assert (try idna_to_ascii("-bad.example.")).is_err()
+    assert (try idna_to_ascii("bad-.example.")).is_err()
+    assert (try idna_to_ascii("ab--cd.example.")).is_err()
+    assert (try idna_to_ascii("bad..example.")).is_err()
+    assert (try idna_to_ascii("xn--invalid---punycode.example.")).is_err()
+    // Over 63-byte A-label (60 non-ASCII characters -> 65-byte `xn--...` A-label).
+    let long_u = "üäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäöüäö.example."
+    assert (try idna_to_ascii(long_u)).is_err()
+    // RFC 5893 Bidi: digit-leading label in RTL domain & mixed Latin+Arabic label rejected.
+    assert (try idna_to_ascii("1אבג.example.")).is_err()
+    assert (try idna_to_ascii("abcאבג.example.")).is_err()
+    // Valid pure RTL domain succeeds and round-trips.
+    let rtl_ascii = idna_to_ascii("مثال.إختبار.")?
+    assert rtl_ascii.starts_with("xn--") && rtl_ascii.ends_with(".")
+    assert idna_to_unicode(rtl_ascii)? == "مثال.إختبار."
+}

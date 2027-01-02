@@ -1,0 +1,40 @@
+namespace dns
+
+test "format_zone and parse_zone_records round-trip directives, escapes, NULL, and RFC 3597 generic records" {
+    let src = std.text.join([
+        r"$ORIGIN example.org.",
+        r"$TTL 3600",
+        r"@   IN  SOA ns1.example.org. hostmaster\.admin.example.org. (",
+        r"            2027010201 ; serial",
+        r"            7200       ; refresh",
+        r"            1800       ; retry",
+        r"            1209600    ; expire",
+        r"            300 )      ; minimum",
+        r"    IN  NS  ns1",
+        r"www 600 IN  A   192.0.2.10",
+        r"    600 IN  AAAA 2001:db8::10",
+        "txt\\ space IN TXT \"hello \\\"world\\\"\" \"second\\000chunk\"",
+        r"raw IN  NULL \# 4 deadbeef",
+        r"unk IN  TYPE65401 \# 3 010203",
+    ],"\n")
+    let parsed1 = parse_zone_records(src,"example.org.")?
+    assert parsed1.len() == 7
+
+    let emitted = format_zone(parsed1.view_of(),ZoneEmitOptions {
+        origin: .Some("example.org."),
+        default_ttl: .Some(3600),
+        relative_owners: true,
+        canonical_order: true,
+    })
+    assert emitted.starts_with("$$ORIGIN example.org.\n$$TTL 3600\n@\t")
+    let parsed2 = parse_zone_records(emitted,"example.org.")?
+    assert parsed2.len() == 7
+    // Every record in parsed1 appears identically in parsed2.
+    for r1 in parsed1 {
+        let found = false
+        for r2 in parsed2 {
+            if r1 == r2 { found = true; break }
+        }
+        assert found
+    }
+}

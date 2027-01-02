@@ -1,0 +1,120 @@
+namespace dns
+
+// Master file (zone file) emitter (RFC 1035 section 5, RFC 2308 section 4,
+// RFC 3597 section 5). Unlike `RR.to_string`, which follows miekg's `String()`
+// convention of commenting out `NULL` with a leading `;`, `format_zone` emits
+// parseable RFC 1035 / RFC 3597 zone lines for every non-meta record so
+// `ZoneParser.new(format_zone(...))` round-trips arbitrary zone corpora.
+
+/// Options for [[format_zone]].
+@derive(Eq)
+pub struct ZoneEmitOptions {
+    /// Optional `$ORIGIN <name>` directive emitted at the top; when set and
+    /// `relative_owners` is true, in-zone owner names are printed with
+    /// `trim_domain_name` (`@` at apex, relative below).
+    pub origin: Option<str> = .None,
+    /// Optional `$TTL <secs>` directive emitted at the top.
+    pub default_ttl: Option<u32> = .None,
+    /// Trim owner names relative to `origin` when `origin` is set.
+    pub relative_owners: bool = false,
+    /// Sort records canonically (SOA at apex first, then RFC 4034 canonical
+    /// owner order and ascending RR type) instead of preserving input order.
+    pub canonical_order: bool = false,
+}
+
+pub fn ZoneEmitOptions.default() -> ZoneEmitOptions {
+    ZoneEmitOptions {}
+}
+
+priv fn format_zone_owner(name: str, origin: Option<str>, relative: bool) -> str {
+    let owner_raw = sprint_name(fqdn(name))
+    match origin {
+        .Some(o) if relative => trim_domain_name(owner_raw,fqdn(o))
+        _ => owner_raw
+    }
+}
+
+priv fn push_zone_type_and_rdata(mut out: std.bytes.Bytes, rr: RR, rt: u16) {
+    match rr.data {
+        .Unknown { code, bytes } => {
+            out.push_str("CLASS${rr.class}\tTYPE$code\t")
+            push_generic(mut out,bytes.view_of())
+        }
+        .Null(bytes) => {
+            out.push_str("${class_to_string(rr.class)}\tNULL\t")
+            push_generic(mut out,bytes.view_of())
+        }
+        _ => {
+            out.push_str("${class_to_string(rr.class)}\t${type_to_string(rt)}\t")
+            push_rdata(mut out,rr.data)
+        }
+    }
+}
+
+priv fn push_zone_rr_line(mut out: std.bytes.Bytes, rr: RR, origin: Option<str>, relative: bool) {
+    let rt = rr.rtype()
+    if is_meta_type(rt) { return }
+    let owner = format_zone_owner(rr.name,origin,relative)
+    out.push_str("$owner\t${rr.ttl}\t")
+    push_zone_type_and_rdata(mut out,rr,rt)
+    out.push_byte('\n')
+}
+
+priv fn zone_emit_cmp(a: RR, b: RR, apex: Option<str>) -> Ordering {
+    if apex is .Some(ap) {
+        let a_soa = a.rtype() == SOA && canonical_name(a.name) == ap
+        let b_soa = b.rtype() == SOA && canonical_name(b.name) == ap
+        if a_soa && !b_soa { return .Less }
+        if b_soa && !a_soa { return .Greater }
+    }
+    let name_ord = (try canonical_compare(a.name,b.name)).ok() ?? a.name.cmp(b.name)
+    if name_ord != .Equal { return name_ord }
+    if a.class != b.class { return a.class.cmp(b.class) }
+    a.rtype().cmp(b.rtype())
+}
+
+priv fn find_emit_apex(records: [RR], norm_origin: Option<str>) -> Option<str> {
+    if norm_origin is .Some(o) { return .Some(canonical_name(o)) }
+    for rr in records {
+        if rr.rtype() == SOA { return .Some(canonical_name(rr.name)) }
+    }
+    .None
+}
+
+priv fn write_zone_directives(mut out: std.bytes.Bytes, norm_origin: Option<str>, default_ttl: Option<u32>) {
+    if norm_origin is .Some(o) { out.push_str("$$ORIGIN ${sprint_name(o)}\n") }
+    if default_ttl is .Some(ttl) { out.push_str("$$TTL $ttl\n") }
+}
+
+/// Emit `records` as an RFC 1035 / RFC 3597 master zone file. Pseudo/meta
+/// records (`OPT`, `TSIG`, `TKEY`, `AXFR`, `IXFR`, `ANY`, `NXNAME`) are skipped.
+pub fn format_zone(records: [RR], options: ZoneEmitOptions = ZoneEmitOptions {}) -> str {
+    let out = std.bytes.Bytes.with_capacity(records.len() * 64 + 64)
+    let norm_origin: Option<str> = match options.origin {
+        .Some(o) => .Some(fqdn(o))
+        .None => .None
+    }
+    write_zone_directives(mut out,norm_origin,options.default_ttl)
+    if options.canonical_order {
+        let apex = find_emit_apex(records,norm_origin)
+        let sorted = records.to_vec()
+        sorted.sort_by({ a, b => zone_emit_cmp(a,b,apex) })
+        for rr in sorted { push_zone_rr_line(mut out,rr,norm_origin,options.relative_owners) }
+    } else {
+        for rr in records { push_zone_rr_line(mut out,rr,norm_origin,options.relative_owners) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse every record from `zone_text` (under `origin`) into a `Vec<RR>`.
+pub fn parse_zone_records(zone_text: str, origin: str = ".") -> Vec<RR> fails { ParseError } {
+    let zp = ZoneParser.new(zone_text,origin,"")
+    let out: Vec<RR> = []
+    loop {
+        match zp.next()? {
+            .Some(rr) => out.push(rr)
+            .None => break
+        }
+    }
+    out
+}

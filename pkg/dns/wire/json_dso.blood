@@ -1,0 +1,417 @@
+namespace dns
+
+// RFC 8427 Representing DNS Messages in JSON, and RFC 8490 DNS Stateful
+// Operations (DSO, Opcode 6) + RFC 8765 DNS Push Notification TLVs.
+
+@derive(std.Json)
+priv struct Rfc8427RR {
+    pub NAME: str,
+    pub TYPE: u16,
+    pub TYPEname: str,
+    pub CLASS: u16,
+    pub CLASSname: str,
+    pub TTL: u32,
+    pub RDLENGTH: u16,
+    pub RDATAHEX: str,
+}
+
+@derive(std.Json)
+priv struct Rfc8427Question {
+    pub QNAME: str,
+    pub QTYPE: u16,
+    pub QTYPEname: str,
+    pub QCLASS: u16,
+    pub QCLASSname: str,
+}
+
+@derive(std.Json)
+priv struct Rfc8427Msg {
+    pub ID: u16,
+    pub QR: u8,
+    pub Opcode: u16,
+    pub AA: u8,
+    pub TC: u8,
+    pub RD: u8,
+    pub RA: u8,
+    pub Z: u8,
+    pub AD: u8,
+    pub CD: u8,
+    pub RCODE: u16,
+    pub QDCOUNT: u16,
+    pub ANCOUNT: u16,
+    pub NSCOUNT: u16,
+    pub ARCOUNT: u16,
+    @std.Json(omit_empty)
+    pub QNAME: str = "",
+    pub QTYPE: u16 = 0,
+    @std.Json(omit_empty)
+    pub QTYPEname: str = "",
+    pub QCLASS: u16 = 0,
+    @std.Json(omit_empty)
+    pub QCLASSname: str = "",
+    @std.Json(omit_empty)
+    pub questionRRs: Vec<Rfc8427Question> = [],
+    @std.Json(omit_empty)
+    pub answerRRs: Vec<Rfc8427RR> = [],
+    @std.Json(omit_empty)
+    pub authorityRRs: Vec<Rfc8427RR> = [],
+    @std.Json(omit_empty)
+    pub additionalRRs: Vec<Rfc8427RR> = [],
+}
+
+priv fn rr_to_rfc8427(rr: RR) -> Rfc8427RR fails { Error } {
+    let generic = rr.to_rfc3597()?
+    let bytes = match generic.data {
+        .Unknown { bytes, .. } => bytes
+        _ => []
+    }
+    let rt = rr.rtype()
+    Rfc8427RR {
+        NAME: fqdn(rr.name),
+        TYPE: rt,
+        TYPEname: iana_type_to_string(rt),
+        CLASS: rr.class,
+        CLASSname: class_to_string(rr.class),
+        TTL: rr.ttl,
+        RDLENGTH: checked16(bytes.len())?,
+        RDATAHEX: std.enc.hex_str(bytes.view_of()),
+    }
+}
+
+priv fn rr_from_rfc8427(j: Rfc8427RR) -> RR fails { Error } {
+    let rdata = std.enc.hex_decode_vec(j.RDATAHEX) catch { _ => fail .InvalidRecord }
+    if rdata.len() != j.RDLENGTH.to_u64() { fail .InvalidRecord }
+    let hdr = RRHeader {
+        name: normalize_name(j.NAME)?,
+        rtype: j.TYPE,
+        class: j.CLASS,
+        ttl: j.TTL,
+        rdlength: j.RDLENGTH,
+    }
+    let (rr, end) = unpack_rr_with_header(rdata.view_of(),0,hdr)?
+    if end != rdata.len() { fail .InvalidRecord }
+    rr
+}
+
+priv fn flag_bit_u8(flags: u16, mask: u16) -> u8 {
+    if (flags & mask) != 0 { 1 } else { 0 }
+}
+
+priv fn encode_rfc8427_questions(qs: [Question]) -> Vec<Rfc8427Question> {
+    let out: Vec<Rfc8427Question> = Vec.with_capacity(qs.len())
+    for q in qs {
+        out.push(Rfc8427Question {
+            QNAME: fqdn(q.name),
+            QTYPE: q.qtype,
+            QTYPEname: iana_type_to_string(q.qtype),
+            QCLASS: q.qclass,
+            QCLASSname: class_to_string(q.qclass),
+        })
+    }
+    out
+}
+
+priv fn encode_rfc8427_rrs(rrs: [RR]) -> Vec<Rfc8427RR> fails { Error } {
+    let out: Vec<Rfc8427RR> = Vec.with_capacity(rrs.len())
+    for rr in rrs { out.push(rr_to_rfc8427(rr)?) }
+    out
+}
+
+priv fn first_rfc8427_q(qlist: [Rfc8427Question]) -> (str, u16, str, u16, str) {
+    if qlist.is_empty() { return ("", 0u16, "", 0u16, "") }
+    let q = qlist[0]
+    (q.QNAME.clone(), q.QTYPE, q.QTYPEname.clone(), q.QCLASS, q.QCLASSname.clone())
+}
+
+/// Encode `m` into its RFC 8427 JSON object representation.
+pub fn Msg.to_rfc8427_json(m: Msg) -> str fails { Error } {
+    let qlist = encode_rfc8427_questions(m.question.view_of())
+    let ans = encode_rfc8427_rrs(m.answer.view_of())?
+    let auth = encode_rfc8427_rrs(m.authority.view_of())?
+    let add = encode_rfc8427_rrs(m.additional.view_of())?
+    let (qn, qt, qtn, qc, qcn) = first_rfc8427_q(qlist.view_of())
+    let doc = Rfc8427Msg {
+        ID: m.id,
+        QR: flag_bit_u8(m.flags,QR),
+        Opcode: m.opcode(),
+        AA: flag_bit_u8(m.flags,AA),
+        TC: flag_bit_u8(m.flags,TC),
+        RD: flag_bit_u8(m.flags,RD),
+        RA: flag_bit_u8(m.flags,RA),
+        Z: flag_bit_u8(m.flags,0x0040),
+        AD: flag_bit_u8(m.flags,AD),
+        CD: flag_bit_u8(m.flags,CD),
+        RCODE: m.flags & RCODE_MASK,
+        QDCOUNT: checked16(qlist.len())?,
+        ANCOUNT: checked16(ans.len())?,
+        NSCOUNT: checked16(auth.len())?,
+        ARCOUNT: checked16(add.len())?,
+        QNAME: qn,
+        QTYPE: qt,
+        QTYPEname: qtn,
+        QCLASS: qc,
+        QCLASSname: qcn,
+        questionRRs: qlist,
+        answerRRs: ans,
+        authorityRRs: auth,
+        additionalRRs: add,
+    }
+    std.json.encode(doc)
+}
+
+priv fn flag_from_u8(v: u8, mask: u16) -> u16 {
+    if v != 0 { mask } else { 0 }
+}
+
+priv fn decode_rfc8427_flags(doc: Rfc8427Msg) -> u16 fails { Error } {
+    if doc.Opcode > 15 || doc.RCODE > 15 { fail .InvalidMessage }
+    let base: u16 = (doc.Opcode << 11) | (doc.RCODE & RCODE_MASK)
+    let hi = flag_from_u8(doc.QR,QR) | flag_from_u8(doc.AA,AA) | flag_from_u8(doc.TC,TC) | flag_from_u8(doc.RD,RD)
+    let lo = flag_from_u8(doc.RA,RA) | flag_from_u8(doc.Z,0x0040) | flag_from_u8(doc.AD,AD) | flag_from_u8(doc.CD,CD)
+    base | hi | lo
+}
+
+priv fn decode_rfc8427_questions(doc: Rfc8427Msg) -> Vec<Question> fails { Error } {
+    let question: Vec<Question> = []
+    if !doc.questionRRs.is_empty() {
+        for q in doc.questionRRs {
+            question.push(Question { name: normalize_name(q.QNAME)?, qtype: q.QTYPE, qclass: q.QCLASS })
+        }
+    } else if !doc.QNAME.is_empty() {
+        question.push(Question { name: normalize_name(doc.QNAME)?, qtype: doc.QTYPE, qclass: doc.QCLASS })
+    }
+    question
+}
+
+priv fn decode_rfc8427_rrs(items: [Rfc8427RR]) -> Vec<RR> fails { Error } {
+    let out: Vec<RR> = Vec.with_capacity(items.len())
+    for r in items { out.push(rr_from_rfc8427(r)?) }
+    out
+}
+
+/// Decode an RFC 8427 JSON object string back into a `Msg`.
+pub fn msg_from_rfc8427_json(s: str) -> Msg fails { Error } {
+    let doc = std.json.decode<Rfc8427Msg>(s) catch { _ => fail .InvalidMessage }
+    let flags = decode_rfc8427_flags(doc)?
+    let question = decode_rfc8427_questions(doc)?
+    let answer = decode_rfc8427_rrs(doc.answerRRs.view_of())?
+    let authority = decode_rfc8427_rrs(doc.authorityRRs.view_of())?
+    let additional = decode_rfc8427_rrs(doc.additionalRRs.view_of())?
+    let m = Msg { id: doc.ID, flags, question, answer, authority, additional }
+    validate_edns(m)?
+    m
+}
+
+// --- RFC 8490 DNS Stateful Operations (DSO, Opcode 6) & RFC 8765 Push ---
+
+pub const DSO_KEEPALIVE: u16 = 0x0001
+pub const DSO_RETRY_DELAY: u16 = 0x0002
+pub const DSO_ENCRYPTION_PADDING: u16 = 0x0003
+pub const DSO_SUBSCRIBE: u16 = 0x0040
+pub const DSO_PUSH: u16 = 0x0041
+pub const DSO_UNSUBSCRIBE: u16 = 0x0042
+pub const DSO_RECONFIRM: u16 = 0x0043
+
+/// One DSO TLV (RFC 8490 section 5.4.2; RFC 8765 Push Notifications).
+@derive(Eq)
+pub enum DsoTlv {
+    /// `0x0001`: `inactivity_timeout_ms` and `keepalive_interval_ms` (u32 each).
+    KeepAlive { inactivity_ms: u32, interval_ms: u32 },
+    /// `0x0002`: server-to-client retry delay in milliseconds (u32).
+    RetryDelay { retry_delay_ms: u32 },
+    /// `0x0003`: encryption padding (only valid as an Additional TLV).
+    EncryptionPadding { padding: Vec<u8> },
+    /// `0x0040` (RFC 8765): DNS Push SUBSCRIBE request (`name`, `qtype`, `qclass`).
+    Subscribe { name: str, qtype: u16, qclass: u16 },
+    /// `0x0042` (RFC 8765): DNS Push UNSUBSCRIBE unidirectional TLV (`subscribe_id`).
+    Unsubscribe { subscribe_id: u16 },
+    /// Any other TLV (`0x0041` PUSH, `0x0043` RECONFIRM, or future DSO types).
+    Other { dso_type: u16, data: Vec<u8> },
+}
+
+pub fn DsoTlv.dso_type(t: DsoTlv) -> u16 {
+    match t {
+        .KeepAlive { .. } => DSO_KEEPALIVE
+        .RetryDelay { .. } => DSO_RETRY_DELAY
+        .EncryptionPadding { .. } => DSO_ENCRYPTION_PADDING
+        .Subscribe { .. } => DSO_SUBSCRIBE
+        .Unsubscribe { .. } => DSO_UNSUBSCRIBE
+        .Other { dso_type, .. } => dso_type
+    }
+}
+
+/// An RFC 8490 DSO wire message (12-octet DNS header with all 4 section counts
+/// equal to 0, followed by a Primary TLV in requests and 0+ Additional TLVs).
+@derive(Eq)
+pub struct DsoMsg {
+    pub id: u16,
+    pub is_response: bool,
+    pub rcode: u16 = NOERROR,
+    pub tlvs: Vec<DsoTlv>,
+}
+
+/// Whether a DSO request is unidirectional (`ID == 0 && !is_response`, RFC 8490 §5.1).
+pub fn DsoMsg.is_unidirectional(m: DsoMsg) -> bool {
+    !m.is_response && m.id == 0
+}
+
+priv fn put_dso_tlv(mut out: std.bytes.Bytes, t: DsoTlv) fails { Error } {
+    out.push_u16_be(t.dso_type())
+    let start = out.len()
+    out.push_u16_be(0)
+    match t {
+        .KeepAlive { inactivity_ms, interval_ms } => {
+            out.push_u32_be(inactivity_ms)
+            out.push_u32_be(interval_ms)
+        }
+        .RetryDelay { retry_delay_ms } => out.push_u32_be(retry_delay_ms)
+        .EncryptionPadding { padding } => out.push_bytes(padding.view_of())
+        .Subscribe { name, qtype, qclass } => {
+            write_name_plain(mut out,fqdn(name))?
+            out.push_u16_be(qtype)
+            out.push_u16_be(qclass)
+        }
+        .Unsubscribe { subscribe_id } => out.push_u16_be(subscribe_id)
+        .Other { data, .. } => out.push_bytes(data.view_of())
+    }
+    let size = checked16(out.len() - start - 2)?
+    out.put_u16_be(start,size)
+}
+
+priv fn parse_dso_keepalive(d: [u8]) -> DsoTlv fails { Error } {
+    if d.len() != 8 { fail .InvalidMessage }
+    .KeepAlive { inactivity_ms: std.bytes.load_u32_be(d,0), interval_ms: std.bytes.load_u32_be(d,4) }
+}
+
+priv fn parse_dso_subscribe(d: [u8]) -> DsoTlv fails { Error } {
+    if d.len() < 5 { fail .InvalidMessage }
+    let pos: u64 = 0
+    let name = read_name(d,mut pos)?
+    if pos + 4 != d.len() { fail .InvalidMessage }
+    .Subscribe { name, qtype: std.bytes.load_u16_be(d,pos), qclass: std.bytes.load_u16_be(d,pos + 2) }
+}
+
+priv fn parse_dso_fixed_u32(d: [u8]) -> u32 fails { Error } {
+    if d.len() != 4 { fail .InvalidMessage }
+    std.bytes.load_u32_be(d,0)
+}
+
+priv fn parse_dso_fixed_u16(d: [u8]) -> u16 fails { Error } {
+    if d.len() != 2 { fail .InvalidMessage }
+    std.bytes.load_u16_be(d,0)
+}
+
+priv fn parse_dso_tlv(dso_type: u16, d: [u8]) -> DsoTlv fails { Error } {
+    match dso_type {
+        DSO_KEEPALIVE => parse_dso_keepalive(d)?
+        DSO_RETRY_DELAY => .RetryDelay { retry_delay_ms: parse_dso_fixed_u32(d)? }
+        DSO_ENCRYPTION_PADDING => .EncryptionPadding { padding: d.to_vec() }
+        DSO_SUBSCRIBE => parse_dso_subscribe(d)?
+        DSO_UNSUBSCRIBE => .Unsubscribe { subscribe_id: parse_dso_fixed_u16(d)? }
+        _ => .Other { dso_type, data: d.to_vec() }
+    }
+}
+
+priv fn is_unidirectional_primary(tlv: DsoTlv) -> bool {
+    tlv is .RetryDelay || tlv is .Unsubscribe
+}
+
+priv fn validate_dso_request_primary(m: DsoMsg) fails { Error } {
+    if m.tlvs.is_empty() { fail .InvalidMessage }
+    let primary = m.tlvs[0]
+    if primary is .EncryptionPadding { fail .InvalidMessage }
+    if primary is .KeepAlive && m.id == 0 { fail .InvalidMessage }
+    if is_unidirectional_primary(primary) && m.id != 0 { fail .InvalidMessage }
+}
+
+/// Serialize `m` into an RFC 8490 DSO wire packet. Enforces RFC 8490 section 5
+/// framing: a request (`!is_response`) must carry at least one Primary TLV,
+/// `EncryptionPadding` cannot be the Primary TLV, and `rcode` fits 4 bits.
+pub fn pack_dso(m: DsoMsg) -> Vec<u8> fails { Error } {
+    if m.rcode > 15 { fail .InvalidMessage }
+    if !m.is_response { validate_dso_request_primary(m)? }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u16_be(m.id)
+    let flags: u16 = (DSO << 11) | (m.rcode & RCODE_MASK) | (if m.is_response { QR } else { 0 })
+    out.push_u16_be(flags)
+    for _ in 0..4u64 { out.push_u16_be(0) }
+    for tlv in m.tlvs { put_dso_tlv(mut out,tlv)? }
+    if out.len() > 65535 { fail .TooLarge }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dso_counts_all_zero(w: [u8]) -> bool {
+    std.bytes.load_u16_be(w,4) == 0 &&
+        std.bytes.load_u16_be(w,6) == 0 &&
+        std.bytes.load_u16_be(w,8) == 0 &&
+        std.bytes.load_u16_be(w,10) == 0
+}
+
+priv fn read_dso_tlv_stream(w: [u8], start: u64) -> Vec<DsoTlv> fails { Error } {
+    let pos = start
+    let tlvs: Vec<DsoTlv> = []
+    while pos < w.len() {
+        if w.len() - pos < 4 { fail .ShortPacket }
+        let dt = std.bytes.load_u16_be(w,pos)
+        let dlen = std.bytes.load_u16_be(w,pos + 2).to_u64()
+        pos += 4
+        if w.len() - pos < dlen { fail .ShortPacket }
+        tlvs.push(parse_dso_tlv(dt,w[pos..pos + dlen])?)
+        pos += dlen
+    }
+    tlvs
+}
+
+/// Decode an RFC 8490 DSO wire packet, rejecting non-DSO opcodes, non-zero
+/// header counts, missing request Primary TLVs, or `EncryptionPadding` as Primary.
+pub fn unpack_dso(w: [u8]) -> DsoMsg fails { Error } {
+    if w.len() < 12 { fail .ShortPacket }
+    if w.len() > 65535 { fail .TooLarge }
+    let id = std.bytes.load_u16_be(w,0)
+    let flags = std.bytes.load_u16_be(w,2)
+    if ((flags & OPCODE_MASK) >> 11) != DSO || !dso_counts_all_zero(w) {
+        fail .InvalidMessage
+    }
+    let is_response = (flags & QR) != 0
+    let tlvs = read_dso_tlv_stream(w,12)?
+    let msg = DsoMsg { id, is_response, rcode: flags & RCODE_MASK, tlvs }
+    if !is_response { validate_dso_request_primary(msg)? }
+    msg
+}
+
+/// Stateful RFC 8490 server responder helper: answers `KeepAlive` by
+/// establishing the DSO session and echoing the server's timers, rejects
+/// unrecognized bidirectional Primary TLVs with `DSOTYPENI (11)`, and drops
+/// unrecognized unidirectional DSO messages (`None`, or fatal abort before session).
+@derive(Copy, Eq)
+pub struct DsoSessionState {
+    pub established: bool = false,
+    pub inactivity_ms: u32 = 15000,
+    pub interval_ms: u32 = 15000,
+}
+
+pub fn DsoSessionState.handle_request(mut st: DsoSessionState, req: DsoMsg) -> Option<DsoMsg> fails { Error } {
+    if req.is_response || req.tlvs.is_empty() { fail .InvalidMessage }
+    match req.tlvs[0] {
+        .KeepAlive { inactivity_ms, interval_ms } => {
+            if req.id == 0 { fail .InvalidMessage }
+            st.established = true
+            let srv_inact = std.num.min(st.inactivity_ms,std.num.max(inactivity_ms,1000u32))
+            let srv_int = std.num.max(st.interval_ms,std.num.max(interval_ms,1000u32))
+            .Some(DsoMsg {
+                id: req.id,
+                is_response: true,
+                rcode: NOERROR,
+                tlvs: [.KeepAlive { inactivity_ms: srv_inact, interval_ms: srv_int }],
+            })
+        }
+        _ => {
+            if !st.established { fail .InvalidMessage }
+            if req.id == 0 {
+                // Unrecognized unidirectional DSO message after session establishment: fail fatal per RFC 8490 §5.1.1.
+                fail .InvalidMessage
+            }
+            .Some(DsoMsg { id: req.id, is_response: true, rcode: DSOTYPENI, tlvs: [] })
+        }
+    }
+}
