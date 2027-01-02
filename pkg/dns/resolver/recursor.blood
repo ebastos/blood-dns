@@ -1,0 +1,634 @@
+namespace dns
+
+// Full Iterative Recursive Resolver & Modern Resolver Policy Suite:
+// - IANA 13 Root Hints, RFC 9609 Root Priming, RFC 8806 Optional Local Root Zone
+// - Iterative descent (`RD=0`) over `NameserverTransport`, RFC 9156 QNAME
+//   Minimization (`.Relaxed` default + `.Strict` + `.Off`), RFC 9471 strict
+//   in-bailiwick glue filtering, glueless NS resolution, lame-server tracking,
+//   RFC 10001 dual-stack v6/v4 interleaving, CNAME/DNAME cross-zone chasing,
+//   RFC 8767 serve-stale & RFC 9520 failure caching
+// - RFC 9539 Unilateral Opportunistic Encrypted DNS Probe damping state
+// - RFC 6147 / RFC 7050 / RFC 8880 DNS64 AAAA synthesis & `ipv4only.arpa.` discovery
+// - RFC 6724 Default Address Selection & RFC 8305 Happy Eyeballs v2 interleaving
+// - RFC 9462 Discovery of Designated Resolvers (DDR, `_dns.resolver.arpa.`),
+//   RFC 9704 Split-Horizon Local Authority, and RFC 5625 DNS Proxy sanitization.
+
+/// Shareable per-nameserver exchange service used by [[Recursor]].
+pub shareable service NameserverTransport {
+    fn exchange_ns(addr: std.sys.SocketAddr, query: Msg) -> Msg fails { TransportError }
+}
+
+/// RFC 9156 QNAME minimization mode for iterative resolution.
+@derive(Copy, Eq, Show)
+pub enum QnameMinMode {
+    Off,
+    /// RFC 9156 section 5 recommended default: minimized `NS` step queries with fallback.
+    Relaxed,
+    /// Minimized `A` step queries; never reveals full QNAME to ancestor servers.
+    Strict,
+}
+
+/// Configuration for [[Recursor]].
+@derive(Copy, Eq)
+pub struct RecursorConfig {
+    pub qname_minimization: QnameMinMode = .Relaxed,
+    pub max_queries: u64 = 32,
+    pub max_cname_hops: u8 = 8,
+    pub max_glueless_depth: u8 = 3,
+    pub lame_ttl_secs: u32 = 300,
+    pub dnssec_ok: bool = false,
+    pub dns64_prefix: Option<[u8; 12]> = .None,
+}
+
+pub fn RecursorConfig.default() -> RecursorConfig {
+    RecursorConfig {}
+}
+
+priv const IANA_ROOT_V4_STRS: [(str, str); 13] = [
+    ("a.root-servers.net.", "198.41.0.4"),
+    ("b.root-servers.net.", "170.247.170.2"),
+    ("c.root-servers.net.", "192.33.4.12"),
+    ("d.root-servers.net.", "199.7.91.13"),
+    ("e.root-servers.net.", "192.203.230.10"),
+    ("f.root-servers.net.", "192.5.5.241"),
+    ("g.root-servers.net.", "192.112.36.4"),
+    ("h.root-servers.net.", "198.97.190.53"),
+    ("i.root-servers.net.", "192.36.148.17"),
+    ("j.root-servers.net.", "192.58.128.30"),
+    ("k.root-servers.net.", "193.0.14.129"),
+    ("l.root-servers.net.", "199.7.83.42"),
+    ("m.root-servers.net.", "202.12.27.33"),
+]
+
+priv const IANA_ROOT_V6_STRS: [(str, str); 13] = [
+    ("a.root-servers.net.", "2001:503:ba3e::2:30"),
+    ("b.root-servers.net.", "2801:1b8:10::b"),
+    ("c.root-servers.net.", "2001:500:2::c"),
+    ("d.root-servers.net.", "2001:500:2d::d"),
+    ("e.root-servers.net.", "2001:500:a8::e"),
+    ("f.root-servers.net.", "2001:500:2f::f"),
+    ("g.root-servers.net.", "2001:500:12::d0d"),
+    ("h.root-servers.net.", "2001:500:1::53"),
+    ("i.root-servers.net.", "2001:7fe::53"),
+    ("j.root-servers.net.", "2001:503:c27::2:30"),
+    ("k.root-servers.net.", "2001:7fd::1"),
+    ("l.root-servers.net.", "2001:500:9f::42"),
+    ("m.root-servers.net.", "2001:dc3::35"),
+]
+
+/// Built-in 13 IANA Root Hints (IPv6 + IPv4 interleaved per RFC 10001).
+pub fn iana_root_hints() -> Vec<(str, std.sys.SocketAddr)> {
+    let out: Vec<(str, std.sys.SocketAddr)> = Vec.with_capacity(26)
+    for i in 0..13u64 {
+        let (n6, s6) = IANA_ROOT_V6_STRS[i]
+        if (try std.sys.Ipv6Addr.parse(s6)) is .Ok(v6) {
+            out.push((n6.clone(), std.sys.SocketAddr.v6(v6,53)))
+        }
+        let (n4, s4) = IANA_ROOT_V4_STRS[i]
+        if (try std.sys.Ipv4Addr.parse(s4)) is .Ok(v4) {
+            out.push((n4.clone(), std.sys.SocketAddr.v4(v4,53)))
+        }
+    }
+    out
+}
+
+/// RFC 9609 Root Priming query: queries `hints` for `. NS` with `RD=0` and `DO=1`,
+/// requiring an authoritative (`AA=1`) `NOERROR` response.
+pub fn prime_root_nameservers(hints: [(str, std.sys.SocketAddr)]) -> Result<Msg, TransportError> needs { NameserverTransport } {
+    let q = Msg { id: 1, flags: 0, question: [Question { name: ".", qtype: NS, qclass: IN }] }
+    q.set_edns(1232,true)
+    for (_, addr) in hints {
+        if (try NameserverTransport.exchange_ns(addr,q)) is .Ok(resp) {
+            if resp.rcode() == NOERROR && (resp.flags & AA) != 0 && !resp.answer.is_empty() {
+                return .Ok(resp)
+            }
+        }
+    }
+    .Err(.NoServers)
+}
+
+/// Iterative DNS Recursive Resolver with `RfcCache`, lame-server tracking,
+/// RFC 9156 QNAME minimization, RFC 9471 bailiwick glue filtering, and RFC 8806 local root support.
+pub struct Recursor {
+    pub config: RecursorConfig,
+    pub cache: RfcCache,
+    pub root_hints: Vec<(str, std.sys.SocketAddr)>,
+    pub local_root: Option<AuthoritativeZone> = .None,
+    priv lame_until_ns: std.SecureMap<str, u64>,
+}
+
+pub fn Recursor.new(
+    config: RecursorConfig = RecursorConfig {},
+    cache_cfg: RfcCacheConfig = RfcCacheConfig {},
+) -> Recursor needs { std.sys.Random } fails { Error } {
+    let cache = RfcCache.new(cache_cfg)?
+    let lame = std.SecureMap.new<str, u64>() catch { _ => fail .RandomUnavailable }
+    Recursor { config, cache, root_hints: iana_root_hints(), lame_until_ns: lame }
+}
+
+priv fn lame_key(addr: std.sys.SocketAddr, zone_canon: str) -> str {
+    "$addr|$zone_canon"
+}
+
+priv fn is_server_lame(rec: Recursor, addr: std.sys.SocketAddr, zone_canon: str, now_ns: u64) -> bool {
+    match rec.lame_until_ns.get_cloned_str(lame_key(addr,zone_canon)) {
+        .Some(until) => now_ns < until
+        .None => false
+    }
+}
+
+priv fn mark_server_lame(mut rec: Recursor, addr: std.sys.SocketAddr, zone_canon: str, now_ns: u64) {
+    let ttl_ns = rec.config.lame_ttl_secs.to_u64() * 1000000000
+    rec.lame_until_ns.insert(lame_key(addr,zone_canon),std.u64.saturating_add(now_ns,ttl_ns))
+}
+
+priv fn interleave_socket_addrs_dual_stack(addrs: [std.sys.SocketAddr]) -> Vec<std.sys.SocketAddr> {
+    let v6s: Vec<std.sys.SocketAddr> = []
+    let v4s: Vec<std.sys.SocketAddr> = []
+    for a in addrs {
+        if a.is_v6() { v6s.push(a) } else { v4s.push(a) }
+    }
+    let out: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    let max_n = std.num.max(v6s.len(),v4s.len())
+    for i in 0..max_n {
+        if i < v6s.len() { out.push(v6s[i]) }
+        if i < v4s.len() { out.push(v4s[i]) }
+    }
+    out
+}
+
+priv fn collect_bailiwick_glue_addrs(
+    parent_zone: str,
+    ns_names: [str],
+    additional: [RR],
+) -> Vec<std.sys.SocketAddr> {
+    let raw: Vec<std.sys.SocketAddr> = []
+    for rr in additional {
+        let o = canonical_name(rr.name)
+        // RFC 9471 strict bailiwick rule: ignore glue outside `parent_zone`!
+        if !is_sub_domain(parent_zone,o) || !slice_has_str(ns_names,o) { continue }
+        match rr.data {
+            .A(ip4) => raw.push(std.sys.SocketAddr.v4(ip4,53))
+            .Aaaa(ip6) => raw.push(std.sys.SocketAddr.v6(ip6,53))
+            _ => ()
+        }
+    }
+    interleave_socket_addrs_dual_stack(raw.view_of())
+}
+
+/// Extract a valid downward delegation `(child_zone, ns_targets, in_bailiwick_glue_addrs)`
+/// from `reply`, rejecting upward/sideways lame referrals and out-of-bailiwick glue (RFC 9471).
+pub fn extract_in_bailiwick_referral(
+    parent_zone: str,
+    qname_canon: str,
+    reply: Msg,
+) -> Option<(str, Vec<str>, Vec<std.sys.SocketAddr>)> {
+    if (reply.flags & AA) != 0 || reply.rcode() != NOERROR { return .None }
+    let cut_zone: Option<str> = .None
+    let ns_targets: Vec<str> = []
+    for rr in reply.authority {
+        if rr.data is .Ns { name } {
+            let o = canonical_name(rr.name)
+            if !is_strict_descendant(parent_zone,o) || !is_sub_domain(o,qname_canon) { continue }
+            if cut_zone.is_none() || o == cut_zone.clone().unwrap_or("") {
+                cut_zone = .Some(o)
+                let tgt = canonical_name(name)
+                if !ns_targets.contains(tgt) { ns_targets.push(tgt) }
+            }
+        }
+    }
+    let .Some(child) = cut_zone else { return .None }
+    let glue = collect_bailiwick_glue_addrs(parent_zone,ns_targets.view_of(),reply.additional.view_of())
+    .Some((child, ns_targets, glue))
+}
+
+priv fn compute_minimized_step(
+    full_qname: str,
+    cur_zone: str,
+    final_qtype: u16,
+    mode: QnameMinMode,
+) -> (str, u16, bool) {
+    let f_lc = count_label(full_qname)
+    let z_lc = count_label(cur_zone)
+    if mode == .Off || f_lc <= z_lc + 1 {
+        return (full_qname.clone(), final_qtype, true)
+    }
+    let step_name = suffix_with_last_n_labels(full_qname,z_lc + 1)
+    let step_qtype = if mode == .Relaxed { NS } else { A }
+    (step_name, step_qtype, false)
+}
+
+priv fn make_iterative_wire_query(qname: str, qtype: u16, dnssec_ok: bool) -> Msg {
+    // RD MUST be 0 on iterative queries to authoritative servers (RFC 1034 §4.3.2).
+    let q = Msg { id: 1, flags: 0, question: [Question { name: fqdn(qname), qtype, qclass: IN }] }
+    q.set_edns(1232,dnssec_ok)
+    q
+}
+
+priv fn response_is_usable_from_ns(cur_zone: str, qname_canon: str, resp: Msg) -> bool {
+    let rc = resp.rcode()
+    if rc == SERVFAIL || rc == REFUSED || rc == NOTIMP { return false }
+    if (resp.flags & AA) != 0 { return true }
+    extract_in_bailiwick_referral(cur_zone,qname_canon,resp).is_some()
+}
+
+priv fn query_one_zone_tier(
+    mut rec: Recursor,
+    cur_zone: str,
+    servers: [std.sys.SocketAddr],
+    qname: str,
+    qtype: u16,
+    now_and_budget: (u64, u64),
+) -> (Option<Msg>, u64) needs { NameserverTransport } {
+    let (now_ns, used) = now_and_budget
+    let q = make_iterative_wire_query(qname,qtype,rec.config.dnssec_ok)
+    if cur_zone == "." && rec.local_root is .Some(lr) {
+        return (.Some(lr.query(q)), used)
+    }
+    let q_canon = canonical_name(qname)
+    let queries_used = used
+    for addr in servers {
+        if queries_used >= rec.config.max_queries { break }
+        if is_server_lame(rec,addr,cur_zone,now_ns) { continue }
+        queries_used += 1
+        if (try NameserverTransport.exchange_ns(addr,q)) is .Ok(resp) {
+            if response_is_usable_from_ns(cur_zone,q_canon,resp) {
+                return (.Some(resp), queries_used)
+            }
+        }
+        mark_server_lame(mut rec,addr,cur_zone,now_ns)
+    }
+    (.None, queries_used)
+}
+
+priv fn extract_ips_from_answer(answer: [RR]) -> Vec<std.sys.SocketAddr> {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for rr in answer {
+        match rr.data {
+            .A(v4) => addrs.push(std.sys.SocketAddr.v4(v4,53))
+            .Aaaa(v6) => addrs.push(std.sys.SocketAddr.v6(v6,53))
+            _ => ()
+        }
+    }
+    interleave_socket_addrs_dual_stack(addrs.view_of())
+}
+
+priv fn resolve_glueless_ns_addrs(
+    mut rec: Recursor,
+    ns_names: [str],
+    depth: u8,
+    now_ns: u64,
+    used_queries: u64,
+) -> (Vec<std.sys.SocketAddr>, u64) needs { NameserverTransport } {
+    if depth >= rec.config.max_glueless_depth { return ([], used_queries) }
+    let out: Vec<std.sys.SocketAddr> = []
+    let used = used_queries
+    for ns in ns_names {
+        if used >= rec.config.max_queries { break }
+        let (m4, u1) = iterative_resolve_inner(mut rec,ns,A,depth + 1,now_ns,used)
+        used = u1
+        if m4 is .Some(r4) {
+            for a in extract_ips_from_answer(r4.answer.view_of()) { out.push(a) }
+        }
+        if !out.is_empty() { break }
+    }
+    (out, used)
+}
+
+priv fn root_hint_addrs(hints: [(str, std.sys.SocketAddr)]) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = Vec.with_capacity(hints.len())
+    for (_, a) in hints { out.push(a) }
+    out
+}
+
+priv fn next_servers_for_referral(
+    mut rec: Recursor,
+    ns_names: [str],
+    move glue_addrs: Vec<std.sys.SocketAddr>,
+    depth_now_used: (u8, u64, u64),
+) -> (Vec<std.sys.SocketAddr>, u64) needs { NameserverTransport } {
+    if !glue_addrs.is_empty() { return (glue_addrs, depth_now_used.2) }
+    resolve_glueless_ns_addrs(mut rec,ns_names,depth_now_used.0,depth_now_used.1,depth_now_used.2)
+}
+
+priv enum TierOutcome {
+    Referral(str, Vec<std.sys.SocketAddr>, u64),
+    Final(Option<Msg>, u64),
+}
+
+priv fn descend_one_tier(
+    mut rec: Recursor,
+    cur_zone: str,
+    cur_servers: [std.sys.SocketAddr],
+    target_canon: str,
+    qtype: u16,
+    depth_now_used: (u8, u64, u64),
+) -> TierOutcome needs { NameserverTransport } {
+    let (depth, now_ns, start_used) = depth_now_used
+    let (step_name, step_type, is_final) = compute_minimized_step(target_canon,cur_zone,qtype,rec.config.qname_minimization)
+    let (resp_opt, used) = query_one_zone_tier(mut rec,cur_zone,cur_servers,step_name,step_type,(now_ns, start_used))
+    let .Some(resp) = resp_opt else {
+        if !is_final && rec.config.qname_minimization == .Relaxed {
+            let (fb, u2) = query_one_zone_tier(mut rec,cur_zone,cur_servers,target_canon,qtype,(now_ns, used))
+            return .Final(fb, u2)
+        }
+        return .Final(.None, used)
+    }
+    if extract_in_bailiwick_referral(cur_zone,target_canon,resp) is .Some((child_zone, ns_names, glue_addrs)) {
+        let (ns_srv, g_used) = next_servers_for_referral(mut rec,ns_names.view_of(),move glue_addrs,(depth, now_ns, used))
+        return .Referral(child_zone, ns_srv, g_used)
+    }
+    if is_final { return .Final(.Some(resp), used) }
+    let (fin, u3) = query_one_zone_tier(mut rec,cur_zone,cur_servers,target_canon,qtype,(now_ns, used))
+    .Final(fin, u3)
+}
+
+priv fn descend_single_name(
+    mut rec: Recursor,
+    target_canon: str,
+    qtype: u16,
+    depth: u8,
+    now_ns: u64,
+    start_used: u64,
+) -> (Option<Msg>, u64) needs { NameserverTransport } {
+    let cur_zone = "."
+    let cur_servers = root_hint_addrs(rec.root_hints.view_of())
+    let used = start_used
+    for _ in 0..16u64 {
+        if cur_servers.is_empty() || used >= rec.config.max_queries { return (.None, used) }
+        match descend_one_tier(mut rec,cur_zone,cur_servers.view_of(),target_canon,qtype,(depth, now_ns, used)) {
+            .Referral(child, srv, u2) => { cur_zone = child; cur_servers = srv; used = u2 }
+            .Final(ans, u2) => return (ans, u2)
+        }
+    }
+    (.None, used)
+}
+
+priv fn answer_satisfies_qtype(merged: Msg, qtype: u16) -> bool {
+    merged.rcode() != NOERROR || qtype == CNAME || qtype == ANY || has_type(merged.answer.view_of(),qtype)
+}
+
+priv fn iterative_resolve_inner(
+    mut rec: Recursor,
+    qname: str,
+    qtype: u16,
+    depth: u8,
+    now_ns: u64,
+    start_used: u64,
+) -> (Option<Msg>, u64) needs { NameserverTransport } {
+    let cur = canonical_name(qname)
+    let visited: Vec<str> = [cur.clone()]
+    let accumulated: Vec<RR> = []
+    let used = start_used
+    for _ in 0..=rec.config.max_cname_hops.to_u64() {
+        let (hop_opt, next_used) = descend_single_name(mut rec,cur,qtype,depth,now_ns,used)
+        used = next_used
+        let .Some(hop_msg) = hop_opt else { return (.None, used) }
+        let merged = merge_reply(hop_msg,accumulated.view_of())
+        if answer_satisfies_qtype(merged,qtype) { return (.Some(merged), used) }
+        let .Some(cname_tgt) = find_cname(hop_msg.answer.view_of(),cur) else { return (.Some(merged), used) }
+        let next_canon = canonical_name(cname_tgt)
+        if visited.contains(next_canon.clone()) { return (.None, used) }
+        visited.push(next_canon.clone())
+        for rr in hop_msg.answer { accumulated.push(rr.clone()) }
+        cur = next_canon
+    }
+    (.None, used)
+}
+
+priv fn format_recursor_success(request: Msg, raw: Msg) -> Msg {
+    let out = raw.clone()
+    out.id = request.id
+    out.flags = (out.flags & (0xffff ^ (AA | RD | CD))) | QR | RA | (request.flags & (RD | CD))
+    if !request.question.is_empty() { out.question = [request.question[0].clone()] }
+    out
+}
+
+priv fn dns64_eligible(request: Msg, current_reply: Msg) -> bool {
+    if request.question.is_empty() { return false }
+    if request.question[0].qtype != AAAA { return false }
+    if current_reply.rcode() != NOERROR || !current_reply.answer.is_empty() { return false }
+    !(request.dnssec_ok() && (request.flags & CD) == 0)
+}
+
+priv fn build_dns64_rrs_from_v4(v4_answer: [RR], pref96: [u8; 12]) -> Vec<RR> {
+    let out: Vec<RR> = []
+    for rr in v4_answer {
+        if rr.data is .A(ip4) {
+            out.push(RR {
+                name: rr.name.clone(), class: rr.class, ttl: rr.ttl,
+                data: .Aaaa(synthesize_dns64_aaaa(pref96,ip4)),
+            })
+        } else if rr.rtype() == CNAME {
+            out.push(rr.clone())
+        }
+    }
+    out
+}
+
+priv fn maybe_apply_dns64(
+    mut rec: Recursor,
+    request: Msg,
+    move current_reply: Msg,
+    now_ns: u64,
+    used: u64,
+) -> Msg needs { NameserverTransport } {
+    let .Some(pref96) = rec.config.dns64_prefix else { return current_reply }
+    if !dns64_eligible(request,current_reply) { return current_reply }
+    let (v4_opt, _) = iterative_resolve_inner(mut rec,request.question[0].name,A,0,now_ns,used)
+    let .Some(v4_msg) = v4_opt else { return current_reply }
+    if v4_msg.rcode() != NOERROR { return current_reply }
+    let synth_rrs = build_dns64_rrs_from_v4(v4_msg.answer.view_of(),pref96)
+    if synth_rrs.is_empty() { return current_reply }
+    let synth = format_recursor_success(request,v4_msg)
+    synth.answer = synth_rrs
+    synth
+}
+
+priv fn make_unreachable_servfail(request: Msg) -> Msg {
+    let sf = Msg.reply(request,SERVFAIL)
+    if request.opt_index().is_some() {
+        sf.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        sf.add_extended_error(EDE_NO_REACHABLE_AUTHORITY,"all authoritative nameservers failed")
+    }
+    sf
+}
+
+/// Resolve `request` end-to-end via special-name interception, `RfcCache`,
+/// iterative descent (`RD=0`, QNAME minimization, strict bailiwick glue),
+/// RFC 8767 serve-stale, RFC 9520 failure caching, and optional DNS64 synthesis.
+pub fn Recursor.resolve(mut rec: Recursor, request: Msg, now_ns: u64 = 0) -> Msg needs { NameserverTransport } {
+    if !request.validate_rfc9619() || request.question.is_empty() {
+        return Msg.reply(request,FORMERR)
+    }
+    if answer_special_or_local_zone(request) is .Some(local_ans) { return local_ans }
+    if rec.cache.lookup_fresh(request,now_ns) is .Some(hit) { return hit }
+    let q = request.question[0]
+    let (res_opt, used) = iterative_resolve_inner(mut rec,q.name,q.qtype,0,now_ns,0)
+    if res_opt is .Some(ans) {
+        let formatted = format_recursor_success(request,ans)
+        let with_64 = maybe_apply_dns64(mut rec,request,move formatted,now_ns,used)
+        rec.cache.put_response(request,with_64,.Insecure { ede: .None, reason: "" },now_ns)
+        return with_64
+    }
+    if rec.cache.lookup_stale(request,now_ns) is .Some(stale) { return stale }
+    let sf = make_unreachable_servfail(request)
+    rec.cache.put_response(request,sf,.Insecure { ede: .None, reason: "" },now_ns)
+    sf
+}
+
+// --- RFC 9539 Opportunistic Encrypted DNS Probing, DNS64, RFC 6724/8305 & DDR ---
+
+/// RFC 6147 / RFC 6052 Well-Known DNS64 `/96` prefix (`64:ff9b::/96`).
+pub const WELL_KNOWN_DNS64_PREFIX: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// RFC 7050 / RFC 8880 DNS64 prefix discovery domain name.
+pub const IPV4ONLY_ARPA_QNAME: str = "ipv4only.arpa."
+
+/// RFC 9462 Discovery of Designated Resolvers (DDR) special query name.
+pub const DDR_QNAME: str = "_dns.resolver.arpa."
+
+/// Synthesize an RFC 6147 / RFC 6052 IPv6 address from `prefix96` and `ipv4`.
+pub fn synthesize_dns64_aaaa(prefix96: [u8; 12], ipv4: std.sys.Ipv4Addr) -> std.sys.Ipv6Addr {
+    let v4 = ipv4.octets()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..12u64 { out[i] = prefix96[i] }
+    for j in 0..4u64 { out[12 + j] = v4[j] }
+    std.sys.Ipv6Addr.from_octets(out)
+}
+
+/// Extract a `/96` DNS64 prefix from an `ipv4only.arpa.` `AAAA` record matching
+/// RFC 7050 well-known IPv4 addresses `192.0.0.170` (`c0:00:00:aa`) or `192.0.0.171` (`c0:00:00:ab`).
+pub fn extract_dns64_prefix_rfc7050(aaaa: std.sys.Ipv6Addr) -> Option<[u8; 12]> {
+    let o = aaaa.octets()
+    let tail_ok = o[12] == 192 && o[13] == 0 && o[14] == 0 && (o[15] == 170 || o[15] == 171)
+    if !tail_ok { return .None }
+    let p: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { p[i] = o[i] }
+    .Some(p)
+}
+
+priv fn rfc6724_addr_rank(ip: std.sys.IpAddr) -> u8 {
+    match ip {
+        .V6(v6) => {
+            let o = v6.octets()
+            let is_lo = v6.text() == "::1"
+            if is_lo { return 0 }
+            if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 { return 1 }
+            if (o[0] & 0xfe) == 0xfc { return 3 }
+            2
+        }
+        .V4(v4) => {
+            let o = v4.octets()
+            if o[0] == 127 { 0 } else { 4 }
+        }
+    }
+}
+
+/// Sort destination IP addresses by RFC 6724 default address selection precedence.
+pub fn sort_addresses_rfc6724(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
+    let out = addrs.to_vec()
+    out.sort_by({ a, b => rfc6724_addr_rank(a).cmp(rfc6724_addr_rank(b)) })
+    out
+}
+
+/// Interleave destination IP addresses by address family (preferring IPv6 first)
+/// for RFC 8305 section 4 Happy Eyeballs v2 connection racing.
+pub fn interleave_happy_eyeballs(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
+    let sorted = sort_addresses_rfc6724(addrs)
+    let v6s: Vec<std.sys.IpAddr> = []
+    let v4s: Vec<std.sys.IpAddr> = []
+    for ip in sorted {
+        if ip is .V6 { v6s.push(ip) } else { v4s.push(ip) }
+    }
+    let out: Vec<std.sys.IpAddr> = Vec.with_capacity(sorted.len())
+    let n = std.num.max(v6s.len(),v4s.len())
+    for i in 0..n {
+        if i < v6s.len() { out.push(v6s[i]) }
+        if i < v4s.len() { out.push(v4s[i]) }
+    }
+    out
+}
+
+/// Per-authoritative-IP RFC 9539 Unilateral Opportunistic Encrypted DNS state.
+@derive(Copy, Eq, Show)
+pub struct OpportunisticPeerEntry {
+    pub encrypted_ok: bool = false,
+    pub damped_until_epoch: u64 = 0,
+}
+
+/// RFC 9539 Unilateral Probing table tracking opportunistic DoT/DoQ viability
+/// and 24-hour failure damping per authoritative server IP.
+pub struct OpportunisticProbeTable {
+    pub damping_secs: u64 = 86400,
+    priv peers: std.Map<str, OpportunisticPeerEntry>,
+}
+
+pub fn OpportunisticProbeTable.new(damping_secs: u64 = 86400) -> OpportunisticProbeTable {
+    OpportunisticProbeTable { damping_secs, peers: std.Map.new() }
+}
+
+pub fn OpportunisticProbeTable.should_probe_or_use_encrypted(
+    t: OpportunisticProbeTable,
+    ip: std.sys.IpAddr,
+    now_epoch: u64,
+) -> bool {
+    match t.peers.lookup("$ip") {
+        .Some(e) => e.encrypted_ok || now_epoch >= e.damped_until_epoch
+        .None => true
+    }
+}
+
+pub fn OpportunisticProbeTable.record_success(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr) {
+    t.peers.insert("$ip",OpportunisticPeerEntry { encrypted_ok: true, damped_until_epoch: 0 })
+}
+
+pub fn OpportunisticProbeTable.record_failure(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr, now_epoch: u64) {
+    t.peers.insert("$ip",OpportunisticPeerEntry { encrypted_ok: false, damped_until_epoch: now_epoch + t.damping_secs })
+}
+
+/// Build an RFC 9462 DDR `_dns.resolver.arpa. IN SVCB` record advertising a
+/// designated encrypted resolver (`alpn_id` e.g. `"dot"`, `"h2"`, `"doq"`).
+pub fn build_ddr_svcb_rr(
+    priority: u16,
+    target_name: str,
+    alpn_id: str,
+    port: Option<u16> = .None,
+    doh_path: Option<str> = .None,
+    ttl: u32 = 7200,
+) -> RR fails { Error } {
+    let tgt = normalize_name(target_name)?
+    let params: Vec<SvcParam> = [.Alpn([std.bytes.of_str(alpn_id)])]
+    if port is .Some(p) { params.push(.Port(p)) }
+    if doh_path is .Some(dp) { params.push(.DohPath(std.bytes.of_str(dp))) }
+    RR {
+        name: DDR_QNAME,
+        class: IN,
+        ttl,
+        data: .Svcb(Svcb { priority, target: tgt, params }),
+    }
+}
+
+/// RFC 9704 Split-Horizon Local DNS Authority claim owner name (`_local.<zone>`).
+pub fn split_horizon_claim_qname(zone: str) -> str fails { Error } {
+    let norm = normalize_name(zone)?
+    if norm == "." { fail .InvalidName }
+    normalize_name("_local.$norm")?
+}
+
+/// RFC 5625 DNS Proxy forward-query hygiene: clears `AA`/`AD`/`TC`/Z, sets `RD=1`,
+/// strips hop-by-hop `TSIG`/`EDNS0TCPKEEPALIVE`/`EDNS0COOKIE`/`EDNS0PADDING`.
+pub fn sanitize_proxy_forward_query(request: Msg, new_id: u16) -> Msg {
+    let q = request.clone()
+    q.id = new_id
+    q.flags = (q.flags & (OPCODE_MASK | CD)) | RD
+    q.remove_edns_option(EDNS0TCPKEEPALIVE)
+    q.remove_edns_option(EDNS0COOKIE)
+    q.remove_edns_option(EDNS0PADDING)
+    let kept_add: Vec<RR> = []
+    for rr in q.additional {
+        if rr.rtype() != TSIG { kept_add.push(rr.clone()) }
+    }
+    q.additional = kept_add
+    q
+}

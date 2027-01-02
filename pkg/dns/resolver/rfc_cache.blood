@@ -1,0 +1,555 @@
+namespace dns
+
+// Advanced RFC-Compliant Resolver Cache & Resolver Extensions:
+// - RFC 2181 §8 MSB TTL clamping & §5.2 uniform RRset TTLs
+// - RFC 2308 §5 NXDOMAIN all-types lookup vs per-type NODATA, AA=0, QNAME case echo
+// - RFC 8020 NXDOMAIN cut ("There Really Is Nothing Underneath")
+// - RFC 9520 Resolution-Failure & DNSSEC-Bogus caching (1s..=300s + >=30s requery throttle + EDE)
+// - RFC 8767 Serve-Stale (TTL=30s + EDE 3 / EDE 19 on upstream failure)
+// - RFC 6840 §5.7-5.9 ValidationStatus + CD->AD promotion
+// - RFC 7871 §7.3.1 ECS scope-prefix-aware caching
+// - RFC 8198 / RFC 9077 Aggressive Use of DNSSEC-Validated Cache (NSEC synthesis)
+// - RFC 9460 SVCB AliasMode chasing & 0x20 QNAME randomization fallback helper.
+
+/// RFC 8767 section 4 recommended stale-answer TTL (30 seconds).
+pub const SERVE_STALE_TTL_SECS: u32 = 30
+
+/// RFC 9520 section 3.1 maximum permitted resolution-failure cache TTL (5 minutes).
+pub const MAX_FAILURE_CACHE_TTL_SECS: u32 = 300
+
+/// RFC 9520 section 3.2 minimum requery interval for a failed zone/server (30 seconds).
+pub const MIN_FAILURE_REQUERY_SECS: u32 = 30
+
+/// Policy configuration for [[RfcCache]].
+@derive(Copy, Eq, Show)
+pub struct RfcCacheConfig {
+    pub min_ttl_secs: u32 = 0,
+    pub max_ttl_secs: u32 = 86400,
+    pub max_negative_ttl_secs: u32 = 10800,
+    /// RFC 8767 stale retention window beyond normal TTL expiry (0 disables serve-stale).
+    pub max_stale_secs: u32 = 86400,
+    /// RFC 9520 failure/bogus cache TTL (automatically clamped into `1..=300`).
+    pub failure_ttl_secs: u32 = 30,
+    /// RFC 8020: treat a cached `NXDOMAIN` as covering all subdomain queries below it.
+    pub nxdomain_cut: bool = true,
+    /// RFC 8198 / RFC 9077: synthesize negative answers from cached validated NSEC chains.
+    pub aggressive_nsec: bool = true,
+    pub max_entries: u64 = 2048,
+}
+
+pub fn RfcCacheConfig.default() -> RfcCacheConfig {
+    RfcCacheConfig {}
+}
+
+priv struct RfcStoredItem {
+    pub msg: Msg,
+    pub status: ValidationStatus,
+    pub stored_at_ns: u64,
+    pub fresh_until_ns: u64,
+    pub stale_until_ns: u64,
+    pub ecs_family: u16,
+    pub ecs_scope: u8,
+    pub ecs_prefix: std.sys.IpAddr,
+}
+
+priv struct CachedNsecZone {
+    pub zone: str,
+    pub soa_rr: RR,
+    pub nsecs: Vec<RR>,
+    pub rrsigs: Vec<RR>,
+    pub stored_at_ns: u64,
+    pub expires_at_ns: u64,
+}
+
+/// Full RFC-compliant DNS resolver cache built on `std.SecureMap`.
+pub struct RfcCache {
+    pub config: RfcCacheConfig,
+    priv positive_and_nodata: std.SecureMap<str, Vec<RfcStoredItem>>,
+    priv nxdomains: std.SecureMap<str, RfcStoredItem>,
+    priv failures: std.SecureMap<str, RfcStoredItem>,
+    priv nsec_zones: std.SecureMap<str, CachedNsecZone>,
+    priv throttle_until_ns: std.SecureMap<str, u64>,
+}
+
+pub fn RfcCache.new(config: RfcCacheConfig = RfcCacheConfig {}) -> RfcCache needs { std.sys.Random } fails { Error } {
+    let p = std.SecureMap.new<str, Vec<RfcStoredItem>>() catch { _ => fail .RandomUnavailable }
+    let nx = std.SecureMap.new<str, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
+    let fl = std.SecureMap.new<str, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
+    let nz = std.SecureMap.new<str, CachedNsecZone>() catch { _ => fail .RandomUnavailable }
+    let th = std.SecureMap.new<str, u64>() catch { _ => fail .RandomUnavailable }
+    RfcCache { config, positive_and_nodata: p, nxdomains: nx, failures: fl, nsec_zones: nz, throttle_until_ns: th }
+}
+
+priv fn default_v4_zero() -> std.sys.IpAddr {
+    .V4(std.sys.Ipv4Addr.from_bits(0))
+}
+
+priv fn mask_ip_to_prefix(ip: std.sys.IpAddr, prefix_len: u8) -> std.sys.IpAddr {
+    let max_b: u8 = if ip is .V4 { 32 } else { 128 }
+    let clamped = std.num.min(prefix_len,max_b)
+    Subnet.new(ip,clamped).address
+}
+
+priv fn ecs_scope_info(msg: Msg, req: Msg) -> (u16, u8, std.sys.IpAddr) {
+    if msg.client_subnet() is .Some(s) && s.source_scope > 0 {
+        return (s.family, s.source_scope, mask_ip_to_prefix(s.address,s.source_scope))
+    }
+    if req.client_subnet() is .Some(qs) && qs.source_netmask == 0 {
+        return (0, 0, default_v4_zero())
+    }
+    (0, 0, default_v4_zero())
+}
+
+priv fn ecs_item_matches_query(item: RfcStoredItem, query: Msg) -> bool {
+    if item.ecs_scope == 0 { return true }
+    let .Some(qs) = query.client_subnet() else { return false }
+    if qs.family != item.ecs_family || qs.source_netmask < item.ecs_scope { return false }
+    mask_ip_to_prefix(qs.address,item.ecs_scope) == item.ecs_prefix
+}
+
+priv fn pos_key(qname_canon: str, qtype: u16, qclass: u16) -> str {
+    "$qname_canon|$qtype|$qclass"
+}
+
+priv fn nx_key(qname_canon: str, qclass: u16) -> str {
+    "$qname_canon|$qclass"
+}
+
+priv fn decrement_rr_list(mut rrs: Vec<RR>, elapsed_secs: u64) {
+    for i in 0..rrs.len() {
+        if rrs[i].rtype() == OPT { continue }
+        let cur = clamp_ttl_rfc2181(rrs[i].ttl).to_u64()
+        rrs[i].ttl = (if elapsed_secs >= cur { 0 } else { cur - elapsed_secs }).to_u32()
+    }
+}
+
+priv fn set_fixed_ttl_on_rrs(mut rrs: Vec<RR>, fixed_ttl: u32) {
+    for i in 0..rrs.len() {
+        if rrs[i].rtype() != OPT { rrs[i].ttl = fixed_ttl }
+    }
+}
+
+priv fn strip_dnssec_rrs_if_plain(mut rrs: Vec<RR>, keep_dnssec: bool, queried_type: u16) {
+    if keep_dnssec { return }
+    let kept: Vec<RR> = []
+    for r in rrs {
+        let rt = r.rtype()
+        let is_sec = rt == RRSIG || rt == NSEC || rt == NSEC3
+        if !is_sec || rt == queried_type { kept.push(r.clone()) }
+    }
+    rrs = kept
+}
+
+priv fn rewrite_cached_header(mut out: Msg, request: Msg) {
+    out.id = request.id
+    out.flags = (out.flags & (0xffff ^ (AA | AD | RD | CD))) | QR | RA | (request.flags & (RD | CD))
+    if !request.question.is_empty() {
+        let q = request.question[0].clone()
+        out.question = [q.clone()]
+        strip_dnssec_rrs_if_plain(mut out.answer,request.dnssec_ok(),q.qtype)
+        strip_dnssec_rrs_if_plain(mut out.authority,request.dnssec_ok(),q.qtype)
+    }
+}
+
+priv fn apply_stale_ttls_and_ede(mut out: Msg, request: Msg) {
+    set_fixed_ttl_on_rrs(mut out.answer,SERVE_STALE_TTL_SECS)
+    set_fixed_ttl_on_rrs(mut out.authority,SERVE_STALE_TTL_SECS)
+    if request.opt_index().is_some() {
+        let rc = out.rcode()
+        out.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        out.set_rcode(rc)
+        let stale_ede = if rc == NXDOMAIN { EDE_STALE_NXDOMAIN_ANSWER } else { EDE_STALE_ANSWER }
+        out.add_extended_error(stale_ede,"served from stale cache (RFC 8767)")
+    }
+}
+
+priv fn format_cached_hit(
+    item: RfcStoredItem,
+    request: Msg,
+    now_ns: u64,
+    allow_stale: bool,
+) -> Option<Msg> {
+    let is_fresh = now_ns < item.fresh_until_ns
+    if !is_fresh && (!allow_stale || now_ns >= item.stale_until_ns) { return .None }
+    let out = item.msg.clone()
+    rewrite_cached_header(mut out,request)
+    if is_fresh {
+        let elapsed = if now_ns >= item.stored_at_ns { (now_ns - item.stored_at_ns) / 1000000000 } else { 0 }
+        decrement_rr_list(mut out.answer,elapsed)
+        decrement_rr_list(mut out.authority,elapsed)
+    } else {
+        apply_stale_ttls_and_ede(mut out,request)
+    }
+    .Some(apply_validation_to_response(request,out,item.status))
+}
+
+priv fn min_positive_answer_ttl(answer: [RR], cfg: RfcCacheConfig) -> Option<u32> {
+    let min_t: u32 = std.u32.MAX
+    let found = false
+    for rr in answer {
+        if rr.rtype() == OPT { continue }
+        let t = clamp_ttl_rfc2181(rr.ttl)
+        if !found || t < min_t { min_t = t }
+        found = true
+    }
+    if !found { return .None }
+    .Some(std.num.clamp(min_t,cfg.min_ttl_secs,cfg.max_ttl_secs))
+}
+
+priv fn compute_rfc_ttl(msg: Msg, cfg: RfcCacheConfig) -> Option<u32> {
+    if msg.truncated() { return .None }
+    let rc = msg.rcode()
+    if rc == NOERROR && !msg.answer.is_empty() {
+        return min_positive_answer_ttl(msg.answer.view_of(),cfg)
+    }
+    if rc == NOERROR || rc == NXDOMAIN {
+        for rr in msg.authority {
+            if rr.data is .Soa(s) {
+                let raw_neg = std.num.min(clamp_ttl_rfc2181(rr.ttl),clamp_ttl_rfc2181(s.minimum))
+                let neg_cap = std.num.min(cfg.max_ttl_secs,cfg.max_negative_ttl_secs)
+                return .Some(std.num.clamp(raw_neg,cfg.min_ttl_secs,neg_cap))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_first_soa_in_list(rrs: [RR]) -> Option<(RR, u32)> {
+    for rr in rrs {
+        if rr.data is .Soa(s) {
+            let neg = std.num.min(clamp_ttl_rfc2181(rr.ttl),clamp_ttl_rfc2181(s.minimum))
+            return .Some((rr.clone(), neg))
+        }
+    }
+    .None
+}
+
+priv fn collect_cacheable_nsecs(authority: [RR], neg_ttl: u32) -> (Vec<RR>, Vec<RR>, u32) {
+    let nsecs: Vec<RR> = []
+    let sigs: Vec<RR> = []
+    let min_ttl = neg_ttl
+    for rr in authority {
+        if rr.data is .Nsec { types, .. } && !types.contains(NXNAME) {
+            min_ttl = std.num.min(min_ttl,clamp_ttl_rfc2181(rr.ttl))
+            nsecs.push(rr.clone())
+        } else if rr.data is .Rrsig(s) && (s.type_covered == NSEC || s.type_covered == SOA) {
+            sigs.push(rr.clone())
+        }
+    }
+    (nsecs, sigs, min_ttl)
+}
+
+priv fn merge_cached_nsecs(prev: Option<CachedNsecZone>, move nsecs: Vec<RR>, now_ns: u64) -> Vec<RR> {
+    let .Some(pz) = prev else { return nsecs }
+    if now_ns >= pz.expires_at_ns { return nsecs }
+    let m = pz.nsecs.clone()
+    for nr in nsecs {
+        if !is_duplicate_in_list(m.view_of(),nr) { m.push(nr.clone()) }
+    }
+    m
+}
+
+priv fn maybe_cache_validated_nsec_zone(
+    mut c: RfcCache,
+    msg: Msg,
+    status: ValidationStatus,
+    now_ns: u64,
+) {
+    if !c.config.aggressive_nsec || status != .Secure { return }
+    let .Some((soa_rr, neg_ttl)) = find_first_soa_in_list(msg.authority.view_of()) else { return }
+    let (nsecs, sigs, min_nsec_ttl) = collect_cacheable_nsecs(msg.authority.view_of(),neg_ttl)
+    if nsecs.is_empty() || min_nsec_ttl == 0 { return }
+    let zone = canonical_name(soa_rr.name)
+    let exp_ns = std.u64.saturating_add(now_ns,min_nsec_ttl.to_u64() * 1000000000)
+    let merged = merge_cached_nsecs(c.nsec_zones.get_cloned_str(zone.clone()),move nsecs,now_ns)
+    c.nsec_zones.insert(zone.clone(),CachedNsecZone {
+        zone, soa_rr, nsecs: merged, rrsigs: sigs, stored_at_ns: now_ns, expires_at_ns: exp_ns,
+    })
+}
+
+priv fn store_failure_item(mut c: RfcCache, q_canon: str, q: Question, norm_msg: Msg, status: ValidationStatus, now_ns: u64) {
+    let f_ttl = std.num.clamp(c.config.failure_ttl_secs,1,MAX_FAILURE_CACHE_TTL_SECS)
+    let fresh_ns = std.u64.saturating_add(now_ns,f_ttl.to_u64() * 1000000000)
+    let item = RfcStoredItem {
+        msg: norm_msg.clone(), status: status.clone(), stored_at_ns: now_ns, fresh_until_ns: fresh_ns, stale_until_ns: fresh_ns,
+        ecs_family: 0, ecs_scope: 0, ecs_prefix: default_v4_zero(),
+    }
+    c.failures.insert(pos_key(q_canon,q.qtype,q.qclass),item)
+}
+
+priv fn upsert_ecs_bucket(mut c: RfcCache, pk: str, item: RfcStoredItem) {
+    let bucket = c.positive_and_nodata.get_cloned_str(pk.clone()) ?? []
+    let kept: Vec<RfcStoredItem> = []
+    for old in bucket {
+        let same_ecs = old.ecs_family == item.ecs_family && old.ecs_scope == item.ecs_scope && old.ecs_prefix == item.ecs_prefix
+        if !same_ecs { kept.push(old.clone()) }
+    }
+    kept.push(item.clone())
+    c.positive_and_nodata.insert(pk.clone(),kept)
+}
+
+priv fn store_cacheable_item(
+    mut c: RfcCache,
+    request: Msg,
+    q: Question,
+    q_canon: str,
+    norm_msg: Msg,
+    status_now: (ValidationStatus, u64),
+) {
+    let .Some(ttl_secs) = compute_rfc_ttl(norm_msg,c.config) else { return }
+    if ttl_secs == 0 { return }
+    let (status, now_ns) = status_now
+    let fresh_ns = std.u64.saturating_add(now_ns,ttl_secs.to_u64() * 1000000000)
+    let stale_ns = std.u64.saturating_add(fresh_ns,c.config.max_stale_secs.to_u64() * 1000000000)
+    let (fam, scope, pref) = ecs_scope_info(norm_msg,request)
+    let item = RfcStoredItem {
+        msg: norm_msg.clone(), status: status.clone(), stored_at_ns: now_ns,
+        fresh_until_ns: fresh_ns, stale_until_ns: stale_ns,
+        ecs_family: fam, ecs_scope: scope, ecs_prefix: pref,
+    }
+    maybe_cache_validated_nsec_zone(mut c,norm_msg,status,now_ns)
+    if norm_msg.rcode() == NXDOMAIN && scope == 0 {
+        c.nxdomains.insert(nx_key(q_canon,q.qclass),item)
+        return
+    }
+    upsert_ecs_bucket(mut c,pos_key(q_canon,q.qtype,q.qclass),item)
+}
+
+/// Store a response `msg` (and its `ValidationStatus`) for `request` at `now_ns`.
+pub fn RfcCache.put_response(
+    mut c: RfcCache,
+    request: Msg,
+    msg: Msg,
+    status: ValidationStatus = .Insecure { ede: .None, reason: "" },
+    now_ns: u64 = 0,
+) {
+    if c.config.max_entries == 0 || request.question.is_empty() { return }
+    let q = request.question[0]
+    let q_canon = canonical_name(q.name)
+    let norm_msg = msg.clone()
+    let _ = normalize_rrset_ttls(mut norm_msg.answer)
+    let _ = normalize_rrset_ttls(mut norm_msg.authority)
+    if status is .Bogus || norm_msg.rcode() == SERVFAIL {
+        store_failure_item(mut c,q_canon,q,norm_msg,status.clone(),now_ns)
+        return
+    }
+    store_cacheable_item(mut c,request,q,q_canon,norm_msg,(status.clone(), now_ns))
+}
+
+/// Record an RFC 9520 upstream/zone failure throttle window (`>= 30s`).
+pub fn RfcCache.record_zone_failure_throttle(mut c: RfcCache, target_key: str, now_ns: u64, hold_secs: u32 = MIN_FAILURE_REQUERY_SECS) {
+    let clamped = std.num.clamp(hold_secs,MIN_FAILURE_REQUERY_SECS,MAX_FAILURE_CACHE_TTL_SECS)
+    let until_ns = std.u64.saturating_add(now_ns,clamped.to_u64() * 1000000000)
+    c.throttle_until_ns.insert(canonical_name(target_key),until_ns)
+}
+
+/// Whether `target_key` is currently throttled from requerying under RFC 9520 §3.2.
+pub fn RfcCache.is_throttled(c: RfcCache, target_key: str, now_ns: u64) -> bool {
+    match c.throttle_until_ns.get_cloned_str(canonical_name(target_key)) {
+        .Some(until_ns) => now_ns < until_ns
+        .None => false
+    }
+}
+
+priv fn lookup_nxdomain_with_cut(
+    c: RfcCache,
+    q_canon: str,
+    qclass: u16,
+    request: Msg,
+    now_ns: u64,
+    allow_stale: bool,
+) -> Option<Msg> {
+    if c.nxdomains.get_cloned_str(nx_key(q_canon,qclass)) is .Some(exact_nx) {
+        if format_cached_hit(exact_nx,request,now_ns,allow_stale) is .Some(hit) { return .Some(hit) }
+    }
+    if !c.config.nxdomain_cut || !is_fresh_cut_allowed(allow_stale) { return .None }
+    let parts = split_domain_name(q_canon)
+    for start in 1..parts.len() {
+        let joined = std.text.join(parts.slice(start,parts.len()),".")
+        let anc = canonical_name("$joined.")
+        if c.nxdomains.get_cloned_str(nx_key(anc,qclass)) is .Some(anc_nx) {
+            // RFC 8020 section 2: ancestor NXDOMAIN implies nothing underneath exists!
+            if format_cached_hit(anc_nx,request,now_ns,false) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+
+priv fn is_fresh_cut_allowed(allow_stale: bool) -> bool {
+    !allow_stale
+}
+
+priv fn ancestor_zone_from_parts(parts: [str], start: u64) -> str {
+    if start == parts.len() { return "." }
+    let j = std.text.join(parts[start..parts.len()].to_vec(),".")
+    canonical_name("$j.")
+}
+
+priv fn try_synthesize_from_zone(
+    cz: CachedNsecZone,
+    request: Msg,
+    q: Question,
+    q_canon: str,
+    now_ns: u64,
+) -> Option<Msg> {
+    if now_ns >= cz.expires_at_ns { return .None }
+    let elapsed = if now_ns >= cz.stored_at_ns { (now_ns - cz.stored_at_ns) / 1000000000 } else { 0 }
+    if verify_nsec_nxdomain(q_canon,cz.zone,cz.nsecs.view_of()) {
+        return .Some(build_synthesized_nsec_reply(request,NXDOMAIN,cz,elapsed))
+    }
+    if verify_nsec_nodata(q_canon,q.qtype,cz.nsecs.view_of()) {
+        return .Some(build_synthesized_nsec_reply(request,NOERROR,cz,elapsed))
+    }
+    .None
+}
+
+priv fn try_aggressive_nsec_lookup(c: RfcCache, request: Msg, q: Question, q_canon: str, now_ns: u64) -> Option<Msg> {
+    if !c.config.aggressive_nsec { return .None }
+    let parts = split_domain_name(q_canon)
+    for start in 0..=parts.len() {
+        let z = ancestor_zone_from_parts(parts.view_of(),start)
+        let .Some(cz) = c.nsec_zones.get_cloned_str(z) else { continue }
+        if try_synthesize_from_zone(cz,request,q,q_canon,now_ns) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+priv fn build_synthesized_nsec_reply(request: Msg, rcode: u16, cz: CachedNsecZone, elapsed: u64) -> Msg {
+    let r = Msg.reply(request,rcode)
+    r.flags = (r.flags & (0xffff ^ AA)) | RA
+    r.authority.push(cz.soa_rr.clone())
+    if request.dnssec_ok() {
+        for nr in cz.nsecs { r.authority.push(nr.clone()) }
+        for sr in cz.rrsigs { r.authority.push(sr.clone()) }
+    }
+    decrement_rr_list(mut r.authority,elapsed)
+    if request.opt_index().is_some() {
+        r.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        r.set_rcode(rcode)
+        r.add_extended_error(EDE_SYNTHESIZED,"synthesized from cached DNSSEC NSEC records (RFC 8198)")
+    }
+    apply_validation_to_response(request,r,.Secure)
+}
+
+priv fn lookup_positive_bucket(
+    c: RfcCache,
+    pk: str,
+    request: Msg,
+    now_ns: u64,
+    allow_stale: bool,
+) -> Option<Msg> {
+    let .Some(bucket) = c.positive_and_nodata.get_cloned_str(pk) else { return .None }
+    for item in bucket {
+        if ecs_item_matches_query(item,request) {
+            if format_cached_hit(item,request,now_ns,allow_stale) is .Some(hit) { return .Some(hit) }
+        }
+    }
+    .None
+}
+
+priv fn lookup_cached_failure(c: RfcCache, pk: str, request: Msg, now_ns: u64) -> Option<Msg> {
+    if (request.flags & CD) != 0 { return .None }
+    let .Some(f_item) = c.failures.get_cloned_str(pk) else { return .None }
+    if now_ns >= f_item.fresh_until_ns { return .None }
+    let sf = Msg.reply(request,SERVFAIL)
+    if request.opt_index().is_some() {
+        sf.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        sf.add_extended_error(EDE_CACHED_ERROR,"cached resolution failure (RFC 9520)")
+    }
+    .Some(apply_validation_to_response(request,sf,f_item.status))
+}
+
+/// Look up a fresh cached response for `request` at `now_ns`.
+pub fn RfcCache.lookup_fresh(c: RfcCache, request: Msg, now_ns: u64) -> Option<Msg> {
+    if request.question.is_empty() { return .None }
+    let q = request.question[0]
+    let q_canon = canonical_name(q.name)
+    let pk = pos_key(q_canon.clone(),q.qtype,q.qclass)
+    if lookup_positive_bucket(c,pk.clone(),request,now_ns,false) is .Some(hit) { return .Some(hit) }
+    if lookup_nxdomain_with_cut(c,q_canon.clone(),q.qclass,request,now_ns,false) is .Some(nx_hit) { return .Some(nx_hit) }
+    if try_aggressive_nsec_lookup(c,request,q,q_canon,now_ns) is .Some(agg_hit) { return .Some(agg_hit) }
+    lookup_cached_failure(c,pk,request,now_ns)
+}
+
+/// RFC 8767 Serve-Stale fallback lookup when upstream resolution has failed.
+pub fn RfcCache.lookup_stale(c: RfcCache, request: Msg, now_ns: u64) -> Option<Msg> {
+    if c.config.max_stale_secs == 0 || request.question.is_empty() { return .None }
+    let q = request.question[0]
+    let q_canon = canonical_name(q.name)
+    let pk = pos_key(q_canon.clone(),q.qtype,q.qclass)
+    if lookup_positive_bucket(c,pk,request,now_ns,true) is .Some(hit) { return .Some(hit) }
+    lookup_nxdomain_with_cut(c,q_canon,q.qclass,request,now_ns,true)
+}
+
+// --- Extended Resolver Helpers: 0x20 Fallback & RFC 9460 SVCB AliasMode Chasing ---
+
+/// Exchange a query with 0x20 QNAME case randomization (`entropy`), falling
+/// back to a clean unrandomized retry once if an older upstream fails to echo
+/// the mixed-case QNAME before rejecting a mismatch.
+pub fn exchange_with_0x20_fallback(
+    name: str,
+    qtype: u16,
+    config: Config,
+    entropy: [u8],
+) -> Msg needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let norm = normalize_name(name) catch { e => fail .Wire(e) }
+    let mixed = randomize_case_0x20(norm,entropy)
+    let q1 = build_query(mixed.clone(),qtype,config)?
+    let r1 = QueryTransport.exchange(q1)?
+    if !response_matches(q1,r1) { fail .Mismatch }
+    if !r1.question.is_empty() && matches_case_0x20(mixed,r1.question[0].name) {
+        return r1
+    }
+    // Fallback retry without 0x20 randomization for non-echoing intermediaries.
+    let q2 = build_query(norm,qtype,config)?
+    let r2 = QueryTransport.exchange(q2)?
+    if !response_matches(q2,r2) { fail .Mismatch }
+    r2
+}
+
+priv fn find_svcb_alias_target(owner_canon: str, records: [RR]) -> Option<str> {
+    for rr in records {
+        if canonical_name(rr.name) != owner_canon { continue }
+        match rr.data {
+            .Svcb(s) | .Https(s) => if s.priority == 0 && s.target != "." { return .Some(fqdn(s.target)) }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn chase_cname_in_answers(start_owner: str, answers: [RR]) -> str {
+    let eff = start_owner.clone()
+    while find_cname(answers,eff) is .Some(cn_tgt) { eff = cn_tgt }
+    eff
+}
+
+/// Resolve `SVCB` or `HTTPS` (`qtype`) for `name` over `QueryTransport`,
+/// following RFC 9460 section 2.4.2 AliasMode (`SvcPriority == 0`) chains.
+pub fn resolve_svcb_endpoints_with_transport(
+    name: str,
+    qtype: u16,
+    default_port: u16,
+    supported_keys: [u16],
+    config: Config,
+) -> Vec<SvcbEndpoint> needs { QueryTransport, std.sys.Random } fails { TransportError } {
+    let cur = normalize_name(name) catch { e => fail .Wire(e) }
+    let visited: Vec<str> = [canonical_name(cur)]
+    let max_hops = config.max_cname_hops.to_u64()
+    for hop in 0..=max_hops {
+        let reply = resolve_with_transport(cur,qtype,config)?
+        if reply.rcode() != NOERROR { return [] }
+        let eff_owner = chase_cname_in_answers(cur,reply.answer.view_of())
+        let .Some(alias_tgt) = find_svcb_alias_target(canonical_name(eff_owner),reply.answer.view_of()) else {
+            let draw = match (try dns.id()) { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+            return select_svcb_endpoints(eff_owner,reply.answer.view_of(),default_port,supported_keys,[draw])
+        }
+        let ac = canonical_name(alias_tgt)
+        if visited.contains(ac.clone()) || hop == max_hops {
+            fail .CnameLoop { name: alias_tgt, hops: hop + 1 }
+        }
+        visited.push(ac)
+        cur = alias_tgt
+    }
+    []
+}

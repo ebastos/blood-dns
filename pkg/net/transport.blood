@@ -61,3 +61,13 @@ pub fn exchange_plain(config: Config, transport: Transport, addr: std.sys.Socket
         e => fail .Wire(e)
     }
 }
+
+/// Real UDP (+ automatic TCP fallback on `TC=1`) [[NameserverTransport]] layer
+/// for driving [[Recursor]] against live authoritative DNS servers.
+pub layer SystemNameserverTransport(timeout_ms: u32, tcp_fallback: bool): NameserverTransport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { TransportError } {
+    fn exchange_ns(addr: std.sys.SocketAddr, query: Msg) -> Msg fails { TransportError } {
+        let cfg = Config { timeout_ms, tcp_fallback }
+        exchange_plain(cfg,.Udp,addr,query)?.message
+    }
+}

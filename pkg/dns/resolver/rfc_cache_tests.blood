@@ -1,0 +1,92 @@
+namespace dns
+
+test "RfcCache: NXDOMAIN all-types + RFC 8020 cut, RFC 8767 serve-stale (TTL=30 + EDE), RFC 9520 failure caching, ECS scope, and RFC 8198 aggressive NSEC" {
+    provide { std.sys.Random.Live } {
+        let cache = RfcCache.new(RfcCacheConfig {
+            max_stale_secs: 3600,
+            failure_ttl_secs: 999, // Verify clamped to <= 300s per RFC 9520!
+            nxdomain_cut: true,
+            aggressive_nsec: true,
+        })?
+
+        // 1. Positive entry -> fresh countdown + AA cleared + QNAME case echoed + RFC 8767 Serve-Stale (TTL=30 + EDE 3)!
+        let q_pos = Msg.query(10,"MixedCase.Example.ORG.",A)
+        q_pos.set_edns(1232,false)
+        let r_pos = Msg.reply(q_pos,NOERROR)
+        r_pos.flags = r_pos.flags | AA
+        r_pos.answer.push(RR { name: "mixedcase.example.org.", ttl: 100, data: .A(std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])) })
+        cache.put_response(q_pos,r_pos,.Insecure { ede: .None, reason: "" },0)
+
+        let q_hit = Msg.query(11,"MIXEDCASE.example.org.",A)
+        q_hit.set_edns(1232,false)
+        let fresh_hit = cache.lookup_fresh(q_hit,40 * 1000000000) ?? fail Error.InvalidMessage
+        assert (fresh_hit.flags & AA) == 0 && (fresh_hit.flags & RA) != 0
+        assert fresh_hit.question[0].name == "MIXEDCASE.example.org."
+        assert fresh_hit.answer[0].ttl == 60
+
+        // At t=150s (expired by 50s), lookup_fresh misses, lookup_stale returns TTL=30 + EDE_STALE_ANSWER (3)!
+        assert cache.lookup_fresh(q_hit,150 * 1000000000).is_none()
+        let stale_hit = cache.lookup_stale(q_hit,150 * 1000000000) ?? fail Error.InvalidMessage
+        assert stale_hit.answer[0].ttl == 30
+        assert stale_hit.extended_errors()[0].0 == EDE_STALE_ANSWER
+
+        // 2. NXDOMAIN cached on A query answers AAAA query AND RFC 8020 child query (`sub.gone.example.org.`)!
+        let q_nx_a = Msg.query(20,"gone.example.org.",A)
+        let r_nx = Msg.reply(q_nx_a,NXDOMAIN)
+        r_nx.authority.push(RR {
+            name: "example.org.", ttl: 600,
+            data: .Soa(Soa { ns: "ns.example.org.", mbox: "admin.example.org.", serial: 1, refresh: 60, retry: 60, expire: 3600, minimum: 120 }),
+        })
+        cache.put_response(q_nx_a,r_nx,.Secure,0)
+        assert cache.lookup_fresh(Msg.query(21,"gone.example.org.",AAAA),10 * 1000000000).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+        assert cache.lookup_fresh(Msg.query(22,"sub.gone.example.org.",TXT),10 * 1000000000).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+
+        // 3. RFC 9520 failure caching clamped to <= 300s (fresh at 250s, expired at 305s) + >= 30s throttle!
+        let q_fail = Msg.query(30,"broken.example.org.",A)
+        q_fail.set_edns(1232,true)
+        cache.put_response(q_fail,Msg.reply(q_fail,SERVFAIL),.Bogus { ede: EDE_DNSSEC_BOGUS, reason: "bad sig" },0)
+        let f_hit = cache.lookup_fresh(q_fail,250 * 1000000000) ?? fail Error.InvalidMessage
+        assert f_hit.rcode() == SERVFAIL
+        assert cache.lookup_fresh(q_fail,305 * 1000000000).is_none()
+        cache.record_zone_failure_throttle("broken.example.org.",0,5)
+        assert cache.is_throttled("broken.example.org.",25 * 1000000000)
+        assert !cache.is_throttled("broken.example.org.",31 * 1000000000)
+
+        // 4. RFC 7871 ECS scope-prefix isolation.
+        let ip_a: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+        let ip_b: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 1]))
+        let q_ecs_a = Msg.query(40,"cdn.example.org.",A)
+        q_ecs_a.set_client_subnet(ip_a,24)
+        let r_ecs_a = Msg.reply(q_ecs_a,NOERROR)
+        r_ecs_a.answer.push(RR { name: "cdn.example.org.", ttl: 120, data: .A(std.sys.Ipv4Addr.from_octets([192, 0, 2, 100])) })
+        r_ecs_a.set_edns_option(.Subnet(Subnet { family: 1, source_netmask: 24, source_scope: 24, address: ip_a }))
+        cache.put_response(q_ecs_a,r_ecs_a,.Insecure { ede: .None, reason: "" },0)
+        assert cache.lookup_fresh(q_ecs_a,0).is_some()
+        let q_ecs_b = Msg.query(41,"cdn.example.org.",A)
+        q_ecs_b.set_client_subnet(ip_b,24)
+        assert cache.lookup_fresh(q_ecs_b,0).is_none()
+
+        // 5. RFC 8198 / RFC 9077 Aggressive NSEC synthesis from cached validated NSEC chain!
+        let (zsk, zsk_p) = make_test_ksk(0x91,ZONE)
+        defer zsk_p.wipe()
+        let raw_z = parse_zone_records(
+            "sec.example. 3600 IN SOA ns1.sec.example. admin.sec.example. 1 1800 900 604800 200\nsec.example. 3600 IN NS ns1.sec.example.\nalpha.sec.example. 600 IN A 192.0.2.1\nomega.sec.example. 600 IN A 192.0.2.2\n",
+            "sec.example.",
+        )?
+        let signed_z = sign_zone(raw_z.view_of(),zsk,zsk_p,ZoneSignConfig {
+            zone: "sec.example.", inception: 1700000000, expiration: 1700086400, denial: .Nsec,
+        })?
+        let auth_z = AuthoritativeZone.from_records("sec.example.",signed_z.view_of())?
+        let seed_q = Msg.query(50,"beta.sec.example.",A)
+        seed_q.set_edns(1232,true)
+        let seed_nx = auth_z.query(seed_q)
+        cache.put_response(seed_q,seed_nx,.Secure,0)
+
+        // Now ask for a DIFFERENT unqueried name `middle.sec.example.` in the same `[alpha .. omega]` NSEC gap -> synthesized NXDOMAIN + AD=1 + EDE 29!
+        let agg_q = Msg.query(51,"middle.sec.example.",A)
+        agg_q.set_edns(1232,true)
+        let agg_hit = cache.lookup_fresh(agg_q,10 * 1000000000) ?? fail Error.InvalidMessage
+        assert agg_hit.rcode() == NXDOMAIN && (agg_hit.flags & AD) != 0
+        assert agg_hit.extended_errors()[0].0 == EDE_SYNTHESIZED
+    }
+}

@@ -1,0 +1,34 @@
+namespace dns
+
+test "RFC 6761 localhost/invalid, RFC 7686 .onion, RFC 8375 home.arpa, RFC 6303/7793 private reverse zones, and RFC 2317 classless reverse" {
+    // 1. localhost and *.localhost synthesize 127.0.0.1 and ::1 locally.
+    let r_lo4 = answer_special_or_local_zone(Msg.query(1,"app.localhost.",A)) ?? fail Error.InvalidMessage
+    assert r_lo4.rcode() == NOERROR && r_lo4.addresses() == ["127.0.0.1"]
+    let r_lo6 = answer_special_or_local_zone(Msg.query(2,"localhost.",AAAA)) ?? fail Error.InvalidMessage
+    assert r_lo6.rcode() == NOERROR && r_lo6.addresses() == ["::1"]
+
+    // 2. .onion (RFC 7686) -> NXDOMAIN + EDE_BLOCKED; .invalid and home.arpa (RFC 8375) -> NXDOMAIN.
+    let q_onion = Msg.query(3,"hidden.onion.",A)
+    q_onion.set_edns(1232,false)
+    let r_onion = answer_special_or_local_zone(q_onion) ?? fail Error.InvalidMessage
+    assert r_onion.rcode() == NXDOMAIN && r_onion.extended_errors()[0].0 == EDE_BLOCKED
+    assert answer_special_or_local_zone(Msg.query(4,"bad.invalid.",A)).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+    assert answer_special_or_local_zone(Msg.query(5,"printer.home.arpa.",A)).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+
+    // 3. Reverse loopback synthesizes `PTR localhost.`, and RFC 6303 / RFC 7793 (100.64/10) return local NXDOMAIN!
+    let r_ptr_lo = answer_special_or_local_zone(Msg.query(6,"1.0.0.127.in-addr.arpa.",PTR)) ?? fail Error.InvalidMessage
+    assert r_ptr_lo.rcode() == NOERROR && r_ptr_lo.answer.len() == 1
+    assert answer_special_or_local_zone(Msg.query(7,"5.0.16.172.in-addr.arpa.",PTR)).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+    assert answer_special_or_local_zone(Msg.query(8,"1.2.64.100.in-addr.arpa.",PTR)).unwrap_or(Msg { id: 0 }).rcode() == NXDOMAIN
+    // Public IP reverse (192.0.2 is documentation/test-net-1 in RFC 6303, whereas 8.8.8.8 is normal public!).
+    assert answer_special_or_local_zone(Msg.query(9,"8.8.8.8.in-addr.arpa.",PTR)).is_none()
+
+    // 4. RFC 2317 classless `/26` IN-ADDR.ARPA subzone & 64 parent CNAME records!
+    let pfx = std.sys.Ipv4Addr.from_octets([198, 51, 100, 128])
+    let sub = rfc2317_subzone_name(pfx,26)?
+    assert sub == "128/26.100.51.198.in-addr.arpa."
+    let cnames = rfc2317_parent_cnames(pfx,26,sub)?
+    assert cnames.len() == 64
+    assert cnames[0].name == "128.100.51.198.in-addr.arpa."
+    assert cnames[63].name == "191.100.51.198.in-addr.arpa."
+}

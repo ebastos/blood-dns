@@ -1,0 +1,127 @@
+namespace dns
+
+priv struct MockHierarchy {
+    pub root_ip: std.sys.SocketAddr,
+    pub lame_tld_ip: std.sys.SocketAddr,
+    pub good_tld_ip: std.sys.SocketAddr,
+    pub leaf_ip: std.sys.SocketAddr,
+    pub root_zone: AuthoritativeZone,
+    pub tld_zone: AuthoritativeZone,
+    pub leaf_zone: AuthoritativeZone,
+}
+
+priv layer HierarchyTransport(net: MockHierarchy, log: std.sync.Shared<std.sync.Mutex<Vec<(std.sys.SocketAddr, str, u16)>>>): NameserverTransport {
+    fn exchange_ns(addr: std.sys.SocketAddr, query: Msg) -> Msg fails { TransportError } {
+        // Authoritative queries MUST have RD == 0!
+        if (query.flags & RD) != 0 { fail .Protocol { detail: "iterative query sent with RD=1!" } }
+        let q = query.question[0]
+        log.with_mutex({ mut v => v.push((addr, q.name.clone(), q.qtype)) })
+        if addr == net.root_ip { return net.root_zone.query(query) }
+        if addr == net.lame_tld_ip {
+            // Lame server returns REFUSED!
+            return Msg.reply(query,REFUSED)
+        }
+        if addr == net.good_tld_ip {
+            let r = net.tld_zone.query(query)
+            // Inject poison out-of-bailiwick glue (`ns1.root-servers.net. A 203.0.113.99`) to verify RFC 9471 rejection!
+            r.additional.push(RR {
+                name: "a.root-servers.net.", class: IN, ttl: 3600,
+                data: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 99])),
+            })
+            return r
+        }
+        if addr == net.leaf_ip { return net.leaf_zone.query(query) }
+        fail .Timeout
+    }
+}
+
+test "Iterative Recursor: QNAME minimization (RFC 9156), lame delegation failover, RFC 9471 bailiwick filter, CNAME chase, and DNS64" {
+    provide { std.sys.Random.Live } {
+        let root_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 41, 0, 4]),53)
+        let lame_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 200]),53)
+        let tld_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 201]),53)
+        let leaf_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10]),53)
+
+        let root_z = AuthoritativeZone.from_zone_text(
+            ".",
+            ". 3600 IN SOA a.root-servers.net. nstld.verisign-grs.com. 1 1800 900 604800 86400\n. 3600 IN NS a.root-servers.net.\na.root-servers.net. 3600 IN A 198.41.0.4\ntest. 3600 IN NS ns-lame.test.\ntest. 3600 IN NS ns-good.test.\nns-lame.test. 3600 IN A 192.0.2.200\nns-good.test. 3600 IN A 192.0.2.201\n",
+        )?
+        let tld_z = AuthoritativeZone.from_zone_text(
+            "test.",
+            "test. 3600 IN SOA ns-good.test. admin.test. 1 1800 900 604800 300\ntest. 3600 IN NS ns-good.test.\nns-good.test. 3600 IN A 192.0.2.201\ncorp.test. 3600 IN NS ns1.corp.test.\nns1.corp.test. 3600 IN A 198.51.100.10\n",
+        )?
+        let leaf_z = AuthoritativeZone.from_zone_text(
+            "corp.test.",
+            "corp.test. 3600 IN SOA ns1.corp.test. admin.corp.test. 1 1800 900 604800 300\ncorp.test. 3600 IN NS ns1.corp.test.\nns1.corp.test. 3600 IN A 198.51.100.10\nwww.corp.test. 300 IN CNAME web.corp.test.\nweb.corp.test. 300 IN A 198.51.100.80\n",
+        )?
+
+        let net = MockHierarchy {
+            root_ip: root_addr, lame_tld_ip: lame_addr, good_tld_ip: tld_addr, leaf_ip: leaf_addr,
+            root_zone: root_z, tld_zone: tld_z, leaf_zone: leaf_z,
+        }
+        let log = std.sync.Shared.new_mutex<Vec<(std.sys.SocketAddr, str, u16)>>([])
+        defer std.sync.Shared.release_mutex<Vec<(std.sys.SocketAddr, str, u16)>>(move log)
+
+        let rec = Recursor.new(RecursorConfig {
+            qname_minimization: .Relaxed,
+            dns64_prefix: .Some(WELL_KNOWN_DNS64_PREFIX),
+        })?
+        rec.root_hints = [("a.root-servers.net.", root_addr)]
+
+        provide { HierarchyTransport(net,log) } {
+            // Prime root per RFC 9609.
+            assert prime_root_nameservers(rec.root_hints.view_of()).is_ok()
+
+            // 1. Resolve `www.corp.test. A` across 3 hierarchy tiers + lame TLD NS failover + CNAME chase!
+            let ans = rec.resolve(Msg.query(100,"www.corp.test.",A),1000)
+            assert ans.rcode() == NOERROR && (ans.flags & AA) == 0 && (ans.flags & RA) != 0
+            assert ans.addresses() == ["198.51.100.80"]
+
+            // Verify QNAME minimization: root server was ONLY asked for `test.` (and `.`), NEVER `www.corp.test.`!
+            log.with_mutex({ entries => {
+                for (srv, asked_name, _) in entries {
+                    if srv == root_addr {
+                        assert asked_name == "." || canonical_name(asked_name) == "test."
+                    }
+                }
+            } })
+
+            // 2. DNS64 synthesis (RFC 6147): `web.corp.test. AAAA` has NODATA, synthesizes `64:ff9b::c633:6450`!
+            let ans64 = rec.resolve(Msg.query(101,"web.corp.test.",AAAA),2000)
+            assert ans64.rcode() == NOERROR && ans64.answer.len() == 1
+            match ans64.answer[0].data {
+                .Aaaa(ip6) => assert extract_dns64_prefix_rfc7050(synthesize_dns64_aaaa(WELL_KNOWN_DNS64_PREFIX,std.sys.Ipv4Addr.from_octets([192, 0, 0, 170]))) == .Some(WELL_KNOWN_DNS64_PREFIX) && ip6.octets()[12] == 198
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "RFC 9539 opportunistic probe damping, RFC 6724/8305 Happy Eyeballs interleaving, RFC 9462 DDR, RFC 9704, and RFC 5625 proxy hygiene" {
+    let probes = OpportunisticProbeTable.new(86400)
+    let peer: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 53]))
+    assert probes.should_probe_or_use_encrypted(peer,1000)
+    probes.record_failure(peer,1000)
+    assert !probes.should_probe_or_use_encrypted(peer,2000)
+    assert probes.should_probe_or_use_encrypted(peer,1000 + 86400)
+    probes.record_success(peer)
+    assert probes.should_probe_or_use_encrypted(peer,2000)
+
+    let v4_1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let v4_2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 2]))
+    let v6_1: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("2001:db8::1")?)
+    let raced = interleave_happy_eyeballs([v4_1, v4_2, v6_1])
+    assert raced.len() == 3 && raced[0] == v6_1 && raced[1] == v4_1 && raced[2] == v4_2
+
+    let ddr = build_ddr_svcb_rr(1,"dns.example.org.","h2",.Some(443),.Some("/dns-query{?dns}"))?
+    assert ddr.name == "_dns.resolver.arpa." && ddr.rtype() == SVCB
+    assert split_horizon_claim_qname("corp.example.com.")? == "_local.corp.example.com."
+
+    let dirty = Msg.query(1,"example.org.",A)
+    dirty.flags = dirty.flags | AA | AD
+    dirty.request_tcp_keepalive()
+    dirty.set_cookie([1, 2, 3, 4, 5, 6, 7, 8])
+    let clean = sanitize_proxy_forward_query(dirty,77)
+    assert clean.id == 77 && (clean.flags & AA) == 0 && (clean.flags & AD) == 0 && (clean.flags & RD) != 0
+    assert clean.cookie().is_none() && clean.tcp_keepalive_100ms().is_none()
+}

@@ -1,0 +1,224 @@
+namespace dns
+
+// Special-Use Domain Names & Locally-Served Reverse Zones:
+// - RFC 6761 (`localhost.`, `invalid.`, `test.`, `example.`/`.com`/`.net`/`.org`)
+// - RFC 7686 (`.onion.` -> immediate local NXDOMAIN, never leaked to public DNS)
+// - RFC 8375 (`home.arpa.` -> locally served, never leaked to public root)
+// - RFC 6303 + RFC 7793 (`100.64.0.0/10` CGNAT) locally-served IPv4 & IPv6 reverse zones
+// - RFC 2317 Classless `IN-ADDR.ARPA` `/25..=/31` CNAME delegation helpers.
+
+/// Classification of a domain name under RFC 6761, RFC 7686, RFC 8375, and RFC 6303/7793.
+@derive(Copy, Eq, Show)
+pub enum SpecialDomainKind {
+    Normal,
+    /// `localhost.` and `*.localhost.` (RFC 6761 §6.3 -> loopback synthesis).
+    Localhost,
+    /// `invalid.` and `*.invalid.` (RFC 6761 §6.4 -> immediate NXDOMAIN).
+    Invalid,
+    /// `onion.` and `*.onion.` (RFC 7686 §2 -> immediate NXDOMAIN unless Tor transport configured).
+    Onion,
+    /// `home.arpa.` and `*.home.arpa.` (RFC 8375 §4 -> local residential authority / NXDOMAIN).
+    HomeArpa,
+    /// `test.` and `*.test.` (RFC 6761 §6.2).
+    Test,
+    /// `example.`, `example.com.`, `example.net.`, `example.org.` and subdomains (RFC 6761 §6.5).
+    DocumentationExample,
+    /// Loopback reverse (`1.0.0.127.in-addr.arpa.` or `::1` in `ip6.arpa.`).
+    ReverseLoopbackHost,
+    /// Locally-served RFC 6303 / RFC 7793 private/non-global reverse zone.
+    LocallyServedReverseZone,
+}
+
+priv const RFC6303_IPV4_ZONES: [str; 7] = [
+    "10.in-addr.arpa.",
+    "127.in-addr.arpa.",
+    "168.192.in-addr.arpa.",
+    "254.169.in-addr.arpa.",
+    "0.in-addr.arpa.",
+    "255.255.255.255.in-addr.arpa.",
+    "2.0.192.in-addr.arpa.",
+]
+
+priv const RFC6303_IPV6_ZONES: [str; 8] = [
+    "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa.",
+    "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa.",
+    "d.f.ip6.arpa.",
+    "8.e.f.ip6.arpa.",
+    "9.e.f.ip6.arpa.",
+    "a.e.f.ip6.arpa.",
+    "b.e.f.ip6.arpa.",
+    "8.b.d.0.1.0.0.2.ip6.arpa.",
+]
+
+priv fn is_rfc1918_172_reverse(q_canon: str) -> bool {
+    if !is_sub_domain("172.in-addr.arpa.",q_canon) { return false }
+    let parts = split_domain_name(q_canon)
+    if parts.len() < 4 { return false }
+    let second_octet = (try std.num.parse_u64(parts[parts.len() - 4])).ok() ?? return false
+    second_octet >= 16 && second_octet <= 31
+}
+
+priv fn is_rfc7793_cgnat_reverse(q_canon: str) -> bool {
+    if !is_sub_domain("100.in-addr.arpa.",q_canon) { return false }
+    let parts = split_domain_name(q_canon)
+    if parts.len() < 4 { return false }
+    let second_octet = (try std.num.parse_u64(parts[parts.len() - 4])).ok() ?? return false
+    second_octet >= 64 && second_octet <= 127
+}
+
+priv fn is_locally_served_reverse(q_canon: str) -> SpecialDomainKind {
+    let v6_loop = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa."
+    if q_canon == "1.0.0.127.in-addr.arpa." || q_canon == v6_loop {
+        return .ReverseLoopbackHost
+    }
+    for z in RFC6303_IPV4_ZONES {
+        if is_sub_domain(z,q_canon) { return .LocallyServedReverseZone }
+    }
+    for z6 in RFC6303_IPV6_ZONES {
+        if is_sub_domain(z6,q_canon) { return .LocallyServedReverseZone }
+    }
+    if is_rfc1918_172_reverse(q_canon) || is_rfc7793_cgnat_reverse(q_canon) {
+        return .LocallyServedReverseZone
+    }
+    .Normal
+}
+
+priv fn is_doc_example_domain(q_canon: str) -> bool {
+    is_sub_domain("example.",q_canon) ||
+        is_sub_domain("example.com.",q_canon) ||
+        is_sub_domain("example.net.",q_canon) ||
+        is_sub_domain("example.org.",q_canon)
+}
+
+/// Classify `name` against IANA Special-Use Domain Names and RFC 6303 / 7793
+/// Locally-Served DNS Zones.
+pub fn classify_special_domain(name: str) -> SpecialDomainKind {
+    let q_canon = canonical_name(name)
+    if is_sub_domain("localhost.",q_canon) { return .Localhost }
+    if is_sub_domain("invalid.",q_canon) { return .Invalid }
+    if is_sub_domain("onion.",q_canon) { return .Onion }
+    if is_sub_domain("home.arpa.",q_canon) { return .HomeArpa }
+    if is_sub_domain("test.",q_canon) { return .Test }
+    if is_doc_example_domain(q_canon) { return .DocumentationExample }
+    is_locally_served_reverse(q_canon)
+}
+
+priv fn local_synthetic_soa(zone_owner: str) -> RR {
+    RR {
+        name: zone_owner.clone(),
+        class: IN,
+        ttl: 10800,
+        data: .Soa(Soa {
+            ns: "localhost.",
+            mbox: "nobody.invalid.",
+            serial: 1,
+            refresh: 3600,
+            retry: 1200,
+            expire: 604800,
+            minimum: 10800,
+        }),
+    }
+}
+
+priv fn answer_localhost_query(request: Msg, q: Question) -> Msg {
+    let r = Msg.reply(request,NOERROR)
+    r.flags = (r.flags & (0xffff ^ AA)) | RA
+    if q.qtype == A || q.qtype == ANY {
+        r.answer.push(RR { name: fqdn(q.name), class: IN, ttl: 604800, data: .A(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])) })
+    }
+    if q.qtype == AAAA || q.qtype == ANY {
+        let lo6 = (try std.sys.Ipv6Addr.parse("::1")).ok() ?? std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        r.answer.push(RR { name: fqdn(q.name), class: IN, ttl: 604800, data: .Aaaa(lo6) })
+    }
+    if r.answer.is_empty() {
+        r.authority.push(local_synthetic_soa("localhost."))
+    }
+    r
+}
+
+priv fn answer_reverse_loopback_query(request: Msg, q: Question) -> Msg {
+    let r = Msg.reply(request,NOERROR)
+    r.flags = (r.flags & (0xffff ^ AA)) | RA
+    if q.qtype == PTR || q.qtype == ANY {
+        r.answer.push(RR { name: fqdn(q.name), class: IN, ttl: 604800, data: .Ptr { name: "localhost." } })
+    } else {
+        r.authority.push(local_synthetic_soa(canonical_name(q.name)))
+    }
+    r
+}
+
+priv fn answer_local_nxdomain(request: Msg, zone_owner: str, ede: Option<(u16, str)>) -> Msg {
+    let r = Msg.reply(request,NXDOMAIN)
+    r.flags = (r.flags & (0xffff ^ AA)) | RA
+    r.authority.push(local_synthetic_soa(zone_owner))
+    if request.opt_index().is_some() && ede is .Some((code, txt)) {
+        r.set_edns(request.advertised_udp_size(),request.dnssec_ok())
+        r.set_rcode(NXDOMAIN)
+        r.add_extended_error(code,txt)
+    }
+    r
+}
+
+priv fn special_nxdomain_zone(kind: SpecialDomainKind) -> Option<(str, Option<(u16, str)>)> {
+    match kind {
+        .Invalid => .Some(("invalid.", .None))
+        .Onion => .Some(("onion.", .Some((EDE_BLOCKED, ".onion is not resolved via DNS (RFC 7686)"))))
+        .HomeArpa => .Some(("home.arpa.", .None))
+        .LocallyServedReverseZone => .Some(("in-addr.arpa.", .None))
+        _ => .None
+    }
+}
+
+/// Intercept and locally answer queries for `localhost.`, `invalid.`, `onion.`
+/// (RFC 7686), `home.arpa.` (RFC 8375), and RFC 6303/7793 private reverse zones.
+pub fn answer_special_or_local_zone(request: Msg) -> Option<Msg> {
+    if request.question.is_empty() { return .None }
+    let q = request.question[0]
+    if q.qclass != IN && q.qclass != ANY { return .None }
+    let kind = classify_special_domain(q.name)
+    if kind == .Localhost { return .Some(answer_localhost_query(request,q)) }
+    if kind == .ReverseLoopbackHost { return .Some(answer_reverse_loopback_query(request,q)) }
+    if special_nxdomain_zone(kind) is .Some((z, ede)) {
+        return .Some(answer_local_nxdomain(request,z,ede))
+    }
+    .None
+}
+
+// --- RFC 2317 Classless IN-ADDR.ARPA Delegation Helpers ---
+
+/// Build the canonical RFC 2317 classless IPv4 reverse subzone name for a
+/// `/25..=/31` prefix (e.g. `192.0.2.128`, `26` -> `"128/26.2.0.192.in-addr.arpa."`).
+pub fn rfc2317_subzone_name(prefix_v4: std.sys.Ipv4Addr, prefix_len: u8) -> str fails { Error } {
+    if prefix_len < 25 || prefix_len > 31 { fail .InvalidName }
+    let o = prefix_v4.octets()
+    let host_mask: u8 = (0xffu16 << (32 - prefix_len)).to_u8()
+    let base_last = o[3] & host_mask
+    normalize_name("${base_last}/${prefix_len}.${o[2]}.${o[1]}.${o[0]}.in-addr.arpa.")?
+}
+
+priv fn make_rfc2317_cname_rr(oct: u16, o: [u8; 4], sub: str, ttl: u32) -> RR fails { Error } {
+    let owner = normalize_name("${oct}.${o[2]}.${o[1]}.${o[0]}.in-addr.arpa.")?
+    let target = normalize_name("${oct}.$sub")?
+    RR { name: owner, class: IN, ttl, data: .Cname { name: target } }
+}
+
+/// Generate the parent `/24` zone's RFC 2317 `CNAME` records redirecting every
+/// host address in `prefix_v4/prefix_len` into `target_subzone`.
+pub fn rfc2317_parent_cnames(
+    prefix_v4: std.sys.Ipv4Addr,
+    prefix_len: u8,
+    target_subzone: str,
+    ttl: u32 = 3600,
+) -> Vec<RR> fails { Error } {
+    if prefix_len < 25 || prefix_len > 31 { fail .InvalidName }
+    let sub = normalize_name(target_subzone)?
+    let o = prefix_v4.octets()
+    let host_bits = 32 - prefix_len
+    let count: u16 = 1u16 << host_bits
+    let base_last = (o[3] & (0xffu16 << host_bits).to_u8()).to_u16()
+    let out: Vec<RR> = Vec.with_capacity(count.to_u64())
+    for idx in 0..count {
+        out.push(make_rfc2317_cname_rr(base_last + idx,o,sub,ttl)?)
+    }
+    out
+}
