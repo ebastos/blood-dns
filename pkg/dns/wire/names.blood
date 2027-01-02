@@ -522,6 +522,29 @@ priv fn read_name(w: [u8], mut pos: u64) -> str fails { Error } {
     std.bytes.to_str_ascii(buf[0..out_len]) ?? fail .InvalidName
 }
 
+// Decode an uncompressed DNS wire name at `pos` into presentation form
+// (63-octet label max, 255-octet wire max, exact `label_text` escaping).
+// Immediately fails `Error.BadPointer` on any label with non-zero top bits
+// (`(len_b & 0xc0) != 0`), covering both compression pointers and extended labels.
+priv fn read_name_uncompressed(w: [u8], mut pos: u64) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let expanded: u64 = 1
+    loop {
+        if pos >= w.len() { fail .ShortPacket }
+        let n = w[pos].to_u64()
+        if (n & 0xc0) != 0 { fail .BadPointer }
+        pos += 1
+        if n == 0 { break }
+        expanded += n + 1
+        if n > 63 || expanded > 255 { fail .InvalidName }
+        if w.len() - pos < n { fail .ShortPacket }
+        label_text(w[pos..pos + n],mut out)
+        pos += n
+    }
+    if out.is_empty() { return "." }
+    std.bytes.Bytes.to_str_ascii(out) ?? fail .InvalidName
+}
+
 // miekg labels.go and defaults.go helpers. Like miekg, these work on the
 // presentation text and assume a syntactically valid name unless noted.
 

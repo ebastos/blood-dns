@@ -85,7 +85,7 @@ priv fn parse_dso_keepalive(d: [u8]) -> DsoTlv fails { Error } {
 priv fn parse_dso_subscribe(d: [u8]) -> DsoTlv fails { Error } {
     if d.len() < 5 { fail .InvalidMessage }
     let pos: u64 = 0
-    let name = read_name(d,mut pos)?
+    let name = read_name_uncompressed(d,mut pos)?
     if pos + 4 != d.len() { fail .InvalidMessage }
     .Subscribe { name, qtype: std.bytes.load_u16_be(d,pos), qclass: std.bytes.load_u16_be(d,pos + 2) }
 }

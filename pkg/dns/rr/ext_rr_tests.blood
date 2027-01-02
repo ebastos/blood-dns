@@ -115,3 +115,58 @@ test "RFC 9460 SVCB/HTTPS mandatory filtering, extended params, and endpoint sel
     assert eps[0].target == "alt.example." && eps[0].port == 443
     assert eps[1].target == "svc.example." && eps[1].port == 8443 && eps[1].has_ohttp
 }
+
+test "DSYNC rejects compression pointers and extended label types in target" {
+    // rrtype=CDS(59), scheme=NOTIFY(1), port=5300(0x14b4), target=0x03 "ns1" 0xc0 0x00.
+    let ptr_wire: Vec<u8> = [0x00, 0x3b, 0x01, 0x14, 0xb4, 0x03, 'n', 's', '1', 0xc0, 0x00]
+    assert (try Dsync.from_wire(ptr_wire.view_of())).err() == .Some(Error.InvalidRecord)
+    let rr_ptr = RR { name: "_dsync.example.", data: .Unknown { code: DSYNC, bytes: ptr_wire } }
+    assert rr_ptr.as_dsync().is_none()
+
+    // Extended label top bits (0x40) -> rejected as InvalidRecord.
+    let ext_wire: Vec<u8> = [0x00, 0x3b, 0x01, 0x14, 0xb4, 0x40, 0x00]
+    assert (try Dsync.from_wire(ext_wire.view_of())).err() == .Some(Error.InvalidRecord)
+}
+
+test "select_svcb_endpoints single-pass rejects duplicate and reserved keys and extracts all fields" {
+    let dup = Svcb {
+        priority: 1,
+        target: "dup.example.",
+        params: [.Port(443), .Port(8443)],
+    }
+    let reserved = Svcb {
+        priority: 2,
+        target: "res.example.",
+        params: [.Local { key: SVC_RESERVED, value: [] }],
+    }
+    let full = Svcb {
+        priority: 3,
+        target: ".",
+        params: [
+            .Mandatory([SVC_ALPN, SVC_PORT, SVC_IPV4HINT]),
+            .Alpn([std.bytes.of_str("h3")]),
+            .NoDefaultAlpn,
+            .Port(9443),
+            .Ipv4Hint([std.sys.Ipv4Addr.LOCALHOST]),
+            .Ipv6Hint([std.sys.Ipv6Addr.LOCALHOST]),
+            .Ech([1, 2, 3]),
+            .DohPath(std.bytes.of_str("/q")),
+            svc_param_ohttp(),
+            svc_param_docpath("/c"),
+        ],
+    }
+    let records = [
+        RR { name: "api.example.", data: .Https(dup) },
+        RR { name: "api.example.", data: .Https(reserved) },
+        RR { name: "api.example.", data: .Https(full) },
+    ]
+    let eps = select_svcb_endpoints("api.example.",records,443,[SVC_ALPN, SVC_PORT, SVC_IPV4HINT],[0])
+    assert eps.len() == 1
+    let ep = eps[0]
+    assert ep.priority == 3 && ep.target == "api.example." && ep.port == 9443
+    assert ep.alpn == ["h3"] && ep.no_default_alpn
+    assert ep.ipv4_hints == [std.sys.Ipv4Addr.LOCALHOST]
+    assert ep.ipv6_hints == [std.sys.Ipv6Addr.LOCALHOST]
+    assert ep.ech_config == .Some([1u8, 2u8, 3u8])
+    assert ep.doh_path == .Some("/q") && ep.doc_path == .Some("/c") && ep.has_ohttp
+}

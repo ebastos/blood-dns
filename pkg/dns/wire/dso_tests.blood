@@ -35,3 +35,43 @@ test "RFC 8490 DSO wire codec, KeepAlive session establishment, and DSOTYPENI re
     assert rd.is_unidirectional()
     assert unpack_dso(pack_dso(rd)?.view_of())? == rd
 }
+
+test "DSO Subscribe rejects compression pointers and extended label types" {
+    // Header (id=1, opcode=DSO(6), counts=0) + TLV type DSO_SUBSCRIBE (0x0040)
+    // Valid uncompressed subscribe: "\x03www\x07example\x00" + QTYPE=A + QCLASS=IN.
+    let valid: Vec<u8> = [
+        0x00, 0x01, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x11,
+        0x03, 'w', 'w', 'w', 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+    let ok = unpack_dso(valid.view_of())?
+    assert ok.tlvs == [.Subscribe { name: "www.example.", qtype: A, qclass: IN }]
+
+    // Pointer inside Subscribe name (0xc0 0x0c) -> rejected with BadPointer.
+    let ptr_start: Vec<u8> = [
+        0x00, 0x01, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x06,
+        0xc0, 0x0c,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+    assert (try unpack_dso(ptr_start.view_of())).err() == .Some(Error.BadPointer)
+
+    // Pointer after a label (0x03 "www" 0xc0 0x0c) -> rejected with BadPointer.
+    let ptr_mid: Vec<u8> = [
+        0x00, 0x01, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x0a,
+        0x03, 'w', 'w', 'w', 0xc0, 0x0c,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+    assert (try unpack_dso(ptr_mid.view_of())).err() == .Some(Error.BadPointer)
+
+    // Extended label top bits (0x40) -> rejected with BadPointer.
+    let ext_lbl: Vec<u8> = [
+        0x00, 0x01, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x40, 0x00, 0x06,
+        0x40, 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+    assert (try unpack_dso(ext_lbl.view_of())).err() == .Some(Error.BadPointer)
+}

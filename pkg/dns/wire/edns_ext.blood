@@ -121,6 +121,19 @@ pub fn Msg.pad_to_block(mut m: Msg, block_size: u16, max_size: u16 = 65535, comp
     m.set_edns_option(.Padding(Vec.filled(final_pad_len,0u8)))
 }
 
+priv fn pack_u16_be_list(xs: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 2)
+    for x in xs { b.push_u16_be(x) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn unpack_u16_be_list(data: [u8], allow_empty: bool) -> Option<Vec<u16>> {
+    if (!allow_empty && data.is_empty()) || data.len() % 2 != 0 { return .None }
+    let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
+    for i in 0..data.len() / 2 { out.push(std.bytes.load_u16_be(data,2 * i)) }
+    .Some(out)
+}
+
 // --- RFC 7901 CHAIN (13), RFC 8145 Key-Tag (14), RFC 9567 Report-Channel (18) ---
 
 /// Read the RFC 7901 `CHAIN` closest trust point domain name, if present.
@@ -128,7 +141,7 @@ pub fn Msg.chain_trust_point(m: Msg) -> Option<str> {
     match m.edns_option(EDNS0CHAIN) {
         .Some(.Local { data, .. }) => {
             let pos: u64 = 0
-            let name = (try read_name(data.view_of(),mut pos)).ok() ?? return .None
+            let name = (try read_name_uncompressed(data.view_of(),mut pos)).ok() ?? return .None
             if pos != data.len() { return .None }
             .Some(name)
         }
@@ -145,13 +158,7 @@ pub fn Msg.set_chain_trust_point(mut m: Msg, trust_point: str) fails { Error } {
 /// Read the RFC 8145 `edns-key-tag` trust-anchor key tags, if present.
 pub fn Msg.edns_key_tags(m: Msg) -> Option<Vec<u16>> {
     match m.edns_option(EDNS0KEYTAG) {
-        .Some(.Local { data, .. }) => {
-            if data.is_empty() || data.len() % 2 != 0 { return .None }
-            let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
-            let v = data.view_of()
-            for i in 0..v.len() / 2 { out.push(std.bytes.load_u16_be(v,2 * i)) }
-            .Some(out)
-        }
+        .Some(.Local { data, .. }) => unpack_u16_be_list(data.view_of(),false)
         _ => .None
     }
 }
@@ -159,9 +166,7 @@ pub fn Msg.edns_key_tags(m: Msg) -> Option<Vec<u16>> {
 /// Set the RFC 8145 `edns-key-tag` option from `tags` (non-empty u16 list).
 pub fn Msg.set_edns_key_tags(mut m: Msg, tags: [u16]) fails { Error } {
     if tags.is_empty() { fail .InvalidRecord }
-    let b = std.bytes.Bytes.with_capacity(tags.len() * 2)
-    for t in tags { b.push_u16_be(t) }
-    m.set_edns_option(.Local { code: EDNS0KEYTAG, data: std.bytes.Bytes.into_vec(move b) })
+    m.set_edns_option(.Local { code: EDNS0KEYTAG, data: pack_u16_be_list(tags) })
 }
 
 /// Read the RFC 9567 `Report-Channel` monitoring agent domain, if present.
@@ -169,7 +174,7 @@ pub fn Msg.report_channel(m: Msg) -> Option<str> {
     match m.edns_option(EDNS0REPORTCHANNEL) {
         .Some(.Local { data, .. }) => {
             let pos: u64 = 0
-            let name = (try read_name(data.view_of(),mut pos)).ok() ?? return .None
+            let name = (try read_name_uncompressed(data.view_of(),mut pos)).ok() ?? return .None
             if pos != data.len() || name == "." { return .None }
             .Some(name)
         }
@@ -262,20 +267,13 @@ pub fn Msg.set_zone_version(mut m: Msg, zv: ZoneVersion) {
 
 priv fn parse_u16_list_opt(m: Msg, code: u16) -> Option<Vec<u16>> {
     match m.edns_option(code) {
-        .Some(.Local { data, .. }) if data.len() % 2 == 0 => {
-            let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
-            let v = data.view_of()
-            for i in 0..v.len() / 2 { out.push(std.bytes.load_u16_be(v,2 * i)) }
-            .Some(out)
-        }
+        .Some(.Local { data, .. }) => unpack_u16_be_list(data.view_of(),true)
         _ => .None
     }
 }
 
 priv fn set_u16_list_opt(mut m: Msg, code: u16, types: [u16]) {
-    let b = std.bytes.Bytes.with_capacity(types.len() * 2)
-    for t in types { b.push_u16_be(t) }
-    m.set_edns_option(.Local { code, data: std.bytes.Bytes.into_vec(move b) })
+    m.set_edns_option(.Local { code, data: pack_u16_be_list(types) })
 }
 
 /// RFC 10029 `MQTYPE-Query` (option 20) supplementary QTYPEs.
@@ -472,25 +470,31 @@ pub fn verify_server_cookie_rfc9018(
     .Valid { response_cookie: if renew { fresh } else { cookie_opt.to_vec() } }
 }
 
+priv fn ip_key_bytes(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(v4) => v4.octets().to_vec()
+        .V6(v6) => v6.octets().to_vec()
+    }
+}
+
 /// Client-side per-server DNS Cookie cache (RFC 7873 section 5.1 & 5.3).
 pub struct CookieJar {
     priv client_ip: std.sys.IpAddr,
     priv secret: std.crypto.SipKey,
-    priv server_cookies: std.Map<str, Vec<u8>>,
+    priv server_cookies: std.SecureMap<Vec<u8>, Vec<u8>>,
 }
 
 pub fn CookieJar.new(client_ip: std.sys.IpAddr, secret: std.crypto.SipKey) -> CookieJar {
-    CookieJar { client_ip, secret, server_cookies: std.Map.new() }
+    CookieJar { client_ip, secret, server_cookies: std.SecureMap.with_key(secret) }
 }
 
 /// Attach the client cookie (plus any cached server cookie for `server_ip`) to
 /// `query` and return the 8-octet client cookie expected back in the reply.
 pub fn CookieJar.attach(jar: CookieJar, server_ip: std.sys.IpAddr, mut query: Msg) -> [u8; 8] {
     let cc = generate_client_cookie(jar.client_ip,server_ip,jar.secret)
-    let key = "$server_ip"
     let payload = std.bytes.Bytes.with_capacity(24)
     payload.push_bytes(cc)
-    if jar.server_cookies.lookup(key) is .Some(sc) {
+    if jar.server_cookies.get_view(ip_key_bytes(server_ip)) is .Some(sc) {
         payload.push_bytes(sc.view_of())
     }
     query.set_cookie(std.bytes.Bytes.into_vec(move payload))
@@ -506,7 +510,7 @@ pub fn CookieJar.record_reply(mut jar: CookieJar, server_ip: std.sys.IpAddr, exp
     if c.len() < 8 { return false }
     if !std.crypto.ct_eq(c.view_of()[0..8],expected_client_cookie) { return false }
     if c.len() >= 16 && c.len() <= 40 {
-        jar.server_cookies.insert("$server_ip",c.view_of()[8..c.len()].to_vec())
+        jar.server_cookies.insert(ip_key_bytes(server_ip),c.view_of()[8..c.len()].to_vec())
     }
     true
 }

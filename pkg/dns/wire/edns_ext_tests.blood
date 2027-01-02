@@ -109,3 +109,63 @@ test "EDNS version BADVERS negotiation, RFC 8467 padding, CHAIN, key-tag, Report
     em.set_mqtype_response([AAAA])
     assert em.mqtype_response() == .Some([AAAA])
 }
+
+test "EDNS CHAIN and Report-Channel reject compression pointers and CookieJar caches per IPv4/IPv6" {
+    let m = Msg.query(55,"example.org.",A)
+    m.set_edns(1232,false)
+
+    // Compression pointer inside CHAIN option (RFC 7901 §3) -> None.
+    m.set_edns_option(.Local { code: EDNS0CHAIN, data: [0x03, 'o', 'r', 'g', 0xc0, 0x00] })
+    assert m.chain_trust_point().is_none()
+
+    // Extended label top bits inside CHAIN option -> None.
+    m.set_edns_option(.Local { code: EDNS0CHAIN, data: [0x40, 0x00] })
+    assert m.chain_trust_point().is_none()
+
+    // Compression pointer inside Report-Channel option (RFC 9567 §2) -> None.
+    m.set_edns_option(.Local { code: EDNS0REPORTCHANNEL, data: [0x03, 'e', 'r', 'r', 0xc0, 0x00] })
+    assert m.report_channel().is_none()
+
+    // Seeded CookieJar round-trips IPv4 and IPv6 server cookies and rejects spoofed replies.
+    let secret = hex16_key("e5e973e5a6b2a43f48e7dc849e37bfcf")?
+    let client_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc6336464))
+    let srv4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_bits(0xc0000201))
+    let srv6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.LOCALHOST)
+    let jar = CookieJar.new(client_ip,secret)
+
+    let q4 = Msg.query(1,"example.org.",A)
+    let cc4 = jar.attach(srv4,mut q4)
+    assert q4.cookie() == .Some(cc4[0..8].to_vec())
+
+    let r4 = Msg.reply(q4,NOERROR)
+    let full4 = build_full_cookie_rfc9018(cc4,client_ip,1559731985,secret)
+    r4.set_cookie(full4)
+    assert jar.record_reply(srv4,cc4,r4)
+
+    let q4_next = Msg.query(2,"example.org.",A)
+    let _ = jar.attach(srv4,mut q4_next)
+    assert q4_next.cookie() == .Some(full4.clone())
+
+    // IPv6 entry stays distinct from IPv4 entry.
+    let q6 = Msg.query(3,"example.org.",AAAA)
+    let cc6 = jar.attach(srv6,mut q6)
+    assert q6.cookie() == .Some(cc6[0..8].to_vec())
+    let r6 = Msg.reply(q6,NOERROR)
+    let full6 = build_full_cookie_rfc9018(cc6,client_ip,1559731985,secret)
+    r6.set_cookie(full6)
+    assert jar.record_reply(srv6,cc6,r6)
+    let q6_next = Msg.query(4,"example.org.",AAAA)
+    let _ = jar.attach(srv6,mut q6_next)
+    assert q6_next.cookie() == .Some(full6)
+
+    // Spoofed reply with mismatched client cookie is rejected without overwriting cache.
+    let spoof_bytes = full4.clone()
+    spoof_bytes[0] = spoof_bytes[0] ^ 0xff
+    spoof_bytes[23] = spoof_bytes[23] ^ 0xff
+    let r_spoof = Msg.reply(q4_next,NOERROR)
+    r_spoof.set_cookie(spoof_bytes)
+    assert !jar.record_reply(srv4,cc4,r_spoof)
+    let q4_after = Msg.query(5,"example.org.",A)
+    let _ = jar.attach(srv4,mut q4_after)
+    assert q4_after.cookie() == .Some(full4)
+}
