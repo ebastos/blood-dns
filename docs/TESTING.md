@@ -122,9 +122,10 @@ agrees with miekg on what it accepts:
   RFC 9953 DoC, RFC 9463 DNR, RFC 6762/6763 mDNS/DNS-SD),
   `pkg/dns/rr/ext_rr_tests.blood` (ISDN, DHCID, DSYNC, HHIT/BRID, RESINFO,
   OPENPGPKEY, CAA RFC 8657, RFC 8482 ANY, RFC 9460 SVCB),
-  `pkg/dns/dnssec/{zonemd,anchors,zone_signer,validate}_tests.blood` and
+  `pkg/dns/dnssec/{zonemd,anchors,zone_signer,ecdsa_sign,validate}_tests.blood` and
   `pkg/dns/resolver/validate_chain_tests.blood` (RFC 8976 Appendix A.1 ZONEMD
-  vector, RFC 9718/5011/7646/8509/7583 trust anchors, NSEC/NSEC3/RFC 4470/RFC
+  vector, RFC 9718/5011/7646/8509/7583 trust anchors, RFC 6979 Appendix A.2.5
+  ECDSA P-256/P-384 & RSA-SHA256/512 signing, NSEC/NSEC3/RFC 4470/RFC
   9824 zone signing & chain validation, RFC 8945 truncated TSIG),
   `pkg/dns/zone/{emit,store,xfr_ddns,catalog_notify}_tests.blood` (RFC 3597
   zone emitter, authoritative server engine, AXFR/IXFR deltas, RFC 2136/3007/9664
@@ -132,7 +133,9 @@ agrees with miekg on what it accepts:
   `pkg/dns/resolver/{rfc_cache,special_names,recursor}_tests.blood` (RFC
   2308/8020/9520/8767/7871/8198 cache, RFC 6761/6303/7686/8375/2317 special &
   reverse zones, RFC 1034/9156/9471/9609/8806/6147/6724/8305/9539 iterative
-  recursor), `pkg/dot/dot_pool_tests.blood` (`DotClientConn` TLS 1.3 pooling,
+  recursor), `pkg/net/modern_net_tests.blood` (live loopback UDP RFC 9953 DoC
+  client/server & `DocUdpTransport`, plus RFC 9250 DoQ stream exchange & 0-RTT
+  `EDE 26` automatic 1-RTT retry), `pkg/dot/dot_pool_tests.blood` (`DotClientConn` TLS 1.3 pooling,
   pipelining & RFC 8310 Strict/Opportunistic profiles), and
   `pkg/doh/{doh_server,odoh}_tests.blood` + `pkg/dns/crypto/hpke_odoh_tests.blood`
   (RFC 8484 DoH server & URI templates, RFC 9180 Appendix A.1.1 HPKE vector,

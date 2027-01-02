@@ -1,10 +1,10 @@
 # blood-dns vs Hickory DNS (Rust): Feature Audit and Comparative Benchmarks
 
-Comparison of `blood-dns` (`v0.5.1`, Blood 0.0.30, 100% portable pure
-Blood) against [Hickory DNS](https://github.com/hickory-dns/hickory-dns)
-(`v0.26.4`, commit `12fd043`, Rust 1.99.0), with `miekg/dns` (`v1.1.57`,
-Go 1.26.1) included from [BENCHMARKS.md](BENCHMARKS.md) as a three-way
-reference.
+Comparison of `blood-dns` (`v0.6.0` feature audit; `v0.5.1` benchmark
+snapshot, Blood 0.0.30, 100% portable pure Blood) against
+[Hickory DNS](https://github.com/hickory-dns/hickory-dns) (`v0.26.4`,
+commit `12fd043`, Rust 1.99.0), with `miekg/dns` (`v1.1.57`, Go 1.26.1)
+included from [BENCHMARKS.md](BENCHMARKS.md) as a three-way reference.
 
 The Rust benchmark harness and Hickory checkout live outside this repository so
 no Rust build artifacts or crate dependencies enter `blood-dns`.
@@ -17,22 +17,32 @@ no Rust build artifacts or crate dependencies enter `blood-dns`.
   `dns.doh`). Hickory DNS is a full async Tokio DNS stack (`hickory-proto`,
   `hickory-net`, `hickory-resolver`, `hickory-server`, plus the `hickory-dns`
   daemon) targeting production authoritative and recursive deployments.
-- **Where `blood-dns` leads on features**: broader typed RR coverage (75 vs 34
-  typed variants), opt-in private RR registry (codes 65280–65534), richer typed
-  EDNS0 options (13 vs 3), full `$GENERATE` and `DNSKEY`/`RRSIG` zone-file
-  parsing, arbitrary RFC 1035 `\DDD` label octets, DANE association helpers,
-  unbounded compression table (`PacketWriter` produces 22,852 B on 1,000
-  records vs Hickory's 38,870 B due to Hickory's 64-entry pointer cap), and a
-  zero-third-party-dependency pure tier (`caps: [.Clock, .Fs, .Random,
-  .Scheduler]`).
-- **Where Hickory DNS leads on features**: modern encrypted transports
-  (**DoQ / RFC 9250**, **DoH3 / HTTP/3**), full **DNSSEC chain-of-trust
-  validation** (`DnssecDnsHandle` + bundled root trust anchor + NSEC/NSEC3
-  proofs), **RSA and ECDSA signing** (via audited `aws-lc-rs` or `ring`),
-  **recursive resolution** (`recursor`), built-in authoritative zone stores
-  (in-memory, file, SQLite, forwarder, blocklist, catalog), mDNS, IDNA/punycode
-  in `Name`, cross-platform system DNS discovery (macOS SystemConfiguration,
-  Windows IP Helper, Android JNI), Prometheus metrics, and audited crypto/TLS.
+- **Where `blood-dns` (`v0.6.0`) leads on features**: broader typed RR coverage
+  (75 built-in variants + typed codecs for `ISDN`, `DHCID`, `DSYNC`, `HHIT`,
+  `BRID`, `RESINFO`, and complete Jan 2027 IANA registries vs Hickory's 34),
+  opt-in private RR registry (codes 65280–65534), richer typed EDNS0 options
+  (including RFC 9018 DNS Cookies, `ZONEVERSION`, `CHAIN`, `MQTYPE`,
+  `Report-Channel`, `UL`, `LLQ`, `Padding`, `EDE 0..35`), full `$GENERATE` and
+  `DNSKEY`/`RRSIG` zone-file parsing + deterministic zone emitter, full IXFR
+  server/client delta journal, RFC 9432 catalog zones v2, RFC 8976 `ZONEMD`,
+  RFC 9824 compact denial (`NXNAME`), RFC 9230 Oblivious DoH (pure-Blood RFC
+  9180 HPKE), live UDP RFC 9953 DNS over CoAP (`DocUdpTransport`), RFC 8427
+  DNS-in-JSON, RFC 8490/8765 DSO & Push, DANE association helpers, unbounded
+  compression table (`PacketWriter` produces 22,852 B on 1,000 records vs
+  Hickory's 38,870 B), and a zero-third-party-dependency pure tier (`caps:
+  [.Clock, .Fs, .Random, .Scheduler]`). As of `v0.6.0`, `blood-dns` also
+  includes full **DNSSEC chain-of-trust validation**, pure-Blood **Ed25519,
+  RFC 6979 ECDSA P-256/P-384, and RSA-SHA256/512 signing**, an iterative
+  **`Recursor`** (QNAME minimization, RFC 9471 bailiwick glue, DNS64),
+  **`RfcCache`** (RFC 2308/8020/9520/8767/8198), **`AuthoritativeZone`**
+  (RFC 2136/3007/9664 DDNS), and **IDNA2008 / Punycode**.
+- **Where Hickory DNS leads on features**: integrated QUIC UDP sockets for
+  **DoQ** (`quinn`) and **DoH3 / HTTP/3** (`h3`) (in `blood-dns`, DoQ stream
+  framing and 0-RTT `EDE 26` retry run over pluggable `DoqQuicStream` to avoid
+  C FFI), SQLite-backed zone persistence, live multicast mDNS socket responder,
+  cross-platform OS DNS config APIs (macOS SystemConfiguration, Windows IP
+  Helper, Android JNI), Prometheus metrics / `hickory-dns` daemon, and audited
+  C/asm crypto (`aws-lc-rs` / `ring`) and `rustls`.
 - **Performance (Apple M4, macOS 26.7.3, arm64 — 100% pure portable Blood)**:
   - **Microbenchmarks**: `blood-dns` beats Hickory DNS (`opt-level = 3`, LTO)
     in **43 of 43** paired cases (39 primary + 4 pre-parsed `Name::emit`
@@ -85,10 +95,10 @@ no Rust build artifacts or crate dependencies enter `blood-dns`.
 | Typed EDNS0 options | **13** (`LLQ`, `UL`, `NSID`, `ESU`, `DAU`, `DHU`, `N3U`, `Subnet`, `Expire`, `Cookie`, `TcpKeepalive`, `Padding`, `EDE`) + `Local` | **3** (`DAU`, `Subnet`, `NSID`) + `Unknown(u16, Vec<u8>)` | Hickory defines `EdnsCode` enum variants for Cookie/Padding/Expire/Keepalive/Chain but decodes them as raw `Unknown` |
 | Wire compression | Hash-indexed table; compresses all suffixes within 14-bit pointer range (16,383 B) | Linear `Vec<(usize, Vec<u8>)>` capped at `COMPRESSION_CANDIDATE_LIMIT = 64` | On `writer_1000`, Blood/miekg emit 22,852 B vs Hickory's 38,870 B (+70%); Hickory `Server` also echoes raw query bytes without registering compression targets, adding +11 B to A replies (`56` vs `45` B) |
 | Standalone wire APIs | `pack_domain_name`, `unpack_domain_name`, `RR.pack`, `unpack_rr`, `unpack_rr_with_header`, `RR.len`, `to_rfc3597`, `PacketWriter` | `BinEncoder`/`BinDecoder` trait-based (`Name::emit`/`read`, `Record::emit`/`read`) | Hickory has no direct `RR.len()` without encoding, no `unpack_rr_with_header`, and no `to_rfc3597` |
-| Domain name representation | Presentation `str` (supports all RFC 1035 `\DDD` arbitrary octets 0–255) | Compact inline `Name` (`TinyVec`) with IDNA/punycode in `FromStr`/`from_utf8` | Hickory's `Name::from_ascii` / `from_str` reject non-ASCII `\DDD` escapes such as `\255` (must construct via `Name::from_labels`); IDNA is a Hickory advantage |
-| Zone file parser | `$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`, all 75 RR types, RFC 3597 `\#`, `new_rr` | `$ORIGIN`, `$TTL`, `$INCLUDE` only (`Parser::parse`) | Hickory has no `$GENERATE`, no single-RR helper, and explicitly rejects `DNSKEY` and `RRSIG` in zone text (`"should be dynamically generated"`) |
-| Dynamic UPDATE (RFC 2136) | Full builders (`set_update`, prereqs, insert/remove); uncompressed wire | Full `update_message` builders + server handling in `Catalog`/stores | Hickory also supports SIG(0)-authenticated dynamic updates with SQLite persistence |
-| Zone transfers (AXFR / IXFR) | Client & server AXFR and IXFR over TCP and DoT, with chained TSIG | Client AXFR/IXFR (`ClientStreamXfr`, TCP/TLS + TSIG) and server AXFR in stores; server IXFR incomplete | Hickory README still lists RFC 1995 IXFR and RFC 1996 NOTIFY server as in-progress |
+| Domain name representation | Presentation `str` (supports all RFC 1035 `\DDD` arbitrary octets 0–255) + `idna_to_ascii`/`idna_to_unicode` (IDNA2008 / UTS #46 / Punycode / Bidi) | Compact inline `Name` (`TinyVec`) with IDNA/punycode in `FromStr`/`from_utf8` | Hickory's `Name::from_ascii` / `from_str` reject non-ASCII `\DDD` escapes such as `\255`; Blood supports both raw `\DDD` octets and explicit IDNA2008 conversion |
+| Zone file parser & emitter | `$ORIGIN`, `$TTL`, `$INCLUDE`, `$GENERATE`, all 75 RR types, RFC 3597 `\#`, `new_rr`, deterministic `format_zone` | `$ORIGIN`, `$TTL`, `$INCLUDE` only (`Parser::parse`) | Hickory has no `$GENERATE`, no single-RR helper, and explicitly rejects `DNSKEY` and `RRSIG` in zone text (`"should be dynamically generated"`) |
+| Dynamic UPDATE (RFC 2136) | Full builders + atomic server `AuthoritativeZone.apply_update`, RFC 3007 auto-resigning (`apply_signed_update`), RFC 9664 Update Leases | Full `update_message` builders + server handling in `Catalog`/stores | Hickory adds SQLite-backed dynamic update persistence; Blood adds RFC 9664 Update Leases & IXFR journal integration |
+| Zone transfers (AXFR / IXFR) | Client & server AXFR and IXFR (`AuthoritativeZone.ixfr_batches`, `apply_ixfr_response`) over TCP and DoT, with chained TSIG & ZONEMD | Client AXFR/IXFR (`ClientStreamXfr`, TCP/TLS + TSIG) and server AXFR in stores; server IXFR incomplete | Hickory README still lists RFC 1995 IXFR and RFC 1996 NOTIFY server as in-progress |
 | NOTIFY (RFC 1996) | Client (`Client.notify`), builders, server `notify_reply` | Client (`Client::notify`), server metrics/routing | Both support client NOTIFY; Blood adds strict reply matching |
 | DANE (RFC 6698 / 8162) | `TLSA`/`SMIMEA` owner names + DER certificate association sign/verify | `TLSA`/`SMIMEA` wire/text RData only | No cert-to-DANE helper in Hickory |
 
@@ -97,15 +107,15 @@ no Rust build artifacts or crate dependencies enter `blood-dns`.
 | Area | `blood-dns` | Hickory DNS v0.26.4 |
 | --- | --- | --- |
 | Plain transports | UDP (TCP fallback on TC), TCP, single-owner TCP `Pipeline` | UDP, TCP, `DnsMultiplexer` |
-| Encrypted transports | **DoT** (RFC 7858, TLS 1.3), **DoH** (RFC 8484, GET/POST) | **DoT** (TLS 1.2/1.3), **DoH** (HTTP/2 via `h2`), **DoQ** (QUIC via `quinn`), **DoH3** (HTTP/3 via `h3`) |
-| Multicast | None | Experimental mDNS (`mdns` feature) |
-| DNSSEC verification | Ed25519, ECDSA P-256/P-384, RSA-SHA1/256/512; NSEC/NSEC3 cover/match; single-RRset only (no chain-of-trust walker) | Ed25519, ECDSA P-256/P-384, RSA-SHA1/256/512; **full validating chain-of-trust** (`DnssecDnsHandle`), bundled root key, NSEC/NSEC3 validation |
-| DNSSEC signing | **Ed25519 only** (key gen, BIND private files, RRSIG, SIG(0)) | **Ed25519, ECDSA P-256/P-384, RSA-SHA256/512** (PKCS#8/DER, RRSIG, SIG(0), online zone resigning) |
-| Transaction security | TSIG (HMAC-SHA1/224/256/384/512, client/server/stream/keyring/pinned), SIG(0) | TSIG (HMAC-SHA256/384/512, `TSigner`/`TSigVerifier`), SIG(0) |
-| Stub & caching resolver | Pure `QueryTransport` core, CNAME chasing, RFC 2308 TTL cache (`SecureMap`), RFC 2782 SRV, deduplicated batch, `/etc/resolv.conf` | Full async `Resolver` (`moka` concurrent cache, hosts file, negative caching, SRV/MX/TXT/NS/SOA/HTTPS lookups, macOS/Windows/Android/Unix system config) |
-| Recursive resolver | None | Built-in `recursor` (iterative root-to-authoritative, QNAME minimization, DNSSEC validation, conformance tested) |
-| Server framework | Poll-loop `Server`, `ServeMux`, `ResponseWriter`, worker pool, TCP streaming, DoT connection/XFR adapters | Async `Server`, `Catalog`, authoritative stores (file, in-memory, SQLite), forwarder, blocklist, recursor backend, DoT/DoH/DoQ/DoH3 listeners, Prometheus metrics, systemd `sd-notify`, `hickory-dns` daemon |
-| CLI tools | `bdig` (`tools/dig`, query + `--check` live suite), `lookup` | `hickory-dns` server daemon, `resolve`, `recurse`, `dns` (`hickory-util`) |
+| Encrypted & modern transports | **DoT** (TLS 1.3, pooled `DotClientConn`, Strict/Opportunistic, XoT), **DoH** (GET/POST + server), **ODoH** (RFC 9230 + HPKE), **DoC** (live UDP RFC 9953 CoAP), **DoQ** (RFC 9250 stream & 0-RTT engine over `DoqQuicStream`) | **DoT** (TLS 1.2/1.3), **DoH** (HTTP/2 via `h2`), **DoQ** (QUIC via `quinn`), **DoH3** (HTTP/3 via `h3`) |
+| Multicast / Service Discovery | RFC 6762 mDNS / RFC 6763 DNS-SD / RFC 8765 Push wire & naming codecs (no multicast daemon) | Experimental mDNS (`mdns` feature) |
+| DNSSEC verification | Ed25519, ECDSA P-256/P-384, RSA-SHA1/256/512; **full chain-of-trust validator** (`validate_chain_with_transport`), built-in IANA root KSK-2017/2024, RFC 5011 rollover, NTAs, RFC 8509 sentinel, NSEC/NSEC3/Opt-Out/RFC 9824 compact denial, RFC 8976 ZONEMD | Ed25519, ECDSA P-256/P-384, RSA-SHA1/256/512; **full validating chain-of-trust** (`DnssecDnsHandle`), bundled root key, NSEC/NSEC3 validation |
+| DNSSEC signing | **Ed25519, RFC 6979 ECDSA P-256/P-384, RSA-SHA256/512** (RRSIG, SIG(0), offline & online zone signing with NSEC, NSEC3, RFC 4470, RFC 8901 multi-signer, and ZONEMD) | **Ed25519, ECDSA P-256/P-384, RSA-SHA256/512** (PKCS#8/DER, RRSIG, SIG(0), online zone resigning) |
+| Transaction security | TSIG (HMAC-SHA1/224/256/384/512 + RFC 4868/8945 truncated `-128`/`-192`/`-256` + `BADTRUNC`, client/server/stream/keyring/pinned), SIG(0) | TSIG (HMAC-SHA256/384/512, `TSigner`/`TSigVerifier`), SIG(0) |
+| Stub & caching resolver | Pure `QueryTransport` core, `RfcCache` (RFC 2308 negative, RFC 8020 `NXDOMAIN` cut, RFC 9520 failure, RFC 8767 serve-stale, RFC 8198 aggressive NSEC, ECS), SRV/SVCB/DDR, `/etc/resolv.conf` | Full async `Resolver` (`moka` concurrent cache, hosts file, negative caching, SRV/MX/TXT/NS/SOA/HTTPS lookups, macOS/Windows/Android/Unix system config) |
+| Recursive resolver | Built-in `Recursor` (13 IANA root hints, RFC 9609 priming, RFC 8806 local root, RFC 9156 QNAME minimization, RFC 9471 bailiwick glue, lame damping, DNS64, RFC 6761/6303 local zones) | Built-in `recursor` (iterative root-to-authoritative, QNAME minimization, DNSSEC validation, conformance tested) |
+| Server framework | Poll-loop `Server`, `ServeMux`, `AuthoritativeZone` (wildcards/ENTs/DNAME/DDNS/IXFR/NOTIFY), `CatalogZone` v2, DoT/XoT, DoH & ODoH handlers, DoC UDP, DoQ stream handler | Async `Server`, `Catalog`, authoritative stores (file, in-memory, SQLite), forwarder, blocklist, recursor backend, DoT/DoH/DoQ/DoH3 listeners, Prometheus metrics, systemd `sd-notify`, `hickory-dns` daemon |
+| CLI tools | `bdig` (`+trace`, `+validate`, `+dot`, `+doh`, `+odoh`, `+idna`, `+json`, `--check` live suite), `lookup` | `hickory-dns` server daemon, `resolve`, `recurse`, `dns` (`hickory-util`) |
 
 ### Pure-Blood Optimizations That Closed Every Gap
 

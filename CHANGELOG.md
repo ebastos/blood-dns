@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.6.0 (2027-01-02)
+
+Full RFC feature-completeness release across DNSSEC validation and
+ECDSA/RSA/zone signing, authoritative zone serving (DDNS, IXFR journal,
+catalog zones), iterative recursive resolution and modern RFC caching,
+IDNA2008, DNS-in-JSON, DSO, DoT connection pooling, DoH server, HPKE +
+Oblivious DoH, live UDP DNS over CoAP, zero-FFI DoQ stream/0-RTT
+transport, and `bdig` CLI extensions. Zero third-party dependencies,
+zero FFI, and capability tiers are unchanged.
+
+- **Core wire, registries, IDNA, JSON & DSO (`pkg/dns/serial.blood`,
+  `idna.blood`, `wire/iana.blood`, `wire/truncate_rrset.blood`,
+  `wire/edns_ext.blood`, `wire/json_dso.blood`, `rr/ext_rr.blood`)**:
+  RFC 1982 serial arithmetic, RFC 2181 TTL clamping (`<= 2^31 - 1`) and
+  RRset TTL normalization, RFC 9619 `QDCOUNT > 1` -> `FORMERR`, draft-0x20
+  mixed-case helpers, RRset-atomic `Msg.truncate_rrset`, complete January
+  2027 IANA type/EDE/EDNS/SVCB/algorithm helpers, RFC 7873/9018 DNS
+  Cookies & `CookieJar` (verified on all 4 RFC 9018 Appendix A vectors),
+  EDNS `ZONEVERSION`/`CHAIN`/`edns-key-tag`/`Report-Channel`/`MQTYPE`/padding,
+  typed codecs for `ISDN`/`DHCID`/`DSYNC`/`HHIT`/`BRID`/`RESINFO`, CAA
+  RFC 8657 `accounturi`/`validationmethods`, RFC 8482 minimal `ANY`,
+  IDNA2008 / UTS #46 / Punycode (`idna_to_ascii`, `idna_to_unicode`),
+  RFC 8427 DNS-in-JSON, and RFC 8490/8765 DNS Stateful Operations (DSO).
+- **DNSSEC validation, trust anchors, ZONEMD & ECDSA/RSA/zone signing
+  (`pkg/dns/dnssec/{zonemd,anchors,zone_signer,ecdsa_sign,validate}.blood`,
+  `pkg/dns/resolver/validate_chain.blood`)**: RFC 6840 §5.1 canonical
+  form, RFC 8976 `ZONEMD` (Appendix A.1 verified), built-in IANA Root
+  KSK-2017 (`20326`) & KSK-2024 (`38696`), `root-anchors.xml` loader
+  (RFC 9718), RFC 5011 automated rollover with JSON persistence, RFC 7646
+  NTAs, RFC 8509 Root Key Sentinel, RFC 7583 rollover schedules, full
+  NSEC/NSEC3/Opt-Out/RFC 9824 compact-denial/RFC 9276 iteration-cap
+  validator (`validate_zone_response`, `validate_chain_with_transport`),
+  offline/online zone signing (`sign_zone`, `sign_zone_with_ksk`,
+  `sign_zone_ecdsa`), pure-Blood RFC 6979 deterministic ECDSA P-256/P-384
+  RRSIG & SIG(0) signing (`EcdsaSigningKey`, Appendix A.2.5 verified),
+  pure-Blood RSA-SHA256/SHA512 RRSIG signing (`RsaSigningKey`), and
+  RFC 4868/8945 truncated HMAC TSIG (`TsigProvider.HmacRfc8945`).
+- **Authoritative zone engine, DDNS, IXFR & catalog zones
+  (`pkg/dns/zone/{emit,store,xfr_ddns,catalog_notify}.blood`)**:
+  deterministic zone emitter (`format_zone`), `AuthoritativeZone` with
+  RFC 2181 load checks, exact RFC 4592 wildcard + ENT lookup, RFC 6672
+  DNAME synthesis, RFC 9471 mandatory glue `TC=1`, RFC 2136 atomic DDNS,
+  RFC 3007 auto-resigning (`apply_signed_update`), RFC 9664 Update Leases,
+  IXFR journal ring & client/server delta engine (`apply_ixfr_response`),
+  RFC 1996 NOTIFY verification, and RFC 9432 catalog zones v2.
+- **Iterative recursive resolver & modern RFC cache
+  (`pkg/dns/resolver/{rfc_cache,special_names,recursor}.blood`,
+  `pkg/net/transport.blood`)**: `RfcCache` (RFC 2308 negative caching,
+  RFC 8020 `NXDOMAIN` cut, RFC 9520 `1..=300s` failure caching, RFC 8767
+  serve-stale, RFC 8198 aggressive NSEC synthesis, policy-gated ECS),
+  RFC 6761/6303/7686/8375/2317 special-use and reverse zones, and
+  `Recursor` + `SystemNameserverTransport` (13 dual-stack IANA root
+  hints, RFC 9609 priming, RFC 8806 local root, RFC 9156 QNAME
+  minimization, RFC 9471 bailiwick glue, lame-server tracking, DNS64,
+  DDR, RFC 9539 probe damping, and RFC 6724/8305 Happy Eyeballs).
+- **Modern encrypted transports (`pkg/dot/dot_pool.blood`,
+  `pkg/doh/{doh_server,odoh}.blood`, `pkg/dns/crypto/hpke_odoh.blood`,
+  `pkg/dns/wire/modern_transports.blood`, `pkg/net/modern_net.blood`)**:
+  persistent pipelined TLS 1.3 `DotClientConn` and RFC 8310
+  Strict/Opportunistic profiles; RFC 8484 DoH URI templates, HTTP
+  `Cache-Control` freshness, and server handler; pure-Blood RFC 9180
+  HPKE (`X25519 + HKDF-SHA256 + AES-128-GCM`, Appendix A.1.1 verified)
+  and RFC 9230 Oblivious DoH (`exchange_odoh`, `fetch_odoh_configs`,
+  `OdohTransport`, `handle_odoh_target_http`); live UDP RFC 9953 DNS over
+  CoAP (`exchange_doc_udp`, `serve_doc_udp_once`, `DocUdpTransport`);
+  zero-FFI RFC 9250 DoQ stream & 0-RTT `EDE 26` retry engine
+  (`DoqQuicStream`, `exchange_doq`, `DoqStreamTransport`,
+  `serve_doq_bi_stream`); and RFC 9463 DNR + RFC 6762/6763 mDNS/DNS-SD
+  codecs.
+- **`bdig` CLI & verification (`tools/dig/`, `pkg/dns/rfc_property_tests.blood`,
+  `docs/RFCs/`)**: add `+trace`, `+validate` (`dnssec_status=...`),
+  `+odoh=...`, `+idna`, `+json`, and full January 2027 IANA RR type
+  support to `bdig`; add a sixth `std.Tape` property suite
+  (`rfc_property_tests.blood`) and the 7-document RFC architecture &
+  145-row master checklist under `docs/RFCs/`.
+
 ## 0.5.2 (2027-01-02)
 
 Bug-fix release driven by new `std.Tape` property-based test suites,

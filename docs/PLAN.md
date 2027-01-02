@@ -111,6 +111,20 @@ Each item lands with unit tests in `wire/wire_tests.blood` and a round-trip case
 
 ## History
 
+- 0.6.0: full RFC feature-completeness release (`docs/RFCs/`) — January
+  2027 IANA registries, RFC 1982/2181/9619 invariants, IDNA2008 /
+  Punycode, RFC 8427 DNS-in-JSON, RFC 8490/8765 DSO, RFC 9018 DNS
+  Cookies, deterministic zone emitter, `AuthoritativeZone` (wildcards,
+  ENTs, DNAME, RFC 2136/3007/9664 DDNS & leases, IXFR journal & deltas,
+  RFC 9432 catalog zones), DNSSEC chain-of-trust validator, RFC 8976
+  ZONEMD, built-in IANA root KSK-2017/2024 & RFC 5011 rollover,
+  pure-Blood RFC 6979 ECDSA P-256/P-384 & RSA-SHA256/512 signing,
+  `RfcCache` (RFC 2308/8020/9520/8767/8198), iterative `Recursor`
+  (QNAME minimization, RFC 9471 bailiwick glue, DNS64, DDR), pooled
+  `DotClientConn`, DoH server, pure-Blood RFC 9180 HPKE + RFC 9230 ODoH,
+  live UDP RFC 9953 DoC (`DocUdpTransport`), zero-FFI RFC 9250 DoQ
+  stream/0-RTT engine (`DoqStreamTransport`), `rfc_property_tests.blood`,
+  and `bdig` `+trace`, `+validate`, `+odoh`, `+idna`, and `+json`.
 - 0.5.2: bug fixes from `std.Tape` property-based fuzzing — drain
   pre-buffered `Conn.rx` frames in `Pipeline.next` and `Pipeline.read`
   across `Pipeline.new` handoff, remove replaced `PrivateRegistry`

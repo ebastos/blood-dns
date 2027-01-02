@@ -24,10 +24,10 @@ consumer grants only what it uses:
 
 | Package | Directory | Caps | What it holds |
 | --- | --- | --- | --- |
-| `dns` | `pkg/dns` | `[.Clock, .Fs, .Random, .Scheduler]` | the pure library: wire codec, names, presentation, zone parser, RR types, DNSSEC (verify, sign, TSIG, SIG(0)), crypto, `ClientConfig` (resolv.conf), and the resolver core — the `QueryTransport` service, `Config`, the RFC 2308-aware TTL cache, RFC 2782 SRV discovery, CNAME chasing and batch resolution. It opens no socket, runs no process: the clock, a random source, a file reader (zone `$INCLUDE`, resolv.conf) and a task pool (`resolve_many`) are caller-provided services, injectable in tests (`Clock.Test`, `MemFs`, a sim random) |
-| `dns.net` | `pkg/net` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | `Conn`, `Client`, TCP pipelining, the stub resolver, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE) and `SystemTransport` |
-| `dns.dot` | `pkg/dot` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 client and server adapters (RFC 7858), and DANE certificate associations over Blood's `tls`/`tls.io` |
-| `dns.doh` | `pkg/doh` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS (RFC 8484) over Blood's `http` |
+| `dns` | `pkg/dns` | `[.Clock, .Fs, .Random, .Scheduler]` | the pure library: wire codec, January 2027 IANA registries, IDNA2008 / Punycode, RFC 8427 DNS-in-JSON, RFC 8490 DSO, zone parser & emitter, authoritative zone store (`AuthoritativeZone`, DDNS, IXFR deltas, catalog zones), DNSSEC (verify, Ed25519/ECDSA/RSA sign, chain-of-trust validator, ZONEMD, RFC 5011 trust anchors, TSIG, SIG(0)), pure-Blood HPKE, `ClientConfig`, and the resolver core (`QueryTransport`, `RfcCache` with RFC 2308/8020/9520/8767/8198, `Recursor` with QNAME minimization & DNS64, SRV/DDR discovery). Opens no socket and runs no process |
+| `dns.net` | `pkg/net` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | `Conn`, `Client`, TCP pipelining, the stub resolver, the server (`Server`, `ServeMux`, transfers, NOTIFY, UPDATE), `SystemTransport`, `SystemNameserverTransport`, live UDP DNS over CoAP (`DocUdpTransport`, RFC 9953), and pluggable DNS over QUIC (`DoqStreamTransport`, RFC 9250) |
+| `dns.dot` | `pkg/dot` | `[.Clock, .Fs, .Net, .Random, .Scheduler]` | DNS over TLS 1.3 client, pooled/pipelined `DotClientConn`, Strict & Opportunistic profiles (RFC 7858/8310), XFR-over-TLS (RFC 9103), server adapters, and DANE certificate associations over Blood's `tls`/`tls.io` |
+| `dns.doh` | `pkg/doh` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | DNS over HTTPS client & server handler (RFC 8484) and Oblivious DoH client, config discovery & target handler (RFC 9230) over Blood's `http` |
 
 Blood resolves symbols across packages by dependency, not by namespace,
 so `dns.Client` from `dns.net` and `dns.pack` from `dns` are one API to
@@ -37,13 +37,13 @@ The pure library is a fetched package — the whole codec, zone parser,
 DNSSEC and resolver core with no network capability:
 
 ```sh
-blood pkg add github:ebastos/blood-dns@v0.5.2 --path pkg/dns --caps Clock,Fs,Random,Scheduler
+blood pkg add github:ebastos/blood-dns@v0.6.0 --path pkg/dns --caps Clock,Fs,Random,Scheduler
 ```
 
 ```blood
 // package.blood
 deps: [
-    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.5.2", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+    Dep { name: "dns", source: .Git { url: "https://github.com/ebastos/blood-dns", tag: "v0.6.0", path: "pkg/dns" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
 ]
 ```
 
@@ -83,26 +83,42 @@ instead of everyone paying for them.
 
 ## What it does
 
-- **Wire format** — `Msg` pack/unpack with name compression, all common
-  RR types, EDNS0, SVCB/HTTPS, TSIG, SIG(0), DNSKEY/RRSIG/NSEC/NSEC3.
-- **Zone files** — `ZoneParser` (`$ORIGIN`, `$TTL`, `$INCLUDE`,
-  `$GENERATE`), `new_rr`, canonical text and RFC 3597 generic records.
-- **Client** — UDP and TCP `Conn`/`Client`, deadlines and cancellation,
-  TCP pipelining (a Blood extra), TSIG and SIG(0), a `resolv.conf` stub
-  resolver, `lookup` and `lookup_host`.
-- **Server** — a long-running poll-loop `Server`, `ServeMux`,
-  `ResponseWriter` handlers, a worker pool, TCP answer streaming and TSIG.
-- **Transfers** — AXFR/IXFR client and server, NOTIFY, dynamic UPDATE
-  builders.
-- **DNSSEC** — RRSIG verification (Ed25519, ECDSA P-256/P-384, RSA),
-  Ed25519 signing and key generation, NSEC/NSEC3 hashing and matching;
-  fixed-width P-256/P-384 verifiers that beat Go's `crypto/ecdsa`.
-- **Resolver core** (a Blood extra, pure) — the pluggable
-  `QueryTransport` service, RFC 7818 CNAME chasing, the RFC 2308-aware
-  TTL cache, RFC 2782 SRV discovery with weighted selection, typed
-  lookups and deduplicated concurrent batches, over plain DNS
-  (`SystemTransport`), DNS over TLS (`DotTransport`) or DNS over HTTPS
-  (`DohTransport`) — or your own transport.
+- **Wire format & encodings** — `Msg` pack/unpack with name compression,
+  January 2027 IANA registries, RRset-atomic truncation, RFC 9018 DNS
+  Cookies, EDNS0 (`ZONEVERSION`, `CHAIN`, `MQTYPE`, `Report-Channel`,
+  `Padding`, `EDE 0..35`), SVCB/HTTPS (`ohttp`, `docpath`), IDNA2008 /
+  UTS #46 / Punycode, RFC 8427 DNS-in-JSON, and RFC 8490/8765 DSO & Push.
+- **Zone files & authoritative engine** — `ZoneParser` (`$ORIGIN`, `$TTL`,
+  `$INCLUDE`, `$GENERATE`), deterministic zone emitter (`format_zone`),
+  `AuthoritativeZone` (RFC 4592 wildcards & ENTs, RFC 6672 DNAME, RFC
+  9471 mandatory glue, RFC 8482 minimal `ANY`), RFC 2136/3007/9664 DDNS &
+  update leases, IXFR journal & delta application, RFC 1996 NOTIFY, and
+  RFC 9432 catalog zones v2.
+- **Client & modern transports** — UDP and TCP `Conn`/`Client`, TCP
+  pipelining, DoT connection pooling & Strict/Opportunistic profiles
+  (`DotClientConn`, XFR-over-TLS), DoH client & server handler, Oblivious
+  DoH (`OdohTransport`, pure-Blood RFC 9180 HPKE), live UDP DNS over CoAP
+  (`DocUdpTransport`, RFC 9953), and pluggable zero-FFI DNS over QUIC
+  with automatic 0-RTT `EDE 26` → 1-RTT retry (`DoqStreamTransport`, RFC 9250).
+- **Server & transfers** — a long-running poll-loop `Server`, `ServeMux`,
+  `ResponseWriter` handlers, worker pool, TCP answer streaming, AXFR/IXFR
+  client and server, NOTIFY, dynamic UPDATE, and TSIG (including RFC 8945
+  truncated HMAC).
+- **DNSSEC** — full chain-of-trust validator (`validate_chain_with_transport`,
+  NSEC/NSEC3/Opt-Out/RFC 9824 compact denial, RFC 9276 iteration cap,
+  built-in IANA root KSK-2017 & KSK-2024 trust anchors, RFC 5011 rollover,
+  NTAs, RFC 8509 sentinel, RFC 8976 ZONEMD), RRSIG verification (Ed25519,
+  ECDSA P-256/P-384, RSA), and pure-Blood signing for Ed25519
+  (`PrivateKey`/`sign_zone`), deterministic RFC 6979 ECDSA P-256/P-384
+  (`EcdsaSigningKey`/`sign_zone_ecdsa`/`sig0_sign_ecdsa`), and
+  RSA-SHA256/SHA512 (`RsaSigningKey`/`sign_rrset_rsa`).
+- **Stub & iterative recursive resolver** — the pluggable `QueryTransport`
+  and `NameserverTransport` services, `RfcCache` (RFC 2308 negative
+  caching, RFC 8020 `NXDOMAIN` cut, RFC 9520 failure caching, RFC 8767
+  serve-stale, RFC 8198 aggressive NSEC synthesis, policy-gated ECS), and
+  `Recursor` (13 IANA root hints, RFC 9609 priming, RFC 9156 QNAME
+  minimization, RFC 9471 bailiwick glue, RFC 6761/6303 local zones, DNS64,
+  DDR, and RFC 6724/8305 Happy Eyeballs helpers).
 
 The full reference, including every divergence from miekg/dns, is in
 [docs/API.md](docs/API.md).
@@ -126,14 +142,19 @@ public CAs:
 ```sh
 bin/dig @1.1.1.1 +dot=cloudflare-dns.com example.org A   # DNS over TLS, port 853
 bin/dig +doh +short example.org A                         # DoH, cloudflare-dns.com
+bin/dig +trace +validate example.org A                    # Iterative root trace + DNSSEC chain validation
+bin/dig +idna +json münchen.de AAAA                       # IDNA2008 Punycode + RFC 8427 JSON output
 ```
 
 `@server` defaults to port 53; with no `@server` the first nameserver in
-`/etc/resolv.conf` is used. Flags: `+tcp`, `+dnssec`, `+norecurse`,
-`+cd`, `+cookie`, `+nsid`, `+dot[=server-name]`, `+doh[=endpoint]`,
-`+short`, and `+all`/`+noall` with `+question`, `+answer`,
-`+authority`, `+additional`, `+stats` (and their `+no...` forms). It
-exits 0 on any reply, 1 on a network error and 2 on usage.
+`/etc/resolv.conf` is used (except for `+trace`, `+doh`, and `+odoh`,
+which need no local `resolv.conf`). Flags: `+tcp`, `+dnssec`, `+validate`,
+`+trace`, `+idna`, `+json`, `+norecurse`, `+cd`, `+cookie`, `+nsid`,
+`+dot[=server-name]`, `+doh[=endpoint]`,
+`+odoh=<proxy>,<target-host>[,<target-path>]`, `+short`, and
+`+all`/`+noall` with `+question`, `+answer`, `+authority`, `+additional`,
+`+stats` (and their `+no...` forms). It exits 0 on any reply, 1 on a
+network error and 2 on usage.
 
 The same binary runs scripted checks against live resolvers:
 
@@ -143,7 +164,8 @@ bin/dig --check tools/dig/checks.txt
 
 Each line is `[@server] [flags...] [type] name [expectations...]`, with
 expectations such as `rcode=NOERROR`, `answers>=1`, `has=A`, `has_do=1`,
-`ra=0`, `transport=TCP` (or `DOT`, `DOH`), `nsid=1`, `elapsed_ms<=1000`;
+`dnssec_status=SECURE`, `ra=0`, `transport=TCP` (or `DOT`, `DOH`, `ODOH`,
+`TRACE`), `nsid=1`, `elapsed_ms<=1000`;
 see [docs/TESTING.md](docs/TESTING.md). `make integration` runs the
 file against 1.1.1.1 and 8.8.8.8 over UDP, TCP, TLS and HTTPS.
 
@@ -412,11 +434,19 @@ The original `make bench` still runs the nine core comparisons. See
 
 ## Scope
 
-This is not a full port of miekg/dns, and not a recursive resolver. It
-does not implement recursive resolution, DNSSEC chain validation, or
-RSA or ECDSA signing. `Client.Net =
-"tcp-tls"` stays unported — a TLS stream is not a socket, so DoT is the
-`QueryTransport` (`DotTransport`) instead, which `bdig +dot` uses.
+`blood-dns` covers the full core, record, DNSSEC, authoritative,
+recursive, and modern-transport RFC checklists in
+[docs/RFCs/06-master-checklist.md](docs/RFCs/06-master-checklist.md) in
+100% pure Blood (zero FFI, zero `unsafe`). To preserve zero-FFI
+capability isolation, QUIC stream sockets for `DoqStreamTransport`
+(`DoqQuicStream`) and DTLS/OSCORE wrappers around `DocUdpTransport` are
+caller-supplied services rather than C library bindings, and Kerberos
+GSS-TSIG context negotiation is omitted. `Client.Net = "tcp-tls"` stays
+unported from miekg/dns — a TLS stream is not a socket, so DoT uses
+`DotTransport` / `DotClientConn` instead, which `bdig +dot` uses. `PrivateKey`
+/ `RR.sign` / `Dnskey.generate` stay Ed25519-only to match the pinned
+miekg/dns interop suite, while ECDSA P-256/P-384 and RSA-SHA256/SHA512
+signing are provided by `EcdsaSigningKey` and `RsaSigningKey`.
 
 ## License
 

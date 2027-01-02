@@ -2508,8 +2508,16 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.TrustAnchorStore`,               |
 |                                | `dns.Rfc5011Tracker`,                 |
 |                                | `dns.sign_zone`,                      |
+|                                | `dns.sign_zone_ecdsa`,                |
 |                                | `dns.validate_zone_response`,         |
 |                                | `dns.validate_chain_with_transport`   |
+| (none)                         | `dns.EcdsaSigningKey`,                |
+|                                | `dns.ecdsa_sign_message`,             |
+|                                | `dns.sign_rrset_ecdsa`,               |
+|                                | `dns.sig0_sign_ecdsa`,                |
+|                                | `dns.RsaSigningKey`,                  |
+|                                | `dns.rsa_pkcs1v15_sign`,              |
+|                                | `dns.sign_rrset_rsa`                  |
 | (none)                         | `dns.AuthoritativeZone`,              |
 |                                | `dns.apply_ixfr_response`,            |
 |                                | `dns.AuthoritativeZone.apply_signed_update`, |
@@ -2530,8 +2538,16 @@ transports. miekg has none of these (its callers drive a Client).
 |                                | `dns.handle_odoh_target_http`         |
 | (none)                         | `dns.pack_doq_stream_msg`,            |
 |                                | `dns.unpack_doq_stream_msg`,          |
+|                                | `dns.DoqQuicStream`,                  |
+|                                | `dns.DoqServerStreamOpts`,            |
+|                                | `dns.exchange_doq`,                   |
+|                                | `dns.DoqStreamTransport`,             |
+|                                | `dns.serve_doq_bi_stream`,            |
 |                                | `dns.pack_doc_fetch_query`,           |
 |                                | `dns.pack_doc_response`,              |
+|                                | `dns.exchange_doc_udp`,               |
+|                                | `dns.DocUdpTransport`,                |
+|                                | `dns.serve_doc_udp_once`,             |
 |                                | `dns.encode_dnr_v6_option_data`,      |
 |                                | `dns.decode_dnr_v6_option_data`,      |
 |                                | `dns.dnssd_service_type_name`         |
