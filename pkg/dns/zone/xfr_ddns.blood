@@ -121,6 +121,13 @@ priv fn consume_delta_deletes(mut working: Vec<RR>, stream: [RR], start: u64, en
     pos
 }
 
+priv fn is_duplicate_in_list(existing: [RR], candidate: RR) -> bool {
+    for r in existing {
+        if is_duplicate(r,candidate) { return true }
+    }
+    false
+}
+
 priv fn consume_delta_adds(mut working: Vec<RR>, stream: [RR], start: u64, end_limit: u64) -> u64 {
     let pos = start
     while pos < end_limit && stream[pos].rtype() != SOA {
@@ -444,15 +451,7 @@ priv fn apply_update_delete_op(mut staging: Vec<RR>, origin_canon: str, up: RR) 
 }
 
 priv fn diff_rr_sets(before: [RR], after: [RR]) -> (Vec<RR>, Vec<RR>) {
-    let deleted: Vec<RR> = []
-    let added: Vec<RR> = []
-    for b in before {
-        if b.rtype() != SOA && !is_duplicate_in_list(after,b) { deleted.push(b.clone()) }
-    }
-    for a in after {
-        if a.rtype() != SOA && !is_duplicate_in_list(before,a) { added.push(a.clone()) }
-    }
-    (deleted, added)
+    diff_rr_sets_indexed(before,after)
 }
 
 priv fn bump_or_read_staging_serial(mut staging: Vec<RR>, origin_canon: str, old_serial: u32, explicit_soa: bool) -> u32 {
@@ -480,6 +479,7 @@ priv fn commit_journal_and_serial(mut z: AuthoritativeZone, move staging: Vec<RR
     let work = staging
     let new_serial = bump_or_read_staging_serial(mut work,z.origin,old_serial,explicit_soa)
     z.records = work
+    rebuild_zone_index(mut z)
     if serial_lt(old_serial,new_serial) {
         z.journal.push(IxfrDelta { from_serial: old_serial, to_serial: new_serial, deleted, added })
         if z.journal.len() > z.max_journal_entries {
@@ -608,6 +608,7 @@ pub fn AuthoritativeZone.apply_signed_update(
     let reply = z.apply_update(req,now_epoch)
     if reply.rcode() == NOERROR {
         z.records = sign_zone(z.records.view_of(),zsk_dnskey,zsk_priv,sign_cfg)?
+        rebuild_zone_index(mut z)
     }
     reply
 }

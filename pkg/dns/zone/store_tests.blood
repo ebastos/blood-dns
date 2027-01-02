@@ -89,3 +89,154 @@ ns1.sub.example.    3600 IN A     198.51.100.53
     let r_nxn = z.query(q_nxn)
     assert r_nxn.rcode() == FORMERR && r_nxn.extended_errors()[0].0 == EDE_INVALID_QUERY_TYPE
 }
+
+priv fn make_large_unsigned_zone(host_count: u64) -> Vec<RR> fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("example. 3600 IN SOA ns1.example. admin.example. 2027010210 1800 900 604800 300\n")
+    out.push_str("example. 3600 IN NS ns1.example.\n")
+    out.push_str("ns1.example. 3600 IN A 192.0.2.1\n")
+    out.push_str("leaf.ent.example. 600 IN A 192.0.2.250\n")
+    out.push_str("*.wild.example. 600 IN TXT \"wild-ok\"\n")
+    out.push_str("alias-wild.example. 600 IN CNAME foo.wild.example.\n")
+    for i in 0..host_count {
+        out.push_str("h$i.example. 600 IN A 198.51.100.${(i % 250) + 1}\n")
+    }
+    parse_zone_records(out.to_str() ?? "","example.")?
+}
+
+priv fn count_distinct_denial_rrsets(authority: [RR], rtype: u16) -> u64 {
+    let owners: Vec<str> = []
+    for rr in authority {
+        if rr.rtype() == rtype {
+            let o = canonical_name(rr.name)
+            if !owners.contains(o) { owners.push(o) }
+        }
+    }
+    owners.len()
+}
+
+priv fn assert_targeted_response_ok(
+    z: AuthoritativeZone,
+    dnskey_rr: RR,
+    query: (str, u16),
+    expect: (u16, u16, u64),
+    now_epoch: u32,
+) {
+    let q = Msg.query(42,query.0,query.1)
+    q.set_edns(1232,true)
+    let resp = z.query(q,AuthoritativeQueryOptions { udp_max_size: .Some(1232), now_epoch })
+    assert resp.rcode() == expect.0
+    assert (resp.flags & TC) == 0
+    assert count_distinct_denial_rrsets(resp.authority.view_of(),expect.1) <= expect.2
+    let wire = (try resp.pack()).ok() ?? []
+    assert !wire.is_empty() && wire.len() <= 1232
+    let st = validate_zone_response(q,resp,"example.",[dnskey_rr.clone()],(now_epoch, ValidatorPolicy.default()))
+    assert st == .Secure
+}
+
+test "AuthoritativeZone 200+ host signed NSEC and NSEC3 zones emit minimal validated denials under 1232 bytes" {
+    let now_epoch: u32 = 1798761600
+    let seed: [u8; 32] = [0x42; 32]
+    let zsk_priv = PrivateKey.from_seed(mut seed)
+    defer zsk_priv.wipe()
+    let zsk_dk = Dnskey { flags: ZONE | SEP, protocol: 3, algorithm: ED25519, public_key: zsk_priv.public_key() }
+    let zsk_rr = RR { name: "example.", class: IN, ttl: 3600, data: .Dnskey(zsk_dk.clone()) }
+    let raw = make_large_unsigned_zone(210)?
+
+    let nsec_cfg = ZoneSignConfig {
+        zone: "example.",
+        inception: now_epoch - 3600,
+        expiration: now_epoch + 86400,
+        denial: .Nsec,
+    }
+    let signed_nsec = sign_zone(raw.view_of(),zsk_dk,zsk_priv,nsec_cfg)?
+    let z_nsec = AuthoritativeZone.from_records("example.",signed_nsec.view_of())?
+    assert_targeted_response_ok(z_nsec,zsk_rr,("missing-host.example.", A),(NXDOMAIN, NSEC, 2),now_epoch)
+    assert_targeted_response_ok(z_nsec,zsk_rr,("h100.example.", TXT),(NOERROR, NSEC, 1),now_epoch)
+    assert_targeted_response_ok(z_nsec,zsk_rr,("ent.example.", A),(NOERROR, NSEC, 1),now_epoch)
+    assert_targeted_response_ok(z_nsec,zsk_rr,("foo.wild.example.", TXT),(NOERROR, NSEC, 1),now_epoch)
+
+    let nsec3_cfg = ZoneSignConfig {
+        zone: "example.",
+        inception: now_epoch - 3600,
+        expiration: now_epoch + 86400,
+        denial: .Nsec3 { iterations: 0, salt: [0xab, 0xcd], opt_out: false },
+    }
+    let signed_nsec3 = sign_zone(raw.view_of(),zsk_dk,zsk_priv,nsec3_cfg)?
+    let z_nsec3 = AuthoritativeZone.from_records("example.",signed_nsec3.view_of())?
+    assert_targeted_response_ok(z_nsec3,zsk_rr,("missing-host.example.", A),(NXDOMAIN, NSEC3, 3),now_epoch)
+    assert_targeted_response_ok(z_nsec3,zsk_rr,("h100.example.", TXT),(NOERROR, NSEC3, 1),now_epoch)
+    assert_targeted_response_ok(z_nsec3,zsk_rr,("ent.example.", A),(NOERROR, NSEC3, 1),now_epoch)
+    assert_targeted_response_ok(z_nsec3,zsk_rr,("foo.wild.example.", TXT),(NOERROR, NSEC3, 1),now_epoch)
+
+    // Wildcard NODATA (`foo.wild.example. AAAA` and CNAME chase `alias-wild.example. AAAA`):
+    // negative SOA comes first, zero duplicate denial RRs, minimal RFC 4035 / RFC 5155 §7.2.5 proofs.
+    assert_wildcard_nodata_nsec(z_nsec,("foo.wild.example.", 43),0,now_epoch)
+    assert_wildcard_nodata_nsec(z_nsec,("alias-wild.example.", 45),2,now_epoch)
+    assert_wildcard_nodata_nsec3(z_nsec3,("foo.wild.example.", 44),0,now_epoch)
+    assert_wildcard_nodata_nsec3(z_nsec3,("alias-wild.example.", 46),2,now_epoch)
+}
+
+priv fn assert_no_duplicate_denial_rrs(authority: [RR], rtype: u16) {
+    let seen: Vec<RR> = []
+    for rr in authority {
+        if rr.rtype() != rtype { continue }
+        for prev in seen { assert !is_duplicate(prev,rr) }
+        seen.push(rr.clone())
+    }
+}
+
+priv fn query_wildcard_nodata_checked(
+    z: AuthoritativeZone,
+    query: (str, u16),
+    expect: (u16, u64, u64),
+    now_epoch: u32,
+) -> Msg {
+    let q = Msg.query(query.1,query.0,AAAA)
+    q.set_edns(1232,true)
+    let resp = z.query(q,AuthoritativeQueryOptions { udp_max_size: .Some(1232), now_epoch })
+    assert resp.rcode() == NOERROR && resp.answer.len() == expect.2 && (resp.flags & TC) == 0
+    assert resp.authority[0].rtype() == SOA
+    assert_no_duplicate_denial_rrs(resp.authority.view_of(),expect.0)
+    assert count_distinct_denial_rrsets(resp.authority.view_of(),expect.0) <= expect.1
+    let wire = (try resp.pack()).ok() ?? []
+    assert !wire.is_empty() && wire.len() <= 1232
+    resp
+}
+
+priv fn assert_wildcard_nodata_nsec(
+    z_nsec: AuthoritativeZone,
+    query: (str, u16),
+    want_answer_len: u64,
+    now_epoch: u32,
+) {
+    let resp = query_wildcard_nodata_checked(z_nsec,query,(NSEC, 1, want_answer_len),now_epoch)
+    let matched_wc = false
+    let covered_nc = false
+    for rr in resp.authority {
+        if rr.rtype() == NSEC {
+            if rr.nsec_match("*.wild.example.") { matched_wc = true }
+            if rr.nsec_cover("foo.wild.example.") { covered_nc = true }
+        }
+    }
+    assert matched_wc && covered_nc
+}
+
+priv fn assert_wildcard_nodata_nsec3(
+    z_nsec3: AuthoritativeZone,
+    query: (str, u16),
+    want_answer_len: u64,
+    now_epoch: u32,
+) {
+    let resp = query_wildcard_nodata_checked(z_nsec3,query,(NSEC3, 3, want_answer_len),now_epoch)
+    let matched_ce = false
+    let covered_nc = false
+    let matched_wc = false
+    for rr in resp.authority {
+        if rr.rtype() != NSEC3 { continue }
+        if rr.nsec3_match_checked("wild.example.",100) == .Some(true) { matched_ce = true }
+        if rr.nsec3_cover_checked("foo.wild.example.",100) == .Some(true) { covered_nc = true }
+        if rr.nsec3_match_checked("*.wild.example.",100) == .Some(true) { matched_wc = true }
+    }
+    assert matched_ce && covered_nc && matched_wc
+}

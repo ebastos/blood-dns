@@ -1,0 +1,683 @@
+namespace dns
+
+// Canonically sorted in-memory owner, zone-cut, DNAME, NSEC, and NSEC3 index
+// for [[AuthoritativeZone]], plus targeted RFC 4035 / RFC 5155 denial proofs.
+// Pure and deterministic: no `std.Map` and no `std.sys.Random`.
+
+/// One canonical owner bucket in [[AuthoritativeZone]]'s sorted node index.
+@derive(Eq)
+priv struct ZoneNode {
+    owner: str,
+    rr_indices: Vec<u64>,
+}
+
+/// One pre-decoded NSEC3 record entry, sorted by raw `owner_hash` bytes.
+@derive(Eq)
+priv struct Nsec3IndexEntry {
+    owner_hash: Vec<u8>,
+    next_hash: Vec<u8>,
+    node_idx: u64,
+    hash_alg: u8,
+    iterations: u16,
+    salt: Vec<u8>,
+    is_valid_encloser: bool,
+}
+
+priv struct SortableRrKey {
+    owner: str,
+    rtype: u16,
+    idx: u64,
+}
+
+priv fn canon_cmp_fallback(a: str, b: str) -> Ordering {
+    (try canonical_compare(a,b)).ok() ?? a.cmp(b)
+}
+
+priv fn sort_rr_keys_by_owner(rrs: [RR]) -> Vec<SortableRrKey> {
+    let keys: Vec<SortableRrKey> = Vec.with_capacity(rrs.len())
+    for i in 0..rrs.len() {
+        keys.push(SortableRrKey { owner: canonical_name(rrs[i].name), rtype: rrs[i].rtype(), idx: i })
+    }
+    keys.sort_by({ a, b =>
+        let o = canon_cmp_fallback(a.owner,b.owner)
+        if o != .Equal { return o }
+        if a.rtype != b.rtype { return a.rtype.cmp(b.rtype) }
+        a.idx.cmp(b.idx)
+    })
+    keys
+}
+
+priv fn build_zone_nodes(rrs: [RR]) -> Vec<ZoneNode> {
+    let keys = sort_rr_keys_by_owner(rrs)
+    let nodes: Vec<ZoneNode> = []
+    for k in keys {
+        let n = nodes.len()
+        if n > 0 && nodes[n - 1].owner == k.owner {
+            nodes[n - 1].rr_indices.push(k.idx)
+        } else {
+            nodes.push(ZoneNode { owner: k.owner.clone(), rr_indices: [k.idx] })
+        }
+    }
+    nodes
+}
+
+priv fn node_has_type(rrs: [RR], node: ZoneNode, want: u16) -> bool {
+    for idx in node.rr_indices {
+        if rrs[idx].rtype() == want { return true }
+    }
+    false
+}
+
+priv fn parse_nsec3_owner_hash(owner_canon: str) -> Option<Vec<u8>> {
+    let idx = split(owner_canon)
+    if idx.len() < 2 { return .None }
+    let label = std.text.upper(owner_canon[0..idx[1] - 1])
+    (try std.enc.base32_decode_vec(std.bytes.of_str(label).view_of(),.HexNoPad)).ok()
+}
+
+priv fn nsec3_types_valid_encloser(types: [u16]) -> bool {
+    let has_ns = false
+    let has_soa = false
+    for t in types {
+        if t == DNAME { return false }
+        if t == NS { has_ns = true }
+        if t == SOA { has_soa = true }
+    }
+    !(has_ns && !has_soa)
+}
+
+priv fn collect_node_nsec3_entries(
+    rrs: [RR],
+    node: ZoneNode,
+    node_idx: u64,
+    mut out: Vec<Nsec3IndexEntry>,
+) {
+    for idx in node.rr_indices {
+        let .Nsec3(n) = rrs[idx].data else { continue }
+        let .Some(owner_hash) = parse_nsec3_owner_hash(node.owner) else { continue }
+        out.push(Nsec3IndexEntry {
+            owner_hash,
+            next_hash: n.next_hashed.clone(),
+            node_idx,
+            hash_alg: n.hash,
+            iterations: n.iterations,
+            salt: n.salt.clone(),
+            is_valid_encloser: nsec3_types_valid_encloser(n.types.view_of()),
+        })
+    }
+}
+
+priv fn index_one_zone_node(mut z: AuthoritativeZone, node_idx: u64) {
+    let rrs = z.records.view_of()
+    let node = z.nodes[node_idx]
+    if node.owner != z.origin && node_has_type(rrs,node,NS) {
+        z.cuts.push(node.owner.clone())
+    }
+    if node_has_type(rrs,node,DNAME) { z.dname_nodes.push(node_idx) }
+    if node_has_type(rrs,node,NSEC) { z.nsec_nodes.push(node_idx) }
+    if node_has_type(rrs,node,NSEC3) {
+        collect_node_nsec3_entries(rrs,node,node_idx,mut z.nsec3_entries)
+    }
+}
+
+priv fn rebuild_zone_index(mut z: AuthoritativeZone) {
+    z.nodes = build_zone_nodes(z.records.view_of())
+    z.cuts = []
+    z.dname_nodes = []
+    z.nsec_nodes = []
+    z.nsec3_entries = []
+    for ni in 0..z.nodes.len() {
+        index_one_zone_node(mut z,ni)
+    }
+    z.nsec3_entries.sort_by({ a, b => std.bytes.cmp(a.owner_hash.view_of(),b.owner_hash.view_of()) })
+}
+
+/// Binary search `z.nodes` for the first index whose owner is `>= target_canon`.
+priv fn lower_bound_zone_node(z: AuthoritativeZone, target_canon: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if canon_cmp_fallback(z.nodes[mid].owner,target_canon) == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn find_zone_node_idx(z: AuthoritativeZone, owner_canon: str) -> Option<u64> {
+    let pos = lower_bound_zone_node(z,owner_canon)
+    if pos < z.nodes.len() && z.nodes[pos].owner == owner_canon { return .Some(pos) }
+    .None
+}
+
+priv fn sorted_cuts_contains(cuts: [str], target_canon: str) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = cuts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match canon_cmp_fallback(cuts[mid],target_canon) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return true
+        }
+    }
+    false
+}
+
+priv fn zone_suffix_labels(name_canon: str, n_labels: u64) -> str {
+    if n_labels == 0 { return "." }
+    let idx = split(name_canon)
+    if idx.is_empty() || n_labels >= idx.len() { return name_canon.clone() }
+    name_canon[idx[idx.len() - n_labels]..name_canon.len()].clone()
+}
+
+priv fn zone_encloser_pairs(qname_canon: str, zone_canon: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let q_lc = count_label(qname_canon)
+    let z_lc = count_label(zone_canon)
+    if q_lc <= z_lc { return out }
+    let ce_lc = q_lc - 1
+    while ce_lc >= z_lc {
+        out.push((zone_suffix_labels(qname_canon,ce_lc), zone_suffix_labels(qname_canon,ce_lc + 1)))
+        if ce_lc == z_lc { break }
+        ce_lc -= 1
+    }
+    out
+}
+
+priv fn find_dname_node_idx(z: AuthoritativeZone, target_canon: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = z.dname_nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ni = z.dname_nodes[mid]
+        match canon_cmp_fallback(z.nodes[ni].owner,target_canon) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(ni)
+        }
+    }
+    .None
+}
+
+priv fn is_strictly_below_cut(owner_canon: str, cut: Option<str>) -> bool {
+    match cut {
+        .Some(c) => owner_canon != c && is_sub_domain(c,owner_canon)
+        .None => false
+    }
+}
+
+priv fn indexed_node_exists_or_is_ent(z: AuthoritativeZone, name_canon: str, cut: Option<str>) -> (bool, bool) {
+    let pos = lower_bound_zone_node(z,name_canon)
+    let exact = false
+    if pos < z.nodes.len() && z.nodes[pos].owner == name_canon {
+        exact = !is_strictly_below_cut(name_canon,cut)
+        pos += 1
+    }
+    let ent = if pos < z.nodes.len() && is_strict_descendant(name_canon,z.nodes[pos].owner) {
+        !is_strictly_below_cut(z.nodes[pos].owner,cut)
+    } else {
+        false
+    }
+    (exact, ent)
+}
+
+priv fn indexed_find_deepest_cut(z: AuthoritativeZone, qname_canon: str) -> Option<str> {
+    if z.cuts.is_empty() { return .None }
+    let q_lc = count_label(qname_canon)
+    let z_lc = count_label(z.origin)
+    let cur = q_lc
+    while cur > z_lc {
+        let anc = zone_suffix_labels(qname_canon,cur)
+        if sorted_cuts_contains(z.cuts.view_of(),anc) { return .Some(anc) }
+        cur -= 1
+    }
+    .None
+}
+
+priv fn find_dname_rr_at_owner(z: AuthoritativeZone, owner_canon: str) -> Option<RR> {
+    let .Some(ni) = find_dname_node_idx(z,owner_canon) else { return .None }
+    for ridx in z.nodes[ni].rr_indices {
+        if z.records[ridx].rtype() == DNAME { return .Some(z.records[ridx].clone()) }
+    }
+    .None
+}
+
+priv fn indexed_find_deepest_dname(z: AuthoritativeZone, qname_canon: str, cut: Option<str>) -> Option<RR> {
+    if z.dname_nodes.is_empty() { return .None }
+    let q_lc = count_label(qname_canon)
+    let z_lc = count_label(z.origin)
+    if q_lc <= z_lc { return .None }
+    for step in 0..(q_lc - z_lc) {
+        let anc = zone_suffix_labels(qname_canon,q_lc - 1 - step)
+        if cut is .Some(c) && is_sub_domain(c,anc) { continue }
+        if find_dname_rr_at_owner(z,anc) is .Some(rr) { return .Some(rr) }
+    }
+    .None
+}
+
+priv fn push_indexed_rrset_and_sigs(
+    mut dest: Vec<RR>,
+    z: AuthoritativeZone,
+    node_idx: u64,
+    rtype: u16,
+    want_do: bool,
+    synth_owner: Option<str>,
+) {
+    for ridx in z.nodes[node_idx].rr_indices {
+        let rr = z.records[ridx]
+        if !rr_matches_type_or_sig(rr,rtype,want_do) { continue }
+        let c = rr.clone()
+        if synth_owner is .Some(so) { c.name = so.clone() }
+        dest.push(c)
+    }
+}
+
+priv fn push_denial_node_once(
+    mut dest: Vec<RR>,
+    z: AuthoritativeZone,
+    node_idx: u64,
+    rtype: u16,
+    mut pushed: Vec<u64>,
+) {
+    if pushed.contains(node_idx) { return }
+    pushed.push(node_idx)
+    push_indexed_rrset_and_sigs(mut dest,z,node_idx,rtype,true,.None)
+}
+
+// --- Targeted RFC 4035 NSEC Lookup ---
+
+priv fn lower_bound_nsec_pos(z: AuthoritativeZone, target_canon: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.nsec_nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if canon_cmp_fallback(z.nodes[z.nsec_nodes[mid]].owner,target_canon) == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn nsec_exact_node(z: AuthoritativeZone, target_canon: str) -> Option<u64> {
+    if z.nsec_nodes.is_empty() { return .None }
+    let pos = lower_bound_nsec_pos(z,target_canon)
+    if pos < z.nsec_nodes.len() && z.nodes[z.nsec_nodes[pos]].owner == target_canon {
+        return .Some(z.nsec_nodes[pos])
+    }
+    .None
+}
+
+priv fn nsec_covering_node(z: AuthoritativeZone, target_canon: str) -> Option<u64> {
+    if z.nsec_nodes.is_empty() { return .None }
+    let pos = lower_bound_nsec_pos(z,target_canon)
+    if pos < z.nsec_nodes.len() && z.nodes[z.nsec_nodes[pos]].owner == target_canon {
+        return .None
+    }
+    let prev = if pos == 0 { z.nsec_nodes.len() - 1 } else { pos - 1 }
+    .Some(z.nsec_nodes[prev])
+}
+
+// --- Targeted RFC 5155 NSEC3 Lookup ---
+
+priv fn hash_name_raw(name: str, hash: u8, iterations: u16, salt: [u8]) -> Option<Vec<u8>> {
+    if hash != SHA1 { return .None }
+    let lower = std.text.lower(name)
+    let buf = if lower.is_empty() {
+        std.bytes.Bytes.new()
+    } else if is_fqdn(lower) {
+        (try name_bytes(lower)).ok() ?? return .None
+    } else {
+        return .None
+    }
+    buf.push_bytes(salt)
+    let digest = std.crypto.sha1(buf.view_of())
+    for _ in 0..iterations.to_u64() {
+        buf.clear()
+        buf.push_bytes(digest[..])
+        buf.push_bytes(salt)
+        digest = std.crypto.sha1(buf.view_of())
+    }
+    .Some(digest[..].to_vec())
+}
+
+priv fn nsec3_hash_for_zone(z: AuthoritativeZone, name_canon: str) -> Option<Vec<u8>> {
+    if z.nsec3_entries.is_empty() { return .None }
+    let p = z.nsec3_entries[0]
+    if p.iterations > ValidatorPolicy.default().max_nsec3_iterations { return .None }
+    hash_name_raw(name_canon,p.hash_alg,p.iterations,p.salt.view_of())
+}
+
+priv fn lower_bound_nsec3_pos(z: AuthoritativeZone, digest: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.nsec3_entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(z.nsec3_entries[mid].owner_hash.view_of(),digest) == .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn nsec3_entry_covers(e: Nsec3IndexEntry, digest: [u8]) -> bool {
+    let o = e.owner_hash.view_of()
+    let n = e.next_hash.view_of()
+    if o == n { return digest != o }
+    if std.bytes.cmp(n,o) == .Less {
+        return std.bytes.cmp(o,digest) == .Less || std.bytes.cmp(digest,n) == .Less
+    }
+    std.bytes.cmp(o,digest) == .Less && std.bytes.cmp(digest,n) == .Less
+}
+
+priv fn nsec3_match_entry(z: AuthoritativeZone, digest: [u8]) -> Option<u64> {
+    if z.nsec3_entries.is_empty() { return .None }
+    let pos = lower_bound_nsec3_pos(z,digest)
+    if pos < z.nsec3_entries.len() && z.nsec3_entries[pos].owner_hash.view_of() == digest {
+        return .Some(pos)
+    }
+    .None
+}
+
+priv fn nsec3_cover_entry(z: AuthoritativeZone, digest: [u8]) -> Option<u64> {
+    if z.nsec3_entries.is_empty() { return .None }
+    let pos = lower_bound_nsec3_pos(z,digest)
+    if pos < z.nsec3_entries.len() && z.nsec3_entries[pos].owner_hash.view_of() == digest {
+        return .None
+    }
+    let prev = if pos == 0 { z.nsec3_entries.len() - 1 } else { pos - 1 }
+    if nsec3_entry_covers(z.nsec3_entries[prev],digest) { return .Some(prev) }
+    .None
+}
+
+priv fn nsec3_closest_encloser_nodes(z: AuthoritativeZone, qname_canon: str) -> Option<(str, u64, u64)> {
+    for (ce, nc) in zone_encloser_pairs(qname_canon,z.origin) {
+        let .Some(ce_h) = nsec3_hash_for_zone(z,ce) else { continue }
+        let .Some(ce_idx) = nsec3_match_entry(z,ce_h.view_of()) else { continue }
+        if !z.nsec3_entries[ce_idx].is_valid_encloser { continue }
+        let .Some(nc_h) = nsec3_hash_for_zone(z,nc) else { continue }
+        if nsec3_cover_entry(z,nc_h.view_of()) is .Some(nc_idx) {
+            return .Some((ce.clone(), z.nsec3_entries[ce_idx].node_idx, z.nsec3_entries[nc_idx].node_idx))
+        }
+    }
+    .None
+}
+
+// --- Public-to-zone Targeted Denial Emitters ---
+
+priv fn push_nsec_nodata_denial(mut reply: Msg, z: AuthoritativeZone, owner_canon: str, mut pushed: Vec<u64>) {
+    if nsec_exact_node(z,owner_canon) is .Some(idx) {
+        push_denial_node_once(mut reply.authority,z,idx,NSEC,mut pushed)
+    } else if nsec_covering_node(z,owner_canon) is .Some(idx) {
+        push_denial_node_once(mut reply.authority,z,idx,NSEC,mut pushed)
+    }
+}
+
+priv fn push_nsec3_nodata_denial(mut reply: Msg, z: AuthoritativeZone, owner_canon: str, qtype: u16, mut pushed: Vec<u64>) {
+    if nsec3_hash_for_zone(z,owner_canon) is .Some(h) && nsec3_match_entry(z,h.view_of()) is .Some(ei) {
+        push_denial_node_once(mut reply.authority,z,z.nsec3_entries[ei].node_idx,NSEC3,mut pushed)
+        return
+    }
+    if qtype == DS && nsec3_closest_encloser_nodes(z,owner_canon) is .Some((_, ce_ni, nc_ni)) {
+        push_denial_node_once(mut reply.authority,z,ce_ni,NSEC3,mut pushed)
+        push_denial_node_once(mut reply.authority,z,nc_ni,NSEC3,mut pushed)
+    }
+}
+
+priv fn push_targeted_nodata_denial(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    owner_canon: str,
+    qtype: u16,
+    want_do: bool,
+) {
+    if !want_do { return }
+    let pushed: Vec<u64> = []
+    if !z.nsec_nodes.is_empty() {
+        return push_nsec_nodata_denial(mut reply,z,owner_canon,mut pushed)
+    }
+    if !z.nsec3_entries.is_empty() {
+        push_nsec3_nodata_denial(mut reply,z,owner_canon,qtype,mut pushed)
+    }
+}
+
+priv fn push_nsec_nxdomain_proof(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    qname_canon: str,
+    cut: Option<str>,
+    mut pushed: Vec<u64>,
+) {
+    if nsec_covering_node(z,qname_canon) is .Some(ni) {
+        push_denial_node_once(mut reply.authority,z,ni,NSEC,mut pushed)
+    }
+    for (ce, nc) in zone_encloser_pairs(qname_canon,z.origin) {
+        let (nc_e, nc_ent) = indexed_node_exists_or_is_ent(z,nc,cut)
+        if nc_e || nc_ent { continue }
+        let (ce_e, ce_ent) = indexed_node_exists_or_is_ent(z,ce,cut)
+        if ce_e || ce_ent {
+            if nsec_covering_node(z,canonical_name("*.$ce")) is .Some(wc_ni) {
+                push_denial_node_once(mut reply.authority,z,wc_ni,NSEC,mut pushed)
+            }
+            return
+        }
+    }
+}
+
+priv fn push_targeted_nxdomain_denial(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    qname_canon: str,
+    cut: Option<str>,
+    want_do: bool,
+) {
+    if !want_do { return }
+    let pushed: Vec<u64> = []
+    if !z.nsec_nodes.is_empty() {
+        return push_nsec_nxdomain_proof(mut reply,z,qname_canon,cut,mut pushed)
+    }
+    if z.nsec3_entries.is_empty() { return }
+    let .Some((ce, ce_ni, nc_ni)) = nsec3_closest_encloser_nodes(z,qname_canon) else { return }
+    push_denial_node_once(mut reply.authority,z,ce_ni,NSEC3,mut pushed)
+    push_denial_node_once(mut reply.authority,z,nc_ni,NSEC3,mut pushed)
+    if nsec3_hash_for_zone(z,canonical_name("*.$ce")) is .Some(wc_h) {
+        if nsec3_cover_entry(z,wc_h.view_of()) is .Some(wc_ei) {
+            push_denial_node_once(mut reply.authority,z,z.nsec3_entries[wc_ei].node_idx,NSEC3,mut pushed)
+        }
+    }
+}
+
+priv fn wildcard_encloser(wc_owner: str) -> str {
+    if wc_owner.starts_with("*.") { wc_owner[2..wc_owner.len()].clone() } else { wc_owner.clone() }
+}
+
+priv fn wildcard_next_closer(wc_owner: str, qname_canon: str) -> str {
+    let ce = wildcard_encloser(wc_owner)
+    zone_suffix_labels(qname_canon,count_label(ce) + 1)
+}
+
+priv fn push_wildcard_nodata_nsec(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    wc_owner: str,
+    nc: str,
+    mut pushed: Vec<u64>,
+) {
+    if nsec_covering_node(z,nc) is .Some(cov_ni) {
+        push_denial_node_once(mut reply.authority,z,cov_ni,NSEC,mut pushed)
+    }
+    push_nsec_nodata_denial(mut reply,z,wc_owner,mut pushed)
+}
+
+priv fn push_nsec3_node_for(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    name_canon: str,
+    match_exact: bool,
+    mut pushed: Vec<u64>,
+) {
+    let .Some(h) = nsec3_hash_for_zone(z,name_canon) else { return }
+    let entry = if match_exact { nsec3_match_entry(z,h.view_of()) } else { nsec3_cover_entry(z,h.view_of()) }
+    if entry is .Some(ei) {
+        push_denial_node_once(mut reply.authority,z,z.nsec3_entries[ei].node_idx,NSEC3,mut pushed)
+    }
+}
+
+priv fn push_wildcard_nodata_nsec3(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    wc_owner: str,
+    nc: str,
+    mut pushed: Vec<u64>,
+) {
+    let ce = wildcard_encloser(wc_owner)
+    push_nsec3_node_for(mut reply,z,ce,true,mut pushed)
+    push_nsec3_node_for(mut reply,z,nc,false,mut pushed)
+    push_nsec3_node_for(mut reply,z,wc_owner,true,mut pushed)
+}
+
+priv fn push_targeted_wildcard_nodata_denial(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    wc_owner: str,
+    qname_canon: str,
+    want_do: bool,
+) {
+    if !want_do { return }
+    let nc = wildcard_next_closer(wc_owner,qname_canon)
+    let pushed: Vec<u64> = []
+    if !z.nsec_nodes.is_empty() {
+        return push_wildcard_nodata_nsec(mut reply,z,wc_owner,nc,mut pushed)
+    }
+    if !z.nsec3_entries.is_empty() {
+        push_wildcard_nodata_nsec3(mut reply,z,wc_owner,nc,mut pushed)
+    }
+}
+
+priv fn push_targeted_wildcard_denial(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    wc_owner: str,
+    qname_canon: str,
+    want_do: bool,
+) {
+    if !want_do { return }
+    let nc = wildcard_next_closer(wc_owner,qname_canon)
+    let pushed: Vec<u64> = []
+    if !z.nsec_nodes.is_empty() {
+        if nsec_covering_node(z,nc) is .Some(ni) {
+            push_denial_node_once(mut reply.authority,z,ni,NSEC,mut pushed)
+        }
+        return
+    }
+    if z.nsec3_entries.is_empty() { return }
+    if nsec3_hash_for_zone(z,nc) is .Some(nc_h) {
+        if nsec3_cover_entry(z,nc_h.view_of()) is .Some(ei) {
+            push_denial_node_once(mut reply.authority,z,z.nsec3_entries[ei].node_idx,NSEC3,mut pushed)
+        }
+    }
+}
+
+priv fn push_targeted_referral_denial(mut reply: Msg, z: AuthoritativeZone, cut_canon: str) {
+    let pushed: Vec<u64> = []
+    if nsec_exact_node(z,cut_canon) is .Some(ni) {
+        push_denial_node_once(mut reply.authority,z,ni,NSEC,mut pushed)
+        return
+    }
+    if z.nsec3_entries.is_empty() { return }
+    if nsec3_hash_for_zone(z,cut_canon) is .Some(h) {
+        if nsec3_match_entry(z,h.view_of()) is .Some(ei) {
+            push_denial_node_once(mut reply.authority,z,z.nsec3_entries[ei].node_idx,NSEC3,mut pushed)
+            return
+        }
+    }
+    if nsec3_closest_encloser_nodes(z,cut_canon) is .Some((_, ce_ni, nc_ni)) {
+        push_denial_node_once(mut reply.authority,z,ce_ni,NSEC3,mut pushed)
+        push_denial_node_once(mut reply.authority,z,nc_ni,NSEC3,mut pushed)
+    }
+}
+
+// --- O(N log N) Deduplication & Diff Helpers ---
+
+priv fn mark_group_duplicates(rrs: [RR], keys: [SortableRrKey], start: u64, mut keep: Vec<bool>) -> u64 {
+    let grp_kept: Vec<u64> = []
+    let o = keys[start].owner
+    let rt = keys[start].rtype
+    let i = start
+    while i < keys.len() && keys[i].owner == o && keys[i].rtype == rt {
+        let cand_idx = keys[i].idx
+        let dup = for prev_idx in grp_kept {
+            if is_duplicate(rrs[prev_idx],rrs[cand_idx]) { break true }
+        } else {
+            false
+        }
+        if dup { keep[cand_idx] = false } else { grp_kept.push(cand_idx) }
+        i += 1
+    }
+    i
+}
+
+priv fn dedup_rrs_sorted(rrs: [RR]) -> Vec<RR> {
+    let n = rrs.len()
+    let keys = sort_rr_keys_by_owner(rrs)
+    let keep: Vec<bool> = Vec.filled(n,true)
+    let i: u64 = 0
+    while i < n {
+        i = mark_group_duplicates(rrs,keys.view_of(),i,mut keep)
+    }
+    let out: Vec<RR> = Vec.with_capacity(n)
+    for j in 0..n {
+        if keep[j] { out.push(rrs[j].clone()) }
+    }
+    out
+}
+
+priv fn node_contains_duplicate(rrs: [RR], node: ZoneNode, cand: RR) -> bool {
+    for idx in node.rr_indices {
+        if is_duplicate(rrs[idx],cand) { return true }
+    }
+    false
+}
+
+priv fn collect_missing_non_soa_rrs(src: [RR], other: [RR], other_nodes: [ZoneNode]) -> Vec<RR> {
+    let out: Vec<RR> = []
+    for rr in src {
+        if rr.rtype() == SOA { continue }
+        let matched = find_node_in_slice(other_nodes,canonical_name(rr.name))
+        let present = match matched {
+            .Some(ni) => node_contains_duplicate(other,other_nodes[ni],rr)
+            .None => false
+        }
+        if !present { out.push(rr.clone()) }
+    }
+    out
+}
+
+priv fn diff_rr_sets_indexed(before: [RR], after: [RR]) -> (Vec<RR>, Vec<RR>) {
+    let b_nodes = build_zone_nodes(before)
+    let a_nodes = build_zone_nodes(after)
+    let deleted = collect_missing_non_soa_rrs(before,after,a_nodes.view_of())
+    let added = collect_missing_non_soa_rrs(after,before,b_nodes.view_of())
+    (deleted, added)
+}
+
+priv fn find_node_in_slice(nodes: [ZoneNode], owner_canon: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = nodes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match canon_cmp_fallback(nodes[mid].owner,owner_canon) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}

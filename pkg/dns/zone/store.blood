@@ -71,25 +71,23 @@ pub struct AuthoritativeZone {
     pub journal: Vec<IxfrDelta> = [],
     pub max_journal_entries: u64 = 64,
     pub leases: Vec<UpdateLeaseEntry> = [],
+    priv nodes: Vec<ZoneNode> = [],
+    priv cuts: Vec<str> = [],
+    priv dname_nodes: Vec<u64> = [],
+    priv nsec_nodes: Vec<u64> = [],
+    priv nsec3_entries: Vec<Nsec3IndexEntry> = [],
 }
 
 priv fn dedup_normalized_zone_rrs(raw: [RR]) -> Vec<RR> fails { ZoneValidationError } {
-    let work: Vec<RR> = []
+    let norm: Vec<RR> = Vec.with_capacity(raw.len())
     for rr in raw {
         if is_meta_type(rr.rtype()) { continue }
         let norm_name = normalize_name(rr.name) catch { e => fail .Wire(e) }
-        let copy = RR { name: norm_name, class: rr.class, ttl: rr.ttl, data: rr.data.clone() }
-        if !is_duplicate_in_list(work.view_of(),copy) { work.push(copy) }
+        norm.push(RR { name: norm_name, class: rr.class, ttl: rr.ttl, data: rr.data.clone() })
     }
+    let work = dedup_rrs_sorted(norm.view_of())
     let _ = normalize_rrset_ttls(mut work)
     work
-}
-
-priv fn is_duplicate_in_list(existing: [RR], candidate: RR) -> bool {
-    for r in existing {
-        if is_duplicate(r,candidate) { return true }
-    }
-    false
 }
 
 priv fn check_apex_soa_and_ns(origin_canon: str, rrs: [RR]) -> u16 fails { ZoneValidationError } {
@@ -128,10 +126,10 @@ priv fn record_alias_owner(origin_canon: str, rr: RR, mut cnames: Vec<str>, mut 
     let o = canonical_name(rr.name)
     if rr.rtype() == CNAME {
         if o == origin_canon { fail .CnameAtApex }
-        if !cnames.contains(o) { cnames.push(o) }
+        cnames.push(o)
     } else if rr.rtype() == DNAME {
         if o == origin_canon { fail .DnameAtApex }
-        if !dnames.contains(o) { dnames.push(o) }
+        dnames.push(o)
     }
 }
 
@@ -139,6 +137,8 @@ priv fn check_cname_dname_invariants(origin_canon: str, rrs: [RR]) fails { ZoneV
     let cname_owners: Vec<str> = []
     let dname_owners: Vec<str> = []
     for rr in rrs { record_alias_owner(origin_canon,rr,mut cname_owners,mut dname_owners)? }
+    cname_owners.sort_by({ a, b => canon_cmp_fallback(a,b) })
+    dname_owners.sort_by({ a, b => canon_cmp_fallback(a,b) })
     check_owner_exclusivity(cname_owners.view_of(),dname_owners.view_of(),rrs)?
 }
 
@@ -146,13 +146,13 @@ priv fn check_owner_exclusivity(cnames: [str], dnames: [str], rrs: [RR]) fails {
     for rr in rrs {
         let o = canonical_name(rr.name)
         let rt = rr.rtype()
-        if slice_has_str(cnames,o) && rt != CNAME && !is_cname_coexisting_dnssec(rt) {
+        if sorted_cuts_contains(cnames,o) && rt != CNAME && !is_cname_coexisting_dnssec(rt) {
             fail .CnameWithOtherData { owner: o }
         }
-        if slice_has_str(dnames,o) && rt == CNAME {
+        if sorted_cuts_contains(dnames,o) && rt == CNAME {
             fail .DnameConflict { owner: o }
         }
-        if rr.data is .Ns { name } && slice_has_str(cnames,canonical_name(name)) {
+        if rr.data is .Ns { name } && sorted_cuts_contains(cnames,canonical_name(name)) {
             fail .NsTargetIsCname { ns_target: canonical_name(name) }
         }
     }
@@ -166,7 +166,9 @@ pub fn AuthoritativeZone.from_records(origin: str, records: [RR]) -> Authoritati
     let zone_class = check_apex_soa_and_ns(origin_canon,clean.view_of())?
     check_bailiwick_and_class(origin_canon,zone_class,clean.view_of())?
     check_cname_dname_invariants(origin_canon,clean.view_of())?
-    AuthoritativeZone { origin: origin_canon, class: zone_class, records: clean }
+    let z = AuthoritativeZone { origin: origin_canon, class: zone_class, records: clean }
+    rebuild_zone_index(mut z)
+    z
 }
 
 /// Parse master-file `zone_text` under `origin` into a validated [[AuthoritativeZone]].
@@ -177,8 +179,10 @@ pub fn AuthoritativeZone.from_zone_text(origin: str, zone_text: str) -> Authorit
 
 /// The zone's current apex `SOA` record.
 pub fn AuthoritativeZone.soa_rr(z: AuthoritativeZone) -> RR {
-    for rr in z.records {
-        if canonical_name(rr.name) == z.origin && rr.rtype() == SOA { return rr.clone() }
+    if find_zone_node_idx(z,z.origin) is .Some(ni) {
+        for ridx in z.nodes[ni].rr_indices {
+            if z.records[ridx].rtype() == SOA { return z.records[ridx].clone() }
+        }
     }
     RR {
         name: z.origin.clone(),
@@ -236,36 +240,11 @@ pub fn handle_chaos_bind_query(request: Msg, version_bind: str, hostname_bind: s
 }
 
 priv fn find_deepest_cut(z: AuthoritativeZone, qname_canon: str) -> Option<str> {
-    let best: Option<str> = .None
-    let best_lc: u64 = 0
-    for rr in z.records {
-        if rr.rtype() != NS { continue }
-        let o = canonical_name(rr.name)
-        if o == z.origin || !is_sub_domain(o,qname_canon) { continue }
-        let lc = count_label(o)
-        if best.is_none() || lc > best_lc {
-            best = .Some(o)
-            best_lc = lc
-        }
-    }
-    best
+    indexed_find_deepest_cut(z,qname_canon)
 }
 
 priv fn find_deepest_dname(z: AuthoritativeZone, qname_canon: str, cut: Option<str>) -> Option<RR> {
-    let best: Option<RR> = .None
-    let best_lc: u64 = 0
-    for rr in z.records {
-        if rr.rtype() != DNAME { continue }
-        let o = canonical_name(rr.name)
-        if cut is .Some(c) && is_sub_domain(c,o) { continue }
-        if !is_strict_descendant(o,qname_canon) { continue }
-        let lc = count_label(o)
-        if best.is_none() || lc > best_lc {
-            best = .Some(rr.clone())
-            best_lc = lc
-        }
-    }
-    best
+    indexed_find_deepest_dname(z,qname_canon,cut)
 }
 
 priv fn rr_matches_type_or_sig(rr: RR, rtype: u16, want_do: bool) -> bool {
@@ -279,32 +258,14 @@ priv fn rr_matches_type_or_sig(rr: RR, rtype: u16, want_do: bool) -> bool {
 
 priv fn push_rrset_and_sigs(
     mut dest: Vec<RR>,
-    all_rrs: [RR],
+    z: AuthoritativeZone,
     owner_canon: str,
     rtype: u16,
     want_do: bool,
     synth_owner: Option<str>,
 ) {
-    for rr in all_rrs {
-        if canonical_name(rr.name) != owner_canon { continue }
-        if !rr_matches_type_or_sig(rr,rtype,want_do) { continue }
-        let c = rr.clone()
-        if synth_owner is .Some(so) { c.name = so.clone() }
-        dest.push(c)
-    }
-}
-
-priv fn push_denial_rrs_to_authority(mut reply: Msg, z: AuthoritativeZone, want_do: bool) {
-    if !want_do { return }
-    for rr in z.records {
-        let rt = rr.rtype()
-        let is_denial = rt == NSEC || rt == NSEC3
-        let is_denial_sig = match rr.data {
-            .Rrsig(s) => s.type_covered == NSEC || s.type_covered == NSEC3
-            _ => false
-        }
-        if is_denial || is_denial_sig { reply.authority.push(rr.clone()) }
-    }
+    let .Some(ni) = find_zone_node_idx(z,owner_canon) else { return }
+    push_indexed_rrset_and_sigs(mut dest,z,ni,rtype,want_do,synth_owner)
 }
 
 priv fn build_referral_response(
@@ -316,23 +277,27 @@ priv fn build_referral_response(
     let reply = Msg.reply(request,NOERROR)
     // Referrals are NEVER authoritative (AA = 0, RFC 1034 §4.3.2).
     let ns_targets: Vec<str> = []
-    for rr in z.records {
-        if canonical_name(rr.name) == cut_canon && rr.data is .Ns { name } {
-            reply.authority.push(rr.clone())
-            ns_targets.push(canonical_name(name))
+    if find_zone_node_idx(z,cut_canon) is .Some(cut_ni) {
+        for ridx in z.nodes[cut_ni].rr_indices {
+            let rr = z.records[ridx]
+            if rr.data is .Ns { name } {
+                reply.authority.push(rr.clone())
+                ns_targets.push(canonical_name(name))
+            }
         }
     }
-    push_rrset_and_sigs(mut reply.authority,z.records.view_of(),cut_canon,DS,want_do,.None)
-    if want_do {
-        push_rrset_and_sigs(mut reply.authority,z.records.view_of(),cut_canon,NSEC,true,.None)
+    let before_ds = reply.authority.len()
+    push_rrset_and_sigs(mut reply.authority,z,cut_canon,DS,want_do,.None)
+    if want_do && reply.authority.len() == before_ds {
+        push_targeted_referral_denial(mut reply,z,cut_canon)
     }
     let has_in_domain_glue = false
     for target in ns_targets {
         // RFC 9471: mandatory glue applies to NS targets at or below the delegated zone cut (`is_sub_domain(cut_canon, target)`),
         // and available in-zone glue is included from `z.records`.
         if is_sub_domain(cut_canon,target) { has_in_domain_glue = true }
-        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),target,A,want_do,.None)
-        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),target,AAAA,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z,target,A,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z,target,AAAA,want_do,.None)
     }
     (reply, has_in_domain_glue)
 }
@@ -350,22 +315,14 @@ pub fn synthesize_dname_target(qname: str, dname_owner: str, dname_target: str) 
 }
 
 priv fn node_exists_or_is_ent(z: AuthoritativeZone, name_canon: str, cut: Option<str>) -> (bool, bool) {
-    let exact = false
-    let ent = false
-    for rr in z.records {
-        let o = canonical_name(rr.name)
-        if cut is .Some(c) && is_sub_domain(c,o) && o != c { continue }
-        if o == name_canon { exact = true }
-        if is_strict_descendant(name_canon,o) { ent = true }
-    }
-    (exact, ent)
+    indexed_node_exists_or_is_ent(z,name_canon,cut)
 }
 
 priv fn find_wildcard_source(z: AuthoritativeZone, qname_canon: str, cut: Option<str>) -> Option<str> {
     // RFC 4592 §2.2.1: a query whose leftmost label is literal `*` does not match wildcards beyond exact match.
     let q_parts = split_domain_name(qname_canon)
     if !q_parts.is_empty() && q_parts[0] == "*" { return .None }
-    for (ce, nc) in encloser_pairs(qname_canon,z.origin) {
+    for (ce, nc) in zone_encloser_pairs(qname_canon,z.origin) {
         let (nc_exact, nc_ent) = node_exists_or_is_ent(z,nc,cut)
         // Walk from deepest ancestor upward; skip ancestors until we reach the closest existing encloser!
         if nc_exact || nc_ent { return .None }
@@ -380,10 +337,9 @@ priv fn find_wildcard_source(z: AuthoritativeZone, qname_canon: str, cut: Option
 }
 
 priv fn find_cname_at_owner(z: AuthoritativeZone, owner_canon: str) -> Option<str> {
-    for rr in z.records {
-        if canonical_name(rr.name) == owner_canon && rr.data is .Cname { name } {
-            return .Some(name.clone())
-        }
+    let .Some(ni) = find_zone_node_idx(z,owner_canon) else { return .None }
+    for ridx in z.nodes[ni].rr_indices {
+        if z.records[ridx].data is .Cname { name } { return .Some(name.clone()) }
     }
     .None
 }
@@ -406,14 +362,15 @@ priv fn append_additional_target_glue(mut reply: Msg, z: AuthoritativeZone, want
         if t != "." && is_sub_domain(z.origin,t) && !targets.contains(t) { targets.push(t) }
     }
     for t in targets {
-        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),t,A,want_do,.None)
-        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),t,AAAA,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z,t,A,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z,t,AAAA,want_do,.None)
     }
 }
 
-priv fn push_any_rrs_at_owner(mut dest: Vec<RR>, all_rrs: [RR], source_owner: str, synth: Option<str>, want_do: bool) {
-    for rr in all_rrs {
-        if canonical_name(rr.name) != source_owner { continue }
+priv fn push_any_rrs_at_owner(mut dest: Vec<RR>, z: AuthoritativeZone, source_owner: str, synth: Option<str>, want_do: bool) {
+    let .Some(ni) = find_zone_node_idx(z,source_owner) else { return }
+    for ridx in z.nodes[ni].rr_indices {
+        let rr = z.records[ridx]
         if rr.rtype() == RRSIG && !want_do { continue }
         let c = rr.clone()
         if synth is .Some(so) { c.name = so.clone() }
@@ -431,21 +388,27 @@ priv fn answer_authoritative_owner(
 ) -> Option<str> {
     let synth: Option<str> = if source_owner == display_owner { .None } else { .Some(display_owner.clone()) }
     if qtype != CNAME && qtype != RRSIG && find_cname_at_owner(z,source_owner) is .Some(cname_tgt) {
-        push_rrset_and_sigs(mut reply.answer,z.records.view_of(),source_owner,CNAME,want_do,synth)
+        push_rrset_and_sigs(mut reply.answer,z,source_owner,CNAME,want_do,synth)
         return .Some(cname_tgt)
     }
     if qtype == ANY {
-        push_any_rrs_at_owner(mut reply.answer,z.records.view_of(),source_owner,synth,want_do)
+        push_any_rrs_at_owner(mut reply.answer,z,source_owner,synth,want_do)
         return .None
     }
-    push_rrset_and_sigs(mut reply.answer,z.records.view_of(),source_owner,qtype,want_do,synth)
+    push_rrset_and_sigs(mut reply.answer,z,source_owner,qtype,want_do,synth)
     .None
 }
 
-priv fn populate_nodata_or_nxdomain(mut reply: Msg, z: AuthoritativeZone, rcode: u16, want_do: bool) {
-    reply.set_rcode(rcode)
+priv fn populate_nodata(mut reply: Msg, z: AuthoritativeZone, owner_canon: str, qtype: u16, want_do: bool) {
+    reply.set_rcode(NOERROR)
     reply.authority.push(z.negative_soa_rr())
-    push_denial_rrs_to_authority(mut reply,z,want_do)
+    push_targeted_nodata_denial(mut reply,z,owner_canon,qtype,want_do)
+}
+
+priv fn populate_nxdomain(mut reply: Msg, z: AuthoritativeZone, qname_canon: str, cut: Option<str>, want_do: bool) {
+    reply.set_rcode(NXDOMAIN)
+    reply.authority.push(z.negative_soa_rr())
+    push_targeted_nxdomain_denial(mut reply,z,qname_canon,cut,want_do)
 }
 
 priv fn attach_mqtype_additionals(
@@ -460,7 +423,7 @@ priv fn attach_mqtype_additionals(
     for qt in extra_qtypes {
         if is_meta_type(qt) || qt == primary_qtype { continue }
         let before = reply.additional.len()
-        push_rrset_and_sigs(mut reply.additional,z.records.view_of(),q_owner_canon,qt,want_do,.None)
+        push_rrset_and_sigs(mut reply.additional,z,q_owner_canon,qt,want_do,.None)
         if reply.additional.len() > before { answered_extra.push(qt) }
     }
     if !answered_extra.is_empty() { reply.set_mqtype_response(answered_extra.view_of()) }
@@ -538,7 +501,7 @@ priv fn apply_dname_step(
     want_do: bool,
 ) -> Option<str> {
     let .Dname { name: dtgt } = dname_rr.data else { return .None }
-    push_rrset_and_sigs(mut reply.answer,z.records.view_of(),canonical_name(dname_rr.name),DNAME,want_do,.None)
+    push_rrset_and_sigs(mut reply.answer,z,canonical_name(dname_rr.name),DNAME,want_do,.None)
     let .Ok(synth_tgt) = try synthesize_dname_target(cur_display,dname_rr.name,dtgt) else {
         reply.set_rcode(YXDOMAIN)
         return .None
@@ -558,10 +521,22 @@ priv fn finish_owner_lookup(
     match answer_authoritative_owner(mut reply,z,source_owner,cur_display,qtype,want_do) {
         .Some(next_tgt) => .Some(next_tgt)
         .None => {
-            if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NOERROR,want_do) }
+            if reply.answer.is_empty() { populate_nodata(mut reply,z,source_owner,qtype,want_do) }
             .None
         }
     }
+}
+
+priv fn populate_wildcard_nodata(
+    mut reply: Msg,
+    z: AuthoritativeZone,
+    wc_owner: str,
+    qname_canon: str,
+    want_do: bool,
+) {
+    reply.set_rcode(NOERROR)
+    reply.authority.push(z.negative_soa_rr())
+    push_targeted_wildcard_nodata_denial(mut reply,z,wc_owner,qname_canon,want_do)
 }
 
 priv fn step_wildcard_or_nxdomain(
@@ -573,10 +548,16 @@ priv fn step_wildcard_or_nxdomain(
     qtype_do: (u16, bool),
 ) -> Option<str> {
     if find_wildcard_source(z,cur_canon,cut) is .Some(wc_owner) {
-        if qtype_do.1 { push_denial_rrs_to_authority(mut reply,z,true) }
-        return finish_owner_lookup(mut reply,z,wc_owner,cur_display,qtype_do.0,qtype_do.1)
+        let before_ans = reply.answer.len()
+        let next_tgt = answer_authoritative_owner(mut reply,z,wc_owner,cur_display,qtype_do.0,qtype_do.1)
+        if reply.answer.len() > before_ans {
+            push_targeted_wildcard_denial(mut reply,z,wc_owner,cur_canon,qtype_do.1)
+        } else {
+            populate_wildcard_nodata(mut reply,z,wc_owner,cur_canon,qtype_do.1)
+        }
+        return next_tgt
     }
-    if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NXDOMAIN,qtype_do.1) }
+    if reply.answer.is_empty() { populate_nxdomain(mut reply,z,cur_canon,cut,qtype_do.1) }
     .None
 }
 
@@ -597,7 +578,7 @@ priv fn step_in_zone_chase(
     let (exact, ent) = node_exists_or_is_ent(z,cur_canon,cut)
     if exact { return finish_owner_lookup(mut reply,z,cur_canon,cur_display,qtype,want_do) }
     if ent {
-        if reply.answer.is_empty() { populate_nodata_or_nxdomain(mut reply,z,NOERROR,want_do) }
+        if reply.answer.is_empty() { populate_nodata(mut reply,z,cur_canon,qtype,want_do) }
         return .None
     }
     step_wildcard_or_nxdomain(mut reply,z,cur_canon,cur_display,cut,(qtype, want_do))
