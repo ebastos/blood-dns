@@ -61,23 +61,165 @@ priv struct CachedNsecZone {
     pub expires_at_ns: u64,
 }
 
-/// Full RFC-compliant DNS resolver cache built on `std.SecureMap`.
+/// Full RFC-compliant DNS resolver cache built on `std.SecureMap` with
+/// unambiguous NUL-framed binary keys and bounded `max_entries` eviction.
 pub struct RfcCache {
     pub config: RfcCacheConfig,
-    priv positive_and_nodata: std.SecureMap<str, Vec<RfcStoredItem>>,
-    priv nxdomains: std.SecureMap<str, RfcStoredItem>,
-    priv failures: std.SecureMap<str, RfcStoredItem>,
-    priv nsec_zones: std.SecureMap<str, CachedNsecZone>,
-    priv throttle_until_ns: std.SecureMap<str, u64>,
+    priv positive_and_nodata: std.SecureMap<Vec<u8>, Vec<RfcStoredItem>>,
+    priv nxdomains: std.SecureMap<Vec<u8>, RfcStoredItem>,
+    priv failures: std.SecureMap<Vec<u8>, RfcStoredItem>,
+    priv nsec_zones: std.SecureMap<Vec<u8>, CachedNsecZone>,
+    priv throttle_until_ns: std.SecureMap<Vec<u8>, u64>,
 }
 
 pub fn RfcCache.new(config: RfcCacheConfig = RfcCacheConfig {}) -> RfcCache needs { std.sys.Random } fails { Error } {
-    let p = std.SecureMap.new<str, Vec<RfcStoredItem>>() catch { _ => fail .RandomUnavailable }
-    let nx = std.SecureMap.new<str, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
-    let fl = std.SecureMap.new<str, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
-    let nz = std.SecureMap.new<str, CachedNsecZone>() catch { _ => fail .RandomUnavailable }
-    let th = std.SecureMap.new<str, u64>() catch { _ => fail .RandomUnavailable }
+    let p = std.SecureMap.new<Vec<u8>, Vec<RfcStoredItem>>() catch { _ => fail .RandomUnavailable }
+    let nx = std.SecureMap.new<Vec<u8>, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
+    let fl = std.SecureMap.new<Vec<u8>, RfcStoredItem>() catch { _ => fail .RandomUnavailable }
+    let nz = std.SecureMap.new<Vec<u8>, CachedNsecZone>() catch { _ => fail .RandomUnavailable }
+    let th = std.SecureMap.new<Vec<u8>, u64>() catch { _ => fail .RandomUnavailable }
     RfcCache { config, positive_and_nodata: p, nxdomains: nx, failures: fl, nsec_zones: nz, throttle_until_ns: th }
+}
+
+priv fn pos_bucket_item_count(m: std.SecureMap<Vec<u8>, Vec<RfcStoredItem>>) -> u64 {
+    let total: u64 = 0
+    for bucket in m.values_view() { total += bucket.len() }
+    total
+}
+
+/// Total number of cached items across all `RfcCache` tables
+/// (positive/NODATA ECS bucket items, NXDOMAINs, failures, NSEC zones, and throttles).
+pub fn RfcCache.len(c: RfcCache) -> u64 {
+    pos_bucket_item_count(c.positive_and_nodata)
+        + c.nxdomains.len()
+        + c.failures.len()
+        + c.nsec_zones.len()
+        + c.throttle_until_ns.len()
+}
+
+priv fn evict_expired_pos(mut m: std.SecureMap<Vec<u8>, Vec<RfcStoredItem>>, now_ns: u64) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    let drop_keys: Vec<Vec<u8>> = []
+    let updates: Vec<(Vec<u8>, Vec<RfcStoredItem>)> = []
+    for i in 0..keys.len() {
+        let kept: Vec<RfcStoredItem> = []
+        for item in vals[i] {
+            if now_ns < item.stale_until_ns { kept.push(item.clone()) }
+        }
+        if kept.is_empty() {
+            drop_keys.push(keys[i].clone())
+        } else if kept.len() < vals[i].len() {
+            updates.push((keys[i].clone(), kept))
+        }
+    }
+    for dk in drop_keys { let _ = m.remove(dk) }
+    for (uk, uv) in updates { m.insert(uk.clone(),uv.clone()) }
+}
+
+/// Drop every expired entry across all `RfcCache` tables at `now_ns`
+/// (past `stale_until_ns` for positive/NODATA/NXDOMAIN, `fresh_until_ns` for
+/// failures, `expires_at_ns` for NSEC zones, and `until_ns` for throttles)
+/// and return the total number of removed items.
+pub fn RfcCache.evict_expired(mut c: RfcCache, now_ns: u64) -> u64 {
+    let before = c.len()
+    evict_expired_pos(mut c.positive_and_nodata,now_ns)
+    c.nxdomains.retain { _, e => now_ns < e.stale_until_ns }
+    c.failures.retain { _, e => now_ns < e.fresh_until_ns }
+    c.nsec_zones.retain { _, z => now_ns < z.expires_at_ns }
+    c.throttle_until_ns.retain { _, until_ns => now_ns < until_ns }
+    before - c.len()
+}
+
+@derive(Copy, Eq)
+priv enum EvictKind { Pos, Nx, Fail, Nsec, Throttle }
+
+priv struct EvictCandidate {
+    kind: EvictKind,
+    key: Vec<u8>,
+    expires_ns: u64,
+    pos_idx: u64,
+}
+
+priv fn consider_evict(
+    mut best: Option<EvictCandidate>,
+    kind: EvictKind,
+    key: [u8],
+    expires_ns: u64,
+    pos_idx: u64,
+) {
+    if best is .Some(cur) && expires_ns >= cur.expires_ns { return }
+    best = .Some(EvictCandidate { kind, key: key.to_vec(), expires_ns, pos_idx })
+}
+
+priv fn scan_soonest_pos(m: std.SecureMap<Vec<u8>, Vec<RfcStoredItem>>, mut best: Option<EvictCandidate>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    for i in 0..keys.len() {
+        let bucket = vals[i]
+        for j in 0..bucket.len() {
+            consider_evict(mut best,.Pos,keys[i].view_of(),bucket[j].stale_until_ns,j)
+        }
+    }
+}
+
+priv fn scan_soonest_items(m: std.SecureMap<Vec<u8>, RfcStoredItem>, kind: EvictKind, use_stale: bool, mut best: Option<EvictCandidate>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    for i in 0..keys.len() {
+        let exp = if use_stale { vals[i].stale_until_ns } else { vals[i].fresh_until_ns }
+        consider_evict(mut best,kind,keys[i].view_of(),exp,0)
+    }
+}
+
+priv fn scan_soonest_nsecs(m: std.SecureMap<Vec<u8>, CachedNsecZone>, mut best: Option<EvictCandidate>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    for i in 0..keys.len() {
+        consider_evict(mut best,.Nsec,keys[i].view_of(),vals[i].expires_at_ns,0)
+    }
+}
+
+priv fn scan_soonest_throttles(m: std.SecureMap<Vec<u8>, u64>, mut best: Option<EvictCandidate>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    for i in 0..keys.len() {
+        consider_evict(mut best,.Throttle,keys[i].view_of(),vals[i],0)
+    }
+}
+
+priv fn remove_pos_bucket_item(mut m: std.SecureMap<Vec<u8>, Vec<RfcStoredItem>>, key: Vec<u8>, idx: u64) {
+    let .Some(bucket) = m.get_cloned(key.clone()) else { return }
+    let kept: Vec<RfcStoredItem> = []
+    for i in 0..bucket.len() {
+        if i != idx { kept.push(bucket[i].clone()) }
+    }
+    if kept.is_empty() { let _ = m.remove(key) } else { m.insert(key.clone(),move kept) }
+}
+
+priv fn evict_one_soonest(mut c: RfcCache) {
+    let best: Option<EvictCandidate> = .None
+    scan_soonest_pos(c.positive_and_nodata,mut best)
+    scan_soonest_items(c.nxdomains,.Nx,true,mut best)
+    scan_soonest_items(c.failures,.Fail,false,mut best)
+    scan_soonest_nsecs(c.nsec_zones,mut best)
+    scan_soonest_throttles(c.throttle_until_ns,mut best)
+    let .Some(cand) = best else { return }
+    match cand.kind {
+        .Pos => remove_pos_bucket_item(mut c.positive_and_nodata,cand.key,cand.pos_idx)
+        .Nx => { let _ = c.nxdomains.remove(cand.key) }
+        .Fail => { let _ = c.failures.remove(cand.key) }
+        .Nsec => { let _ = c.nsec_zones.remove(cand.key) }
+        .Throttle => { let _ = c.throttle_until_ns.remove(cand.key) }
+    }
+}
+
+priv fn ensure_cache_capacity(mut c: RfcCache, now_ns: u64) {
+    if c.len() < c.config.max_entries { return }
+    let _ = c.evict_expired(now_ns)
+    while c.len() >= c.config.max_entries && c.len() > 0 {
+        evict_one_soonest(mut c)
+    }
 }
 
 priv fn default_v4_zero() -> std.sys.IpAddr {
@@ -107,12 +249,25 @@ priv fn ecs_item_matches_query(item: RfcStoredItem, query: Msg) -> bool {
     mask_ip_to_prefix(qs.address,item.ecs_scope) == item.ecs_prefix
 }
 
-priv fn pos_key(qname_canon: str, qtype: u16, qclass: u16) -> str {
-    "$qname_canon|$qtype|$qclass"
+priv fn pos_key(qname_canon: str, qtype: u16, qclass: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(qname_canon.len() + 5)
+    b.push_str(qname_canon)
+    b.push_byte(0)
+    b.push_u16_be(qtype)
+    b.push_u16_be(qclass)
+    std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn nx_key(qname_canon: str, qclass: u16) -> str {
-    "$qname_canon|$qclass"
+priv fn nx_key(qname_canon: str, qclass: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(qname_canon.len() + 3)
+    b.push_str(qname_canon)
+    b.push_byte(0)
+    b.push_u16_be(qclass)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn name_key(name_canon: str) -> Vec<u8> {
+    std.bytes.of_str(name_canon)
 }
 
 priv fn decrement_rr_list(mut rrs: Vec<RR>, elapsed_secs: u64) {
@@ -260,9 +415,12 @@ priv fn maybe_cache_validated_nsec_zone(
     let (nsecs, sigs, min_nsec_ttl) = collect_cacheable_nsecs(msg.authority.view_of(),neg_ttl)
     if nsecs.is_empty() || min_nsec_ttl == 0 { return }
     let zone = canonical_name(soa_rr.name)
+    let zk = name_key(zone.clone())
     let exp_ns = std.u64.saturating_add(now_ns,min_nsec_ttl.to_u64() * 1000000000)
-    let merged = merge_cached_nsecs(c.nsec_zones.get_cloned_str(zone.clone()),move nsecs,now_ns)
-    c.nsec_zones.insert(zone.clone(),CachedNsecZone {
+    let prev = c.nsec_zones.get_cloned(zk.clone())
+    if prev.is_none() { ensure_cache_capacity(mut c,now_ns) }
+    let merged = merge_cached_nsecs(prev,move nsecs,now_ns)
+    c.nsec_zones.insert(zk,CachedNsecZone {
         zone, soa_rr, nsecs: merged, rrsigs: sigs, stored_at_ns: now_ns, expires_at_ns: exp_ns,
     })
 }
@@ -274,18 +432,23 @@ priv fn store_failure_item(mut c: RfcCache, q_canon: str, q: Question, norm_msg:
         msg: norm_msg.clone(), status: status.clone(), stored_at_ns: now_ns, fresh_until_ns: fresh_ns, stale_until_ns: fresh_ns,
         ecs_family: 0, ecs_scope: 0, ecs_prefix: default_v4_zero(),
     }
-    c.failures.insert(pos_key(q_canon,q.qtype,q.qclass),item)
+    let fk = pos_key(q_canon,q.qtype,q.qclass)
+    if !c.failures.contains(fk) { ensure_cache_capacity(mut c,now_ns) }
+    c.failures.insert(fk,item)
 }
 
-priv fn upsert_ecs_bucket(mut c: RfcCache, pk: str, item: RfcStoredItem) {
-    let bucket = c.positive_and_nodata.get_cloned_str(pk.clone()) ?? []
+priv fn upsert_ecs_bucket(mut c: RfcCache, pk: Vec<u8>, item: RfcStoredItem, now_ns: u64) {
+    let bucket = c.positive_and_nodata.get_cloned(pk.clone()) ?? []
     let kept: Vec<RfcStoredItem> = []
+    let replaced = false
     for old in bucket {
         let same_ecs = old.ecs_family == item.ecs_family && old.ecs_scope == item.ecs_scope && old.ecs_prefix == item.ecs_prefix
-        if !same_ecs { kept.push(old.clone()) }
+        if same_ecs { replaced = true } else { kept.push(old.clone()) }
     }
-    kept.push(item.clone())
-    c.positive_and_nodata.insert(pk.clone(),kept)
+    if !replaced { ensure_cache_capacity(mut c,now_ns) }
+    let final_bucket = if !replaced { c.positive_and_nodata.get_cloned(pk.clone()) ?? [] } else { kept }
+    final_bucket.push(item.clone())
+    c.positive_and_nodata.insert(pk.clone(),move final_bucket)
 }
 
 priv fn store_cacheable_item(
@@ -309,10 +472,12 @@ priv fn store_cacheable_item(
     }
     maybe_cache_validated_nsec_zone(mut c,norm_msg,status,now_ns)
     if norm_msg.rcode() == NXDOMAIN && scope == 0 {
-        c.nxdomains.insert(nx_key(q_canon,q.qclass),item)
+        let nk = nx_key(q_canon,q.qclass)
+        if !c.nxdomains.contains(nk) { ensure_cache_capacity(mut c,now_ns) }
+        c.nxdomains.insert(nk,item)
         return
     }
-    upsert_ecs_bucket(mut c,pos_key(q_canon,q.qtype,q.qclass),item)
+    upsert_ecs_bucket(mut c,pos_key(q_canon,q.qtype,q.qclass),item,now_ns)
 }
 
 /// Store a response `msg` (and its `ValidationStatus`) for `request` at `now_ns`.
@@ -338,14 +503,17 @@ pub fn RfcCache.put_response(
 
 /// Record an RFC 9520 upstream/zone failure throttle window (`>= 30s`).
 pub fn RfcCache.record_zone_failure_throttle(mut c: RfcCache, target_key: str, now_ns: u64, hold_secs: u32 = MIN_FAILURE_REQUERY_SECS) {
+    if c.config.max_entries == 0 { return }
     let clamped = std.num.clamp(hold_secs,MIN_FAILURE_REQUERY_SECS,MAX_FAILURE_CACHE_TTL_SECS)
     let until_ns = std.u64.saturating_add(now_ns,clamped.to_u64() * 1000000000)
-    c.throttle_until_ns.insert(canonical_name(target_key),until_ns)
+    let tk = name_key(canonical_name(target_key))
+    if !c.throttle_until_ns.contains(tk) { ensure_cache_capacity(mut c,now_ns) }
+    c.throttle_until_ns.insert(tk,until_ns)
 }
 
 /// Whether `target_key` is currently throttled from requerying under RFC 9520 §3.2.
 pub fn RfcCache.is_throttled(c: RfcCache, target_key: str, now_ns: u64) -> bool {
-    match c.throttle_until_ns.get_cloned_str(canonical_name(target_key)) {
+    match c.throttle_until_ns.get_cloned(name_key(canonical_name(target_key))) {
         .Some(until_ns) => now_ns < until_ns
         .None => false
     }
@@ -359,7 +527,7 @@ priv fn lookup_nxdomain_with_cut(
     now_ns: u64,
     allow_stale: bool,
 ) -> Option<Msg> {
-    if c.nxdomains.get_cloned_str(nx_key(q_canon,qclass)) is .Some(exact_nx) {
+    if c.nxdomains.get_cloned(nx_key(q_canon,qclass)) is .Some(exact_nx) {
         if format_cached_hit(exact_nx,request,now_ns,allow_stale) is .Some(hit) { return .Some(hit) }
     }
     if !c.config.nxdomain_cut || !is_fresh_cut_allowed(allow_stale) { return .None }
@@ -367,7 +535,7 @@ priv fn lookup_nxdomain_with_cut(
     for start in 1..parts.len() {
         let joined = std.text.join(parts.slice(start,parts.len()),".")
         let anc = canonical_name("$joined.")
-        if c.nxdomains.get_cloned_str(nx_key(anc,qclass)) is .Some(anc_nx) {
+        if c.nxdomains.get_cloned(nx_key(anc,qclass)) is .Some(anc_nx) {
             // RFC 8020 section 2: ancestor NXDOMAIN implies nothing underneath exists!
             if format_cached_hit(anc_nx,request,now_ns,false) is .Some(hit) { return .Some(hit) }
         }
@@ -408,7 +576,7 @@ priv fn try_aggressive_nsec_lookup(c: RfcCache, request: Msg, q: Question, q_can
     let parts = split_domain_name(q_canon)
     for start in 0..=parts.len() {
         let z = ancestor_zone_from_parts(parts.view_of(),start)
-        let .Some(cz) = c.nsec_zones.get_cloned_str(z) else { continue }
+        let .Some(cz) = c.nsec_zones.get_cloned(name_key(z)) else { continue }
         if try_synthesize_from_zone(cz,request,q,q_canon,now_ns) is .Some(hit) { return .Some(hit) }
     }
     .None
@@ -433,12 +601,12 @@ priv fn build_synthesized_nsec_reply(request: Msg, rcode: u16, cz: CachedNsecZon
 
 priv fn lookup_positive_bucket(
     c: RfcCache,
-    pk: str,
+    pk: Vec<u8>,
     request: Msg,
     now_ns: u64,
     allow_stale: bool,
 ) -> Option<Msg> {
-    let .Some(bucket) = c.positive_and_nodata.get_cloned_str(pk) else { return .None }
+    let .Some(bucket) = c.positive_and_nodata.get_cloned(pk) else { return .None }
     for item in bucket {
         if ecs_item_matches_query(item,request) {
             if format_cached_hit(item,request,now_ns,allow_stale) is .Some(hit) { return .Some(hit) }
@@ -447,9 +615,9 @@ priv fn lookup_positive_bucket(
     .None
 }
 
-priv fn lookup_cached_failure(c: RfcCache, pk: str, request: Msg, now_ns: u64) -> Option<Msg> {
+priv fn lookup_cached_failure(c: RfcCache, pk: Vec<u8>, request: Msg, now_ns: u64) -> Option<Msg> {
     if (request.flags & CD) != 0 { return .None }
-    let .Some(f_item) = c.failures.get_cloned_str(pk) else { return .None }
+    let .Some(f_item) = c.failures.get_cloned(pk) else { return .None }
     if now_ns >= f_item.fresh_until_ns { return .None }
     let sf = Msg.reply(request,SERVFAIL)
     if request.opt_index().is_some() {
@@ -465,7 +633,7 @@ pub fn RfcCache.lookup_fresh(c: RfcCache, request: Msg, now_ns: u64) -> Option<M
     let q = request.question[0]
     let q_canon = canonical_name(q.name)
     let pk = pos_key(q_canon.clone(),q.qtype,q.qclass)
-    if lookup_positive_bucket(c,pk.clone(),request,now_ns,false) is .Some(hit) { return .Some(hit) }
+    if lookup_positive_bucket(c,pk,request,now_ns,false) is .Some(hit) { return .Some(hit) }
     if lookup_nxdomain_with_cut(c,q_canon.clone(),q.qclass,request,now_ns,false) is .Some(nx_hit) { return .Some(nx_hit) }
     if try_aggressive_nsec_lookup(c,request,q,q_canon,now_ns) is .Some(agg_hit) { return .Some(agg_hit) }
     lookup_cached_failure(c,pk,request,now_ns)

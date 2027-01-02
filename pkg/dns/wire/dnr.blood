@@ -77,27 +77,14 @@ priv fn parse_dnr_ipv6_list(slice: [u8]) -> Vec<std.sys.Ipv6Addr> fails { Error 
     out
 }
 
-priv fn reject_dnr_adn_compression(adn_slice: [u8]) fails { Error } {
-    let scan: u64 = 0
-    while scan < adn_slice.len() {
-        let l = adn_slice[scan]
-        if (l & 0xc0) != 0 { fail .BadPointer }
-        if l == 0 { return }
-        let step = 1 + l.to_u64()
-        if step > adn_slice.len() - scan { fail .InvalidName }
-        scan += step
-    }
-}
-
 priv fn parse_dnr_adn_header(wire: [u8]) -> (u16, str, u64) fails { Error } {
     if wire.len() < 5 { fail .ShortPacket }
     let prio = (wire[0].to_u16() << 8) | wire[1].to_u16()
     let adn_len = ((wire[2].to_u16() << 8) | wire[3].to_u16()).to_u64()
     if adn_len == 0 || 4 + adn_len > wire.len() { fail .ShortPacket }
-    let adn_slice = wire[4..(4 + adn_len)]
-    reject_dnr_adn_compression(adn_slice)?
-    let (adn, next_off) = unpack_domain_name(adn_slice,0)?
-    if next_off != adn_len { fail .InvalidName }
+    let pos: u64 = 0
+    let adn = read_name_uncompressed(wire[4..(4 + adn_len)],mut pos)?
+    if pos != adn_len { fail .InvalidName }
     (prio, adn, 4 + adn_len)
 }
 

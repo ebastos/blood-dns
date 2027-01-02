@@ -1,0 +1,226 @@
+namespace dns
+
+// Modern resolver policy helpers:
+// - RFC 6147 / RFC 7050 / RFC 8880 DNS64 AAAA synthesis & `ipv4only.arpa.` discovery
+// - RFC 6724 Default Address Selection & RFC 8305 Happy Eyeballs v2 interleaving
+// - RFC 9539 Unilateral Opportunistic Encrypted DNS Probe damping state
+// - RFC 9462 Discovery of Designated Resolvers (DDR, `_dns.resolver.arpa.`)
+// - RFC 9704 Split-Horizon Local Authority & RFC 5625 DNS Proxy sanitization.
+
+/// RFC 6147 / RFC 6052 Well-Known DNS64 `/96` prefix (`64:ff9b::/96`).
+pub const WELL_KNOWN_DNS64_PREFIX: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// RFC 7050 / RFC 8880 DNS64 prefix discovery domain name.
+pub const IPV4ONLY_ARPA_QNAME: str = "ipv4only.arpa."
+
+/// RFC 9462 Discovery of Designated Resolvers (DDR) special query name.
+pub const DDR_QNAME: str = "_dns.resolver.arpa."
+
+/// Synthesize an RFC 6147 / RFC 6052 IPv6 address from `prefix96` and `ipv4`.
+pub fn synthesize_dns64_aaaa(prefix96: [u8; 12], ipv4: std.sys.Ipv4Addr) -> std.sys.Ipv6Addr {
+    let v4 = ipv4.octets()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..12u64 { out[i] = prefix96[i] }
+    for j in 0..4u64 { out[12 + j] = v4[j] }
+    std.sys.Ipv6Addr.from_octets(out)
+}
+
+/// Extract a `/96` DNS64 prefix from an `ipv4only.arpa.` `AAAA` record matching
+/// RFC 7050 well-known IPv4 addresses `192.0.0.170` (`c0:00:00:aa`) or `192.0.0.171` (`c0:00:00:ab`).
+pub fn extract_dns64_prefix_rfc7050(aaaa: std.sys.Ipv6Addr) -> Option<[u8; 12]> {
+    let o = aaaa.octets()
+    let tail_ok = o[12] == 192 && o[13] == 0 && o[14] == 0 && (o[15] == 170 || o[15] == 171)
+    if !tail_ok { return .None }
+    let p: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { p[i] = o[i] }
+    .Some(p)
+}
+
+priv fn rfc6724_addr_rank(ip: std.sys.IpAddr) -> u8 {
+    match ip {
+        .V6(v6) => {
+            let o = v6.octets()
+            if o == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] { return 0 }
+            if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 { return 1 }
+            if (o[0] & 0xfe) == 0xfc { return 3 }
+            2
+        }
+        .V4(v4) => {
+            let o = v4.octets()
+            if o[0] == 127 { 0 } else { 4 }
+        }
+    }
+}
+
+/// Sort destination IP addresses by RFC 6724 default address selection precedence.
+pub fn sort_addresses_rfc6724(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
+    let out = addrs.to_vec()
+    out.sort_by({ a, b => rfc6724_addr_rank(a).cmp(rfc6724_addr_rank(b)) })
+    out
+}
+
+/// Interleave destination IP addresses by address family (preferring IPv6 first)
+/// for RFC 8305 section 4 Happy Eyeballs v2 connection racing.
+pub fn interleave_happy_eyeballs(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
+    let sorted = sort_addresses_rfc6724(addrs)
+    let v6s: Vec<std.sys.IpAddr> = []
+    let v4s: Vec<std.sys.IpAddr> = []
+    for ip in sorted {
+        if ip is .V6 { v6s.push(ip) } else { v4s.push(ip) }
+    }
+    let out: Vec<std.sys.IpAddr> = Vec.with_capacity(sorted.len())
+    let n = std.num.max(v6s.len(),v4s.len())
+    for i in 0..n {
+        if i < v6s.len() { out.push(v6s[i]) }
+        if i < v4s.len() { out.push(v4s[i]) }
+    }
+    out
+}
+
+priv fn probe_ip_key(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(v4) => {
+            let b = std.bytes.Bytes.with_capacity(5)
+            b.push_byte(4)
+            b.push_bytes(v4.octets()[..])
+            std.bytes.Bytes.into_vec(move b)
+        }
+        .V6(v6) => {
+            let b = std.bytes.Bytes.with_capacity(17)
+            b.push_byte(6)
+            b.push_bytes(v6.octets()[..])
+            std.bytes.Bytes.into_vec(move b)
+        }
+    }
+}
+
+/// Per-authoritative-IP RFC 9539 Unilateral Opportunistic Encrypted DNS state.
+@derive(Copy, Eq, Show)
+pub struct OpportunisticPeerEntry {
+    pub encrypted_ok: bool = false,
+    pub damped_until_epoch: u64 = 0,
+}
+
+/// RFC 9539 Unilateral Probing table tracking opportunistic DoT/DoQ viability
+/// and failure damping per authoritative server IP on a bounded `std.SecureMap`.
+pub struct OpportunisticProbeTable {
+    pub damping_secs: u64 = 86400,
+    pub max_entries: u64 = 4096,
+    priv peers: std.SecureMap<Vec<u8>, OpportunisticPeerEntry>,
+}
+
+pub fn OpportunisticProbeTable.new(
+    damping_secs: u64 = 86400,
+    max_entries: u64 = 4096,
+) -> OpportunisticProbeTable needs { std.sys.Random } fails { Error } {
+    let peers = std.SecureMap.new<Vec<u8>, OpportunisticPeerEntry>() catch { _ => fail .RandomUnavailable }
+    OpportunisticProbeTable { damping_secs, max_entries, peers }
+}
+
+pub fn OpportunisticProbeTable.with_key(
+    secret: std.crypto.SipKey,
+    damping_secs: u64 = 86400,
+    max_entries: u64 = 4096,
+) -> OpportunisticProbeTable {
+    OpportunisticProbeTable { damping_secs, max_entries, peers: std.SecureMap.with_key(secret) }
+}
+
+priv fn evict_one_probe_peer(mut peers: std.SecureMap<Vec<u8>, OpportunisticPeerEntry>) {
+    let keys = peers.keys_view()
+    let vals = peers.values_view()
+    if keys.is_empty() { return }
+    let best: u64 = 0
+    let found_damped = false
+    let best_until: u64 = 0
+    for i in 0..keys.len() {
+        let e = vals[i]
+        if !e.encrypted_ok && (!found_damped || e.damped_until_epoch < best_until) {
+            best = i
+            best_until = e.damped_until_epoch
+            found_damped = true
+        }
+    }
+    let _ = peers.remove(keys[best].clone())
+}
+
+priv fn ensure_probe_capacity(mut t: OpportunisticProbeTable, key: Vec<u8>, now_epoch: Option<u64>) -> bool {
+    if t.max_entries == 0 { return false }
+    if t.peers.contains(key) || t.peers.len() < t.max_entries { return true }
+    if now_epoch is .Some(now) {
+        t.peers.retain { _, e => e.encrypted_ok || now < e.damped_until_epoch }
+    }
+    while t.peers.len() >= t.max_entries && t.peers.len() > 0 {
+        evict_one_probe_peer(mut t.peers)
+    }
+    true
+}
+
+pub fn OpportunisticProbeTable.should_probe_or_use_encrypted(
+    t: OpportunisticProbeTable,
+    ip: std.sys.IpAddr,
+    now_epoch: u64,
+) -> bool {
+    match t.peers.get_view(probe_ip_key(ip)) {
+        .Some(e) => e.encrypted_ok || now_epoch >= e.damped_until_epoch
+        .None => true
+    }
+}
+
+pub fn OpportunisticProbeTable.record_success(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr) {
+    let k = probe_ip_key(ip)
+    if !ensure_probe_capacity(mut t,k,.None) { return }
+    t.peers.insert(k,OpportunisticPeerEntry { encrypted_ok: true, damped_until_epoch: 0 })
+}
+
+pub fn OpportunisticProbeTable.record_failure(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr, now_epoch: u64) {
+    let k = probe_ip_key(ip)
+    if !ensure_probe_capacity(mut t,k,.Some(now_epoch)) { return }
+    let until = std.u64.saturating_add(now_epoch,t.damping_secs)
+    t.peers.insert(k,OpportunisticPeerEntry { encrypted_ok: false, damped_until_epoch: until })
+}
+
+/// Build an RFC 9462 DDR `_dns.resolver.arpa. IN SVCB` record advertising a
+/// designated encrypted resolver (`alpn_id` e.g. `"dot"`, `"h2"`, `"doq"`).
+pub fn build_ddr_svcb_rr(
+    priority: u16,
+    target_name: str,
+    alpn_id: str,
+    port: Option<u16> = .None,
+    doh_path: Option<str> = .None,
+    ttl: u32 = 7200,
+) -> RR fails { Error } {
+    let tgt = normalize_name(target_name)?
+    let params: Vec<SvcParam> = [.Alpn([std.bytes.of_str(alpn_id)])]
+    if port is .Some(p) { params.push(.Port(p)) }
+    if doh_path is .Some(dp) { params.push(.DohPath(std.bytes.of_str(dp))) }
+    RR {
+        name: DDR_QNAME,
+        class: IN,
+        ttl,
+        data: .Svcb(Svcb { priority, target: tgt, params }),
+    }
+}
+
+/// RFC 9704 Split-Horizon Local DNS Authority claim owner name (`_local.<zone>`).
+pub fn split_horizon_claim_qname(zone: str) -> str fails { Error } {
+    let norm = normalize_name(zone)?
+    if norm == "." { fail .InvalidName }
+    normalize_name("_local.$norm")?
+}
+
+/// RFC 5625 DNS Proxy forward-query hygiene: clears `AA`/`AD`/`TC`/Z, sets `RD=1`,
+/// strips hop-by-hop `TSIG`/`EDNS0TCPKEEPALIVE`/`EDNS0COOKIE`/`EDNS0PADDING`.
+pub fn sanitize_proxy_forward_query(request: Msg, new_id: u16) -> Msg {
+    let q = request.clone()
+    q.id = new_id
+    q.flags = (q.flags & (OPCODE_MASK | CD)) | RD
+    q.remove_edns_option(EDNS0TCPKEEPALIVE)
+    q.remove_edns_option(EDNS0COOKIE)
+    q.remove_edns_option(EDNS0PADDING)
+    let kept_add: Vec<RR> = []
+    for rr in q.additional {
+        if rr.rtype() != TSIG { kept_add.push(rr.clone()) }
+    }
+    q.additional = kept_add
+    q
+}

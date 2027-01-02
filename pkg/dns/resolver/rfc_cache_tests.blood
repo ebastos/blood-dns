@@ -90,3 +90,61 @@ test "RfcCache: NXDOMAIN all-types + RFC 8020 cut, RFC 8767 serve-stale (TTL=30 
         assert agg_hit.extended_errors()[0].0 == EDE_SYNTHESIZED
     }
 }
+
+priv fn make_a_reply(q: Msg, ttl: u32, last_octet: u8) -> Msg {
+    let r = Msg.reply(q,NOERROR)
+    r.answer.push(RR {
+        name: q.question[0].name.clone(),
+        ttl,
+        data: .A(std.sys.Ipv4Addr.from_octets([192, 0, 2, last_octet])),
+    })
+    r
+}
+
+test "RfcCache enforces max_entries with expired-first and soonest-expiring eviction" {
+    provide { std.sys.Random.Live } {
+        let sec: u64 = 1000000000
+        let cache = RfcCache.new(RfcCacheConfig {
+            max_stale_secs: 0,
+            failure_ttl_secs: 30,
+            max_entries: 2,
+        })?
+        assert cache.len() == 0
+
+        let q1 = Msg.query(1,"one.example.",A)
+        let q2 = Msg.query(2,"two.example.",A)
+        let q3 = Msg.query(3,"three.example.",A)
+        let q4 = Msg.query(4,"four.example.",A)
+
+        // Fill to capacity (2 entries: one expires at 10s, two expires at 100s).
+        cache.put_response(q1,make_a_reply(q1,10,1),.Insecure { ede: .None, reason: "" },0)
+        cache.put_response(q2,make_a_reply(q2,100,2),.Insecure { ede: .None, reason: "" },0)
+        assert cache.len() == 2
+
+        // At t=5s neither is expired -> inserting q3 evicts soonest-expiring (q1, expires 10s).
+        cache.put_response(q3,make_a_reply(q3,50,3),.Insecure { ede: .None, reason: "" },5 * sec)
+        assert cache.len() == 2
+        assert cache.lookup_fresh(q1,5 * sec).is_none()
+        assert cache.lookup_fresh(q2,5 * sec).is_some()
+        assert cache.lookup_fresh(q3,5 * sec).is_some()
+
+        // At t=60s q3 (expires 55s) is expired while q2 (expires 100s) is live -> q4 evicts expired q3 first.
+        cache.put_response(q4,make_a_reply(q4,200,4),.Insecure { ede: .None, reason: "" },60 * sec)
+        assert cache.len() == 2
+        assert cache.lookup_fresh(q2,60 * sec).is_some()
+        assert cache.lookup_fresh(q4,60 * sec).is_some()
+
+        // Failure and throttle inserts also respect max_entries.
+        let qf = Msg.query(5,"fail.example.",A)
+        cache.put_response(qf,Msg.reply(qf,SERVFAIL),.Bogus { ede: EDE_DNSSEC_BOGUS, reason: "bad" },60 * sec)
+        assert cache.len() == 2
+        assert cache.lookup_fresh(q4,60 * sec).is_some()
+        cache.record_zone_failure_throttle("throttled.example.",60 * sec,30)
+        assert cache.len() == 2
+        assert cache.is_throttled("throttled.example.",65 * sec)
+
+        // evict_expired drops both remaining entries after their windows elapse.
+        let dropped = cache.evict_expired(300 * sec)
+        assert dropped == 2 && cache.len() == 0
+    }
+}

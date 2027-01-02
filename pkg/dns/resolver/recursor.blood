@@ -1,17 +1,14 @@
 namespace dns
 
-// Full Iterative Recursive Resolver & Modern Resolver Policy Suite:
+// Full Iterative Recursive Resolver:
 // - IANA 13 Root Hints, RFC 9609 Root Priming, RFC 8806 Optional Local Root Zone
 // - Iterative descent (`RD=0`) over `NameserverTransport`, RFC 9156 QNAME
 //   Minimization (`.Relaxed` default + `.Strict` + `.Off`), RFC 9471 strict
 //   in-bailiwick glue filtering, glueless NS resolution, lame-server tracking,
 //   RFC 10001 dual-stack v6/v4 interleaving, CNAME/DNAME cross-zone chasing,
-//   RFC 8767 serve-stale & RFC 9520 failure caching
-// - RFC 9539 Unilateral Opportunistic Encrypted DNS Probe damping state
-// - RFC 6147 / RFC 7050 / RFC 8880 DNS64 AAAA synthesis & `ipv4only.arpa.` discovery
-// - RFC 6724 Default Address Selection & RFC 8305 Happy Eyeballs v2 interleaving
-// - RFC 9462 Discovery of Designated Resolvers (DDR, `_dns.resolver.arpa.`),
-//   RFC 9704 Split-Horizon Local Authority, and RFC 5625 DNS Proxy sanitization.
+//   RFC 8767 serve-stale & RFC 9520 failure caching.
+// Companion resolver policies (DNS64, RFC 6724/8305, RFC 9539, DDR, RFC 9704,
+// RFC 5625) live in `policy.blood`.
 
 /// Shareable per-nameserver exchange service used by [[Recursor]].
 pub shareable service NameserverTransport {
@@ -475,160 +472,4 @@ pub fn Recursor.resolve(mut rec: Recursor, request: Msg, now_ns: u64 = 0) -> Msg
     let sf = make_unreachable_servfail(request)
     rec.cache.put_response(request,sf,.Insecure { ede: .None, reason: "" },now_ns)
     sf
-}
-
-// --- RFC 9539 Opportunistic Encrypted DNS Probing, DNS64, RFC 6724/8305 & DDR ---
-
-/// RFC 6147 / RFC 6052 Well-Known DNS64 `/96` prefix (`64:ff9b::/96`).
-pub const WELL_KNOWN_DNS64_PREFIX: [u8; 12] = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
-
-/// RFC 7050 / RFC 8880 DNS64 prefix discovery domain name.
-pub const IPV4ONLY_ARPA_QNAME: str = "ipv4only.arpa."
-
-/// RFC 9462 Discovery of Designated Resolvers (DDR) special query name.
-pub const DDR_QNAME: str = "_dns.resolver.arpa."
-
-/// Synthesize an RFC 6147 / RFC 6052 IPv6 address from `prefix96` and `ipv4`.
-pub fn synthesize_dns64_aaaa(prefix96: [u8; 12], ipv4: std.sys.Ipv4Addr) -> std.sys.Ipv6Addr {
-    let v4 = ipv4.octets()
-    let out: [u8; 16] = [0u8; 16]
-    for i in 0..12u64 { out[i] = prefix96[i] }
-    for j in 0..4u64 { out[12 + j] = v4[j] }
-    std.sys.Ipv6Addr.from_octets(out)
-}
-
-/// Extract a `/96` DNS64 prefix from an `ipv4only.arpa.` `AAAA` record matching
-/// RFC 7050 well-known IPv4 addresses `192.0.0.170` (`c0:00:00:aa`) or `192.0.0.171` (`c0:00:00:ab`).
-pub fn extract_dns64_prefix_rfc7050(aaaa: std.sys.Ipv6Addr) -> Option<[u8; 12]> {
-    let o = aaaa.octets()
-    let tail_ok = o[12] == 192 && o[13] == 0 && o[14] == 0 && (o[15] == 170 || o[15] == 171)
-    if !tail_ok { return .None }
-    let p: [u8; 12] = [0u8; 12]
-    for i in 0..12u64 { p[i] = o[i] }
-    .Some(p)
-}
-
-priv fn rfc6724_addr_rank(ip: std.sys.IpAddr) -> u8 {
-    match ip {
-        .V6(v6) => {
-            let o = v6.octets()
-            let is_lo = v6.text() == "::1"
-            if is_lo { return 0 }
-            if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 { return 1 }
-            if (o[0] & 0xfe) == 0xfc { return 3 }
-            2
-        }
-        .V4(v4) => {
-            let o = v4.octets()
-            if o[0] == 127 { 0 } else { 4 }
-        }
-    }
-}
-
-/// Sort destination IP addresses by RFC 6724 default address selection precedence.
-pub fn sort_addresses_rfc6724(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
-    let out = addrs.to_vec()
-    out.sort_by({ a, b => rfc6724_addr_rank(a).cmp(rfc6724_addr_rank(b)) })
-    out
-}
-
-/// Interleave destination IP addresses by address family (preferring IPv6 first)
-/// for RFC 8305 section 4 Happy Eyeballs v2 connection racing.
-pub fn interleave_happy_eyeballs(addrs: [std.sys.IpAddr]) -> Vec<std.sys.IpAddr> {
-    let sorted = sort_addresses_rfc6724(addrs)
-    let v6s: Vec<std.sys.IpAddr> = []
-    let v4s: Vec<std.sys.IpAddr> = []
-    for ip in sorted {
-        if ip is .V6 { v6s.push(ip) } else { v4s.push(ip) }
-    }
-    let out: Vec<std.sys.IpAddr> = Vec.with_capacity(sorted.len())
-    let n = std.num.max(v6s.len(),v4s.len())
-    for i in 0..n {
-        if i < v6s.len() { out.push(v6s[i]) }
-        if i < v4s.len() { out.push(v4s[i]) }
-    }
-    out
-}
-
-/// Per-authoritative-IP RFC 9539 Unilateral Opportunistic Encrypted DNS state.
-@derive(Copy, Eq, Show)
-pub struct OpportunisticPeerEntry {
-    pub encrypted_ok: bool = false,
-    pub damped_until_epoch: u64 = 0,
-}
-
-/// RFC 9539 Unilateral Probing table tracking opportunistic DoT/DoQ viability
-/// and 24-hour failure damping per authoritative server IP.
-pub struct OpportunisticProbeTable {
-    pub damping_secs: u64 = 86400,
-    priv peers: std.Map<str, OpportunisticPeerEntry>,
-}
-
-pub fn OpportunisticProbeTable.new(damping_secs: u64 = 86400) -> OpportunisticProbeTable {
-    OpportunisticProbeTable { damping_secs, peers: std.Map.new() }
-}
-
-pub fn OpportunisticProbeTable.should_probe_or_use_encrypted(
-    t: OpportunisticProbeTable,
-    ip: std.sys.IpAddr,
-    now_epoch: u64,
-) -> bool {
-    match t.peers.lookup("$ip") {
-        .Some(e) => e.encrypted_ok || now_epoch >= e.damped_until_epoch
-        .None => true
-    }
-}
-
-pub fn OpportunisticProbeTable.record_success(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr) {
-    t.peers.insert("$ip",OpportunisticPeerEntry { encrypted_ok: true, damped_until_epoch: 0 })
-}
-
-pub fn OpportunisticProbeTable.record_failure(mut t: OpportunisticProbeTable, ip: std.sys.IpAddr, now_epoch: u64) {
-    t.peers.insert("$ip",OpportunisticPeerEntry { encrypted_ok: false, damped_until_epoch: now_epoch + t.damping_secs })
-}
-
-/// Build an RFC 9462 DDR `_dns.resolver.arpa. IN SVCB` record advertising a
-/// designated encrypted resolver (`alpn_id` e.g. `"dot"`, `"h2"`, `"doq"`).
-pub fn build_ddr_svcb_rr(
-    priority: u16,
-    target_name: str,
-    alpn_id: str,
-    port: Option<u16> = .None,
-    doh_path: Option<str> = .None,
-    ttl: u32 = 7200,
-) -> RR fails { Error } {
-    let tgt = normalize_name(target_name)?
-    let params: Vec<SvcParam> = [.Alpn([std.bytes.of_str(alpn_id)])]
-    if port is .Some(p) { params.push(.Port(p)) }
-    if doh_path is .Some(dp) { params.push(.DohPath(std.bytes.of_str(dp))) }
-    RR {
-        name: DDR_QNAME,
-        class: IN,
-        ttl,
-        data: .Svcb(Svcb { priority, target: tgt, params }),
-    }
-}
-
-/// RFC 9704 Split-Horizon Local DNS Authority claim owner name (`_local.<zone>`).
-pub fn split_horizon_claim_qname(zone: str) -> str fails { Error } {
-    let norm = normalize_name(zone)?
-    if norm == "." { fail .InvalidName }
-    normalize_name("_local.$norm")?
-}
-
-/// RFC 5625 DNS Proxy forward-query hygiene: clears `AA`/`AD`/`TC`/Z, sets `RD=1`,
-/// strips hop-by-hop `TSIG`/`EDNS0TCPKEEPALIVE`/`EDNS0COOKIE`/`EDNS0PADDING`.
-pub fn sanitize_proxy_forward_query(request: Msg, new_id: u16) -> Msg {
-    let q = request.clone()
-    q.id = new_id
-    q.flags = (q.flags & (OPCODE_MASK | CD)) | RD
-    q.remove_edns_option(EDNS0TCPKEEPALIVE)
-    q.remove_edns_option(EDNS0COOKIE)
-    q.remove_edns_option(EDNS0PADDING)
-    let kept_add: Vec<RR> = []
-    for rr in q.additional {
-        if rr.rtype() != TSIG { kept_add.push(rr.clone()) }
-    }
-    q.additional = kept_add
-    q
 }

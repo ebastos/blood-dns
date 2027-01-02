@@ -98,20 +98,36 @@ test "Iterative Recursor: QNAME minimization (RFC 9156), lame delegation failove
 }
 
 test "RFC 9539 opportunistic probe damping, RFC 6724/8305 Happy Eyeballs interleaving, RFC 9462 DDR, RFC 9704, and RFC 5625 proxy hygiene" {
-    let probes = OpportunisticProbeTable.new(86400)
-    let peer: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 53]))
-    assert probes.should_probe_or_use_encrypted(peer,1000)
-    probes.record_failure(peer,1000)
-    assert !probes.should_probe_or_use_encrypted(peer,2000)
-    assert probes.should_probe_or_use_encrypted(peer,1000 + 86400)
-    probes.record_success(peer)
-    assert probes.should_probe_or_use_encrypted(peer,2000)
+    provide { std.sys.Random.Live } {
+        let probes = OpportunisticProbeTable.new(86400)?
+        let peer: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 53]))
+        assert probes.should_probe_or_use_encrypted(peer,1000)
+        probes.record_failure(peer,1000)
+        assert !probes.should_probe_or_use_encrypted(peer,2000)
+        assert probes.should_probe_or_use_encrypted(peer,1000 + 86400)
+        probes.record_success(peer)
+        assert probes.should_probe_or_use_encrypted(peer,2000)
+    }
+
+    // Verify bounded SecureMap eviction with explicit SipKey.
+    let bounded = OpportunisticProbeTable.with_key(std.crypto.SipKey.from_bytes([1u8; 16]),86400,2)
+    let p1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    let p2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 2]))
+    let p3: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 3]))
+    bounded.record_failure(p1,10)
+    bounded.record_failure(p2,20)
+    bounded.record_failure(p3,30)
+    assert bounded.should_probe_or_use_encrypted(p1,35)
+    assert !bounded.should_probe_or_use_encrypted(p2,35)
+    assert !bounded.should_probe_or_use_encrypted(p3,35)
 
     let v4_1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
     let v4_2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 2]))
     let v6_1: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("2001:db8::1")?)
+    let v6_lo: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("::1")?)
     let raced = interleave_happy_eyeballs([v4_1, v4_2, v6_1])
     assert raced.len() == 3 && raced[0] == v6_1 && raced[1] == v4_1 && raced[2] == v4_2
+    assert sort_addresses_rfc6724([v4_1, v6_1, v6_lo])[0] == v6_lo
 
     let ddr = build_ddr_svcb_rr(1,"dns.example.org.","h2",.Some(443),.Some("/dns-query{?dns}"))?
     assert ddr.name == "_dns.resolver.arpa." && ddr.rtype() == SVCB
